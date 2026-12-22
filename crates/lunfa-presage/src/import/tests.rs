@@ -671,6 +671,8 @@ async fn a_history_bigger_than_one_batch_arrives_whole() {
 }
 
 /// `StickerMessage` with an optional emoji and reactions.
+mod stickers;
+
 fn sticker(emoji: Option<&str>, reactions: &[(u64, &str, u64)]) -> Vec<u8> {
     let mut s = Vec::new();
     field(&mut s, 1, &[0xaa; 16]); // packId

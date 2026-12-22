@@ -592,6 +592,14 @@ fn from_data(
     };
     let attachments = match kind {
         MessageKind::Text | MessageKind::StoryReply => attachments,
+        // Its image, fetched and shown as a photo is (#32).
+        MessageKind::Sticker => data
+            .sticker
+            .as_ref()
+            .and_then(|sticker| sticker.data.as_ref())
+            .and_then(raw_attachment)
+            .into_iter()
+            .collect(),
         _ => Vec::new(),
     };
     let chat = master_key(data.group_v2.as_ref()).map_or(direct, Chat::Group);
@@ -1083,6 +1091,28 @@ pub(crate) mod tests {
                 (MessageKind::GroupUpdate, GROUP_UPDATED.to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn a_sticker_carries_its_image_as_its_one_attachment() {
+        let mut d = data("", 43);
+        d.body = None;
+        // A stray attachment beside a sticker is not the sticker's.
+        d.attachments = vec![photo_pointer()];
+        d.sticker = Some(presage::proto::data_message::Sticker {
+            emoji: Some("🧉".to_owned()),
+            data: Some(AttachmentPointer {
+                content_type: Some("image/webp".to_owned()),
+                ..photo_pointer()
+            }),
+            ..Default::default()
+        });
+        let t = text(&content(aci(THEM), ContentBody::DataMessage(d)), aci(ME)).unwrap();
+        assert_eq!((t.kind, t.body.as_str()), (MessageKind::Sticker, "🧉"));
+        let [image] = t.attachments.as_slice() else {
+            panic!("expected the sticker's image, got {:?}", t.attachments);
+        };
+        assert_eq!(image.content_type, "image/webp");
     }
 
     #[test]

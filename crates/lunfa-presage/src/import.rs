@@ -328,20 +328,23 @@ impl Importer<'_> {
                     message.reactions,
                 )
             }
-            // Its emoji as the body, as `convert` does for a live sticker.
-            Content::Sticker(sticker) => (
-                MessageKind::Sticker,
-                Some(
-                    sticker
-                        .sticker
-                        .and_then(|sticker| sticker.emoji)
-                        .unwrap_or_default(),
-                ),
-                Vec::new(),
-                None,
-                Vec::new(),
-                sticker.reactions,
-            ),
+            // Its emoji as the body and its image as its one attachment, as `convert`
+            // does for a live sticker.
+            Content::Sticker(message) => {
+                let sticker = message.sticker.unwrap_or_default();
+                let image = sticker
+                    .data
+                    .as_ref()
+                    .and_then(|data| file_attachment(data, false));
+                (
+                    MessageKind::Sticker,
+                    Some(sticker.emoji.unwrap_or_default()),
+                    Vec::new(),
+                    None,
+                    image.into_iter().collect(),
+                    message.reactions,
+                )
+            }
             Content::Deleted => (
                 MessageKind::Text,
                 None,
@@ -560,13 +563,19 @@ fn send_status(statuses: &[proto::SendStatus]) -> Option<MessageStatus> {
 fn attachment(attachment: &proto::MessageAttachment) -> Option<NewAttachment> {
     /// `MessageAttachment.Flag.VOICE_MESSAGE`.
     const VOICE_MESSAGE: i32 = 1;
-    let pointer = attachment.pointer.as_ref()?;
+    file_attachment(
+        attachment.pointer.as_ref()?,
+        attachment.flag == VOICE_MESSAGE,
+    )
+}
+
+/// A `FilePointer` as an attachment to save: a message's, or a sticker's image.
+fn file_attachment(pointer: &proto::FilePointer, voice_note: bool) -> Option<NewAttachment> {
     let content_type = pointer
         .content_type
         .clone()
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| "application/octet-stream".to_owned());
-    let voice_note = attachment.flag == VOICE_MESSAGE;
     // File names only for files: phones can put metadata in them (#61).
     let is_media = voice_note
         || ["image/", "video/", "audio/"]
@@ -868,6 +877,9 @@ mod proto {
     pub(super) struct Sticker {
         #[prost(string, optional, tag = "4")]
         pub(super) emoji: Option<String>,
+        /// The sticker's image.
+        #[prost(message, optional, tag = "5")]
+        pub(super) data: Option<FilePointer>,
     }
 
     #[derive(Clone, PartialEq, prost::Message)]
