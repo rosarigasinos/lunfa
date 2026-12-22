@@ -55,6 +55,9 @@ pub(crate) struct MessageRow {
     /// What else it carries, as JSON, "" when nothing (see [`extras_json`]). One role for
     /// all of it: an item has at most 15 roles (research/qt-bridges-best-practices.md §4).
     pub(crate) extras: String,
+    /// "3 unread messages" on the first message that was unread when the chat opened, so
+    /// a line marks where to start reading; empty on every other row.
+    pub(crate) unread: String,
 }
 
 fn kind_name(message: &Message) -> &'static str {
@@ -250,6 +253,65 @@ fn decorate(
         },
         grouped: !new_day && author_continues && close,
         attachments: attachments::describe(&message.attachments),
+        unread: String::new(),
+    }
+}
+
+/// The text of the "unread messages" line.
+fn unread_label(count: u32) -> String {
+    if count == 1 {
+        String::from("1 unread message")
+    } else {
+        format!("{count} unread messages")
+    }
+}
+
+/// Where the "unread messages" line goes: found once per opened chat, counting messages
+/// from others back from the newest, as the chat's unread count does.
+#[derive(Debug, Default)]
+struct UnreadLine {
+    /// The chat's unread count when it opened.
+    count: u32,
+    /// Messages from others counted so far, newest first.
+    seen: u32,
+    /// The window holds every message from the newest down to its oldest, so counting
+    /// can go on with each older page. False after a jump.
+    counting: bool,
+    /// The first unread message, once found.
+    at: Option<MessageId>,
+}
+
+impl UnreadLine {
+    fn new(count: u32) -> Self {
+        Self {
+            count,
+            ..Self::default()
+        }
+    }
+
+    /// Counts `messages` (newest first), the next run of older messages in the window.
+    fn count<'a>(&mut self, messages: impl Iterator<Item = &'a Message>) {
+        if !self.counting || self.at.is_some() || self.count == 0 {
+            return;
+        }
+        for message in messages {
+            if message.from_me {
+                continue;
+            }
+            self.seen = self.seen.saturating_add(1);
+            if self.seen >= self.count {
+                self.at = Some(message.id.clone());
+                return;
+            }
+        }
+    }
+
+    /// Puts the line on `row` if it belongs there.
+    fn mark(&self, message: &Message, mut row: MessageRow) -> MessageRow {
+        if self.at.as_ref() == Some(&message.id) {
+            row.unread = unread_label(self.count);
+        }
+        row
     }
 }
 
@@ -271,6 +333,7 @@ pub(crate) struct Timeline {
     /// The window reaches the newest message.
     at_latest: bool,
     window_max: usize,
+    unread: UnreadLine,
 }
 
 impl Default for Timeline {
@@ -282,6 +345,7 @@ impl Default for Timeline {
             has_older: false,
             at_latest: true,
             window_max: WINDOW_MAX,
+            unread: UnreadLine::default(),
         }
     }
 }
@@ -327,10 +391,18 @@ impl Timeline {
             .find(|m| !m.id.as_str().starts_with(LOCAL_ID_PREFIX))
     }
 
-    /// Switches to `chat` (or to none), empty until its messages arrive.
-    pub(crate) fn open(&mut self, chat: Option<ChatId>, group: bool) -> Vec<ModelOp<MessageRow>> {
+    /// Switches to `chat` (or to none), empty until its messages arrive. `unread` is the
+    /// chat's unread count: the "unread messages" line goes above that many messages from
+    /// others, counted back from the newest.
+    pub(crate) fn open(
+        &mut self,
+        chat: Option<ChatId>,
+        group: bool,
+        unread: u32,
+    ) -> Vec<ModelOp<MessageRow>> {
         self.chat = chat;
         self.group = group;
+        self.unread = UnreadLine::new(unread);
         self.entries.clear();
         self.has_older = false;
         self.at_latest = true;
@@ -344,11 +416,28 @@ impl Timeline {
         messages: Vec<Message>,
         has_more: bool,
     ) -> Vec<ModelOp<MessageRow>> {
+        // Only the first page after opening counts: a later reload of the newest (after
+        // scrolling far up or a jump) keeps the line where it was.
+        if self.unread.seen == 0 && self.unread.at.is_none() {
+            self.unread.counting = true;
+            self.unread.count(messages.iter().rev());
+        }
+        self.fill(clock, messages, has_more)
+    }
+
+    /// Replaces the window with `messages` (oldest first).
+    fn fill(
+        &mut self,
+        clock: &dyn Clock,
+        messages: Vec<Message>,
+        has_more: bool,
+    ) -> Vec<ModelOp<MessageRow>> {
         self.entries.clear();
         let mut older: Option<&Message> = None;
         let mut rows = Vec::with_capacity(messages.len());
         for message in &messages {
-            rows.push(decorate(clock, self.group, message, older));
+            let row = decorate(clock, self.group, message, older);
+            rows.push(self.unread.mark(message, row));
             older = Some(message);
         }
         self.entries = messages
@@ -376,7 +465,9 @@ impl Timeline {
         has_more: bool,
         has_newer: bool,
     ) -> Vec<ModelOp<MessageRow>> {
-        let ops = self.show_latest(clock, messages, has_more);
+        // The window no longer runs down from the newest: older pages can't be counted.
+        self.unread.counting = false;
+        let ops = self.fill(clock, messages, has_more);
         self.at_latest = self.at_latest && !has_newer;
         ops
     }
@@ -399,7 +490,9 @@ impl Timeline {
                 continue;
             }
             let older = self.entries.first().map(|e| &e.message);
-            let row = decorate(clock, self.group, &message, older);
+            let row = self
+                .unread
+                .mark(&message, decorate(clock, self.group, &message, older));
             self.entries.insert(
                 0,
                 Entry {
@@ -460,6 +553,8 @@ impl Timeline {
         self.has_older = has_more;
         let mut ops = Vec::new();
         let first_new = previous_oldest.map_or(0, |i| i.saturating_add(1));
+        self.unread
+            .count(self.entries.iter().skip(first_new).map(|e| &e.message));
         // The old oldest row now has a message above it: its header may go.
         if let Some(index) = previous_oldest {
             ops.extend(self.redecorate(clock, index));
@@ -492,7 +587,9 @@ impl Timeline {
             return Vec::new();
         }
         let older = self.entries.first().map(|e| &e.message);
-        let row = decorate(clock, self.group, &message, older);
+        let row = self
+            .unread
+            .mark(&message, decorate(clock, self.group, &message, older));
         self.entries.insert(
             0,
             Entry {
@@ -570,6 +667,11 @@ impl Timeline {
             .collect()
     }
 
+    /// The row of the "unread messages" line, if it is in the window.
+    pub(crate) fn unread_row(&self) -> Option<usize> {
+        self.position(self.unread.at.as_ref()?)
+    }
+
     /// The row of message `id`, if it is in the window.
     pub(crate) fn position(&self, id: &MessageId) -> Option<usize> {
         self.entries.iter().position(|e| &e.message.id == id)
@@ -580,7 +682,8 @@ impl Timeline {
             return MessageRow::default();
         };
         let older = index.checked_add(1).and_then(|i| self.entries.get(i));
-        decorate(clock, self.group, &entry.message, older.map(|e| &e.message))
+        let row = decorate(clock, self.group, &entry.message, older.map(|e| &e.message));
+        self.unread.mark(&entry.message, row)
     }
 
     /// Recomputes one row; a `Set` if it changed.
@@ -651,7 +754,7 @@ pub(crate) mod tests {
         let mut model = Vec::new();
         play(
             &mut model,
-            t.open(Some(ChatId::try_from("chat-1").unwrap()), group),
+            t.open(Some(ChatId::try_from("chat-1").unwrap()), group, 0),
         );
         (t, model)
     }
@@ -956,7 +1059,7 @@ pub(crate) mod tests {
         play(&mut model, t.show_latest(&CLOCK, history(2), true));
         play(
             &mut model,
-            t.open(Some(ChatId::try_from("chat-2").unwrap()), true),
+            t.open(Some(ChatId::try_from("chat-2").unwrap()), true, 0),
         );
         assert!(model.is_empty());
         assert!(!t.has_older());
@@ -978,7 +1081,7 @@ pub(crate) mod tests {
     #[test]
     fn newest_stored_skips_local_echoes_and_needs_the_newest_page() {
         let mut timeline = Timeline::default();
-        let _ = timeline.open(Some(ChatId::try_from("chat-1").unwrap()), false);
+        let _ = timeline.open(Some(ChatId::try_from("chat-1").unwrap()), false, 0);
         assert!(timeline.newest_stored().is_none(), "nothing loaded");
         let _ = timeline.show_latest(
             &CLOCK,
@@ -1135,5 +1238,100 @@ pub(crate) mod tests {
             t.last_editable(NOW).is_none(),
             "a sticker has no text to edit"
         );
+    }
+
+    fn opened_unread(unread: u32) -> (Timeline, Vec<MessageRow>) {
+        let mut t = Timeline::default();
+        let mut model = Vec::new();
+        play(
+            &mut model,
+            t.open(Some(ChatId::try_from("chat-1").unwrap()), false, unread),
+        );
+        (t, model)
+    }
+
+    fn lines(rows: &[MessageRow]) -> Vec<(&str, &str)> {
+        rows.iter()
+            .filter(|r| !r.unread.is_empty())
+            .map(|r| (r.key.as_str(), r.unread.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn the_unread_line_sits_above_the_unread_messages_and_skips_ours() {
+        let (mut t, mut model) = opened_unread(2);
+        let page = vec![
+            msg("m0", Some("Ana"), NOW - 4 * MIN),
+            msg("m1", Some("Ana"), NOW - 3 * MIN),
+            msg("m2", Some("Ana"), NOW - 2 * MIN),
+            msg("m3", None, NOW - MIN),
+            msg("m4", Some("Ana"), NOW),
+        ];
+        play(&mut model, t.show_latest(&CLOCK, page, false));
+        assert_eq!(lines(&model), [("m2", "2 unread messages")]);
+        assert_eq!(t.unread_row(), Some(2));
+        assert_eq!(model, t.rows());
+
+        // New messages and a fresh reload of the newest leave it where it was.
+        play(
+            &mut model,
+            t.add_newest(&CLOCK, msg("m5", Some("Ana"), NOW + MIN)),
+        );
+        assert_eq!(lines(&model), [("m2", "2 unread messages")]);
+        play(&mut model, t.show_latest(&CLOCK, history(5), false));
+        assert_eq!(lines(&model), [("m2", "2 unread messages")]);
+    }
+
+    #[test]
+    fn nothing_unread_draws_no_line() {
+        let (mut t, mut model) = opened_unread(0);
+        play(&mut model, t.show_latest(&CLOCK, history(5), false));
+        assert!(lines(&model).is_empty());
+        assert_eq!(t.unread_row(), None);
+    }
+
+    #[test]
+    fn one_unread_message_says_so_in_the_singular() {
+        let (mut t, mut model) = opened_unread(1);
+        play(&mut model, t.show_latest(&CLOCK, history(3), false));
+        assert_eq!(lines(&model), [("m2", "1 unread message")]);
+    }
+
+    #[test]
+    fn the_unread_line_is_found_in_an_older_page() {
+        let all = history(6);
+        let (mut t, mut model) = opened_unread(4);
+        play(&mut model, t.show_latest(&CLOCK, all[3..].to_vec(), true));
+        assert!(lines(&model).is_empty());
+        assert_eq!(t.unread_row(), None);
+        play(&mut model, t.add_older(&CLOCK, all[..3].to_vec(), false));
+        assert_eq!(lines(&model), [("m2", "4 unread messages")]);
+        assert_eq!(model, t.rows());
+    }
+
+    #[test]
+    fn after_a_jump_older_pages_are_not_counted() {
+        let all = history(6);
+        let (mut t, mut model) = opened_unread(5);
+        play(&mut model, t.show_latest(&CLOCK, all[4..].to_vec(), true));
+        play(
+            &mut model,
+            t.show_around(&CLOCK, all[1..3].to_vec(), true, true),
+        );
+        play(&mut model, t.add_older(&CLOCK, all[..1].to_vec(), false));
+        assert!(lines(&model).is_empty());
+    }
+
+    #[test]
+    fn opening_another_chat_forgets_the_line() {
+        let (mut t, mut model) = opened_unread(2);
+        play(&mut model, t.show_latest(&CLOCK, history(4), false));
+        assert_eq!(t.unread_row(), Some(1));
+        play(
+            &mut model,
+            t.open(Some(ChatId::try_from("chat-1").unwrap()), false, 0),
+        );
+        play(&mut model, t.show_latest(&CLOCK, history(4), false));
+        assert!(lines(&model).is_empty());
     }
 }

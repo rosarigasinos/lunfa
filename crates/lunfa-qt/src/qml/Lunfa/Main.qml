@@ -133,6 +133,9 @@ ApplicationWindow {
             onLoadOlderRequested: window.hub.loadOlder()
             onLoadLatestRequested: window.hub.loadLatest()
             onLoadNewerRequested: window.hub.loadNewer()
+            // Scrolled for the person (a restore, the unread line): what's on screen may
+            // now include the newest without viewingChat changing, so report it again.
+            onPlaced: window.hub.setViewing(window.viewingChat)
             onJumpRequested: (key, from) => window.hub.jumpToQuote(key, from)
             canJumpBack: window.hub.canJumpBack
             onJumpBackRequested: window.hub.jumpBack()
@@ -315,6 +318,8 @@ ApplicationWindow {
         function onDraftRestored(text, cursor) { conversation.restoreDraft(text, cursor) }
         // The chat opened where it was left.
         function onScrollRestore(index, offset) { conversation.restoreScroll(index, offset) }
+        // The chat opened with unread messages: at the first of them.
+        function onScrollToUnread(index) { conversation.showUnread(index) }
         // A quote was clicked: show the message it points to.
         function onMessageJump(index) { conversation.showMessage(index) }
         // A notification asks for attention: the taskbar flashes, the Dock bounces, or

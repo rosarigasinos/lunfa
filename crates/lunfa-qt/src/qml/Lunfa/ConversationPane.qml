@@ -90,6 +90,18 @@ Rectangle {
         Qt.callLater(timeline.applyRestore)
     }
 
+    // The chat opened with unread messages: row `index` (newest is 0), the first of them,
+    // goes near the top of the view, its "unread messages" line showing (hub.rs,
+    // scrollToUnread). After the rows are in.
+    function showUnread(index) {
+        timeline.pendingRestore = { index: index, top: true }
+        timeline.stick = false
+        Qt.callLater(timeline.applyRestore)
+    }
+    // Emitted once a restore or the unread line has been scrolled to: what is on screen
+    // changed without the person scrolling.
+    signal placed()
+
     // Reports the place a moment after scrolling stops.
     Timer {
         id: anchorTimer
@@ -318,12 +330,13 @@ Rectangle {
                 return
             pendingRestore = null
             stick = false
-            positionViewAtIndex(place.index, ListView.Contain)
+            // Bottom to top: the end of the list is the top of the view.
+            positionViewAtIndex(place.index, place.top ? ListView.End : ListView.Contain)
             const item = itemAtIndex(place.index)
-            if (item === null)
-                return
-            contentY = item.y + item.height - height - place.offset
+            if (item !== null && !place.top)
+                contentY = item.y + item.height - height - place.offset
             returnToBounds()
+            Qt.callLater(pane.placed)
         }
         onAtYEndChanged: {
             if (atYEnd && !pane.atLatest)

@@ -296,11 +296,18 @@ fn opening_a_chat_marks_it_read_and_the_badge_follows_chat_updated() {
 }
 
 #[test]
-fn opening_a_chat_while_viewing_marks_it_once_its_messages_arrive() {
+fn opening_a_chat_while_viewing_marks_it_once_its_newest_are_on_screen() {
     let mut rig = Rig::demo();
     rig.hub.set_viewing(true);
     rig.hub.open_chat("group-asado".to_owned());
     assert!(rig.marks_pending().is_empty(), "no messages loaded yet");
+    rig.settle();
+    assert!(
+        rig.marks_pending().is_empty(),
+        "it opens at the unread line, not at the newest"
+    );
+    // QML reports the newest on screen once it has scrolled there.
+    rig.hub.set_viewing(true);
     rig.settle();
     assert_eq!(rig.badge("group-asado"), (0, String::new()));
     assert!(rig.marked("group-asado").is_some());
@@ -325,6 +332,9 @@ fn a_reply_is_marked_read_only_while_the_newest_messages_are_on_screen() {
     rig.settle();
     rig.hub.set_viewing(true);
     rig.hub.open_chat("chat-martin".to_owned());
+    rig.settle();
+    // Opened at the unread line; then scrolled down to the newest.
+    rig.hub.set_viewing(true);
     rig.settle();
     assert_eq!(rig.badge("chat-martin").0, 0);
 
@@ -549,5 +559,34 @@ fn pushed_messages_reach_only_the_open_chat() {
     ]);
     assert_eq!(rig.models.message_count(), 6);
     assert_eq!(rig.models.newest().key, "x-1");
+    rig.finish();
+}
+
+#[test]
+fn a_chat_with_unread_messages_opens_at_the_unread_line_and_waits_to_be_read() {
+    let mut rig = Rig::demo();
+    rig.hub.set_viewing(true);
+    assert_eq!(rig.badge("chat-martin").0, 2);
+    rig.hub.open_chat("chat-martin".to_owned());
+    rig.settle();
+    let lines: Vec<(usize, String)> = rig
+        .models
+        .messages
+        .borrow()
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.unread.is_empty())
+        .map(|(i, r)| (i, r.unread.clone()))
+        .collect();
+    assert_eq!(lines, [(1, String::from("2 unread messages"))]);
+    assert_eq!(rig.hub.timeline.unread_row(), Some(1));
+    assert!(
+        rig.marks_pending().is_empty() && rig.marked("chat-martin").is_none(),
+        "not read until the person scrolls down"
+    );
+    // QML reports the bottom on screen: now it's read.
+    rig.hub.set_viewing(true);
+    rig.settle();
+    assert_eq!(rig.badge("chat-martin").0, 0);
     rig.finish();
 }

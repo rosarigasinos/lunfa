@@ -22,6 +22,8 @@ Item {
     // How to draw it, and what else it carries (#32; timeline.rs, extras_json).
     required property string kind
     required property string extras
+    // "3 unread messages" on the first message that was unread when the chat opened.
+    required property string unread
 
     readonly property var more: extras.length > 0 ? JSON.parse(extras) : ({})
     // Group changes and calls: a centred line, not a bubble.
@@ -86,6 +88,33 @@ Item {
                     id: dayLabel
                     anchors.centerIn: parent
                     text: message.day
+                    color: Theme.dark ? Theme.text : "#3d4650"
+                    font.pixelSize: Theme.fontSmall
+                    font.weight: Font.DemiBold
+                }
+            }
+        }
+
+        // The "unread messages" line, across the whole width (Telegram's bar).
+        Item {
+            width: parent.width
+            height: visible ? unreadBand.height + 8 : 0
+            visible: message.unread.length > 0
+            Accessible.role: Accessible.StaticText
+            Accessible.name: message.unread
+
+            Rectangle {
+                id: unreadBand
+                x: -message.sideMargin
+                y: 4
+                width: parent.width + 2 * message.sideMargin
+                height: unreadLabel.implicitHeight + 10
+                color: Theme.dayPill
+
+                Text {
+                    id: unreadLabel
+                    anchors.centerIn: parent
+                    text: message.unread
                     color: Theme.dark ? Theme.text : "#3d4650"
                     font.pixelSize: Theme.fontSmall
                     font.weight: Font.DemiBold
