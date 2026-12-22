@@ -314,8 +314,8 @@ pub trait Backend {
         ))
     }
 
-    /// Keeps where the chat's timeline was left on this device (a message and its pixel
-    /// offset), or clears it with `None`. Rows of the chat carry it from then on
+    /// Keeps where the chat's timeline was left on this device (a message and an offset
+    /// the UI owns, kept as given), or clears it with `None`. Rows of the chat carry it from then on
     /// ([`ChatSummary::scroll_anchor`]). The message is not checked: one deleted since
     /// is the UI's to skip. The default answers `unsupported`.
     ///

@@ -11,32 +11,16 @@ ApplicationWindow {
     required property var hub
     required property var chats
     required property var messages
-    // Set by `lunfa --screenshot <path>`: save one frame there and quit.
+    // `lunfa --screenshot <path>`: save one frame there and quit, after the mode's steps
+    // (ScreenshotRun.qml; main.rs, screenshot_mode). Empty path: a normal run.
     required property string screenshotPath
     required property int screenshotDelay
-    // `lunfa --screenshot-failed-send <text>`: send it first (the send must fail), then
-    // check that the error shows and covers no message, at the smallest and a large window
-    // size (cargo smoke, #60).
-    required property string screenshotFailedSend
-    // `lunfa --screenshot-open-picture <message>/<attachment>`: open that picture in the
-    // viewer first, and fail unless the whole picture shows (cargo smoke, #33).
-    required property string screenshotOpenPicture
+    required property string screenshotMode
+    required property string screenshotArg
     // LUNFA_COLOR_SCHEME: "light", "dark", or "" to follow the system.
     required property string colorScheme
     // The platform can show a tray icon (main.rs, tray_available).
     required property bool trayAvailable
-    // `lunfa --screenshot-shortcuts`: open the cheat sheet for the screenshot.
-    required property bool screenshotShortcuts
-    // `lunfa --screenshot-settings`: open the settings screen, waiting for search's keys.
-    required property bool screenshotSettings
-    // `lunfa --screenshot-scroll-check`: scroll up, switch chats and back, and fail unless
-    // the chat opens where it was left (#41).
-    required property bool screenshotScrollCheck
-    // `lunfa --screenshot-search <text>`: type this into the chat search first.
-    required property string screenshotSearch
-    // `lunfa --screenshot-edit-jump`: click the newest quote, start editing our last
-    // message, and fail unless the quoted message lights up and the edit bar shows (#41).
-    required property bool screenshotEditJump
 
     width: 1040
     height: 700
@@ -267,16 +251,6 @@ ApplicationWindow {
         }
     }
 
-    // `--screenshot-settings`: once the rows have wrapped to their width, show the end.
-    Timer {
-        id: settingsShot
-        interval: 300
-        onTriggered: {
-            settingsScreen.scrollToEnd()
-            Qt.callLater(window.takeScreenshot)
-        }
-    }
-
     Timer {
         id: startupDelay
         property bool elapsed: false
@@ -386,200 +360,18 @@ ApplicationWindow {
         onTriggered: window.hub.refreshTimes()
     }
 
-    Timer {
-        interval: window.screenshotDelay
-        running: window.screenshotPath.length > 0
-        onTriggered: {
-            if (window.screenshotSearch.length > 0) {
-                chatList.startSearch(window.screenshotSearch)
-                Qt.callLater(window.takeScreenshot)
-            } else if (window.screenshotScrollCheck) {
-                scrollCheck.start()
-            } else if (window.screenshotSettings) {
-                settingsScreen.open()
-                settingsScreen.listen("search")
-                settingsShot.start()
-            } else if (window.screenshotEditJump) {
-                editJumpCheck.start()
-            } else if (window.screenshotShortcuts) {
-                shortcutsSheet.open()
-                Qt.callLater(window.takeScreenshot)
-            } else if (window.screenshotFailedSend.length > 0) {
-                window.hub.sendText(window.screenshotFailedSend)
-                screenshotChecks.start()
-            } else if (window.screenshotOpenPicture.length > 0) {
-                const parts = window.screenshotOpenPicture.split("/")
-                window.hub.openPicture(parts[0], parts[1] || "")
-                pictureCheck.start()
-            } else {
-                window.takeScreenshot()
-            }
-        }
-    }
-
-    // Screenshot runs with a failed send: once the error is in, look at the window at the
-    // smallest and a large size, then at the usual size for the picture.
-    Timer {
-        id: screenshotChecks
-        property int step: 0
-        readonly property var sizes: [
-            [window.minimumWidth, window.minimumHeight],
-            [1920, 1200],
-            [1040, 700],
-        ]
-        interval: 400
-        repeat: true
-        onTriggered: {
-            if (step > 0) {
-                const size = sizes[step - 1][0] + "x" + sizes[step - 1][1]
-                let problem = ""
-                if (!conversation.errorShown)
-                    problem = "the failed send shows no error at " + size
-                else if (conversation.errorBarOverlapsMessages())
-                    problem = "the error bar covers a message at " + size
-                if (problem.length > 0) {
-                    console.error(problem)
-                    Qt.exit(1)
-                    return
-                }
-            }
-            if (step === sizes.length) {
-                stop()
-                window.takeScreenshot()
-                return
-            }
-            window.width = sizes[step][0]
-            window.height = sizes[step][1]
-            step += 1
-        }
-    }
-
-    // Screenshot runs with a picture open: wait for the whole picture, then take the shot.
-    Timer {
-        id: pictureCheck
-        property int tries: 0
-        interval: 200
-        repeat: true
-        onTriggered: {
-            if (viewer.loaded) {
-                stop()
-                window.takeScreenshot()
-            } else if (++tries > 50 || viewer.problem.length > 0 || !viewer.open) {
-                stop()
-                console.error("the picture viewer did not show the picture: "
-                              + (viewer.problem.length > 0 ? viewer.problem : "not loaded"))
-                Qt.exit(1)
-            }
-        }
-    }
-
-    // The edit-and-jump check: jump to the newest quote's message, then edit the last one.
-    Timer {
-        id: editJumpCheck
-        property int step: 0
-        property string target: ""
-        interval: 300
-        repeat: true
-        onTriggered: {
-            let problem = ""
-            if (step === 0) {
-                target = conversation.firstQuoteKey()
-                if (target.length === 0)
-                    problem = "no quote with a message to jump to in this chat"
-                else
-                    conversation.jumpTo(target)
-            } else if (step === 1) {
-                if (conversation.flashKey !== target)
-                    problem = "the quoted message " + target + " did not light up"
-                else if (!conversation.editLastMessage() || window.hub.editingText.length === 0)
-                    problem = "Up did not start editing our last message"
-            } else {
-                stop()
-                window.takeScreenshot()
-                return
-            }
-            if (problem.length > 0) {
-                stop()
-                console.error(problem)
-                Qt.exit(1)
-                return
-            }
-            step += 1
-        }
-    }
-
-    // The scroll check's steps, a moment apart so rows load and the place is reported.
-    Timer {
-        id: scrollCheck
-        property int step: 0
-        property string chat: ""
-        property string left: ""
-        property int waited: 0
-        interval: 700
-        repeat: true
-        onTriggered: {
-            switch (step) {
-            case 0:
-                chat = window.hub.currentChatId
-                conversation.scrollToRow(30)
-                break
-            case 1:
-                left = conversation.bottomKey()
-                window.hub.openChat(chatList.otherChatId(chat))
-                break
-            case 2:
-                window.hub.openChat(chat)
-                break
-            default:
-                // The chat's page can wait behind slower core commands (the other chat's
-                // thumbnails), so give the restore up to 10 more ticks.
-                const back = conversation.bottomKey()
-                if (back !== left && left.length > 0 && ++waited <= 10)
-                    return
-                stop()
-                if (left.length === 0 || back !== left) {
-                    console.error("the chat didn't open where it was left: " + left + " then " + back)
-                    Qt.exit(1)
-                    return
-                }
-                window.takeScreenshot()
-                return
-            }
-            step += 1
-        }
-    }
-
-    function takeScreenshot() {
-        const started = page.grabToImage(function (result) {
-            const saved = result.saveToFile(window.screenshotPath)
-            if (!saved)
-                console.error("could not save the screenshot to " + window.screenshotPath)
-            if (saved && window.screenshotFailedSend.length > 0)
-                window.checkErrorClosesOnChatSwitch()
-            else
-                Qt.exit(saved ? 0 : 1)
-        })
-        if (!started) {
-            console.error("could not start the screenshot")
-            Qt.exit(1)
-        }
-    }
-
-    // Screenshot runs with a failed send, after the picture: an error belongs to its chat,
-    // so opening another chat closes it.
-    function checkErrorClosesOnChatSwitch() {
-        const other = chatList.otherChatId(window.hub.currentChatId)
-        if (other.length === 0) {
-            console.error("no other chat to switch to")
-            Qt.exit(1)
-            return
-        }
-        window.hub.openChat(other)
-        if (conversation.errorShown) {
-            console.error("the error bar still shows after switching chats")
-            Qt.exit(1)
-            return
-        }
-        Qt.exit(0)
+    // Screenshot runs (`cargo smoke`): the mode's steps, then the picture.
+    ScreenshotRun {
+        appWindow: window
+        page: page
+        chatList: chatList
+        conversation: conversation
+        viewer: viewer
+        settingsScreen: settingsScreen
+        shortcutsSheet: shortcutsSheet
+        path: window.screenshotPath
+        delay: window.screenshotDelay
+        mode: window.screenshotMode
+        arg: window.screenshotArg
     }
 }

@@ -639,6 +639,39 @@ async fn only_a_call_row_gets_its_outcome_written() {
 }
 
 #[tokio::test]
+async fn changes_that_waited_too_long_for_their_message_are_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = with_chat(&dir).await;
+    let day = 24 * 60 * 60 * 1000;
+    let start = 100 * day;
+    let author = who("aci:ana");
+    // Two deletes for messages never saved, received 31 and 29 days before `now`.
+    let now = start + 31 * day;
+    db.delete_message(&msg_id("1:aci:ana"), &author, 1, start)
+        .await
+        .unwrap();
+    db.delete_message(&msg_id("2:aci:ana"), &author, 2, start + 2 * day)
+        .await
+        .unwrap();
+    let count = "SELECT count(*) FROM pending_changes";
+    assert_eq!(scalar_i64(&db, count).await, 2);
+
+    assert_eq!(db.drop_stale_changes(now).await.unwrap(), 1);
+    assert_eq!(scalar_i64(&db, count).await, 1);
+    let left: String = sqlx::query_scalar("SELECT target FROM pending_changes")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(left, "2:aci:ana");
+    // Again: nothing more is stale yet.
+    assert_eq!(db.drop_stale_changes(now).await.unwrap(), 0);
+    // A clock earlier than the longest wait drops nothing (no underflow).
+    assert_eq!(db.drop_stale_changes(0).await.unwrap(), 0);
+    assert_eq!(PENDING_CHANGE_MAX_AGE_MS, 30 * day);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn a_chat_is_muted_until_a_time_or_for_good_and_unmuted() {
     let dir = tempfile::tempdir().unwrap();
     let db = with_chat(&dir).await;

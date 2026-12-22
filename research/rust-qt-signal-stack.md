@@ -133,7 +133,7 @@ qml/                 the UI; talks only to the facades
 - finish-args: `--share=network --share=ipc --socket=wayland --socket=fallback-x11 --device=dri --socket=pulseaudio`. Notifications and file dialogs go through portals. Add `--talk-name=org.freedesktop.secrets` only for the host keyring fallback. The tray needs `--talk-name=org.kde.StatusNotifierWatcher`.
 - Flathub rules that bite:
   - The app ID must match a domain you control. `io.gilgamezh.<App>` needs gilgamezh.io and a `.well-known` token; a GitHub-hosted project otherwise "must use" `io.github.gilgamezh.<App>`.
-  - Names "must not violate any trademarks" and must not imply affiliation (a WhatsApp client "cannot have WhatsApp in its name"). The README treated "signaal" as a code name only; the real name, Lunfa, was picked on 05/12/2026.
+  - Names "must not violate any trademarks" and must not imply affiliation (a WhatsApp client "cannot have WhatsApp in its name"). Lunfa passes: it has no "Signal" in its name.
   - No network during the build. Users still get prebuilt binaries.
 
 ### macOS

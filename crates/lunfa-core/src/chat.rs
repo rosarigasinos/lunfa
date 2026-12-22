@@ -132,9 +132,10 @@ pub struct ChatSummary {
     /// ([`Command::SetDraft`](crate::Command::SetDraft)). Left out of the JSON when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<String>,
-    /// Where the timeline was left: a message and the pixel offset of its top from the
-    /// view's top ([`Command::SetScrollAnchor`](crate::Command::SetScrollAnchor)). This
-    /// device only; `None` means at the newest message. Left out of the JSON when `None`.
+    /// Where the timeline was left: a message and an offset
+    /// ([`Command::SetScrollAnchor`](crate::Command::SetScrollAnchor)). The offset is an
+    /// opaque number the UI owns, kept as given. This device only; `None` means at the
+    /// newest message. Left out of the JSON when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scroll_anchor: Option<(MessageId, i32)>,
 }

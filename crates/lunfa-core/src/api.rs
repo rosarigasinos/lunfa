@@ -202,9 +202,8 @@ pub enum Command {
         /// The draft: at most [`TEXT_MAX_CHARS`] characters; empty clears it.
         text: String,
     },
-    /// Keep where a chat's timeline was left on this device: `message` and the pixel
-    /// offset of its top from the view's top. No `message` clears it (at the newest
-    /// message). The answer is [`Event::ChatStateSaved`]; the chat's rows carry it as
+    /// Keep where a chat's timeline was left on this device: `message` and an `offset`.
+    /// No `message` clears it (at the newest message). The answer is [`Event::ChatStateSaved`]; the chat's rows carry it as
     /// `scroll_anchor` from then on.
     SetScrollAnchor {
         /// Echoed back in the answer.
@@ -216,7 +215,10 @@ pub enum Command {
         /// The message at the anchor; none clears it.
         #[serde(default)]
         message: Option<MessageId>,
-        /// Pixels from the view's top to the message's top (negative: above the view).
+        /// An opaque number the UI owns and reads back as it wrote it; the core never
+        /// interprets it. It only makes sense on this device, at this window size. (The
+        /// Qt UI stores how far the message's bottom is below the view's bottom edge,
+        /// in pixels.)
         #[serde(default)]
         offset: i32,
     },
