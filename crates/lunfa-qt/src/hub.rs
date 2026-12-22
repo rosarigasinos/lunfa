@@ -856,6 +856,12 @@ impl UiHub {
         chats::set_chat_filter(self, text);
     }
 
+    /// The mouse is over the chat list (`true`) or left it: rows don't move under it (#41).
+    #[qslot]
+    fn set_chat_list_hovered(&mut self, hovered: bool) {
+        chats::set_chat_list_hovered(self, hovered);
+    }
+
     /// Opens the first chat the search shows (Enter in the search field). Returns whether
     /// there was one.
     #[qslot]

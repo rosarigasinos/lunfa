@@ -63,6 +63,11 @@ pub(super) fn close_chat(hub: &mut UiHub) {
     hub.draft_restored(String::new(), 0);
 }
 
+pub(super) fn set_chat_list_hovered(hub: &mut UiHub, hovered: bool) {
+    let ops = hub.chats.hold(hovered);
+    hub.sink.chats(ops);
+}
+
 pub(super) fn set_chat_filter(hub: &mut UiHub, text: String) {
     let ops = hub.chats.set_filter(&text);
     hub.sink.chats(ops);

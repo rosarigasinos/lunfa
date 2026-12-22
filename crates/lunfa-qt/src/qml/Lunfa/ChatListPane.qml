@@ -68,6 +68,8 @@ Rectangle {
     }
 
     signal chatActivated(string chatId)
+    // The mouse came over the chat list or left it: rows hold still meanwhile (#41).
+    signal listHovered(bool hovered)
     // ⋮ → Settings.
     signal settingsRequested()
 
@@ -230,6 +232,13 @@ Rectangle {
         reuseItems: true
         boundsBehavior: Flickable.StopAtBounds
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+        HoverHandler {
+            onHoveredChanged: pane.listHovered(hovered)
+        }
+        // A chat taking its new place slides there.
+        move: Transition { NumberAnimation { properties: "y"; duration: 160; easing.type: Easing.OutCubic } }
+        displaced: Transition { NumberAnimation { properties: "y"; duration: 160; easing.type: Easing.OutCubic } }
 
         // Keyboard: Tab reaches the list, Up/Down move through it, Enter opens a chat.
         activeFocusOnTab: true

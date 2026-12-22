@@ -130,3 +130,30 @@ fn the_unread_total_follows_the_chat_list() {
     assert_eq!(rig.hub.tray_icon, crate::tray::icon_file(total));
     rig.finish();
 }
+
+#[test]
+fn the_chat_list_holds_still_under_the_mouse() {
+    let mut rig = Rig::demo();
+    let before = rig.models.chat_titles();
+    let last = before.last().cloned().unwrap();
+    let id = rig.hub.chats.ids().last().cloned().unwrap();
+    let mut chat = rig.hub.chats.get(&id).cloned().unwrap();
+    chat.last_activity_ms = crate::format::tests::NOW + 60_000;
+    rig.hub.set_chat_list_hovered(true);
+    rig.hub.apply_events(vec![Event::ChatUpdated {
+        account: Rig::account(),
+        chat,
+    }]);
+    assert_eq!(
+        rig.models.chat_titles(),
+        before,
+        "nothing moved under the mouse"
+    );
+    rig.hub.set_chat_list_hovered(false);
+    assert_eq!(
+        rig.models.chat_titles().first(),
+        Some(&last),
+        "it moves up once the mouse leaves"
+    );
+    rig.finish();
+}

@@ -112,6 +112,7 @@ ApplicationWindow {
             onChatActivated: (chatId) => window.hub.openChat(chatId)
             filterText: window.hub.chatFilter
             onFilterEdited: (text) => window.hub.setChatFilter(text)
+            onListHovered: (hovered) => window.hub.setChatListHovered(hovered)
             onFilterAccepted: window.hub.openFirstMatch()
             onSettingsRequested: settingsScreen.open()
         }

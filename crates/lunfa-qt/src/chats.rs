@@ -72,12 +72,19 @@ fn comes_before(a: &ChatSummary, b: &ChatSummary) -> bool {
 /// With a filter (type-to-search, #41) the model shows only the chats whose title matches,
 /// in the same order. Every change then resets the model to the matching rows: the list is
 /// short, and it keeps the index arithmetic in one place.
+///
+/// While the mouse is over the list ([`ChatList::hold`], #41's "no reordering under the
+/// mouse", as Telegram Desktop does), nothing moves: a chat that changes keeps its row and a
+/// new chat goes to the bottom. Leaving sorts the list again.
 #[derive(Debug, Default)]
 pub(crate) struct ChatList {
-    /// Sorted with [`comes_before`]; with no filter, the rows match the model's.
+    /// Sorted with [`comes_before`], except while held; with no filter, the rows match the
+    /// model's.
     entries: Vec<(ChatSummary, ChatRow)>,
     /// The search text, folded ([`fold`]); empty for none.
     filter: String,
+    /// The mouse is over the list: keep every row where it is.
+    held: bool,
 }
 
 /// Lower case, without accents, so "martin" finds "Martín". Only the Latin accents;
@@ -166,7 +173,11 @@ impl ChatList {
         let new_row = row(clock, &chat);
         let mut ops = Vec::new();
         if let Some(old) = self.entries.iter().position(|(c, _)| c.id == chat.id) {
-            let target = self.target_index(&chat, Some(old));
+            let target = if self.held {
+                old
+            } else {
+                self.target_index(&chat, Some(old))
+            };
             if target == old {
                 if let Some(entry) = self.entries.get_mut(old) {
                     let changed = entry.1 != new_row;
@@ -180,10 +191,46 @@ impl ChatList {
             self.entries.remove(old);
             ops.push(ModelOp::Remove(old));
         }
-        let target = self.target_index(&chat, None);
+        let target = if self.held {
+            self.entries.len()
+        } else {
+            self.target_index(&chat, None)
+        };
         self.entries.insert(target, (chat, new_row.clone()));
         ops.push(ModelOp::Insert(target, new_row));
         ops
+    }
+
+    /// Holds the rows where they are (`true`: the mouse is over the list) or lets them go
+    /// (`false`): then every chat that should have moved moves, one row at a time, so the
+    /// list animates instead of resetting.
+    pub(crate) fn hold(&mut self, held: bool) -> Vec<ModelOp<ChatRow>> {
+        if held == self.held {
+            return Vec::new();
+        }
+        self.held = held;
+        if held {
+            return Vec::new();
+        }
+        let mut ops = Vec::new();
+        for place in 0..self.entries.len() {
+            // The chat that belongs at `place`: the first, in order, of those not placed.
+            let Some(first) = (place..self.entries.len()).reduce(|best, i| {
+                match (self.entries.get(i), self.entries.get(best)) {
+                    (Some((c, _)), Some((b, _))) if comes_before(c, b) => i,
+                    _ => best,
+                }
+            }) else {
+                break;
+            };
+            if first != place {
+                let entry = self.entries.remove(first);
+                ops.push(ModelOp::Remove(first));
+                ops.push(ModelOp::Insert(place, entry.1.clone()));
+                self.entries.insert(place, entry);
+            }
+        }
+        self.filtered(ops)
     }
 
     /// Where `chat` belongs, ignoring the entry at `skip` (its old place).
@@ -471,5 +518,48 @@ pub(crate) mod tests {
             matches!(ops.as_slice(), [ModelOp::Set(0, r)] if r.time == "Yesterday"),
             "{ops:?}"
         );
+    }
+
+    #[test]
+    fn nothing_moves_while_the_mouse_is_over_the_list() {
+        let mut list = ChatList::default();
+        let mut model = Vec::new();
+        play(
+            &mut model,
+            list.replace(
+                &CLOCK,
+                vec![
+                    chat("a", "Ana", NOW - HOUR),
+                    chat("b", "Beto", NOW - 2 * HOUR),
+                    chat("c", "Caro", NOW - 3 * HOUR),
+                ],
+            ),
+        );
+        assert!(list.hold(true).is_empty());
+        // Caro writes: her row changes where it is.
+        play(&mut model, list.upsert(&CLOCK, chat("c", "Caro", NOW)));
+        // A new chat goes to the bottom for now.
+        play(
+            &mut model,
+            list.upsert(&CLOCK, chat("d", "Dani", NOW - 60_000)),
+        );
+        assert_eq!(titles(&model), ["Ana", "Beto", "Caro", "Dani"]);
+        assert_eq!(
+            model.get(2).map(|r| r.time.clone()),
+            Some(format::list_time(&CLOCK, NOW))
+        );
+        // The mouse leaves: each chat moves to its place, row by row (no reset).
+        let ops = list.hold(false);
+        assert!(
+            ops.iter().all(|op| !matches!(op, ModelOp::Reset(_))),
+            "{ops:?}"
+        );
+        play(&mut model, ops);
+        assert_eq!(titles(&model), ["Caro", "Dani", "Ana", "Beto"]);
+        assert_eq!(titles(&list.rows()), titles(&model));
+        // Sorted again: the next message moves its chat at once.
+        play(&mut model, list.upsert(&CLOCK, chat("b", "Beto", NOW + 1)));
+        assert_eq!(titles(&model), ["Beto", "Caro", "Dani", "Ana"]);
+        assert!(list.hold(false).is_empty(), "already let go");
     }
 }
