@@ -69,7 +69,7 @@ const DOWNLOAD_WAIT: Duration = Duration::from_secs(30 * 60);
 /// keyring may be asking the user to unlock it).
 const APP_DB_WAIT: Duration = Duration::from_secs(5 * 60);
 /// Our user agent for these requests (`SPEC.md`, rules toward Signal).
-const USER_AGENT: &str = concat!("lunfa/", env!("CARGO_PKG_VERSION"));
+pub(crate) const USER_AGENT: &str = concat!("lunfa/", env!("CARGO_PKG_VERSION"));
 
 /// What came of asking the phone for message history while linking.
 #[derive(Debug, Clone, PartialEq, Eq)]
