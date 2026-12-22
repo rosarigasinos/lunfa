@@ -702,6 +702,53 @@ async fn messages_read_between_two_marks_are_others_newest_first_capped() {
 }
 
 #[tokio::test]
+async fn a_history_edit_counts_only_from_the_author_and_never_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    group_with_names(&db).await;
+    db.save_message(&text("group:asado", "aci:ana", 10, "llevo pan"))
+        .await
+        .unwrap();
+    let id = msg_id("10:aci:ana");
+    let ana = r("aci:ana");
+    let mut batch = db.batch().await.unwrap();
+    assert_eq!(
+        batch
+            .mark_edited(&id, &r("aci:beto"), "no es mío", &[], 30)
+            .await
+            .unwrap(),
+        Change::Ignored
+    );
+    assert_eq!(
+        batch
+            .mark_edited(&msg_id("20:aci:ana"), &ana, "todavía no está", &[], 30)
+            .await
+            .unwrap(),
+        Change::Ignored,
+        "history has no later copy to wait for"
+    );
+    assert_eq!(
+        batch
+            .mark_edited(&id, &ana, "llevo pan y vino", &[], 30)
+            .await
+            .unwrap(),
+        Change::Applied
+    );
+    assert_eq!(
+        batch
+            .mark_edited(&id, &ana, "más viejo", &[], 20)
+            .await
+            .unwrap(),
+        Change::Ignored
+    );
+    batch.commit().await.unwrap();
+    let edited = page(&db).await.remove(0);
+    assert_eq!(edited.text, "llevo pan y vino");
+    assert_eq!(edited.extras.edited_at_ms, Some(30));
+    db.close().await;
+}
+
+#[tokio::test]
 async fn pages_from_a_message_walk_forward_oldest_first() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir).await;

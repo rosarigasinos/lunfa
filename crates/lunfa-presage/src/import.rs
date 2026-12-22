@@ -78,6 +78,8 @@ pub struct ImportReport {
     pub messages_merged: u64,
     /// Reactions saved.
     pub reactions: u64,
+    /// Messages that were edited: saved with their newest text and marked edited.
+    pub edited: u64,
     /// Chat items not imported, by why (`disappearing`, `view_once`, `update`, …).
     pub skipped: BTreeMap<&'static str, u64>,
 }
@@ -293,6 +295,16 @@ impl Importer<'_> {
                 return Ok(());
             }
         };
+        // An edited message keeps the time its first version was sent as its identity
+        // (replies, reactions and deletes point at it); its newest edit's time marks it
+        // edited.
+        let sent_at_ms = item
+            .revisions
+            .first()
+            .map(|first| first.date_sent)
+            .filter(|ms| *ms > 0)
+            .unwrap_or(item.date_sent);
+        let edited_at_ms = Some(item.date_sent).filter(|ms| *ms > sent_at_ms);
         let (received_at_ms, status, read) = match &item.direction {
             Some(Direction::Incoming(details)) => (details.date_received, None, details.read),
             Some(Direction::Outgoing(details)) => (
@@ -300,7 +312,7 @@ impl Importer<'_> {
                 send_status(&details.send_status),
                 false,
             ),
-            _ => (item.date_sent, None, false),
+            _ => (sent_at_ms, None, false),
         };
         let deleted = matches!(content, Content::Deleted);
         let (kind, body, mentions, quote, attachments, reactions) = match content {
@@ -352,7 +364,7 @@ impl Importer<'_> {
             ),
         };
         let (Some(id), Some(author_id)) = (
-            convert::message_id(item.date_sent, &author),
+            convert::message_id(sent_at_ms, &author),
             recipient_id(author),
         ) else {
             self.report.skip("bad_id");
@@ -366,24 +378,38 @@ impl Importer<'_> {
                 chat: chat.clone(),
                 author: author_id.clone(),
                 from_me,
-                sent_at_ms: item.date_sent,
+                sent_at_ms,
                 received_at_ms: if received_at_ms == 0 {
-                    item.date_sent
+                    sent_at_ms
                 } else {
                     received_at_ms
                 },
-                body,
+                body: body.clone(),
                 status,
                 attachments,
                 extras: NewExtras {
                     kind,
                     quote,
-                    mentions,
+                    mentions: mentions.clone(),
                 },
             })
             .await?;
         if deleted {
             self.batch().await?.mark_deleted(&id, &author_id).await?;
+        } else if let Some(edited_at_ms) = edited_at_ms {
+            // Saved with its newest text already; this marks it edited, and brings a
+            // copy seen live before the edit up to date.
+            self.batch()
+                .await?
+                .mark_edited(
+                    &id,
+                    &author_id,
+                    body.as_deref().unwrap_or_default(),
+                    &mentions,
+                    edited_at_ms,
+                )
+                .await?;
+            self.report.edited = self.report.edited.saturating_add(1);
         }
         match saved {
             Saved::Inserted => {
@@ -396,7 +422,7 @@ impl Importer<'_> {
         self.in_batch += 1;
         if read {
             let mark = self.read_up_to.entry(chat).or_default();
-            *mark = (*mark).max(item.date_sent);
+            *mark = (*mark).max(sent_at_ms);
         }
         for reaction in &reactions {
             let author = match self.recipients.get(&reaction.author_id) {
@@ -752,6 +778,12 @@ mod proto {
         pub(super) date_sent: u64,
         #[prost(uint64, optional, tag = "5")]
         pub(super) expires_in_ms: Option<u64>,
+        /// Earlier versions of an edited message, oldest first. The item itself is the
+        /// newest, with the newest edit's `date_sent`; the first revision's `date_sent`
+        /// is the message's identity (as libsignal's `incoming-message-with-edits`
+        /// test case shows).
+        #[prost(message, repeated, tag = "6")]
+        pub(super) revisions: Vec<ChatItem>,
         #[prost(bool, tag = "7")]
         pub(super) sms: bool,
         #[prost(oneof = "chat_item::Direction", tags = "8, 9, 10")]

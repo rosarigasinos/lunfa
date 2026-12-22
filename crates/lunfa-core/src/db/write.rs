@@ -955,6 +955,31 @@ impl Batch {
         }
     }
 
+    /// The author's edit of `target`, as [`AppDb::edit_message`] applies it, for an
+    /// edited message in imported history: its newest body and mentions, sent at
+    /// `edited_at_ms`. Only the author's edit counts, and only one newer than the edit
+    /// there. A message not saved yet is [`Change::Ignored`], as in
+    /// [`Batch::mark_deleted`].
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Invalid`] if the time does not fit; [`DbError::Sql`] if the database
+    /// cannot be written. The batch stays usable.
+    pub async fn mark_edited(
+        &mut self,
+        target: &MessageId,
+        author: &RecipientId,
+        body: &str,
+        mentions: &[NewMention],
+        edited_at_ms: u64,
+    ) -> Result<Change, DbError> {
+        let edited_at = to_i64(edited_at_ms, "edited_at_ms")?;
+        match target_seq(&mut self.tx, target, author).await? {
+            Target::Found(seq) => apply_edit(&mut self.tx, seq, body, mentions, edited_at).await,
+            Target::Missing | Target::NotTheirs => Ok(Change::Ignored),
+        }
+    }
+
     /// Commits everything saved in this batch.
     ///
     /// # Errors
