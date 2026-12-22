@@ -1,8 +1,8 @@
 // One attachment that is not a picture: a voice note, a file, a video (#33).
 // Reads the row Rust made (attachments.rs, FileRow): {key, kind, name, detail, state}.
 //
-// Nothing here pretends to work: playing, opening and saving need commands that don't
-// exist yet, so the play button is disabled and says so.
+// Nothing here pretends to work: playing needs a command that doesn't exist yet, so the
+// play button is disabled and says so. The ⤓ button asks for Save as… (`saveRequested`).
 import QtQuick
 import QtQuick.Controls
 
@@ -11,6 +11,9 @@ Item {
 
     required property var info
     property bool mine: false
+
+    // Save as… was clicked; the conversation pane asks where.
+    signal saveRequested()
 
     readonly property bool voice: info.kind === "voice" || info.kind === "audio"
 
@@ -61,7 +64,7 @@ Item {
     Column {
         anchors {
             left: icon.right; leftMargin: 10
-            right: parent.right
+            right: saveButton.left; rightMargin: 4
             verticalCenter: parent.verticalCenter
         }
         spacing: 2
@@ -86,5 +89,19 @@ Item {
             elide: Text.ElideRight
             font.pixelSize: Theme.fontSmall
         }
+    }
+
+    ToolButton {
+        id: saveButton
+        anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+        width: 32
+        height: 32
+        text: "⤓"
+        font.pixelSize: 16
+        Accessible.name: qsTr("Save as…")
+        ToolTip.visible: hovered
+        ToolTip.delay: 300
+        ToolTip.text: qsTr("Save as…")
+        onClicked: row.saveRequested()
     }
 }

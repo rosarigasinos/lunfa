@@ -138,6 +138,11 @@ fn chats_and_messages_come_from_the_app_db_once_it_holds_everything() {
 
         // The first full copy hasn't finished: presage's store answers (no account).
         assert!(Box::pin(b.chats(&account)).await.is_err());
+        let err =
+            Box::pin(b.messages_from(&account, &chat, &MessageId::try_from("5:me").unwrap(), 10))
+                .await
+                .unwrap_err();
+        assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound);
 
         std::fs::write(dir.join(BACKFILL_MARKER), b"").unwrap();
         let chats = Box::pin(b.chats(&account)).await.unwrap();
@@ -147,6 +152,12 @@ fn chats_and_messages_come_from_the_app_db_once_it_holds_everything() {
             .await
             .unwrap();
         assert_eq!(page.messages[0].text, "yerba");
+        let from = MessageId::try_from("5:me").unwrap();
+        let newer = Box::pin(b.messages_from(&account, &chat, &from, 10))
+            .await
+            .unwrap();
+        assert_eq!(newer.messages[0].text, "yerba");
+        assert!(!newer.has_newer);
 
         let unknown = ChatId::try_from("aci:nobody").unwrap();
         let err = Box::pin(b.messages(&account, &unknown, None, 10))

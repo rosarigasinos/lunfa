@@ -192,6 +192,84 @@ fn a_failed_whole_picture_shows_in_the_viewer() {
     rig.finish();
 }
 
+/// The key of the demo message that carries the recipe file.
+fn recipe_message(rig: &Rig) -> String {
+    rig.models
+        .messages
+        .borrow()
+        .iter()
+        .find(|r| r.attachments.contains("sofia-receta"))
+        .map(|r| r.key.clone())
+        .unwrap()
+}
+
+#[test]
+fn save_as_writes_the_whole_file_where_the_person_chose() {
+    let mut rig = sofia();
+    let m = recipe_message(&rig);
+    assert_eq!(
+        rig.hub
+            .attachment_save_name(m.clone(), "sofia-receta".to_owned()),
+        "receta-empanadas.txt"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mi receta.txt");
+    let url = format!(
+        "file://{}",
+        path.to_str()
+            .unwrap()
+            .replace('\\', "/")
+            .replace(' ', "%20")
+    );
+    let url = if url.starts_with("file:///") {
+        url
+    } else {
+        // Windows: file:///C:/...
+        url.replacen("file://", "file:///", 1)
+    };
+    rig.hub.save_attachment(m, "sofia-receta".to_owned(), url);
+    rig.pump_for(FIRST_LOAD);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.is_empty());
+    assert!(rig.hub.last_error.is_empty(), "{}", rig.hub.last_error);
+    rig.finish();
+}
+
+#[test]
+fn save_as_refuses_what_is_not_a_local_file() {
+    let mut rig = sofia();
+    let m = recipe_message(&rig);
+    rig.hub.save_attachment(
+        m,
+        "sofia-receta".to_owned(),
+        "https://example.com/x.txt".to_owned(),
+    );
+    assert_eq!(
+        rig.hub.last_error,
+        "Can't save receta-empanadas.txt there: not a local file."
+    );
+    assert!(
+        !rig.hub
+            .pending
+            .values()
+            .any(|p| matches!(p, Pending::Save { .. }))
+    );
+    rig.finish();
+}
+
+#[test]
+fn the_viewer_names_its_picture_for_save_as() {
+    let mut rig = sofia();
+    assert!(rig.hub.viewer_keys().is_empty());
+    let (m, a) = (
+        DEMO_ATTACHMENT_MESSAGE.to_owned(),
+        DEMO_ATTACHMENT.to_owned(),
+    );
+    rig.hub.open_picture(m.clone(), a.clone());
+    assert_eq!(rig.hub.viewer_keys(), vec![m, a]);
+    rig.finish();
+}
+
 /// Decrypted attachments never touch the disk (SPEC.md, Storage and secrets): the
 /// code that handles them in this crate has no file I/O at all.
 #[test]

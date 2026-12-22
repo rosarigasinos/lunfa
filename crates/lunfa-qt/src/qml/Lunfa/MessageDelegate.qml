@@ -213,6 +213,10 @@ Item {
                                 info: modelData
                                 mine: message.mine
                                 width: fileColumn.width
+                                onSaveRequested: {
+                                    if (message.media !== null)
+                                        message.media.saveAttachment(message.key, modelData.key)
+                                }
                             }
                         }
                     }
