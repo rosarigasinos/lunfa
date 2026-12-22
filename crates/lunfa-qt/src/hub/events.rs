@@ -154,6 +154,7 @@ impl UiHub {
                 if !asked {
                     return;
                 }
+                self.load_chat_state(&account, &chats);
                 if self.account.as_ref() != Some(&account) {
                     if let Some(list) = self.others.get_mut(&account) {
                         // Not shown: only its counts matter.

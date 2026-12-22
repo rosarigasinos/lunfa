@@ -80,7 +80,7 @@ Rectangle {
     signal draftEdited(string text, int cursor)
     // Where the view is scrolled to (#41): the message at its bottom edge and how far
     // below that edge its bottom is; "" when at the bottom.
-    signal scrollAnchorChanged(string key, real offset)
+    signal scrollAnchorChanged(string key, int offset)
 
     // Back to where this chat was left: row `index` (newest is 0) with its bottom `offset`
     // pixels below the view's bottom edge (hub.rs, scrollRestore). After the rows are in.
@@ -106,7 +106,7 @@ Rectangle {
             const item = index >= 0 ? timeline.itemAtIndex(index) : null
             if (item === null)
                 return
-            pane.scrollAnchorChanged(item.key, item.y + item.height - (timeline.contentY + timeline.height))
+            pane.scrollAnchorChanged(item.key, Math.round(item.y + item.height - (timeline.contentY + timeline.height)))
         }
     }
 

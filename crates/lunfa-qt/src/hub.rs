@@ -170,9 +170,16 @@ pub(crate) struct UiHub {
     drafts: HashMap<ChatId, (String, i32)>,
     /// Where each chat was scrolled to, when not at the bottom (#41): the message at the
     /// view's bottom edge, and how far its bottom was below that edge, in pixels.
-    scroll_anchors: HashMap<ChatId, (MessageId, f64)>,
+    scroll_anchors: HashMap<ChatId, (MessageId, i32)>,
+    /// Drafts and scroll places changed since they were last saved in the app database
+    /// (#41), by account. Saved on a chat switch, when the window loses focus, and each
+    /// minute: not on every keystroke or scrolled pixel.
+    unsaved_drafts: HashSet<(AccountId, ChatId)>,
+    unsaved_anchors: HashSet<(AccountId, ChatId)>,
+    /// Accounts whose saved drafts and places were read from their first chat list.
+    chat_state_loaded: HashSet<AccountId>,
     /// The open chat's saved place, to go back to once its messages load.
-    restore_scroll: Option<(MessageId, f64)>,
+    restore_scroll: Option<(MessageId, i32)>,
     /// A page of newer messages is on its way (after a jump).
     loading_newer: bool,
     /// The message the composer is editing (Up in an empty composer), in the open chat.
@@ -304,6 +311,9 @@ impl UiHub {
             walking: false,
             drafts: HashMap::new(),
             scroll_anchors: HashMap::new(),
+            unsaved_drafts: HashSet::new(),
+            unsaved_anchors: HashSet::new(),
+            chat_state_loaded: HashSet::new(),
             restore_scroll: None,
             loading_newer: false,
             editing: None,
@@ -683,7 +693,7 @@ impl UiHub {
     /// Scroll the open chat back to where it was: row `index` (newest is 0) with its bottom
     /// `offset` pixels below the view's bottom edge.
     #[qsignal]
-    fn scroll_restore(&mut self, index: i32, offset: f64);
+    fn scroll_restore(&mut self, index: i32, offset: i32);
     #[qsignal]
     fn current_chat_changed(&mut self);
     #[qsignal]
@@ -856,7 +866,7 @@ impl UiHub {
     /// QML reports where the open chat is scrolled to: the message at the view's bottom
     /// edge and how far below it its bottom is; an empty key when at the bottom.
     #[qslot]
-    fn set_scroll_anchor(&mut self, key: String, offset: f64) {
+    fn set_scroll_anchor(&mut self, key: String, offset: i32) {
         messages::set_scroll_anchor(self, key, offset);
     }
 
@@ -1078,6 +1088,7 @@ impl UiHub {
         self.sink.chats(ops);
         let ops = self.timeline.relabel(&*self.clock);
         self.sink.messages(ops);
+        self.save_chat_state();
     }
 }
 
