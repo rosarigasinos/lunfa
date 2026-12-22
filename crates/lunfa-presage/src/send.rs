@@ -78,6 +78,7 @@ impl PresageBackend {
             last_message_preview: Some(convert::preview(text)),
             last_activity_ms: sent_at_ms,
             unread_count: live.unread(&target).await.unwrap_or(0),
+            muted_until_ms: live.muted_until(chat).await,
         };
         // The chat list follows; never wait here, the core is the one reading.
         if self

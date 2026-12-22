@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use lunfa_core::db::AppDb;
 use lunfa_core::{
     AccountId, AccountSummary, Backend as _, BackendError, CatchUp, ChatId, ConnectionState,
     MessageId, Update,
@@ -38,6 +39,8 @@ pub(crate) struct Handle {
     pub(crate) side: mpsc::Sender<mirror::Side>,
     pub(crate) marks: Marks,
     pub(crate) store_path: PathBuf,
+    /// The account's app database, once the core attaches it: where mutes are kept.
+    pub(crate) app_db: watch::Receiver<Option<AppDb>>,
 }
 
 impl std::fmt::Debug for Handle {
@@ -107,6 +110,7 @@ impl PresageBackend {
             side,
             marks,
             store_path: path,
+            app_db: self.app_db_watch(&account).subscribe(),
         };
         let task = tokio::task::spawn_local(receive::run(
             handle.clone(),
