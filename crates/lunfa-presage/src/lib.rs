@@ -12,9 +12,9 @@
 //!
 //! Where things are: `src/accounts.rs` (slots, stores, linking), `src/live.rs` (loaded
 //! accounts and their receive loops), `src/timeline.rs` (chat list and messages),
-//! `src/send.rs`, `src/mark_read.rs`, `src/tasks.rs` (history transfer and app database
-//! mirror tasks). This file holds [`PresageBackend`] and its [`Backend`] impl, which
-//! hands each command to those files.
+//! `src/send.rs`, `src/mark_read.rs`, `src/attachments.rs` (attachments' bytes),
+//! `src/tasks.rs` (history transfer and app database mirror tasks). This file holds
+//! [`PresageBackend`] and its [`Backend`] impl, which hands each command to those files.
 //!
 //! M0 scope, and what is not done yet:
 //! - Several accounts per server (#27), one directory each (`acc-1`, `acc-2`, …): each
@@ -23,6 +23,8 @@
 //! - Out: text only. In: texts with their quotes and mentions, stickers (emoji only), story
 //!   replies and group changes (#32). Sending to groups, delivery receipts, reactions,
 //!   edits, deletes and attachments come later.
+//! - Attachments of messages in the app database (Link & Sync history, #166) load on
+//!   demand from Signal's CDN (`src/attachments.rs`), decrypted in memory only.
 //! - Read state: Lunfa keeps a read mark per chat in its own small file
 //!   (`src/marks.rs`) until the app database lands (M1). Marking a chat read tells our
 //!   other devices, and sends read receipts if the account's Signal setting allows them;
@@ -39,6 +41,7 @@
 
 mod accounts;
 mod archive;
+mod attachments;
 mod convert;
 mod history;
 mod import;
@@ -66,8 +69,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use lunfa_core::db::AppDb;
 use lunfa_core::{
-    AccountId, AccountSummary, Backend, BackendError, CatchUp, ChatId, ChatSummary,
-    ConnectionState, Message, MessageId, MessagePage, NewerPage, Server, Update,
+    AccountId, AccountSummary, AttachmentBytes, AttachmentId, AttachmentVariant, Backend,
+    BackendError, CatchUp, ChatId, ChatSummary, ConnectionState, Message, MessageId, MessagePage,
+    NewerPage, Server, Update,
 };
 use presage::Manager;
 use presage_store_sqlite::SqliteStore;
@@ -122,6 +126,8 @@ pub struct PresageBackend {
     /// Per account, the mirror's end of the receive loop's side queue, until the mirror
     /// starts.
     sides: RefCell<HashMap<AccountId, mpsc::Receiver<mirror::Side>>>,
+    /// Attachments already fetched this run, decrypted, in memory only.
+    attachment_cache: RefCell<attachments::Cache>,
 }
 
 impl PresageBackend {
@@ -144,6 +150,7 @@ impl PresageBackend {
             app_dbs: RefCell::new(HashMap::new()),
             mirrors: RefCell::new(HashMap::new()),
             sides: RefCell::new(HashMap::new()),
+            attachment_cache: RefCell::new(attachments::Cache::default()),
         }
     }
 
@@ -240,6 +247,17 @@ impl Backend for PresageBackend {
         up_to: &MessageId,
     ) -> Result<(), BackendError> {
         Box::pin(self.mark_chat_read(account, chat, up_to)).await
+    }
+
+    async fn load_attachment(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+        variant: AttachmentVariant,
+    ) -> Result<AttachmentBytes, BackendError> {
+        Box::pin(self.attachment_bytes(account, chat, message, attachment, variant)).await
     }
 
     async fn connection_state(&self, account: &AccountId) -> Result<ConnectionState, BackendError> {

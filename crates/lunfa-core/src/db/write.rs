@@ -224,7 +224,9 @@ pub struct NewAttachment {
     pub voice_note: bool,
     /// Whether the bytes are here yet.
     pub state: AttachmentState,
-    /// Signal's `AttachmentPointer` (protobuf), to download it later. Holds its key.
+    /// What the backend needs to download it later, in the backend's own format (the
+    /// presage backend: Signal's `AttachmentPointer` and how to check the bytes, as
+    /// protobuf). Holds its key. `None` if it can't be downloaded.
     pub pointer: Option<Vec<u8>>,
 }
 
@@ -807,7 +809,9 @@ async fn save_message(conn: &mut SqliteConnection, message: &NewMessage) -> Resu
             .bind(seq)
             .fetch_one(&mut *tx)
             .await?;
-            if !has_attachments {
+            if has_attachments {
+                fill_pointers(&mut tx, seq, &message.attachments).await?;
+            } else {
                 insert_attachments(&mut tx, seq, &message.attachments).await?;
             }
             fill_extras(&mut tx, seq, &message.extras).await?;
@@ -1251,6 +1255,31 @@ async fn insert_attachments(
         .bind(attachment.voice_note)
         .bind(attachment_state_str(attachment.state))
         .bind(attachment.pointer.as_deref())
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Gives attachments saved without a pointer the one `attachments` has at the same
+/// position (a gap, as everywhere in a merge): history imported before imports kept
+/// pointers can then be fetched once imported again. A pointer already there stays.
+async fn fill_pointers(
+    tx: &mut Transaction<'_, Sqlite>,
+    seq: i64,
+    attachments: &[NewAttachment],
+) -> Result<(), DbError> {
+    for (position, attachment) in (0_i64..).zip(attachments) {
+        let Some(pointer) = attachment.pointer.as_deref() else {
+            continue;
+        };
+        sqlx::query(
+            "UPDATE attachments SET pointer = ? \
+             WHERE message = ? AND position = ? AND pointer IS NULL",
+        )
+        .bind(pointer)
+        .bind(seq)
+        .bind(position)
         .execute(&mut **tx)
         .await?;
     }
