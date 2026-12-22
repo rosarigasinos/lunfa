@@ -71,15 +71,18 @@ impl PresageBackend {
             attachments: Vec::new(),
             extras: lunfa_core::MessageExtras::default(),
         };
-        let row = ChatSummary {
+        let mut row = ChatSummary {
             id: chat.clone(),
             kind: target.kind(),
             title: history::chat_title(manager.store(), &target).await,
             last_message_preview: Some(convert::preview(text)),
             last_activity_ms: sent_at_ms,
             unread_count: live.unread(&target).await.unwrap_or(0),
-            muted_until_ms: live.muted_until(chat).await,
+            muted_until_ms: None,
+            draft: None,
+            scroll_anchor: None,
         };
+        live.fill_local(&mut row).await;
         // The chat list follows; never wait here, the core is the one reading.
         if self
             .updates_tx

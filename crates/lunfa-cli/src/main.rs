@@ -784,6 +784,7 @@ mod tests {
             messages_inserted: 3,
             messages_merged: 1,
             reactions: 2,
+            edited: 0,
             skipped: BTreeMap::from([("disappearing", 1)]),
         };
         let (ok, out) = printed(Ok(HistoryTransfer::Imported(summary, imported)));

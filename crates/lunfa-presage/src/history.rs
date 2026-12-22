@@ -387,6 +387,8 @@ pub(crate) async fn chat_row(
         last_activity_ms: newest.sent_at_ms,
         unread_count,
         muted_until_ms: None,
+        draft: None,
+        scroll_anchor: None,
     })
 }
 

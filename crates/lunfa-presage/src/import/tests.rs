@@ -8,6 +8,9 @@ use lunfa_core::{AttachmentState, ChatSummary, MessageId};
 
 use super::*;
 
+// One file per kind of history, so PRs adding tests don't collide here.
+mod edits;
+
 const ME: [u8; 16] = [1; 16];
 const ANA: [u8; 16] = [2; 16];
 const NAMELESS: [u8; 16] = [4; 16];
@@ -91,6 +94,8 @@ struct Item {
     /// `ChatItem.item` tag and body.
     kind: u32,
     body: Vec<u8>,
+    /// Earlier versions of an edited message, oldest first (`ChatItem.revisions`).
+    revisions: Vec<Item>,
 }
 
 impl Item {
@@ -106,6 +111,7 @@ impl Item {
             status: None,
             kind: 11,
             body,
+            revisions: Vec::new(),
         }
     }
 
@@ -118,12 +124,19 @@ impl Item {
     }
 
     fn write(&self, out: &mut Vec<u8>) {
+        frame(out, 4, &self.encode());
+    }
+
+    fn encode(&self) -> Vec<u8> {
         let mut i = Vec::new();
         number(&mut i, 1, self.chat);
         number(&mut i, 2, self.author);
         number(&mut i, 3, self.sent);
         if let Some(ms) = self.expires_in {
             number(&mut i, 5, ms);
+        }
+        for revision in &self.revisions {
+            field(&mut i, 6, &revision.encode());
         }
         if self.sms {
             number(&mut i, 7, 1);
@@ -147,7 +160,7 @@ impl Item {
         }
         field(&mut i, self.direction, &details);
         field(&mut i, self.kind, &self.body);
-        frame(out, 4, &i);
+        i
     }
 }
 
@@ -882,3 +895,6 @@ fn attachments_on_the_transit_cdn_keep_where_they_are_and_how_to_check_them() {
     // The key never reaches a log.
     assert!(!format!("{:?}", on_cdn(10)).contains("cdn-key"));
 }
+
+// Kept after the other tests (and edits' mod line), so PRs touch different places.
+mod calls;

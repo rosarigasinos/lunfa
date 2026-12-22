@@ -55,6 +55,16 @@ Item {
 
     implicitHeight: column.implicitHeight + topGap
 
+    // What a screen reader says: who, what, when; "You" for ours, with how far it got.
+    Accessible.role: Accessible.ListItem
+    Accessible.name: (isEvent ? "" : (mine ? qsTr("You") : (sender.length > 0 ? sender : qsTr("Them"))) + ": ")
+        + (isDeleted ? qsTr("This message was deleted")
+           : text.length > 0 ? text
+           : album !== null ? qsTr("Picture")
+           : files.length > 0 ? files[0].name
+           : isSticker ? qsTr("Sticker") : "")
+        + ". " + time + (mine && status.length > 0 ? ", " + status : "")
+
     // A quote led here: the row lights up for a moment (ConversationPane, showMessage).
     Rectangle {
         anchors.fill: parent

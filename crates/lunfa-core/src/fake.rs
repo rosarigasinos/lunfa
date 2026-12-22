@@ -972,6 +972,38 @@ impl Backend for FakeBackend {
         Ok(edited)
     }
 
+    async fn set_draft(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: Option<&str>,
+    ) -> Result<(), BackendError> {
+        self.check_account(account)?;
+        let mut chats = self.chats.borrow_mut();
+        let c = chats
+            .iter_mut()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        c.summary.draft = text.filter(|text| !text.is_empty()).map(str::to_owned);
+        Ok(())
+    }
+
+    async fn set_scroll_anchor(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        anchor: Option<(&MessageId, i32)>,
+    ) -> Result<(), BackendError> {
+        self.check_account(account)?;
+        let mut chats = self.chats.borrow_mut();
+        let c = chats
+            .iter_mut()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        c.summary.scroll_anchor = anchor.map(|(message, offset)| (message.clone(), offset));
+        Ok(())
+    }
+
     async fn mark_read(
         &self,
         account: &AccountId,
@@ -1175,6 +1207,8 @@ fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
         last_activity_ms: 0,
         unread_count: 0,
         muted_until_ms: None,
+        draft: None,
+        scroll_anchor: None,
     }
 }
 

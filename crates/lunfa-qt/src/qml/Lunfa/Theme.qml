@@ -24,26 +24,36 @@ QtObject {
 
     // Text
     readonly property color text: dark ? "#e8eaed" : "#1b1f24"
-    readonly property color secondary: dark ? "#8d96a0" : "#6b7581"
+    // Every text colour reads at 4.5:1 or more on the surfaces it's drawn on (WCAG AA;
+    // the check is `theme_colours_meet_contrast` in main.rs).
+    readonly property color secondary: dark ? "#8d96a0" : "#636c77"
     readonly property color accentText: "#ffffff"
 
     // Accents and states
-    readonly property color accent: dark ? "#4a9ae8" : "#2b7bd6"
-    readonly property color danger: dark ? "#f2706a" : "#d23f37"
+    readonly property color accent: dark ? "#4a9ae8" : "#246bbc"
+    // Filled shapes with white on them (badges, the send button): in dark, `accent` is
+    // light enough to read as text on the dark surfaces, too light under white text.
+    readonly property color accentFill: dark ? "#1b78d2" : accent
+    readonly property color danger: dark ? "#f2706a" : "#c1332c"
     // The error bar above the composer (ConversationPane.qml).
     readonly property color dangerSoft: dark ? "#3a2326" : "#fbe4e2"
-    readonly property color badgeMuted: dark ? "#4a525c" : "#a6b0bb"
-    readonly property color staging: "#d9730d"
+    readonly property color badgeMuted: dark ? "#4a525c" : "#687889"
+    readonly property color staging: "#b5600b"
 
     // Bubbles
     readonly property color bubbleTheirs: dark ? "#23272e" : "#ffffff"
     readonly property color bubbleMine: dark ? "#2a4f75" : "#d8e9fd"
+    // A time, ticks and "Not sent" on our own bubble, which is darker (dark) or bluer
+    // (light) than the surfaces `secondary`, `accent` and `danger` are made for.
+    readonly property color secondaryMine: dark ? "#b8bec4" : "#5f6873"
+    readonly property color accentMine: dark ? "#8cc2f4" : "#246bbc"
+    readonly property color dangerMine: dark ? "#ffb0ab" : "#b02a24"
     readonly property color dayPill: dark ? "#2a2e35cc" : "#c9d2dbcc"
 
     // Avatar colours; Rust picks an index (format.rs, TINT_COUNT = 8).
     readonly property var tints: dark
-        ? ["#d26a5d", "#d39a4a", "#9b7fd6", "#4fa36b", "#4a9ae8", "#cc6b9b", "#3fa7a8", "#8a8f99"]
-        : ["#e17055", "#e0a040", "#8e6fd8", "#3e9b5c", "#3d8be0", "#d35d97", "#2f9fa0", "#7c8591"]
+        ? ["#d26a5d", "#c68830", "#9b7fd6", "#4fa36b", "#4899e8", "#cc6b9b", "#3ea3a4", "#8a8f99"]
+        : ["#e17055", "#ca8621", "#8e6fd8", "#3e9b5c", "#3d8be0", "#d35d97", "#2f9fa0", "#7c8591"]
     function tint(index) {
         return tints[Math.max(0, Math.min(tints.length - 1, index))]
     }

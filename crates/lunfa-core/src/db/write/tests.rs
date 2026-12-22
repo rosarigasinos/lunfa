@@ -711,3 +711,57 @@ async fn a_chat_is_muted_until_a_time_or_for_good_and_unmuted() {
     ));
     db.close().await;
 }
+
+#[tokio::test]
+async fn drafts_and_scroll_anchors_are_kept_per_chat_and_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = with_chat(&dir).await;
+    let ana = chat_id("aci:ana");
+    let empty = crate::db::ChatLocalState::default();
+    assert_eq!(db.local_state(&ana).await.unwrap(), empty);
+
+    db.set_draft(&ana, Some("ya voy")).await.unwrap();
+    let anchor = msg_id("10:aci:ana");
+    db.set_scroll_anchor(&ana, Some((&anchor, -40)))
+        .await
+        .unwrap();
+    db.set_muted(&ana, Some(77)).await.unwrap();
+    let row = db.chat(&ana).await.unwrap().unwrap();
+    assert_eq!(row.draft.as_deref(), Some("ya voy"));
+    assert_eq!(row.scroll_anchor, Some((anchor.clone(), -40)));
+    let state = db.local_state(&ana).await.unwrap();
+    assert_eq!(
+        state,
+        crate::db::ChatLocalState {
+            muted_until_ms: Some(77),
+            draft: Some("ya voy".into()),
+            scroll_anchor: Some((anchor, -40)),
+        }
+    );
+    // Filling a row built elsewhere copies all three.
+    let mut other = row.clone();
+    other.draft = None;
+    other.scroll_anchor = None;
+    other.muted_until_ms = None;
+    state.fill(&mut other);
+    assert_eq!(other, row);
+
+    // Empty text and no anchor clear them.
+    db.set_draft(&ana, Some("")).await.unwrap();
+    db.set_scroll_anchor(&ana, None).await.unwrap();
+    let row = db.chat(&ana).await.unwrap().unwrap();
+    assert_eq!((row.draft, row.scroll_anchor), (None, None));
+
+    // An unsaved chat is not found, and has no state.
+    let nobody = chat_id("aci:nobody");
+    assert!(matches!(
+        db.set_draft(&nobody, Some("x")).await,
+        Err(DbError::NotFound("chat"))
+    ));
+    assert!(matches!(
+        db.set_scroll_anchor(&nobody, None).await,
+        Err(DbError::NotFound("chat"))
+    ));
+    assert_eq!(db.local_state(&nobody).await.unwrap(), empty);
+    db.close().await;
+}

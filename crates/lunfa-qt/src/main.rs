@@ -618,6 +618,125 @@ mod tests {
         assert!(allow_list_from(Some("not a chat!")).is_empty());
     }
 
+    /// Text in both looks is readable: every pair the UI draws text on reaches WCAG AA,
+    /// 4.5:1 for text and 3:1 for icons and avatar initials (large and bold). Colours
+    /// come from Theme.qml itself, so a new shade can't slip under.
+    #[test]
+    fn theme_colours_meet_contrast() {
+        let theme = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/qml/Lunfa/Theme.qml"),
+        )
+        .unwrap();
+        // (foreground, background, minimum ratio)
+        let pairs: &[(&str, &str, f64)] = &[
+            ("text", "sidebar", 4.5),
+            ("text", "backdrop", 4.5),
+            ("text", "field", 4.5),
+            ("text", "hover", 4.5),
+            ("text", "bubbleTheirs", 4.5),
+            ("text", "bubbleMine", 4.5),
+            ("text", "dangerSoft", 4.5),
+            ("secondary", "sidebar", 4.5),
+            ("secondary", "backdrop", 4.5),
+            ("secondary", "field", 4.5),
+            ("secondary", "hover", 4.5),
+            ("secondary", "bubbleTheirs", 4.5),
+            ("secondaryMine", "bubbleMine", 4.5),
+            ("dangerMine", "bubbleMine", 4.5),
+            ("accentMine", "bubbleMine", 3.0),
+            ("accent", "sidebar", 4.5),
+            ("accent", "field", 4.5),
+            ("accent", "backdrop", 4.5),
+            ("danger", "sidebar", 4.5),
+            ("danger", "backdrop", 4.5),
+            ("danger", "dangerSoft", 4.5),
+            ("accentText", "accentFill", 4.5),
+            ("accentText", "selected", 4.5),
+            ("accentText", "badgeMuted", 4.5),
+            ("accentText", "staging", 4.5),
+        ];
+        let mut low = Vec::new();
+        for dark in [false, true] {
+            let look = if dark { "dark" } else { "light" };
+            for (fg, bg, min) in pairs {
+                let (a, b) = (
+                    theme_colour(&theme, fg, dark),
+                    theme_colour(&theme, bg, dark),
+                );
+                let ratio = contrast(&a, &b);
+                if ratio < *min {
+                    low.push(format!(
+                        "{look}: {fg} {a} on {bg} {b} is {ratio:.2}, needs {min}"
+                    ));
+                }
+            }
+            for tint in theme_tints(&theme, dark) {
+                let ratio = contrast("#ffffff", &tint);
+                if ratio < 3.0 {
+                    low.push(format!(
+                        "{look}: white initials on {tint} is {ratio:.2}, needs 3"
+                    ));
+                }
+            }
+        }
+        assert!(low.is_empty(), "{low:#?}");
+    }
+
+    /// A Theme.qml colour in one look: `dark ? "#a" : "#b"`, `"#c"`, or another name.
+    fn theme_colour(theme: &str, name: &str, dark: bool) -> String {
+        let key = format!("property color {name}: ");
+        let line = theme
+            .lines()
+            .find(|l| l.contains(&key))
+            .unwrap_or_else(|| panic!("no colour {name} in Theme.qml"));
+        let value = line.split_once(&key).unwrap().1.trim();
+        let value = match value.strip_prefix("dark ? ") {
+            Some(choice) => {
+                let (on, off) = choice.split_once(" : ").unwrap();
+                if dark { on } else { off }
+            }
+            None => value,
+        };
+        let value = value.trim_matches('"');
+        if value.starts_with('#') {
+            value.to_owned()
+        } else {
+            theme_colour(theme, value, dark)
+        }
+    }
+
+    /// The avatar tints for one look.
+    fn theme_tints(theme: &str, dark: bool) -> Vec<String> {
+        let start = theme.find("property var tints:").unwrap();
+        let rest = theme.get(start..).unwrap_or_default();
+        let lists: Vec<&str> = rest.split('[').skip(1).take(2).collect();
+        let list = if dark { lists[0] } else { lists[1] };
+        list.split(']')
+            .next()
+            .unwrap_or_default()
+            .split(',')
+            .map(|t| t.trim().trim_matches('"').to_owned())
+            .collect()
+    }
+
+    /// WCAG 2 contrast ratio of two `#rrggbb` colours.
+    fn contrast(a: &str, b: &str) -> f64 {
+        let luminance = |hex: &str| {
+            let channel = |i: usize| {
+                let c =
+                    f64::from(u8::from_str_radix(hex.get(i..i + 2).unwrap(), 16).unwrap()) / 255.0;
+                if c <= 0.039_28 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5)
+        };
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
     #[test]
     fn file_urls() {
         assert_eq!(file_url(Path::new("/a/b.qml")), "file:///a/b.qml");
@@ -654,5 +773,80 @@ mod tests {
             .collect();
         files.sort_by_key(|name| name.to_lowercase());
         assert_eq!(listed, files, "every .qml file needs its qmldir line");
+    }
+
+    /// Every hand-drawn clickable thing has a name for screen readers: a `MouseArea` with
+    /// `onClicked` sits in an item that sets `Accessible.*` (role, name, press action), or
+    /// says why not on its line or the line before (`a11y: backdrop`, …). Fusion's own
+    /// controls name themselves from their text.
+    #[test]
+    fn every_click_target_is_named_for_screen_readers() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/qml/Lunfa");
+        let mut unnamed = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "qml") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let bytes = text.as_bytes();
+            let span = |from: usize, to: usize| -> &str { text.get(from..to).unwrap_or_default() };
+            for (start, _) in text.match_indices("MouseArea {") {
+                let open = start + "MouseArea ".len();
+                if !span(start, block_end(bytes, open)).contains("onClicked") {
+                    continue;
+                }
+                let line_start = span(0, start).rfind('\n').map_or(0, |i| i + 1);
+                let previous = span(0, line_start.saturating_sub(1))
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default();
+                let excused =
+                    previous.contains("a11y:") || span(line_start, start).contains("a11y:");
+                let parent = parent_open(bytes, start).map_or("", |p| span(p, block_end(bytes, p)));
+                if !excused && !parent.contains("Accessible.") {
+                    let line = span(0, start).matches('\n').count() + 1;
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    unnamed.push(format!("{name}:{line}"));
+                }
+            }
+        }
+        unnamed.sort();
+        assert!(
+            unnamed.is_empty(),
+            "click targets with no Accessible.* (or an `a11y:` note): {unnamed:?}"
+        );
+    }
+
+    /// Where the block opened by the `{` at `open` closes (just past its `}`).
+    fn block_end(text: &[u8], open: usize) -> usize {
+        let mut depth = 0_usize;
+        for (i, c) in text.iter().enumerate().skip(open) {
+            match c {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return i + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        text.len()
+    }
+
+    /// The `{` of the block around `at`, if any.
+    fn parent_open(text: &[u8], at: usize) -> Option<usize> {
+        let mut depth = 0_usize;
+        for (i, c) in text.iter().enumerate().take(at).rev() {
+            match c {
+                b'}' => depth += 1,
+                b'{' if depth == 0 => return Some(i),
+                b'{' => depth -= 1,
+                _ => {}
+            }
+        }
+        None
     }
 }

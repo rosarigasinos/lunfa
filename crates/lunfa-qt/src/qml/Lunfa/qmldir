@@ -8,6 +8,7 @@ ChatDelegate 1.0 ChatDelegate.qml
 ChatListPane 1.0 ChatListPane.qml
 Composer 1.0 Composer.qml
 ConversationPane 1.0 ConversationPane.qml
+FocusRing 1.0 FocusRing.qml
 HistoryBanner 1.0 HistoryBanner.qml
 Main 1.0 Main.qml
 MessageDelegate 1.0 MessageDelegate.qml
