@@ -533,7 +533,10 @@ pub(crate) mod tests {
         webp.height = Some(4096);
         assert_eq!(ratio(&parse(&describe_sticker(&[webp]))), STICKER_RATIO_MAX);
         assert_eq!(describe_sticker(&[]), "");
-        assert_eq!(describe_sticker(&[other("f", "application/pdf", None, false)]), "");
+        assert_eq!(
+            describe_sticker(&[other("f", "application/pdf", None, false)]),
+            ""
+        );
     }
 
     #[test]
