@@ -13,7 +13,7 @@ Rectangle {
     width: size
     height: size
     radius: size / 2
-    color: noteToSelf ? Theme.accent : Theme.tint(tint)
+    color: noteToSelf ? Theme.accentFill : Theme.tint(tint)
 
     Text {
         anchors.centerIn: parent

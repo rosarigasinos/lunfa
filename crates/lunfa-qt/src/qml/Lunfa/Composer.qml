@@ -186,7 +186,7 @@ Rectangle {
         width: 36
         height: 36
         radius: 18
-        color: Theme.accent
+        color: Theme.accentFill
         opacity: field.text.trim().length > 0 ? 1 : 0
         visible: opacity > 0
         Behavior on opacity { NumberAnimation { duration: 120 } }

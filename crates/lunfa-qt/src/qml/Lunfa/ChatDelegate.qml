@@ -92,13 +92,13 @@ Rectangle {
             height: 20
             width: Math.max(height, countText.implicitWidth + 12)
             radius: height / 2
-            color: row.selected ? Theme.accentText : Theme.accent
+            color: row.selected ? Theme.accentText : Theme.accentFill
 
             Text {
                 id: countText
                 anchors.centerIn: parent
                 text: row.badge
-                color: row.selected ? Theme.accent : Theme.accentText
+                color: row.selected ? Theme.accentFill : Theme.accentText
                 font.pixelSize: Theme.fontSmall
                 font.weight: Font.DemiBold
             }

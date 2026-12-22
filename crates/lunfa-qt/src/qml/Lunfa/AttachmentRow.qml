@@ -26,7 +26,7 @@ Item {
         width: 40
         height: 40
         radius: row.voice ? 20 : 8
-        color: Theme.accent
+        color: Theme.accentFill
         opacity: row.voice ? 0.45 : 1
 
         Text {

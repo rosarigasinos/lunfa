@@ -78,7 +78,7 @@ Rectangle {
                     height: 18
                     width: Math.max(height, count.implicitWidth + 10)
                     radius: height / 2
-                    color: Theme.accent
+                    color: Theme.accentFill
                     border.color: rail.color
                     border.width: 2
 
