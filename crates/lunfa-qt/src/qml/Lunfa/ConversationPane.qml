@@ -146,16 +146,27 @@ Rectangle {
     signal attachmentLoaded(string message, string attachment, string url, string problem)
     function retry(messageKey, attachmentKey) { pane.retryRequested(messageKey, attachmentKey) }
     function openPicture(messageKey, attachmentKey) { pane.pictureOpened(messageKey, attachmentKey) }
+    // Save as… on a file row: Main.qml asks where, then tells the hub.
+    signal saveRequested(string messageKey, string attachmentKey)
+    function saveAttachment(messageKey, attachmentKey) { pane.saveRequested(messageKey, attachmentKey) }
 
     // Shows `message` in the error bar above the composer for a few seconds (#60). The bar
     // takes layout space, so it never covers a message: the timeline gets shorter and,
     // when it was at the bottom, stays there.
     function showError(message) {
+        errorBar.notice = false
         errorBar.message = message
         errorTimer.restart()
     }
 
-    readonly property bool errorShown: errorBar.shown
+    // Shows good news the same way, without the alarm ("Saved Plan.pdf").
+    function showNotice(message) {
+        errorBar.notice = true
+        errorBar.message = message
+        errorTimer.restart()
+    }
+
+    readonly property bool errorShown: errorBar.shown && !errorBar.notice
 
     // The error bar and the newest messages share no pixels. Main.qml checks this in
     // screenshot runs (cargo smoke), at the smallest and a large window size.
@@ -383,12 +394,14 @@ Rectangle {
     Rectangle {
         id: errorBar
         property string message: ""
+        // A notice (something worked) rather than an error.
+        property bool notice: false
         readonly property bool shown: message.length > 0
         anchors { left: parent.left; right: parent.right; bottom: composer.top }
         height: shown ? errorRow.implicitHeight + 16 : 0
         clip: true
         visible: height > 0
-        color: Theme.dangerSoft
+        color: notice ? Theme.field : Theme.dangerSoft
         Behavior on height { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
 
         Rectangle {
@@ -411,11 +424,11 @@ Rectangle {
                 width: 18
                 height: 18
                 radius: 9
-                color: Theme.danger
+                color: errorBar.notice ? Theme.accent : Theme.danger
 
                 Text {
                     anchors.centerIn: parent
-                    text: "!"
+                    text: errorBar.notice ? "✓" : "!"
                     color: Theme.dark ? Theme.backdrop : "white"
                     font.pixelSize: Theme.fontSmall
                     font.weight: Font.Bold

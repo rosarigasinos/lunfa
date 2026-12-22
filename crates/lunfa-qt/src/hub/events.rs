@@ -48,8 +48,13 @@ impl UiHub {
                 data,
                 ..
             } => {
-                let Some(Pending::Attachment { key, .. }) = self.pending.remove(&request_id) else {
-                    return;
+                let key = match self.pending.remove(&request_id) {
+                    Some(Pending::Attachment { key, .. }) => key,
+                    Some(Pending::Save { path, name }) => {
+                        self.write_saved(request_id, &path, &name, &data);
+                        return;
+                    }
+                    _ => return,
                 };
                 if self.account.as_ref() != Some(&account) {
                     return;
@@ -361,6 +366,12 @@ impl UiHub {
                         }
                         message
                     }
+                    Some(Pending::Save { name, .. }) => match code {
+                        ErrorCode::TooLarge => format!(
+                            "Can't save {name} yet: Lunfa saves files of up to 16 MB for now."
+                        ),
+                        _ => format!("Couldn't save {name}: {message}"),
+                    },
                     // The tile or the viewer says so, where it happened: no error bar.
                     Some(Pending::Attachment { key, variant }) => {
                         tracing::debug!(?code, ?variant, "an attachment could not be loaded");

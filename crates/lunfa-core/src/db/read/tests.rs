@@ -625,3 +625,76 @@ async fn messages_read_between_two_marks_are_others_newest_first_capped() {
     assert!(db.chat(&chat_id("aci:nadie")).await.unwrap().is_none());
     db.close().await;
 }
+
+#[tokio::test]
+async fn pages_from_a_message_walk_forward_oldest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    chat(&db, "aci:ana", ChatKind::Direct, "Ana").await;
+    chat(&db, "aci:beto", ChatKind::Direct, "Beto").await;
+    for t in 1..=5 {
+        db.save_message(&text("aci:ana", "aci:ana", t * 10, &format!("m{t}")))
+            .await
+            .unwrap();
+    }
+    // Same time as m3, arrived later: after it, in arrival order.
+    db.save_message(&text("aci:ana", "aci:me", 30, "m3b"))
+        .await
+        .unwrap();
+    db.save_message(&text("aci:beto", "aci:beto", 25, "elsewhere"))
+        .await
+        .unwrap();
+    let ana = chat_id("aci:ana");
+    let texts = |page: &NewerPage| -> Vec<String> {
+        page.messages.iter().map(|m| m.text.clone()).collect()
+    };
+
+    let from = db
+        .messages_from(&ana, &msg_id("20:aci:ana"), 3)
+        .await
+        .unwrap();
+    assert_eq!(texts(&from), ["m2", "m3", "m3b"]);
+    assert!(from.has_newer);
+
+    let next = from.messages.last().unwrap().id.clone();
+    let rest = db.messages_from(&ana, &next, 10).await.unwrap();
+    assert_eq!(texts(&rest), ["m3b", "m4", "m5"]);
+    assert!(!rest.has_newer);
+
+    // Exactly to the newest: nothing newer.
+    let exact = db
+        .messages_from(&ana, &msg_id("40:aci:ana"), 2)
+        .await
+        .unwrap();
+    assert_eq!(texts(&exact), ["m4", "m5"]);
+    assert!(!exact.has_newer);
+
+    // Older pages still go the other way, and `message` still finds one message.
+    let older = db
+        .messages(&ana, Some(&msg_id("40:aci:ana")), 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        older
+            .messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>(),
+        ["m3", "m3b"]
+    );
+    let one = db.message(&msg_id("30:aci:me")).await.unwrap().unwrap();
+    assert_eq!(one.text, "m3b");
+
+    let err = db
+        .messages_from(&chat_id("aci:nadie"), &msg_id("10:aci:ana"), 10)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DbError::NotFound("chat")), "{err:?}");
+    // A message from another chat is not an anchor in this one.
+    let err = db
+        .messages_from(&ana, &msg_id("25:aci:beto"), 10)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DbError::NotFound("message")), "{err:?}");
+    db.close().await;
+}

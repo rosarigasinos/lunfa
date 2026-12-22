@@ -150,3 +150,23 @@ fn open_chat_finds_a_chat_in_any_account() {
     assert_eq!(rig.hub.current_chat_title, "Fútbol de los sábados");
     rig.finish();
 }
+
+#[test]
+fn the_tray_menu_names_each_account_with_its_unread_count() {
+    let rig = two_accounts();
+    let list = account_list(&rig);
+    assert_eq!(list[1]["menuText"], "Club (8)");
+    let first = list[0]["unread"].as_u64().unwrap();
+    let label = list[0]["label"].as_str().unwrap();
+    assert_eq!(list[0]["menuText"], format!("{label} ({first})"));
+    assert_eq!(crate::hub::accounts::tray_menu_text("Work", 0), "Work");
+    assert_eq!(
+        crate::hub::accounts::tray_menu_text("Work", 99),
+        "Work (99)"
+    );
+    assert_eq!(
+        crate::hub::accounts::tray_menu_text("Work", 100),
+        "Work (99+)"
+    );
+    rig.finish();
+}

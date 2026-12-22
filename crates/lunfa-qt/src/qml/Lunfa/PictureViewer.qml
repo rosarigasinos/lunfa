@@ -18,6 +18,8 @@ Rectangle {
     property string placeholder: ""
 
     signal closeRequested()
+    // Save as… was clicked.
+    signal saveRequested()
 
     // The whole picture is on screen.
     readonly property bool loaded: open && full.status === Image.Ready && full.opacity === 1
@@ -112,5 +114,18 @@ Rectangle {
         onClicked: viewer.closeRequested()
         // Keep scrolling from reaching the timeline underneath.
         onWheel: (wheel) => wheel.accepted = true
+    }
+
+    // Above the click-to-close area.
+    ToolButton {
+        anchors { top: parent.top; right: parent.right; topMargin: 8; rightMargin: 48 }
+        text: "⤓"
+        font.pixelSize: 20
+        palette.buttonText: "white"
+        Accessible.name: qsTr("Save as…")
+        ToolTip.visible: hovered
+        ToolTip.delay: 300
+        ToolTip.text: qsTr("Save as…")
+        onClicked: viewer.saveRequested()
     }
 }
