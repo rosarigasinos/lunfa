@@ -279,6 +279,8 @@ pub(crate) mod tests {
             last_activity_ms: activity,
             unread_count: 0,
             muted_until_ms: None,
+            draft: None,
+            scroll_anchor: None,
         }
     }
 

@@ -1,7 +1,10 @@
 //! The chat list and each chat's messages: from the app database once it holds
 //! everything, from presage's store until then.
 
+use lunfa_core::db::AppDb;
 use lunfa_core::{AccountId, BackendError, ChatId, ChatSummary, MessageId, MessagePage, NewerPage};
+
+use crate::accounts::slot_number;
 
 use crate::convert::Chat;
 use crate::live::Handle;
@@ -22,7 +25,7 @@ impl PresageBackend {
         for (chat, text) in &newest {
             let unread = live.unread(chat).await?;
             if let Some(mut row) = history::chat_row(live.store(), chat, text, unread).await {
-                row.muted_until_ms = live.muted_until(&row.id).await;
+                live.fill_local(&mut row).await;
                 rows.push(row);
             }
         }
@@ -82,17 +85,56 @@ impl PresageBackend {
     }
 }
 
+impl PresageBackend {
+    /// The app database for a chat's local state: attached, but not necessarily holding
+    /// everything yet ([`Self::readable_db`]).
+    fn local_db(&self, account: &AccountId) -> Result<AppDb, BackendError> {
+        if slot_number(account).is_none() {
+            return Err(BackendError::not_found(format!("no account {account}")));
+        }
+        self.app_db_watch(account).borrow().clone().ok_or_else(|| {
+            BackendError::new("the account's database is not open yet; try again in a moment")
+        })
+    }
+
+    /// Keeps a chat's draft ([`lunfa_core::Backend::set_draft`]).
+    pub(crate) async fn save_draft(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: Option<&str>,
+    ) -> Result<(), BackendError> {
+        self.local_db(account)?
+            .set_draft(chat, text)
+            .await
+            .map_err(read_failed)
+    }
+
+    /// Keeps a chat's scroll anchor ([`lunfa_core::Backend::set_scroll_anchor`]).
+    pub(crate) async fn save_scroll_anchor(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        anchor: Option<(&MessageId, i32)>,
+    ) -> Result<(), BackendError> {
+        self.local_db(account)?
+            .set_scroll_anchor(chat, anchor)
+            .await
+            .map_err(read_failed)
+    }
+}
+
 impl Handle {
-    /// Until when `chat` is muted, from the app database (presage's store doesn't keep
-    /// mutes). `None` before the database is attached, or if it can't be read (logged).
-    pub(crate) async fn muted_until(&self, chat: &ChatId) -> Option<u64> {
-        let db = self.app_db.borrow().clone()?;
-        match db.muted_until(chat).await {
-            Ok(until) => until,
-            Err(err) => {
-                tracing::warn!(error = %err, "could not read whether a chat is muted");
-                None
-            }
+    /// Fills in what the app database keeps for a row built from presage's store, which
+    /// doesn't: the mute, the draft and the scroll anchor. Left empty before the database
+    /// is attached, or if it can't be read (logged).
+    pub(crate) async fn fill_local(&self, row: &mut ChatSummary) {
+        let Some(db) = self.app_db.borrow().clone() else {
+            return;
+        };
+        match db.local_state(&row.id).await {
+            Ok(state) => state.fill(row),
+            Err(err) => tracing::warn!(error = %err, "could not read a chat's local state"),
         }
     }
 
@@ -115,7 +157,7 @@ impl Handle {
         let unread = self.unread(chat).await?;
         let mut row = history::chat_row(self.store(), chat, &newest, unread).await;
         if let Some(row) = &mut row {
-            row.muted_until_ms = self.muted_until(&row.id).await;
+            self.fill_local(row).await;
         }
         Ok(row)
     }

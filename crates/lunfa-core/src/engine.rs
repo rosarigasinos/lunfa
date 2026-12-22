@@ -227,6 +227,45 @@ pub async fn dispatch<B: Backend>(
             },
             Err(err) => backend_error(request_id, err),
         },
+        Command::SetDraft {
+            request_id,
+            account,
+            chat,
+            text,
+        } => {
+            if text.chars().count() > TEXT_MAX_CHARS {
+                return invalid(
+                    request_id,
+                    format!("a draft is at most {TEXT_MAX_CHARS} characters"),
+                );
+            }
+            let text = (!text.is_empty()).then_some(text.as_str());
+            match backend.set_draft(&account, &chat, text).await {
+                Ok(()) => Event::ChatStateSaved {
+                    request_id,
+                    account,
+                    chat,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
+        Command::SetScrollAnchor {
+            request_id,
+            account,
+            chat,
+            message,
+            offset,
+        } => {
+            let anchor = message.as_ref().map(|message| (message, offset));
+            match backend.set_scroll_anchor(&account, &chat, anchor).await {
+                Ok(()) => Event::ChatStateSaved {
+                    request_id,
+                    account,
+                    chat,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
         Command::LinkDevice {
             request_id,
             device_name,

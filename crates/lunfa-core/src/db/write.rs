@@ -352,6 +352,52 @@ impl AppDb {
         set_muted(&mut conn, chat, until_ms).await
     }
 
+    /// Keeps `text` as `chat`'s unsent draft, or clears it with `None` or an empty text.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::NotFound`] if the chat is not saved; [`DbError::Sql`] if the database
+    /// cannot be written.
+    pub async fn set_draft(&self, chat: &ChatId, text: Option<&str>) -> Result<(), DbError> {
+        let done = sqlx::query("UPDATE chats SET draft = ? WHERE id = ?")
+            .bind(text.filter(|text| !text.is_empty()))
+            .bind(chat.as_str())
+            .execute(&self.pool)
+            .await?;
+        if done.rows_affected() == 0 {
+            return Err(DbError::NotFound("chat"));
+        }
+        Ok(())
+    }
+
+    /// Keeps where `chat`'s timeline was left: `message` and an offset the UI owns, kept
+    /// as given. `None` clears it (at the newest message).
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::NotFound`] if the chat is not saved; [`DbError::Sql`] if the database
+    /// cannot be written.
+    pub async fn set_scroll_anchor(
+        &self,
+        chat: &ChatId,
+        anchor: Option<(&MessageId, i32)>,
+    ) -> Result<(), DbError> {
+        let (message, offset) = anchor.map_or((None, None), |(message, offset)| {
+            (Some(message.as_str()), Some(i64::from(offset)))
+        });
+        let done =
+            sqlx::query("UPDATE chats SET scroll_message = ?, scroll_offset_px = ? WHERE id = ?")
+                .bind(message)
+                .bind(offset)
+                .bind(chat.as_str())
+                .execute(&self.pool)
+                .await?;
+        if done.rows_affected() == 0 {
+            return Err(DbError::NotFound("chat"));
+        }
+        Ok(())
+    }
+
     /// Marks a chat read up to `up_to_ms` (a message's sent time). Never moves back.
     /// Returns whether the mark moved.
     ///

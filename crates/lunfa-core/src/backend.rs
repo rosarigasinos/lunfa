@@ -295,6 +295,45 @@ pub trait Backend {
         ))
     }
 
+    /// Keeps `text` as the chat's unsent draft on this device, or clears it with `None`.
+    /// Rows of the chat carry it from then on ([`ChatSummary::draft`]). The core has
+    /// already checked the length. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account or chat; others on failure.
+    async fn set_draft(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: Option<&str>,
+    ) -> Result<(), BackendError> {
+        let _ = (account, chat, text);
+        Err(BackendError::unsupported(
+            "this backend can't keep drafts yet",
+        ))
+    }
+
+    /// Keeps where the chat's timeline was left on this device (a message and an offset
+    /// the UI owns, kept as given), or clears it with `None`. Rows of the chat carry it from then on
+    /// ([`ChatSummary::scroll_anchor`]). The message is not checked: one deleted since
+    /// is the UI's to skip. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account or chat; others on failure.
+    async fn set_scroll_anchor(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        anchor: Option<(&MessageId, i32)>,
+    ) -> Result<(), BackendError> {
+        let _ = (account, chat, anchor);
+        Err(BackendError::unsupported(
+            "this backend can't keep scroll positions yet",
+        ))
+    }
+
     /// Marks a chat's messages as read up to and including `up_to`, then pushes the
     /// chat's new row (its unread count) through [`Backend::next_update`]. A Signal
     /// backend also tells our other devices, and sends read receipts if the account's

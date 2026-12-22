@@ -106,6 +106,8 @@ fn chat_updates_reorder_the_list_and_refresh_the_header() {
             last_activity_ms: crate::format::tests::NOW + 1,
             unread_count: 1,
             muted_until_ms: None,
+            draft: None,
+            scroll_anchor: None,
         },
     }]);
     assert_eq!(rig.models.chat_titles()[0], "Sofía R.");
