@@ -14,7 +14,7 @@ Row {
 
     Text {
         text: meta.time
-        color: meta.onPicture ? "white" : Theme.secondary
+        color: meta.onPicture ? "white" : (meta.mine ? Theme.secondaryMine : Theme.secondary)
         font.pixelSize: Theme.fontSmall - 1
     }
 
@@ -30,9 +30,10 @@ Row {
             default: return ""
             }
         }
-        color: meta.status === "read" ? (meta.onPicture ? "#9fd0ff" : Theme.accent)
-             : meta.status === "failed" ? Theme.danger
-             : (meta.onPicture ? "white" : Theme.secondary)
+        // Only ours have ticks: the colours for our bubble.
+        color: meta.status === "read" ? (meta.onPicture ? "#9fd0ff" : Theme.accentMine)
+             : meta.status === "failed" ? Theme.dangerMine
+             : (meta.onPicture ? "white" : Theme.secondaryMine)
         font.pixelSize: Theme.fontSmall - 1
         font.weight: Font.DemiBold
     }

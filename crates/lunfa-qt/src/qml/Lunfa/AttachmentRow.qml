@@ -26,7 +26,7 @@ Item {
         width: 40
         height: 40
         radius: row.voice ? 20 : 8
-        color: Theme.accent
+        color: Theme.accentFill
         opacity: row.voice ? 0.45 : 1
 
         Text {
@@ -59,6 +59,9 @@ Item {
         ToolTip.visible: iconArea.containsMouse
         ToolTip.delay: 300
         ToolTip.text: qsTr("Playback comes later")
+        Accessible.role: Accessible.Button
+        Accessible.name: row.voice ? qsTr("Play (comes later)") : row.info.name
+        Accessible.ignored: !row.voice
     }
 
     Column {

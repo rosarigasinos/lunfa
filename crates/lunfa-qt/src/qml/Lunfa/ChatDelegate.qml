@@ -10,6 +10,7 @@ Rectangle {
     required property string time
     // Empty, a count, or "999+" (chats.rs).
     required property string badge
+    required property int unread
     required property string initials
     required property int tint
     required property string kind
@@ -21,6 +22,14 @@ Rectangle {
 
     readonly property color primary: selected ? Theme.accentText : Theme.text
     readonly property color faint: selected ? Qt.rgba(1, 1, 1, 0.75) : Theme.secondary
+
+    // What a screen reader says: name, unread count, last message.
+    Accessible.role: Accessible.ListItem
+    Accessible.name: (row.unread > 0 ? qsTr("%1, %n unread", "", row.unread).arg(row.title) : row.title)
+        + (row.muted ? qsTr(", muted") : "")
+        + (row.preview.length > 0 ? ". " + row.preview : "")
+    Accessible.selected: row.selected
+    Accessible.onPressAction: row.activated()
 
     height: Theme.rowHeight
     color: selected ? Theme.selected : (mouse.containsMouse ? Theme.hover : "transparent")
@@ -98,13 +107,13 @@ Rectangle {
             width: Math.max(height, countText.implicitWidth + 12)
             radius: height / 2
             // Grey for a muted chat, as in Telegram and Signal.
-            color: row.selected ? Theme.accentText : (row.muted ? Theme.badgeMuted : Theme.accent)
+            color: row.selected ? Theme.accentText : (row.muted ? Theme.badgeMuted : Theme.accentFill)
 
             Text {
                 id: countText
                 anchors.centerIn: parent
                 text: row.badge
-                color: row.selected ? (row.muted ? Theme.badgeMuted : Theme.accent) : Theme.accentText
+                color: row.selected ? (row.muted ? Theme.badgeMuted : Theme.accentFill) : Theme.accentText
                 font.pixelSize: Theme.fontSmall
                 font.weight: Font.DemiBold
             }
