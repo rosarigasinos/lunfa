@@ -8,6 +8,9 @@ use lunfa_core::{AttachmentState, ChatSummary, MessageId};
 
 use super::*;
 
+// One file per kind of history, so PRs adding tests don't collide here.
+mod edits;
+
 const ME: [u8; 16] = [1; 16];
 const ANA: [u8; 16] = [2; 16];
 const NAMELESS: [u8; 16] = [4; 16];
@@ -821,86 +824,74 @@ async fn chats_muted_on_the_phone_stay_muted() {
     db.close().await;
 }
 
-/// Ana's message sent at 1000, edited at 2000 and 3000, as Backups.proto keeps it: the
-/// item is the newest version, its revisions the older ones, oldest first.
-fn edited_by_ana(f: &mut Vec<u8>) {
-    let mut item = Item::incoming(10, 2, 3000, standard("a las 21", &[], &[]));
-    item.revisions = vec![
-        Item::incoming(10, 2, 1000, standard("a las 20", &[], &[])),
-        Item::incoming(10, 2, 2000, standard("a las 20:30", &[], &[])),
-    ];
-    item.write(f);
+/// A `MessageAttachment` whose locator has `locator`'s extra fields.
+fn located(extra: impl FnOnce(&mut Vec<u8>)) -> proto::MessageAttachment {
+    let mut locator = Vec::new();
+    number(&mut locator, 3, 5000);
+    extra(&mut locator);
+    let mut pointer = Vec::new();
+    field(&mut pointer, 4, b"image/jpeg");
+    field(&mut pointer, 13, &locator);
+    let mut a = Vec::new();
+    field(&mut a, 1, &pointer);
+    proto::MessageAttachment::decode(a.as_slice()).unwrap()
 }
 
-#[tokio::test]
-async fn an_edited_message_keeps_its_first_time_and_shows_its_newest_text() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = open(&dir).await;
-    let ana_sid: ServiceId = Aci::from_uuid_bytes(ANA).into();
-    let mut f = Vec::new();
-    recipient(&mut f, 1, 5, &[]);
-    recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
-    chat(&mut f, 10, 2);
-    edited_by_ana(&mut f);
-    // My reply quotes the message by its first time, as Signal does.
-    Item::outgoing(
-        10,
-        4000,
-        4,
-        reply("dale", &[], Some(1000), 2, "a las 20", 0),
-    )
-    .write(&mut f);
-    let report = import(&*archive(&f), me(), &db).await.unwrap();
-    assert_eq!((report.messages_inserted, report.edited), (2, 1));
-
-    let id = convert::message_id(1000, &ana_sid).unwrap();
-    let message = db.message(&id).await.unwrap().unwrap();
-    assert_eq!(message.text, "a las 21");
-    assert_eq!(message.sent_at_ms, 1000);
-    assert_eq!(message.extras.edited_at_ms, Some(3000));
-    assert!(
-        db.message(&convert::message_id(3000, &ana_sid).unwrap())
-            .await
+#[test]
+fn attachments_on_the_transit_cdn_keep_where_they_are_and_how_to_check_them() {
+    let on_cdn = |check_tag: u32| {
+        located(|l| {
+            field(l, 1, &[9; 64]);
+            field(l, check_tag, &[6; 32]);
+            field(l, 4, b"cdn-key");
+            number(l, 5, 3);
+        })
+    };
+    let stored = |a: &proto::MessageAttachment| {
+        attachment(a)
             .unwrap()
-            .is_none(),
-        "no second message for the newest version"
+            .pointer
+            .map(|p| StoredPointer::decode(p.as_slice()).unwrap())
+    };
+
+    // The phone checked the plaintext: a hash of it.
+    let hashed = stored(&on_cdn(10)).unwrap();
+    let pointer = hashed.pointer.as_ref().unwrap();
+    assert_eq!(
+        pointer.attachment_identifier,
+        Some(AttachmentIdentifier::CdnKey("cdn-key".into()))
     );
-    let me_sid: ServiceId = me().into();
-    let reply = db
-        .message(&convert::message_id(4000, &me_sid).unwrap())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(reply.extras.quote.unwrap().message, Some(id));
-    db.close().await;
-}
+    assert_eq!(
+        (pointer.cdn_number, pointer.size, pointer.key.as_deref()),
+        (Some(3), Some(5000), Some(&[9_u8; 64][..]))
+    );
+    assert_eq!(pointer.digest, None);
+    assert_eq!(hashed.plaintext_hash, Some(vec![6; 32]));
 
-#[tokio::test]
-async fn a_message_seen_live_before_its_edit_gets_the_edit_from_history() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = open(&dir).await;
-    let ana_sid: ServiceId = Aci::from_uuid_bytes(ANA).into();
-    let mut f = Vec::new();
-    recipient(&mut f, 1, 5, &[]);
-    recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
-    chat(&mut f, 10, 2);
-    Item::incoming(10, 2, 1000, standard("a las 20", &[], &[])).write(&mut f);
-    import(&*archive(&f), me(), &db).await.unwrap();
+    // Never downloaded on the phone: the sender's digest.
+    let digested = stored(&on_cdn(11)).unwrap();
+    assert_eq!(digested.pointer.unwrap().digest, Some(vec![6; 32]));
+    assert_eq!(digested.plaintext_hash, None);
 
-    let mut f = Vec::new();
-    recipient(&mut f, 1, 5, &[]);
-    recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
-    chat(&mut f, 10, 2);
-    edited_by_ana(&mut f);
-    let again = import(&*archive(&f), me(), &db).await.unwrap();
-    assert_eq!((again.messages_merged, again.edited), (1, 1));
-
-    let message = db
-        .message(&convert::message_id(1000, &ana_sid).unwrap())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(message.text, "a las 21");
-    assert_eq!(message.extras.edited_at_ms, Some(3000));
-    db.close().await;
+    // No CDN copy, a short key or nothing to check against: a description only.
+    let no_cdn = located(|l| {
+        field(l, 1, &[9; 64]);
+        field(l, 10, &[6; 32]);
+    });
+    let short_key = located(|l| {
+        field(l, 1, &[9; 32]);
+        field(l, 10, &[6; 32]);
+        field(l, 4, b"cdn-key");
+        number(l, 5, 3);
+    });
+    let unchecked = located(|l| {
+        field(l, 1, &[9; 64]);
+        field(l, 4, b"cdn-key");
+        number(l, 5, 3);
+    });
+    for a in [no_cdn, short_key, unchecked] {
+        assert_eq!(stored(&a), None);
+    }
+    // The key never reaches a log.
+    assert!(!format!("{:?}", on_cdn(10)).contains("cdn-key"));
 }

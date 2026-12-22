@@ -270,6 +270,81 @@ async fn attachments_come_back_in_order_on_their_own_message() {
 }
 
 #[tokio::test]
+async fn one_attachment_comes_back_with_its_pointer_only_from_its_own_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    chat(&db, "aci:ana", ChatKind::Direct, "Ana").await;
+    chat(&db, "aci:beto", ChatKind::Direct, "Beto").await;
+    let mut album = text("aci:ana", "aci:ana", 10, "fotos");
+    let mut second = attachment("image/png", false);
+    second.pointer = None;
+    album.attachments = vec![attachment("image/jpeg", false), second];
+    db.save_message(&album).await.unwrap();
+    let (ana, message) = (chat_id("aci:ana"), msg_id("10:aci:ana"));
+    let id = |s: &str| AttachmentId::try_from(s).unwrap();
+
+    let first = db
+        .attachment(&ana, &message, &id("0"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.summary.content_type, "image/jpeg");
+    assert_eq!(first.pointer.as_deref(), Some(&[1_u8, 2, 3][..]));
+    // The key never reaches a log.
+    assert!(!format!("{first:?}").contains("[1, 2, 3]"));
+    let second = db
+        .attachment(&ana, &message, &id("1"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.pointer, None);
+
+    for (chat, attachment) in [("aci:ana", "2"), ("aci:ana", "x"), ("aci:beto", "0")] {
+        let found = db
+            .attachment(&chat_id(chat), &message, &id(attachment))
+            .await
+            .unwrap();
+        assert!(found.is_none(), "{chat} {attachment}");
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_merge_fills_a_missing_pointer_and_keeps_one_already_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    chat(&db, "aci:ana", ChatKind::Direct, "Ana").await;
+    let mut without = text("aci:ana", "aci:ana", 10, "fotos");
+    let mut a = attachment("image/jpeg", false);
+    a.pointer = None;
+    let mut b = attachment("image/png", false);
+    b.pointer = Some(vec![7]);
+    without.attachments = vec![a, b];
+    db.save_message(&without).await.unwrap();
+
+    let mut again = without.clone();
+    again.attachments[0].pointer = Some(vec![4, 5]);
+    again.attachments[1].pointer = Some(vec![8]);
+    db.save_message(&again).await.unwrap();
+
+    let (ana, message) = (chat_id("aci:ana"), msg_id("10:aci:ana"));
+    let pointer = |n: &'static str| {
+        let db = db.clone();
+        let (ana, message) = (ana.clone(), message.clone());
+        async move {
+            db.attachment(&ana, &message, &AttachmentId::try_from(n).unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .pointer
+        }
+    };
+    assert_eq!(pointer("0").await, Some(vec![4, 5]));
+    assert_eq!(pointer("1").await, Some(vec![7]));
+    db.close().await;
+}
+
+#[tokio::test]
 async fn an_unknown_chat_or_anchor_is_not_found() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir).await;

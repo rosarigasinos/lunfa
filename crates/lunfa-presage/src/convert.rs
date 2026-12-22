@@ -21,7 +21,7 @@ use presage::libsignal_service::utils::parse_aci_with_fallback;
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
 use presage::libsignal_service::zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 use presage::proto::body_range::AssociatedValue;
-use presage::proto::{BodyRange, DataMessage, GroupContextV2};
+use presage::proto::{AttachmentPointer, BodyRange, DataMessage, GroupContextV2};
 use presage::proto::{call_message, sync_message};
 use presage::store::Thread;
 
@@ -171,6 +171,74 @@ pub(crate) struct Text {
     pub(crate) quote: Option<RawQuote>,
     /// The @mentions in `body`.
     pub(crate) mentions: Vec<RawMention>,
+    /// Its attachments, in the sender's order (#166). Empty for view-once media, which
+    /// Lunfa doesn't show yet (#38).
+    pub(crate) attachments: Vec<RawAttachment>,
+}
+
+/// An attachment as a message carries it: what the timeline shows, and where to fetch
+/// it from.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RawAttachment {
+    /// Its MIME type as the sender gave it.
+    pub(crate) content_type: String,
+    /// Its size in bytes.
+    pub(crate) size_bytes: u64,
+    pub(crate) width: Option<u32>,
+    pub(crate) height: Option<u32>,
+    pub(crate) blurhash: Option<String>,
+    /// For files only: phones can put metadata in media file names (#61).
+    pub(crate) file_name: Option<String>,
+    pub(crate) voice_note: bool,
+    /// A [`crate::attachments::StoredPointer`], encoded. Holds the key.
+    pub(crate) pointer: Vec<u8>,
+}
+
+impl std::fmt::Debug for RawAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the pointer: it holds the attachment's key.
+        f.debug_struct("RawAttachment")
+            .field("content_type", &self.content_type)
+            .field("size_bytes", &self.size_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a message's attachment pointer gives the timeline; `None` for one Lunfa can't
+/// fetch (no CDN location or no key).
+pub(crate) fn raw_attachment(pointer: &AttachmentPointer) -> Option<RawAttachment> {
+    /// `AttachmentPointer.Flags.VOICE_MESSAGE`.
+    const VOICE_MESSAGE: u32 = 1;
+    pointer.attachment_identifier.as_ref()?;
+    pointer.key.as_ref().filter(|k| k.len() == 64)?;
+    let content_type = pointer
+        .content_type
+        .clone()
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "application/octet-stream".to_owned());
+    let voice_note = pointer.flags() & VOICE_MESSAGE != 0;
+    let is_media = voice_note
+        || ["image/", "video/", "audio/"]
+            .iter()
+            .any(|p| content_type.starts_with(p));
+    let stored = crate::attachments::StoredPointer {
+        pointer: Some(pointer.clone()),
+        plaintext_hash: None,
+    };
+    Some(RawAttachment {
+        size_bytes: u64::from(pointer.size()),
+        width: pointer.width.filter(|w| *w > 0),
+        height: pointer.height.filter(|h| *h > 0),
+        blurhash: pointer.blur_hash.clone().filter(|b| !b.is_empty()),
+        file_name: if is_media {
+            None
+        } else {
+            pointer.file_name.clone().filter(|n| !n.is_empty())
+        },
+        voice_note,
+        content_type,
+        pointer: stored.to_bytes(),
+    })
 }
 
 /// What a group change says until group changes are decrypted (they need the group's
@@ -389,8 +457,8 @@ pub(crate) fn thread_of(
 /// Texts, stickers, story replies and group changes are messages, with their quotes and
 /// mentions. So are 1:1 calls: an offer someone sends us, or the call event our other
 /// device syncs for a call it placed. Reactions, deletions, edits, receipts, typing,
-/// group calls, stories and messages with only attachments give `None`: the first three
-/// change another message (see [`change`]).
+/// group calls and stories give `None`: the first three change another message (see
+/// [`change`]). A message with only attachments is a text with an empty body.
 pub(crate) fn text(content: &Content, me: Aci) -> Option<Text> {
     let sender = content.metadata.sender;
     let me = ServiceId::Aci(me);
@@ -474,6 +542,7 @@ fn call_row(chat: Chat, author: ServiceId, me: ServiceId, sent_at_ms: u64, video
         kind: MessageKind::Call,
         quote: None,
         mentions: Vec::new(),
+        attachments: Vec::new(),
     }
 }
 
@@ -492,6 +561,12 @@ fn from_data(
         .group_v2
         .as_ref()
         .is_some_and(|group| group.group_change.as_ref().is_some_and(|c| !c.is_empty()));
+    // View-once media is left out until it can be shown once and then removed (#38).
+    let attachments: Vec<RawAttachment> = if data.is_view_once() {
+        Vec::new()
+    } else {
+        data.attachments.iter().filter_map(raw_attachment).collect()
+    };
     let (kind, body) = if let Some(sticker) = &data.sticker {
         (
             MessageKind::Sticker,
@@ -505,8 +580,19 @@ fn from_data(
         (kind, body.to_owned())
     } else if group_change {
         (MessageKind::GroupUpdate, GROUP_UPDATED.to_owned())
+    } else if !attachments.is_empty() {
+        // A photo or file with no caption.
+        let kind = match data.story_context {
+            Some(_) => MessageKind::StoryReply,
+            None => MessageKind::Text,
+        };
+        (kind, String::new())
     } else {
         return None;
+    };
+    let attachments = match kind {
+        MessageKind::Text | MessageKind::StoryReply => attachments,
+        _ => Vec::new(),
     };
     let chat = master_key(data.group_v2.as_ref()).map_or(direct, Chat::Group);
     let quote = data.quote.as_ref().and_then(|quote| {
@@ -532,6 +618,7 @@ fn from_data(
         kind,
         quote,
         mentions,
+        attachments,
     })
 }
 
@@ -724,6 +811,8 @@ pub(crate) mod tests {
     use presage::proto::SyncMessage;
     use presage::proto::data_message::Reaction;
 
+    use prost::Message as _;
+
     use super::*;
 
     pub(crate) const ME: &str = "1b3c5f2e-0a6d-4c55-9f0e-7d2a1c9b8e44";
@@ -800,6 +889,57 @@ pub(crate) mod tests {
         assert_eq!(text.sent_at_ms, 5);
         assert_eq!(text.chat.id().unwrap().as_str(), format!("aci:{THEM}"));
         assert_eq!(text.id().unwrap().as_str(), format!("5:{THEM}"));
+    }
+
+    pub(crate) fn photo_pointer() -> AttachmentPointer {
+        AttachmentPointer {
+            attachment_identifier: Some(
+                presage::proto::attachment_pointer::AttachmentIdentifier::CdnKey("k".into()),
+            ),
+            cdn_number: Some(3),
+            content_type: Some("image/jpeg".into()),
+            key: Some(vec![4; 64]),
+            digest: Some(vec![5; 32]),
+            size: Some(1234),
+            width: Some(800),
+            height: Some(600),
+            file_name: Some("IMG_0042.jpg".into()),
+            ..AttachmentPointer::default()
+        }
+    }
+
+    #[test]
+    fn a_photo_without_a_caption_is_a_message_with_its_attachment() {
+        let mut d = data("", 5);
+        d.body = None;
+        d.attachments = vec![
+            photo_pointer(),
+            // No key: can't be fetched, so left out.
+            AttachmentPointer {
+                key: None,
+                ..photo_pointer()
+            },
+        ];
+        let c = content(aci(THEM), ContentBody::DataMessage(d.clone()));
+        let text = text(&c, aci(ME)).unwrap();
+        assert_eq!((text.kind, text.body.as_str()), (MessageKind::Text, ""));
+        let [a] = text.attachments.as_slice() else {
+            panic!("expected one attachment, got {:?}", text.attachments);
+        };
+        assert_eq!(
+            (a.content_type.as_str(), a.size_bytes, a.width, a.height),
+            ("image/jpeg", 1234, Some(800), Some(600))
+        );
+        // Media keeps no file name (#61), and the key never reaches a log.
+        assert_eq!(a.file_name, None);
+        let stored = crate::attachments::StoredPointer::decode(a.pointer.as_slice()).unwrap();
+        assert_eq!(stored.pointer, Some(photo_pointer()));
+        assert!(!format!("{text:?}").contains("[4, 4"));
+
+        // View-once media is not shown yet (#38): nothing left to show.
+        d.is_view_once = Some(true);
+        let once = content(aci(THEM), ContentBody::DataMessage(d));
+        assert_eq!(super::text(&once, aci(ME)), None);
     }
 
     #[test]
