@@ -28,6 +28,8 @@ pub(crate) struct ChatRow {
     pub(crate) tint: i32,
     /// `direct`, `group` or `note_to_self`.
     pub(crate) kind: String,
+    /// Muted on one of the account's devices: a grey badge and a mute mark (#70).
+    pub(crate) muted: bool,
 }
 
 /// The wire name of a chat kind.
@@ -59,6 +61,7 @@ fn row(clock: &dyn Clock, chat: &ChatSummary) -> ChatRow {
         initials,
         tint: format::tint(chat.id.as_str()),
         kind: kind_name(chat.kind).to_owned(),
+        muted: chat.is_muted(clock.now_ms()),
     }
 }
 
@@ -284,20 +287,23 @@ impl ChatList {
         self.entries.len()
     }
 
-    /// Unread messages across every chat, for the tray. Each chat's count is capped by the
-    /// core, so this is a floor once one is.
-    pub(crate) fn unread_total(&self) -> u32 {
+    /// Unread messages across every chat, for the tray; muted chats only with
+    /// `include_muted`. Each chat's count is capped by the core, so this is a floor once
+    /// one is.
+    pub(crate) fn unread_total(&self, include_muted: bool) -> u32 {
         self.entries
             .iter()
+            .filter(|(_, r)| include_muted || !r.muted)
             .fold(0, |sum, (c, _)| sum.saturating_add(c.unread_count))
     }
 
-    /// Chats with something unread, for the tray when it counts chats.
-    pub(crate) fn unread_chats(&self) -> u32 {
+    /// Chats with something unread, for the tray when it counts chats; muted chats only
+    /// with `include_muted`.
+    pub(crate) fn unread_chats(&self, include_muted: bool) -> u32 {
         let count = self
             .entries
             .iter()
-            .filter(|(c, _)| c.unread_count > 0)
+            .filter(|(c, r)| c.unread_count > 0 && (include_muted || !r.muted))
             .count();
         u32::try_from(count).unwrap_or(u32::MAX)
     }

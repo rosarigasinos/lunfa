@@ -128,10 +128,13 @@ impl UiHub {
             .enumerate()
             .map(|(i, id)| {
                 let current = self.account.as_ref() == Some(id);
+                let muted = self.notifications.prefs().muted_in_badge;
                 let unread = if current {
-                    self.chats.unread_total()
+                    self.chats.unread_total(muted)
                 } else {
-                    self.others.get(id).map_or(0, ChatList::unread_total)
+                    self.others
+                        .get(id)
+                        .map_or(0, |list| list.unread_total(muted))
                 };
                 let label = if many {
                     self.account_name_or_place(id, i)

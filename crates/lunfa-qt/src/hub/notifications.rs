@@ -109,6 +109,40 @@ pub(super) fn set_reaction_notifications(hub: &mut UiHub, on: bool) {
     (hub.save_settings)(Change::Prefs(hub.notifications.prefs()));
 }
 
+pub(super) fn set_muted_pref(hub: &mut UiHub, name: &str, on: bool) {
+    let prefs = hub.notifications.prefs();
+    let (mut badge, mut mentions, mut replies) = (
+        prefs.muted_in_badge,
+        prefs.muted_mentions,
+        prefs.muted_replies,
+    );
+    match name {
+        "badge" => badge = on,
+        "mentions" => mentions = on,
+        "replies" => replies = on,
+        other => {
+            hub.report_error(None, format!("unknown muted-chat switch {other:?}"));
+            return;
+        }
+    }
+    if (badge, mentions, replies)
+        == (
+            prefs.muted_in_badge,
+            prefs.muted_mentions,
+            prefs.muted_replies,
+        )
+    {
+        return;
+    }
+    hub.notifications.set_muted(badge, mentions, replies);
+    hub.muted_in_badge = badge;
+    hub.muted_mentions = mentions;
+    hub.muted_replies = replies;
+    hub.muted_prefs_changed();
+    (hub.save_settings)(Change::Prefs(hub.notifications.prefs()));
+    hub.sync_chat_count();
+}
+
 impl UiHub {
     /// Notifies about `message` unless it is ours or its chat is on screen. Before the
     /// queue is drained [`Notifications`] says no.
@@ -119,6 +153,7 @@ impl UiHub {
             return;
         }
         let fallback = message.sender_name.as_deref().unwrap_or("New chat");
+        let now_ms = self.clock.now_ms();
         let label = self.account_label(account);
         let list = if shown {
             Some(&self.chats)
@@ -130,11 +165,13 @@ impl UiHub {
                 title: &chat.title,
                 kind: chat.kind,
                 account: label.as_deref(),
+                muted: chat.is_muted(now_ms),
             },
             None => ChatInfo {
                 title: fallback,
                 kind: ChatKind::Direct,
                 account: label.as_deref(),
+                muted: false,
             },
         };
         if let Some(alert) = self.notifications.incoming(account, info, message) {
@@ -177,6 +214,7 @@ impl UiHub {
         if on_screen {
             return;
         }
+        let now_ms = self.clock.now_ms();
         for reaction in fresh {
             let label = self.account_label(account);
             let list = if shown {
@@ -190,11 +228,13 @@ impl UiHub {
                     title: &chat.title,
                     kind: chat.kind,
                     account: label.as_deref(),
+                    muted: chat.is_muted(now_ms),
                 },
                 None => ChatInfo {
                     title: fallback,
                     kind: ChatKind::Direct,
                     account: label.as_deref(),
+                    muted: false,
                 },
             };
             if let Some(alert) = self

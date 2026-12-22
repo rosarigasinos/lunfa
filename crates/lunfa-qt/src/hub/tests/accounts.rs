@@ -34,7 +34,10 @@ fn every_account_s_unread_count_shows_and_the_tray_sums_them() {
     assert_eq!(list[0]["current"], true, "the first is shown");
     assert_eq!(list[1]["label"], "Club", "the profile name (#109)");
     assert_eq!(list[1]["initials"], "C");
-    assert_eq!(list[1]["unread"], 8);
+    assert_eq!(
+        list[1]["unread"], 3,
+        "Lucas's 3; the muted group's 5 don't count (#70)"
+    );
     let first: i64 = rig
         .models
         .chats
@@ -43,7 +46,7 @@ fn every_account_s_unread_count_shows_and_the_tray_sums_them() {
         .map(|r| i64::from(r.unread))
         .sum();
     assert_eq!(list[0]["unread"], first);
-    assert_eq!(i64::from(rig.hub.unread_total), first + 8);
+    assert_eq!(i64::from(rig.hub.unread_total), first + 3);
     assert_eq!(rig.hub.current_account, DEMO_ACCOUNT);
     rig.finish();
 }
@@ -127,8 +130,8 @@ fn the_other_account_s_reads_update_its_badge_and_close_its_notification() {
     }]);
     assert_eq!(
         account_list(&rig)[1]["unread"],
-        5,
-        "only the group's 5 are left"
+        0,
+        "only the muted group's 5 are left, and they don't count"
     );
     let notes = rig.take_notes();
     assert!(
@@ -152,7 +155,10 @@ fn open_chat_finds_a_chat_in_any_account() {
 fn the_tray_menu_names_each_account_with_its_unread_count() {
     let rig = two_accounts();
     let list = account_list(&rig);
-    assert_eq!(list[1]["menuText"], "Club (8)");
+    assert_eq!(
+        list[1]["menuText"], "Club (3)",
+        "the muted group's 5 don't count"
+    );
     let first = list[0]["unread"].as_u64().unwrap();
     let label = list[0]["label"].as_str().unwrap();
     assert_eq!(list[0]["menuText"], format!("{label} ({first})"));

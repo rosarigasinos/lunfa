@@ -38,6 +38,12 @@ struct UiSettings {
     badge_count: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notification_reactions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    badge_muted_chats: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notify_muted_mentions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notify_muted_replies: Option<bool>,
     /// Shortcut overrides: action id → keys ("" turns one off).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     shortcuts: BTreeMap<String, String>,
@@ -97,6 +103,15 @@ pub(crate) fn load(path: &Path) -> Prefs {
         reactions: settings
             .notification_reactions
             .unwrap_or(defaults.reactions),
+        muted_in_badge: settings
+            .badge_muted_chats
+            .unwrap_or(defaults.muted_in_badge),
+        muted_mentions: settings
+            .notify_muted_mentions
+            .unwrap_or(defaults.muted_mentions),
+        muted_replies: settings
+            .notify_muted_replies
+            .unwrap_or(defaults.muted_replies),
     }
 }
 
@@ -140,6 +155,9 @@ fn save(path: &Path, pending: Pending) -> Result<()> {
         settings.notification_sound = Some(prefs.sound);
         settings.badge_count = Some(prefs.badge.as_str().to_owned());
         settings.notification_reactions = Some(prefs.reactions);
+        settings.badge_muted_chats = Some(prefs.muted_in_badge);
+        settings.notify_muted_mentions = Some(prefs.muted_mentions);
+        settings.notify_muted_replies = Some(prefs.muted_replies);
     }
     if let Some(shortcuts) = pending.shortcuts {
         settings.shortcuts = shortcuts;
@@ -214,6 +232,9 @@ mod tests {
         sound: true,
         badge: BadgeCount::Chats,
         reactions: false,
+        muted_in_badge: true,
+        muted_mentions: false,
+        muted_replies: false,
     };
 
     #[test]

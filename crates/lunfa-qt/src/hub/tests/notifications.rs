@@ -466,3 +466,116 @@ fn reaction_notifications_can_be_turned_off_and_the_switch_is_saved() {
     assert_eq!(rig.take_shown(), [("Martín".into(), "uno".into())]);
     rig.finish();
 }
+
+/// Mutes `chat` of the shown account, as if from the phone.
+fn mute(rig: &mut Rig, chat: &str) {
+    let mut summary = rig
+        .hub
+        .chats
+        .get(&ChatId::try_from(chat).unwrap())
+        .cloned()
+        .unwrap();
+    summary.muted_until_ms = Some(u64::MAX);
+    rig.hub.apply_events(vec![Event::ChatUpdated {
+        account: Rig::account(),
+        chat: summary,
+    }]);
+}
+
+#[test]
+fn a_muted_chat_notifies_only_mentions_and_replies_to_us() {
+    let mut rig = Rig::demo();
+    mute(&mut rig, "group-asado");
+    rig.take_notes();
+    rig.arrive(from("m-1", "group-asado", "Lucía", "¿quién trae hielo?"));
+    assert_eq!(rig.take_shown(), Vec::<(String, String)>::new());
+    // A mention of us breaks through (Signal Desktop's default); one of someone else doesn't.
+    let mut mention = from("m-2", "group-asado", "Lucía", "\u{fffc} traé hielo");
+    mention.extras.mentions = vec![lunfa_core::Mention {
+        start: 0,
+        length: 1,
+        name: "Vos".into(),
+        is_me: true,
+    }];
+    let mut other = mention.clone();
+    other.id = MessageId::try_from("m-3").unwrap();
+    other.extras.mentions[0].is_me = false;
+    rig.arrive(other);
+    rig.arrive(mention);
+    assert_eq!(
+        rig.take_shown(),
+        [(
+            "Asado del domingo".into(),
+            "Lucía: \u{fffc} traé hielo".into()
+        )]
+    );
+    // So does a reply to one of our messages.
+    let mut reply = from("m-4", "group-asado", "Lucía", "dale");
+    reply.extras.quote = Some(lunfa_core::Quote {
+        message: None,
+        from_me: true,
+        sender_name: None,
+        text: "llevo carbón".into(),
+        has_attachments: false,
+    });
+    rig.arrive(reply);
+    assert_eq!(rig.take_shown().len(), 1);
+    // Reactions in a muted chat stay quiet.
+    update(
+        &mut rig,
+        ours_with("group-asado", "hola", &[(Some("Lucía"), "❤️", 1)]),
+    );
+    assert_eq!(rig.take_shown(), Vec::<(String, String)>::new());
+    // Other chats notify as before.
+    rig.arrive(from("n-1", "chat-martin", "Martín", "uno"));
+    assert_eq!(rig.take_shown(), [("Martín".into(), "uno".into())]);
+    rig.finish();
+}
+
+#[test]
+fn the_muted_chat_switches_change_what_notifies_and_counts_and_are_saved() {
+    let mut rig = Rig::demo();
+    let saved = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&saved);
+    rig.hub.on_settings_changed(Box::new(move |change| {
+        if let Change::Prefs(p) = change {
+            log.borrow_mut()
+                .push((p.muted_in_badge, p.muted_mentions, p.muted_replies));
+        }
+    }));
+    assert!(!rig.hub.muted_in_badge && rig.hub.muted_mentions && rig.hub.muted_replies);
+    let before = rig.hub.unread_total;
+    let asado = rig
+        .hub
+        .chats
+        .get(&ChatId::try_from("group-asado").unwrap())
+        .map(|c| i32::try_from(c.unread_count).unwrap())
+        .unwrap();
+    assert!(asado > 0, "the demo group has unread messages");
+    mute(&mut rig, "group-asado");
+    assert_eq!(
+        rig.hub.unread_total,
+        before - asado,
+        "muted: out of the badge"
+    );
+    rig.hub.set_muted_pref("badge".into(), true);
+    assert_eq!(
+        rig.hub.unread_total, before,
+        "unless the person counts them"
+    );
+    rig.hub.set_muted_pref("mentions".into(), false);
+    rig.hub.set_muted_pref("mentions".into(), false);
+    rig.take_notes();
+    let mut mention = from("m-1", "group-asado", "Lucía", "\u{fffc} hola");
+    mention.extras.mentions = vec![lunfa_core::Mention {
+        start: 0,
+        length: 1,
+        name: "Vos".into(),
+        is_me: true,
+    }];
+    rig.arrive(mention);
+    assert_eq!(rig.take_shown(), Vec::<(String, String)>::new());
+    rig.hub.set_muted_pref("nonsense".into(), true);
+    assert_eq!(*saved.borrow(), [(true, true, true), (true, false, true)]);
+    rig.finish();
+}

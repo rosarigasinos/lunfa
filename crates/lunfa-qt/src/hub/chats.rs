@@ -127,10 +127,11 @@ impl UiHub {
     pub(super) fn sync_chat_count(&mut self) {
         let count = i32::try_from(self.chats.len()).unwrap_or(i32::MAX);
         update!(self.chat_count = count, chat_count_changed);
-        let badge = self.notifications.prefs().badge;
+        let prefs = self.notifications.prefs();
+        let (badge, muted) = (prefs.badge, prefs.muted_in_badge);
         let count = |list: &ChatList| match badge {
-            BadgeCount::Messages => list.unread_total(),
-            BadgeCount::Chats => list.unread_chats(),
+            BadgeCount::Messages => list.unread_total(muted),
+            BadgeCount::Chats => list.unread_chats(muted),
         };
         let total = self
             .others

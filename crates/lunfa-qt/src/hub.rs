@@ -242,6 +242,11 @@ pub(crate) struct UiHub {
     /// "messages" or "chats".
     badge_count: String,
     reaction_notifications: bool,
+    /// What a muted chat still does (#70): count in the badges, notify on a mention or a
+    /// reply to us.
+    muted_in_badge: bool,
+    muted_mentions: bool,
+    muted_replies: bool,
     viewer_open: bool,
     /// The whole picture as a `data:` URL, once loaded.
     viewer_source: String,
@@ -367,6 +372,9 @@ impl UiHub {
             sound_available: false,
             badge_count: prefs.badge.as_str().to_owned(),
             reaction_notifications: prefs.reactions,
+            muted_in_badge: prefs.muted_in_badge,
+            muted_mentions: prefs.muted_mentions,
+            muted_replies: prefs.muted_replies,
             viewer_open: false,
             viewer_source: String::new(),
             viewer_preview: String::new(),
@@ -628,6 +636,22 @@ impl UiHub {
         Member = reaction_notifications,
         Notify = reaction_notifications_changed
     );
+    // Muted chats: their unread count in the badges, and what still notifies.
+    qproperty!(
+        "mutedInBadge",
+        Member = muted_in_badge,
+        Notify = muted_prefs_changed
+    );
+    qproperty!(
+        "mutedMentions",
+        Member = muted_mentions,
+        Notify = muted_prefs_changed
+    );
+    qproperty!(
+        "mutedReplies",
+        Member = muted_replies,
+        Notify = muted_prefs_changed
+    );
     // The picture viewer (#33): open over the window, showing one picture of the open chat.
     qproperty!("viewerOpen", Member = viewer_open, Notify = viewer_changed);
     qproperty!(
@@ -732,6 +756,8 @@ impl UiHub {
     fn badge_count_changed(&mut self);
     #[qsignal]
     fn reaction_notifications_changed(&mut self);
+    #[qsignal]
+    fn muted_prefs_changed(&mut self);
     #[qsignal]
     fn viewer_changed(&mut self);
 
@@ -1000,6 +1026,13 @@ impl UiHub {
         notifications::set_reaction_notifications(self, on);
     }
 
+    /// One of the muted-chat switches: `badge`, `mentions` or `replies`. Saved for the
+    /// next start.
+    #[qslot]
+    fn set_muted_pref(&mut self, name: String, on: bool) {
+        notifications::set_muted_pref(self, &name, on);
+    }
+
     /// A key press in the settings screen, while it waits for action `id`'s new keys
     /// (`event.key` and `event.modifiers`). Returns whether it's done waiting: false while
     /// only modifiers are held.
@@ -1098,6 +1131,8 @@ impl UiHub {
         self.sink.chats(ops);
         let ops = self.timeline.relabel(&*self.clock);
         self.sink.messages(ops);
+        // A mute that ran out changes what the badges count.
+        self.sync_chat_count();
         self.save_chat_state();
     }
 }

@@ -171,6 +171,20 @@ Item {
                     checked: settings.hub.reactionNotifications
                     onToggled: (on) => settings.hub.setReactionNotifications(on)
                 }
+                // What a muted chat still does (notify.rs, Prefs::muted_*); Signal
+                // Desktop's defaults: not in the badge, mentions and replies notify.
+                SwitchRow {
+                    text: qsTr("Muted chats: notify when I'm mentioned")
+                    enabled: settings.hub.notificationsEnabled
+                    checked: settings.hub.mutedMentions
+                    onToggled: (on) => settings.hub.setMutedPref("mentions", on)
+                }
+                SwitchRow {
+                    text: qsTr("Muted chats: notify replies to my messages")
+                    enabled: settings.hub.notificationsEnabled
+                    checked: settings.hub.mutedReplies
+                    onToggled: (on) => settings.hub.setMutedPref("replies", on)
+                }
                 SwitchRow {
                     // Independent of notifications: with them off, the taskbar still flashes.
                     text: qsTr("Draw attention to the window")
@@ -190,6 +204,12 @@ Item {
                         checked: settings.hub.badgeCount === modelData.count
                         onPicked: settings.hub.setBadgeCount(modelData.count)
                     }
+                }
+                SwitchRow {
+                    // Off in Signal Desktop ("Include muted chats in badge count").
+                    text: qsTr("Include muted chats")
+                    checked: settings.hub.mutedInBadge
+                    onToggled: (on) => settings.hub.setMutedPref("badge", on)
                 }
 
                 // ---------------------------------------------------- shortcuts

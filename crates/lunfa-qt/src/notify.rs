@@ -18,6 +18,8 @@
 //!
 //! - **Reactions to our messages** notify like a message in that chat ("Reacted ❤️ to:
 //!   …"), unless the person turned them off ([`Prefs::reactions`]).
+//! - **Muted chats** stay quiet, except a mention of us or a reply to one of our messages
+//!   (each a switch, on by default as in Signal Desktop). Reactions in them never notify.
 //!
 //! Which messages count (not our own, not the chat being looked at) is the hub's call: it
 //! knows what is on screen.
@@ -110,6 +112,15 @@ pub(crate) struct Prefs {
     /// Someone reacting to one of our messages notifies too. On by default, like Telegram
     /// Desktop's "Reactions" switch; Signal Desktop notifies reactions to your messages.
     pub(crate) reactions: bool,
+    /// Muted chats' unread messages count in the tray badge and the account rail. Off in
+    /// Signal Desktop (`badge-count-muted-conversations`).
+    pub(crate) muted_in_badge: bool,
+    /// A muted chat still notifies when someone mentions us. On in Signal Desktop
+    /// (`DEFAULT_NOTIFY_IF_MUTED` in `ts/util/notifyWhileMuted.std.ts`).
+    pub(crate) muted_mentions: bool,
+    /// A muted chat still notifies when someone replies to one of our messages. On in
+    /// Signal Desktop, as above.
+    pub(crate) muted_replies: bool,
 }
 
 impl Default for Prefs {
@@ -123,6 +134,9 @@ impl Default for Prefs {
             sound: false,
             badge: BadgeCount::default(),
             reactions: true,
+            muted_in_badge: false,
+            muted_mentions: true,
+            muted_replies: true,
         }
     }
 }
@@ -188,6 +202,9 @@ pub(crate) struct ChatInfo<'a> {
     /// Which account it's in, when there is more than one: "Account 2". Shown after the
     /// chat's name, never with [`Privacy::Nothing`].
     pub(crate) account: Option<&'a str>,
+    /// Muted (on any of the account's devices): only what [`Prefs`] lets through while
+    /// muted notifies.
+    pub(crate) muted: bool,
 }
 
 /// What one group's notification is showing.
@@ -252,6 +269,9 @@ impl Notifications {
         if !self.live || self.behind || !(self.prefs.enabled || self.prefs.draw_attention) {
             return None;
         }
+        if chat.muted && !self.breaks_mute(message) {
+            return None;
+        }
         let show = self.prefs.enabled.then(|| {
             let group = self.group_of(account, &message.chat);
             let shown = self.shown.entry(group.clone()).or_default();
@@ -277,7 +297,8 @@ impl Notifications {
         message: &Message,
         reaction: &Reaction,
     ) -> Option<Alert> {
-        if !self.prefs.reactions {
+        // Signal Desktop doesn't notify reactions in a muted chat either.
+        if !self.prefs.reactions || chat.muted {
             return None;
         }
         let quoted = one_line(&message.text, REACTION_QUOTE_MAX_CHARS);
@@ -350,6 +371,21 @@ impl Notifications {
     /// What the tray badge counts. Only the hub uses it; kept here with the other switches.
     pub(crate) fn set_badge(&mut self, badge: BadgeCount) {
         self.prefs.badge = badge;
+    }
+
+    /// Whether `message`, in a muted chat, notifies anyway: it mentions us, or replies to
+    /// one of our messages, and the person kept that on.
+    fn breaks_mute(&self, message: &Message) -> bool {
+        let mentions_me = message.extras.mentions.iter().any(|m| m.is_me);
+        let replies_to_me = message.extras.quote.as_ref().is_some_and(|q| q.from_me);
+        (self.prefs.muted_mentions && mentions_me) || (self.prefs.muted_replies && replies_to_me)
+    }
+
+    /// What still notifies, and counts, while a chat is muted.
+    pub(crate) fn set_muted(&mut self, in_badge: bool, mentions: bool, replies: bool) {
+        self.prefs.muted_in_badge = in_badge;
+        self.prefs.muted_mentions = mentions;
+        self.prefs.muted_replies = replies;
     }
 
     /// Whether reactions to our messages notify.
@@ -489,11 +525,13 @@ mod tests {
         title: "Martín",
         kind: ChatKind::Direct,
         account: None,
+        muted: false,
     };
     const ASADO: ChatInfo<'static> = ChatInfo {
         title: "Asado del domingo",
         kind: ChatKind::Group,
         account: None,
+        muted: false,
     };
 
     fn live(privacy: Privacy) -> Notifications {
