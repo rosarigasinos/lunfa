@@ -155,7 +155,10 @@ fn open_chat_finds_a_chat_in_any_account() {
 fn the_tray_menu_names_each_account_with_its_unread_count() {
     let rig = two_accounts();
     let list = account_list(&rig);
-    assert_eq!(list[1]["menuText"], "Club (8)");
+    assert_eq!(
+        list[1]["menuText"], "Club (3)",
+        "the muted group's 5 don't count"
+    );
     let first = list[0]["unread"].as_u64().unwrap();
     let label = list[0]["label"].as_str().unwrap();
     assert_eq!(list[0]["menuText"], format!("{label} ({first})"));
