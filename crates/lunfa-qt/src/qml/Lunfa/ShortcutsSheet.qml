@@ -27,6 +27,7 @@ Item {
     Rectangle {
         anchors.fill: parent
         color: "#80000000"
+        // a11y: backdrop (Esc closes)
         MouseArea {
             anchors.fill: parent
             acceptedButtons: Qt.AllButtons

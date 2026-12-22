@@ -655,4 +655,79 @@ mod tests {
         files.sort_by_key(|name| name.to_lowercase());
         assert_eq!(listed, files, "every .qml file needs its qmldir line");
     }
+
+    /// Every hand-drawn clickable thing has a name for screen readers: a `MouseArea` with
+    /// `onClicked` sits in an item that sets `Accessible.*` (role, name, press action), or
+    /// says why not on its line or the line before (`a11y: backdrop`, …). Fusion's own
+    /// controls name themselves from their text.
+    #[test]
+    fn every_click_target_is_named_for_screen_readers() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/qml/Lunfa");
+        let mut unnamed = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "qml") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let bytes = text.as_bytes();
+            let span = |from: usize, to: usize| -> &str { text.get(from..to).unwrap_or_default() };
+            for (start, _) in text.match_indices("MouseArea {") {
+                let open = start + "MouseArea ".len();
+                if !span(start, block_end(bytes, open)).contains("onClicked") {
+                    continue;
+                }
+                let line_start = span(0, start).rfind('\n').map_or(0, |i| i + 1);
+                let previous = span(0, line_start.saturating_sub(1))
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default();
+                let excused =
+                    previous.contains("a11y:") || span(line_start, start).contains("a11y:");
+                let parent = parent_open(bytes, start).map_or("", |p| span(p, block_end(bytes, p)));
+                if !excused && !parent.contains("Accessible.") {
+                    let line = span(0, start).matches('\n').count() + 1;
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    unnamed.push(format!("{name}:{line}"));
+                }
+            }
+        }
+        unnamed.sort();
+        assert!(
+            unnamed.is_empty(),
+            "click targets with no Accessible.* (or an `a11y:` note): {unnamed:?}"
+        );
+    }
+
+    /// Where the block opened by the `{` at `open` closes (just past its `}`).
+    fn block_end(text: &[u8], open: usize) -> usize {
+        let mut depth = 0_usize;
+        for (i, c) in text.iter().enumerate().skip(open) {
+            match c {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return i + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        text.len()
+    }
+
+    /// The `{` of the block around `at`, if any.
+    fn parent_open(text: &[u8], at: usize) -> Option<usize> {
+        let mut depth = 0_usize;
+        for (i, c) in text.iter().enumerate().take(at).rev() {
+            match c {
+                b'}' => depth += 1,
+                b'{' if depth == 0 => return Some(i),
+                b'{' => depth -= 1,
+                _ => {}
+            }
+        }
+        None
+    }
 }

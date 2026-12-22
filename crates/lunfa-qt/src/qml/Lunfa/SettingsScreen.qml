@@ -53,6 +53,7 @@ Item {
     Rectangle {
         anchors.fill: parent
         color: "#80000000"
+        // a11y: backdrop (Esc closes; screen readers use the card)
         MouseArea {
             anchors.fill: parent
             acceptedButtons: Qt.AllButtons
@@ -88,7 +89,7 @@ Item {
         color: Theme.sidebar
         border.color: Theme.divider
         clip: true
-        // Clicks on the card stay on it.
+        // Clicks on the card stay on it. a11y: card background, nothing to name
         MouseArea { anchors.fill: parent; onClicked: settings.stopListening() }
 
         Item {
@@ -229,6 +230,9 @@ Item {
                             text: qsTr("Reset")
                             color: Theme.accent
                             font.pixelSize: Theme.fontSmall
+                            Accessible.role: Accessible.Button
+                            Accessible.name: qsTr("Reset the keys for: %1").arg(label.text)
+                            Accessible.onPressAction: settings.hub.resetShortcut(row.actionId)
                             MouseArea {
                                 anchors.fill: parent
                                 cursorShape: Qt.PointingHandCursor
@@ -245,6 +249,10 @@ Item {
                             radius: 5
                             color: row.listening ? Theme.accent : Theme.field
                             border.color: row.listening ? Theme.accent : Theme.divider
+                            Accessible.role: Accessible.Button
+                            Accessible.name: qsTr("Change the keys for: %1").arg(label.text)
+                            Accessible.description: cap.text
+                            Accessible.onPressAction: row.listening ? settings.stopListening() : settings.listen(row.actionId)
 
                             Text {
                                 id: cap
@@ -258,7 +266,6 @@ Item {
                             MouseArea {
                                 anchors.fill: parent
                                 cursorShape: Qt.PointingHandCursor
-                                Accessible.name: qsTr("Change the keys for: %1").arg(label.text)
                                 onClicked: row.listening ? settings.stopListening() : settings.listen(row.actionId)
                             }
                         }
@@ -280,6 +287,9 @@ Item {
                     text: qsTr("Reset all shortcuts")
                     color: Theme.accent
                     font.pixelSize: Theme.fontSmall
+                    Accessible.role: Accessible.Button
+                    Accessible.name: text
+                    Accessible.onPressAction: settings.hub.resetAllShortcuts()
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
@@ -336,6 +346,7 @@ Item {
                 checked = Qt.binding(() => switchRow.checked)
             }
         }
+        // a11y: the Switch carries the name and the action; this only widens the click
         MouseArea {
             anchors { left: parent.left; right: toggle.left; top: parent.top; bottom: parent.bottom }
             onClicked: if (switchRow.enabled) switchRow.toggled(!switchRow.checked)

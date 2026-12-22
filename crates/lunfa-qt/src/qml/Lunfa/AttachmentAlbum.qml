@@ -144,7 +144,12 @@ Item {
                 }
             }
 
+            Accessible.role: Accessible.Button
+            Accessible.name: tile.failed ? qsTr("Picture, couldn't load: retry") : qsTr("Open picture")
+            Accessible.onPressAction: tileArea.clicked(null)
+
             MouseArea {
+                id: tileArea
                 anchors.fill: parent
                 cursorShape: tile.failed || tile.url.length > 0 ? Qt.PointingHandCursor : Qt.ArrowCursor
                 onClicked: {

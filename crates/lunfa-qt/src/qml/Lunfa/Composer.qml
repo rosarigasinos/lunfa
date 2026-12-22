@@ -110,6 +110,11 @@ Rectangle {
             font.pixelSize: Theme.fontBody
             Accessible.role: Accessible.Button
             Accessible.name: qsTr("Stop editing")
+            Accessible.onPressAction: {
+                composer.stopEditing()
+                composer.editCancelled()
+                field.forceActiveFocus()
+            }
 
             MouseArea {
                 anchors.fill: parent
@@ -142,6 +147,7 @@ Rectangle {
         TextArea {
             id: field
             placeholderText: qsTr("Message")
+            Accessible.name: composer.editing ? qsTr("Edit message") : qsTr("Message")
             placeholderTextColor: Theme.secondary
             color: Theme.text
             wrapMode: TextArea.Wrap
@@ -184,6 +190,10 @@ Rectangle {
         opacity: field.text.trim().length > 0 ? 1 : 0
         visible: opacity > 0
         Behavior on opacity { NumberAnimation { duration: 120 } }
+        // Not a Tab stop: Enter in the field sends.
+        Accessible.role: Accessible.Button
+        Accessible.name: composer.editing ? qsTr("Save edit") : qsTr("Send")
+        Accessible.onPressAction: composer.submit()
 
         // An arrow, drawn so it needs no icon font.
         Text {

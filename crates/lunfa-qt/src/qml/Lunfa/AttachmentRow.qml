@@ -59,6 +59,9 @@ Item {
         ToolTip.visible: iconArea.containsMouse
         ToolTip.delay: 300
         ToolTip.text: qsTr("Playback comes later")
+        Accessible.role: Accessible.Button
+        Accessible.name: row.voice ? qsTr("Play (comes later)") : row.info.name
+        Accessible.ignored: !row.voice
     }
 
     Column {
