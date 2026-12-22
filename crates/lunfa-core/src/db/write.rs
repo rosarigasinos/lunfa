@@ -337,6 +337,19 @@ impl AppDb {
         Ok(done.rows_affected() > 0)
     }
 
+    /// Sets until when `chat` is muted (ms since the epoch,
+    /// [`MUTED_FOREVER_MS`](crate::chat::MUTED_FOREVER_MS) for "always"), or unmutes it
+    /// with `None`. Returns whether it changed; an unsaved chat changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Invalid`] if the time does not fit; [`DbError::Sql`] if the database
+    /// cannot be written.
+    pub async fn set_muted(&self, chat: &ChatId, until_ms: Option<u64>) -> Result<bool, DbError> {
+        let mut conn = self.pool.acquire().await?;
+        set_muted(&mut conn, chat, until_ms).await
+    }
+
     /// Marks a chat read up to `up_to_ms` (a message's sent time). Never moves back.
     /// Returns whether the mark moved.
     ///
@@ -639,6 +652,25 @@ async fn save_chat(conn: &mut SqliteConnection, chat: &NewChat) -> Result<(), Db
     Ok(())
 }
 
+/// [`AppDb::set_muted`] on one connection.
+async fn set_muted(
+    conn: &mut SqliteConnection,
+    chat: &ChatId,
+    until_ms: Option<u64>,
+) -> Result<bool, DbError> {
+    let until = until_ms
+        .map(|ms| to_i64(ms, "muted_until_ms"))
+        .transpose()?;
+    let done =
+        sqlx::query("UPDATE chats SET muted_until_ms = ? WHERE id = ? AND muted_until_ms IS NOT ?")
+            .bind(until)
+            .bind(chat.as_str())
+            .bind(until)
+            .execute(&mut *conn)
+            .await?;
+    Ok(done.rows_affected() > 0)
+}
+
 /// [`AppDb::save_recipient`] on one connection.
 async fn save_recipient(
     conn: &mut SqliteConnection,
@@ -805,6 +837,19 @@ impl Batch {
     /// As [`AppDb::save_chat`].
     pub async fn save_chat(&mut self, chat: &NewChat) -> Result<(), DbError> {
         save_chat(&mut self.tx, chat).await
+    }
+
+    /// [`AppDb::set_muted`], in this batch.
+    ///
+    /// # Errors
+    ///
+    /// As [`AppDb::set_muted`].
+    pub async fn set_muted(
+        &mut self,
+        chat: &ChatId,
+        until_ms: Option<u64>,
+    ) -> Result<bool, DbError> {
+        set_muted(&mut self.tx, chat, until_ms).await
     }
 
     /// [`AppDb::save_recipient`], in this batch.

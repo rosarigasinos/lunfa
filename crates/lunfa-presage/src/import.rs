@@ -242,6 +242,11 @@ impl Importer<'_> {
                 title,
             })
             .await?;
+        // Muted on the phone: kept as Signal keeps it (#70). Not set means not muted
+        // there, which leaves whatever this device knows.
+        if let Some(until) = chat.mute_until_ms.filter(|ms| *ms > 0) {
+            self.batch().await?.set_muted(&id, Some(until)).await?;
+        }
         self.report.chats = self.report.chats.saturating_add(1);
         self.chats.insert(chat.id, (target, id));
         Ok(())
@@ -691,6 +696,9 @@ mod proto {
         pub(super) id: u64,
         #[prost(uint64, tag = "2")]
         pub(super) recipient_id: u64,
+        /// Until when it's muted (ms since the epoch); `i64::MAX` for "always".
+        #[prost(uint64, optional, tag = "6")]
+        pub(super) mute_until_ms: Option<u64>,
     }
 
     #[derive(Clone, PartialEq, prost::Message)]

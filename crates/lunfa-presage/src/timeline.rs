@@ -21,7 +21,8 @@ impl PresageBackend {
         let mut rows = Vec::with_capacity(newest.len());
         for (chat, text) in &newest {
             let unread = live.unread(chat).await?;
-            if let Some(row) = history::chat_row(live.store(), chat, text, unread).await {
+            if let Some(mut row) = history::chat_row(live.store(), chat, text, unread).await {
+                row.muted_until_ms = live.muted_until(&row.id).await;
                 rows.push(row);
             }
         }
@@ -82,6 +83,19 @@ impl PresageBackend {
 }
 
 impl Handle {
+    /// Until when `chat` is muted, from the app database (presage's store doesn't keep
+    /// mutes). `None` before the database is attached, or if it can't be read (logged).
+    pub(crate) async fn muted_until(&self, chat: &ChatId) -> Option<u64> {
+        let db = self.app_db.borrow().clone()?;
+        match db.muted_until(chat).await {
+            Ok(until) => until,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not read whether a chat is muted");
+                None
+            }
+        }
+    }
+
     /// How many texts from others in `chat` are newer than its read mark.
     pub(crate) async fn unread(&self, chat: &Chat) -> Result<u32, BackendError> {
         let Some(id) = chat.id() else {
@@ -99,7 +113,11 @@ impl Handle {
             return Ok(None);
         };
         let unread = self.unread(chat).await?;
-        Ok(history::chat_row(self.store(), chat, &newest, unread).await)
+        let mut row = history::chat_row(self.store(), chat, &newest, unread).await;
+        if let Some(row) = &mut row {
+            row.muted_until_ms = self.muted_until(&row.id).await;
+        }
+        Ok(row)
     }
 }
 
