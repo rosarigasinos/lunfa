@@ -895,3 +895,6 @@ fn attachments_on_the_transit_cdn_keep_where_they_are_and_how_to_check_them() {
     // The key never reaches a log.
     assert!(!format!("{:?}", on_cdn(10)).contains("cdn-key"));
 }
+
+// Kept after the other tests (and edits' mod line), so PRs touch different places.
+mod calls;
