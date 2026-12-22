@@ -1174,6 +1174,7 @@ fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
         last_message_preview: None,
         last_activity_ms: 0,
         unread_count: 0,
+        muted_until_ms: None,
     }
 }
 
@@ -1293,7 +1294,11 @@ fn second_account_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
     .build();
     let futbol = ChatBuilder::new(
         account,
-        summary("two-futbol", ChatKind::Group, "Fútbol de los sábados"),
+        // Muted for good, so the UI has a muted chat to draw (#70).
+        ChatSummary {
+            muted_until_ms: Some(crate::chat::MUTED_FOREVER_MS),
+            ..summary("two-futbol", ChatKind::Group, "Fútbol de los sábados")
+        },
         &["Lucas", "Tomi", "Nacho"],
     )
     .say(Some("Nacho"), "Cancha reservada para las 10", ago(60 * 5))
