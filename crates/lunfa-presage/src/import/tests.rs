@@ -65,9 +65,16 @@ fn group(title: &str) -> Vec<u8> {
 }
 
 fn chat(out: &mut Vec<u8>, id: u64, recipient: u64) {
+    muted_chat(out, id, recipient, None);
+}
+
+fn muted_chat(out: &mut Vec<u8>, id: u64, recipient: u64, mute_until_ms: Option<u64>) {
     let mut c = Vec::new();
     number(&mut c, 1, id);
     number(&mut c, 2, recipient);
+    if let Some(ms) = mute_until_ms {
+        number(&mut c, 6, ms);
+    }
     frame(out, 3, &c);
 }
 
@@ -786,6 +793,31 @@ async fn a_message_seen_live_then_deleted_in_history_is_deleted() {
     let message = db.message(&id).await.unwrap().unwrap();
     assert!(message.extras.deleted);
     assert_eq!(message.text, "");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn chats_muted_on_the_phone_stay_muted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let mut f = Vec::new();
+    recipient(&mut f, 1, 5, &[]);
+    recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
+    recipient(&mut f, 3, 3, &group("Asado"));
+    muted_chat(&mut f, 10, 2, Some(9_000));
+    muted_chat(&mut f, 11, 3, Some(lunfa_core::chat::MUTED_FOREVER_MS));
+    muted_chat(&mut f, 12, 1, Some(0));
+    import(&*archive(&f), me(), &db).await.unwrap();
+
+    let chats = db.chats().await.unwrap();
+    let mutes: Vec<_> = ["Ana", "Asado", "Note to Self"]
+        .iter()
+        .map(|title| chat_of(&chats, title).muted_until_ms)
+        .collect();
+    assert_eq!(
+        mutes,
+        [Some(9_000), Some(lunfa_core::chat::MUTED_FOREVER_MS), None]
+    );
     db.close().await;
 }
 

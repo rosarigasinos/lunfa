@@ -332,7 +332,9 @@ async fn quote(
     }
 }
 
-/// A chat-list row for a chat whose newest text is `newest`.
+/// A chat-list row for a chat whose newest text is `newest`. Not muted: presage's store
+/// doesn't keep mutes, so callers with a [`crate::live::Handle`] fill it in
+/// ([`crate::live::Handle::muted_until`]).
 pub(crate) async fn chat_row(
     store: &SqliteStore,
     chat: &Chat,
@@ -346,6 +348,7 @@ pub(crate) async fn chat_row(
         last_message_preview: Some(convert::preview(&newest.body)),
         last_activity_ms: newest.sent_at_ms,
         unread_count,
+        muted_until_ms: None,
     })
 }
 

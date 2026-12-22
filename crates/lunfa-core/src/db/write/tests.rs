@@ -670,3 +670,44 @@ async fn changes_that_waited_too_long_for_their_message_are_dropped() {
     assert_eq!(PENDING_CHANGE_MAX_AGE_MS, 30 * day);
     db.close().await;
 }
+
+#[tokio::test]
+async fn a_chat_is_muted_until_a_time_or_for_good_and_unmuted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = with_chat(&dir).await;
+    let chats = db.chats().await.unwrap();
+    let id = chats[0].id.clone();
+    assert_eq!(chats[0].muted_until_ms, None);
+    assert!(!chats[0].is_muted(0));
+
+    assert!(db.set_muted(&id, Some(5_000)).await.unwrap());
+    // The same again changes nothing.
+    assert!(!db.set_muted(&id, Some(5_000)).await.unwrap());
+    let row = db.chat(&id).await.unwrap().unwrap();
+    assert_eq!(row.muted_until_ms, Some(5_000));
+    assert!(row.is_muted(4_999) && !row.is_muted(5_000));
+    assert_eq!(db.muted_until(&id).await.unwrap(), Some(5_000));
+
+    let forever = crate::chat::MUTED_FOREVER_MS;
+    assert!(db.set_muted(&id, Some(forever)).await.unwrap());
+    assert!(
+        db.chat(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_muted(4_102_444_800_000)
+    ); // 2100
+
+    assert!(db.set_muted(&id, None).await.unwrap());
+    assert_eq!(db.muted_until(&id).await.unwrap(), None);
+    // An unsaved chat: nothing to change, and not muted.
+    let nobody = chat_id("aci:nobody");
+    assert!(!db.set_muted(&nobody, Some(1)).await.unwrap());
+    assert_eq!(db.muted_until(&nobody).await.unwrap(), None);
+    // Past what SQLite holds: refused.
+    assert!(matches!(
+        db.set_muted(&id, Some(u64::MAX)).await,
+        Err(DbError::Invalid(_))
+    ));
+    db.close().await;
+}

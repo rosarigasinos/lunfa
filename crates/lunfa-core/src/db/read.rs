@@ -43,7 +43,7 @@ impl AppDb {
     /// allow.
     pub async fn chats(&self) -> Result<Vec<ChatSummary>, DbError> {
         let rows = sqlx::query(
-            "SELECT c.id, c.kind, c.title, c.last_activity_ms, \
+            "SELECT c.id, c.kind, c.title, c.last_activity_ms, c.muted_until_ms, \
                  (SELECT count(*) FROM messages u \
                   WHERE u.chat = c.id AND u.from_me = 0 AND u.sent_at_ms > c.read_up_to_ms \
                     AND u.kind NOT IN ('group_update', 'call')) \
@@ -140,6 +140,24 @@ impl AppDb {
             messages,
             has_newer,
         })
+    }
+
+    /// Until when `chat` is muted ([`ChatSummary::muted_until_ms`]); `None` if it isn't,
+    /// or is not saved. For a backend that builds a list row elsewhere.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read, or holds a negative time.
+    pub async fn muted_until(&self, chat: &ChatId) -> Result<Option<u64>, DbError> {
+        let until: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT muted_until_ms FROM chats WHERE id = ?")
+                .bind(chat.as_str())
+                .fetch_optional(&self.pool)
+                .await?;
+        until
+            .flatten()
+            .map(|ms| to_u64(ms, "chats.muted_until_ms"))
+            .transpose()
     }
 
     /// One chat's list row; `None` if it is not saved.
@@ -369,6 +387,10 @@ fn chat_summary(row: &SqliteRow) -> Result<ChatSummary, DbError> {
         last_message_preview,
         last_activity_ms: to_u64(row.try_get("last_activity_ms")?, "chats.last_activity_ms")?,
         unread_count: u32::try_from(row.try_get::<i64, _>("unread")?).unwrap_or(u32::MAX),
+        muted_until_ms: row
+            .try_get::<Option<i64>, _>("muted_until_ms")?
+            .map(|ms| to_u64(ms, "chats.muted_until_ms"))
+            .transpose()?,
     })
 }
 
