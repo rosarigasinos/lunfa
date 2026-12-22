@@ -100,6 +100,8 @@ impl UiHub {
             }
             // Only the account count shows yet; the account rail (#112) draws names.
             Event::AccountUpdated { .. } => {}
+            // Drafts and scroll anchors are saved as they change; nothing to do (#41).
+            Event::ChatStateSaved { .. } => {}
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {
@@ -152,6 +154,7 @@ impl UiHub {
                 if !asked {
                     return;
                 }
+                self.load_chat_state(&account, &chats);
                 if self.account.as_ref() != Some(&account) {
                     if let Some(list) = self.others.get_mut(&account) {
                         // Not shown: only its counts matter.

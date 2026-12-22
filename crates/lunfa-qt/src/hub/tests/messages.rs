@@ -476,20 +476,20 @@ fn a_chat_reopens_where_it_was_left() {
     let mut rig = Rig::demo();
     rig.hub.open_chat("chat-ana".to_owned());
     rig.settle();
-    rig.hub.set_scroll_anchor("chat-ana-0275".to_owned(), 12.0);
+    rig.hub.set_scroll_anchor("chat-ana-0275".to_owned(), 12);
     rig.hub.open_chat("chat-martin".to_owned());
-    rig.hub.set_scroll_anchor(String::new(), 0.0);
+    rig.hub.set_scroll_anchor(String::new(), 0);
     rig.settle();
     rig.hub.open_chat("chat-ana".to_owned());
     assert_eq!(
         rig.hub.restore_scroll,
-        Some((MessageId::try_from("chat-ana-0275").unwrap(), 12.0)),
+        Some((MessageId::try_from("chat-ana-0275").unwrap(), 12)),
         "waits for the page"
     );
     rig.settle();
     assert_eq!(rig.hub.restore_scroll, None, "used once the page arrived");
     // At the bottom: nothing to go back to.
-    rig.hub.set_scroll_anchor(String::new(), 0.0);
+    rig.hub.set_scroll_anchor(String::new(), 0);
     rig.hub.open_chat("chat-martin".to_owned());
     rig.hub.open_chat("chat-ana".to_owned());
     assert_eq!(rig.hub.restore_scroll, None);
@@ -549,5 +549,73 @@ fn pushed_messages_reach_only_the_open_chat() {
     ]);
     assert_eq!(rig.models.message_count(), 6);
     assert_eq!(rig.models.newest().key, "x-1");
+    rig.finish();
+}
+
+#[test]
+fn drafts_and_places_are_saved_on_a_switch_and_read_back_on_the_next_start() {
+    let mut rig = Rig::demo();
+    let martin = ChatId::try_from("chat-martin").unwrap();
+    let ana = ChatId::try_from("chat-ana").unwrap();
+    rig.hub.open_chat("chat-ana".to_owned());
+    rig.settle();
+    rig.hub.set_scroll_anchor("chat-ana-0275".to_owned(), -40);
+    rig.hub.open_chat("chat-martin".to_owned());
+    rig.hub.set_draft("hola, llev".to_owned(), 7);
+    rig.hub.set_draft("hola, llevo".to_owned(), 8);
+    rig.settle();
+    // Typing alone doesn't write to the database...
+    rig.hub.list_chats(Rig::account());
+    rig.settle();
+    assert_eq!(
+        rig.hub.chats.get(&martin).and_then(|c| c.draft.clone()),
+        None
+    );
+    // ...leaving the chat (or the window) does, with the latest text.
+    rig.hub.set_viewing(false);
+    rig.settle();
+    rig.hub.list_chats(Rig::account());
+    rig.settle();
+    assert_eq!(
+        rig.hub.chats.get(&martin).and_then(|c| c.draft.clone()),
+        Some("hola, llevo".to_owned())
+    );
+    assert_eq!(
+        rig.hub
+            .chats
+            .get(&ana)
+            .and_then(|c| c.scroll_anchor.clone()),
+        Some((MessageId::try_from("chat-ana-0275").unwrap(), -40))
+    );
+    // The next start: the saved draft and place come back with the chat list.
+    let summaries: Vec<_> = [&martin, &ana]
+        .iter()
+        .filter_map(|c| rig.hub.chats.get(c).cloned())
+        .collect();
+    rig.hub.drafts.clear();
+    rig.hub.scroll_anchors.clear();
+    rig.hub.chat_state_loaded.clear();
+    rig.hub.load_chat_state(&Rig::account(), &summaries);
+    assert_eq!(
+        rig.hub.drafts.get(&martin),
+        Some(&("hola, llevo".to_owned(), 11)),
+        "the cursor goes to the end"
+    );
+    rig.hub.open_chat("chat-ana".to_owned());
+    assert_eq!(
+        rig.hub.restore_scroll,
+        Some((MessageId::try_from("chat-ana-0275").unwrap(), -40))
+    );
+    // A cleared draft is saved as cleared.
+    rig.hub.open_chat("chat-martin".to_owned());
+    rig.hub.set_draft(String::new(), 0);
+    rig.hub.open_chat("chat-ana".to_owned());
+    rig.settle();
+    rig.hub.list_chats(Rig::account());
+    rig.settle();
+    assert_eq!(
+        rig.hub.chats.get(&martin).and_then(|c| c.draft.clone()),
+        None
+    );
     rig.finish();
 }

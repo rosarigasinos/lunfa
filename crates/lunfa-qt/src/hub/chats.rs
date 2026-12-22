@@ -13,6 +13,7 @@ pub(super) fn open_chat(hub: &mut UiHub, chat_id: String) {
     if !hub.walking {
         hub.recent.opened(&chat);
     }
+    hub.save_chat_state();
     let (draft, cursor) = hub.drafts.get(&chat).cloned().unwrap_or_default();
     hub.restore_scroll = hub.scroll_anchors.get(&chat).cloned();
     let group = hub

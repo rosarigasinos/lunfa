@@ -1,18 +1,22 @@
 //! The open chat: paging, jumps, drafts, scroll places, edits, sends and marking read.
 
 use super::*;
+use lunfa_core::ChatSummary;
 
-pub(super) fn set_scroll_anchor(hub: &mut UiHub, key: String, offset: f64) {
+pub(super) fn set_scroll_anchor(hub: &mut UiHub, key: String, offset: i32) {
     let Some(chat) = hub.timeline.chat().cloned() else {
         return;
     };
     match MessageId::try_from(key) {
-        Ok(id) if offset.is_finite() => {
-            hub.scroll_anchors.insert(chat, (id, offset));
+        Ok(id) => {
+            hub.scroll_anchors.insert(chat.clone(), (id, offset));
         }
         _ => {
             hub.scroll_anchors.remove(&chat);
         }
+    }
+    if let Some(account) = hub.account.clone() {
+        hub.unsaved_anchors.insert((account, chat));
     }
 }
 
@@ -20,16 +24,93 @@ pub(super) fn set_draft(hub: &mut UiHub, text: String, cursor: i32) {
     let Some(chat) = hub.timeline.chat().cloned() else {
         return;
     };
-    if text.is_empty() {
-        hub.drafts.remove(&chat);
+    let changed = if text.is_empty() {
+        hub.drafts.remove(&chat).is_some()
     } else {
-        hub.drafts.insert(chat, (text, cursor));
+        hub.drafts.get(&chat).map(|(t, _)| t) != Some(&text) && {
+            hub.drafts.insert(chat.clone(), (text, cursor));
+            true
+        }
+    };
+    if !changed {
+        // Only the cursor moved: that isn't saved across restarts.
+        if let Some(entry) = hub.drafts.get_mut(&chat) {
+            entry.1 = cursor;
+        }
+        return;
+    }
+    if let Some(account) = hub.account.clone() {
+        hub.unsaved_drafts.insert((account, chat));
     }
 }
 
 pub(super) fn set_viewing(hub: &mut UiHub, viewing: bool) {
     hub.viewing = viewing;
+    if !viewing {
+        // The window lost focus, or is closing: keep what was typed.
+        hub.save_chat_state();
+    }
     hub.maybe_mark_read();
+}
+
+impl UiHub {
+    /// Saves the drafts and scroll places that changed in the app database (#41). The
+    /// core answers `chat_state_saved`, which needs nothing more.
+    pub(super) fn save_chat_state(&mut self) {
+        let mut drafts: Vec<_> = self.unsaved_drafts.drain().collect();
+        drafts.sort();
+        for (account, chat) in drafts {
+            let text = self
+                .drafts
+                .get(&chat)
+                .map(|(t, _)| t.chars().take(TEXT_MAX_CHARS).collect())
+                .unwrap_or_default();
+            let request_id = self.request_id();
+            self.submit(Command::SetDraft {
+                request_id,
+                account,
+                chat,
+                text,
+            });
+        }
+        let mut anchors: Vec<_> = self.unsaved_anchors.drain().collect();
+        anchors.sort();
+        for (account, chat) in anchors {
+            let (message, offset) = match self.scroll_anchors.get(&chat) {
+                Some((id, offset)) => (Some(id.clone()), *offset),
+                None => (None, 0),
+            };
+            let request_id = self.request_id();
+            self.submit(Command::SetScrollAnchor {
+                request_id,
+                account,
+                chat,
+                message,
+                offset,
+            });
+        }
+    }
+
+    /// An account's chat list arrived: the first time this run, take the drafts and
+    /// scroll places saved on this device. What was typed since wins.
+    pub(super) fn load_chat_state(&mut self, account: &AccountId, chats: &[ChatSummary]) {
+        if !self.chat_state_loaded.insert(account.clone()) {
+            return;
+        }
+        for chat in chats {
+            if let Some(text) = chat.draft.as_ref().filter(|t| !t.is_empty()) {
+                let cursor = i32::try_from(text.encode_utf16().count()).unwrap_or(i32::MAX);
+                self.drafts
+                    .entry(chat.id.clone())
+                    .or_insert_with(|| (text.clone(), cursor));
+            }
+            if let Some((id, offset)) = &chat.scroll_anchor {
+                self.scroll_anchors
+                    .entry(chat.id.clone())
+                    .or_insert_with(|| (id.clone(), *offset));
+            }
+        }
+    }
 }
 
 pub(super) fn load_older(hub: &mut UiHub) {

@@ -352,6 +352,52 @@ impl AppDb {
         set_muted(&mut conn, chat, until_ms).await
     }
 
+    /// Keeps `text` as `chat`'s unsent draft, or clears it with `None` or an empty text.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::NotFound`] if the chat is not saved; [`DbError::Sql`] if the database
+    /// cannot be written.
+    pub async fn set_draft(&self, chat: &ChatId, text: Option<&str>) -> Result<(), DbError> {
+        let done = sqlx::query("UPDATE chats SET draft = ? WHERE id = ?")
+            .bind(text.filter(|text| !text.is_empty()))
+            .bind(chat.as_str())
+            .execute(&self.pool)
+            .await?;
+        if done.rows_affected() == 0 {
+            return Err(DbError::NotFound("chat"));
+        }
+        Ok(())
+    }
+
+    /// Keeps where `chat`'s timeline was left: `message` and an offset the UI owns, kept
+    /// as given. `None` clears it (at the newest message).
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::NotFound`] if the chat is not saved; [`DbError::Sql`] if the database
+    /// cannot be written.
+    pub async fn set_scroll_anchor(
+        &self,
+        chat: &ChatId,
+        anchor: Option<(&MessageId, i32)>,
+    ) -> Result<(), DbError> {
+        let (message, offset) = anchor.map_or((None, None), |(message, offset)| {
+            (Some(message.as_str()), Some(i64::from(offset)))
+        });
+        let done =
+            sqlx::query("UPDATE chats SET scroll_message = ?, scroll_offset_px = ? WHERE id = ?")
+                .bind(message)
+                .bind(offset)
+                .bind(chat.as_str())
+                .execute(&self.pool)
+                .await?;
+        if done.rows_affected() == 0 {
+            return Err(DbError::NotFound("chat"));
+        }
+        Ok(())
+    }
+
     /// Marks a chat read up to `up_to_ms` (a message's sent time). Never moves back.
     /// Returns whether the mark moved.
     ///
@@ -905,6 +951,31 @@ impl Batch {
     ) -> Result<Change, DbError> {
         match target_seq(&mut self.tx, target, author).await? {
             Target::Found(seq) => apply_delete(&mut self.tx, seq).await,
+            Target::Missing | Target::NotTheirs => Ok(Change::Ignored),
+        }
+    }
+
+    /// The author's edit of `target`, as [`AppDb::edit_message`] applies it, for an
+    /// edited message in imported history: its newest body and mentions, sent at
+    /// `edited_at_ms`. Only the author's edit counts, and only one newer than the edit
+    /// there. A message not saved yet is [`Change::Ignored`], as in
+    /// [`Batch::mark_deleted`].
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Invalid`] if the time does not fit; [`DbError::Sql`] if the database
+    /// cannot be written. The batch stays usable.
+    pub async fn mark_edited(
+        &mut self,
+        target: &MessageId,
+        author: &RecipientId,
+        body: &str,
+        mentions: &[NewMention],
+        edited_at_ms: u64,
+    ) -> Result<Change, DbError> {
+        let edited_at = to_i64(edited_at_ms, "edited_at_ms")?;
+        match target_seq(&mut self.tx, target, author).await? {
+            Target::Found(seq) => apply_edit(&mut self.tx, seq, body, mentions, edited_at).await,
             Target::Missing | Target::NotTheirs => Ok(Change::Ignored),
         }
     }
