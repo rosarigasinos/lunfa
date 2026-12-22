@@ -637,3 +637,77 @@ async fn only_a_call_row_gets_its_outcome_written() {
     );
     db.close().await;
 }
+
+#[tokio::test]
+async fn changes_that_waited_too_long_for_their_message_are_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = with_chat(&dir).await;
+    let day = 24 * 60 * 60 * 1000;
+    let start = 100 * day;
+    let author = who("aci:ana");
+    // Two deletes for messages never saved, received 31 and 29 days before `now`.
+    let now = start + 31 * day;
+    db.delete_message(&msg_id("1:aci:ana"), &author, 1, start)
+        .await
+        .unwrap();
+    db.delete_message(&msg_id("2:aci:ana"), &author, 2, start + 2 * day)
+        .await
+        .unwrap();
+    let count = "SELECT count(*) FROM pending_changes";
+    assert_eq!(scalar_i64(&db, count).await, 2);
+
+    assert_eq!(db.drop_stale_changes(now).await.unwrap(), 1);
+    assert_eq!(scalar_i64(&db, count).await, 1);
+    let left: String = sqlx::query_scalar("SELECT target FROM pending_changes")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(left, "2:aci:ana");
+    // Again: nothing more is stale yet.
+    assert_eq!(db.drop_stale_changes(now).await.unwrap(), 0);
+    // A clock earlier than the longest wait drops nothing (no underflow).
+    assert_eq!(db.drop_stale_changes(0).await.unwrap(), 0);
+    assert_eq!(PENDING_CHANGE_MAX_AGE_MS, 30 * day);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_chat_is_muted_until_a_time_or_for_good_and_unmuted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = with_chat(&dir).await;
+    let chats = db.chats().await.unwrap();
+    let id = chats[0].id.clone();
+    assert_eq!(chats[0].muted_until_ms, None);
+    assert!(!chats[0].is_muted(0));
+
+    assert!(db.set_muted(&id, Some(5_000)).await.unwrap());
+    // The same again changes nothing.
+    assert!(!db.set_muted(&id, Some(5_000)).await.unwrap());
+    let row = db.chat(&id).await.unwrap().unwrap();
+    assert_eq!(row.muted_until_ms, Some(5_000));
+    assert!(row.is_muted(4_999) && !row.is_muted(5_000));
+    assert_eq!(db.muted_until(&id).await.unwrap(), Some(5_000));
+
+    let forever = crate::chat::MUTED_FOREVER_MS;
+    assert!(db.set_muted(&id, Some(forever)).await.unwrap());
+    assert!(
+        db.chat(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_muted(4_102_444_800_000)
+    ); // 2100
+
+    assert!(db.set_muted(&id, None).await.unwrap());
+    assert_eq!(db.muted_until(&id).await.unwrap(), None);
+    // An unsaved chat: nothing to change, and not muted.
+    let nobody = chat_id("aci:nobody");
+    assert!(!db.set_muted(&nobody, Some(1)).await.unwrap());
+    assert_eq!(db.muted_until(&nobody).await.unwrap(), None);
+    // Past what SQLite holds: refused.
+    assert!(matches!(
+        db.set_muted(&id, Some(u64::MAX)).await,
+        Err(DbError::Invalid(_))
+    ));
+    db.close().await;
+}

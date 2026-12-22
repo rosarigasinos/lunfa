@@ -62,10 +62,20 @@ Item {
                 }
             }
 
-            // Placeholder: the blurhash's colour, or a neutral one.
+            // Placeholder: the blurhash's colour, or a neutral one...
             Rectangle {
                 anchors.fill: parent
                 color: tile.spec && tile.spec.color.length > 0 ? tile.spec.color : Theme.field
+            }
+
+            // ...and over it the blurhash itself: a tiny bitmap, stretched and smoothed.
+            Image {
+                anchors.fill: parent
+                visible: picture.status !== Image.Ready || picture.opacity < 1
+                source: tile.spec ? tile.spec.blur : ""
+                fillMode: Image.Stretch
+                smooth: true
+                cache: false
             }
 
             Image {
@@ -134,7 +144,12 @@ Item {
                 }
             }
 
+            Accessible.role: Accessible.Button
+            Accessible.name: tile.failed ? qsTr("Picture, couldn't load: retry") : qsTr("Open picture")
+            Accessible.onPressAction: tileArea.clicked(null)
+
             MouseArea {
+                id: tileArea
                 anchors.fill: parent
                 cursorShape: tile.failed || tile.url.length > 0 ? Qt.PointingHandCursor : Qt.ArrowCursor
                 onClicked: {

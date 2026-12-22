@@ -44,6 +44,9 @@ pub const CORE_STACK_BYTES: usize = 16 * 1024 * 1024;
 /// cancelled; past this limit it is left behind, so a stuck keyring can't hang quitting
 /// (review of #72, point 4).
 pub const RUNTIME_SHUTDOWN_LIMIT: Duration = Duration::from_secs(2);
+/// How long [`Core::shutdown`] gives the core to answer the commands already queued (a
+/// draft saved while quitting, say) before it stops anyway.
+pub const SHUTDOWN_DRAIN_LIMIT: Duration = Duration::from_secs(1);
 
 /// Runs one command against a backend and returns its one answer.
 ///
@@ -532,7 +535,8 @@ impl CommandSender {
 #[must_use = "a core that is never shut down keeps its thread running"]
 pub struct Core {
     commands: CommandSender,
-    cancel: CancellationToken,
+    /// Asks the core to answer what's queued, then stop ([`Core::shutdown`]).
+    drain: CancellationToken,
     thread: std::thread::JoinHandle<()>,
 }
 
@@ -594,13 +598,13 @@ impl Core {
     {
         let (command_tx, command_rx) = mpsc::channel(COMMAND_QUEUE);
         let (event_tx, event_rx) = mpsc::channel(EVENT_QUEUE);
-        let cancel = CancellationToken::new();
+        let drain = CancellationToken::new();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(CoreError::Runtime)?;
 
-        let thread_cancel = cancel.clone();
+        let thread_drain = drain.clone();
         let thread = std::thread::Builder::new()
             .name("lunfa-core".to_owned())
             .stack_size(CORE_STACK_BYTES)
@@ -614,7 +618,7 @@ impl Core {
                         allow,
                         command_rx,
                         event_tx,
-                        thread_cancel,
+                        thread_drain,
                     ),
                 );
                 drop(local);
@@ -625,7 +629,7 @@ impl Core {
 
         let core = Self {
             commands: CommandSender { tx: command_tx },
-            cancel,
+            drain,
             thread,
         };
         Ok((core, event_rx))
@@ -637,13 +641,16 @@ impl Core {
         self.commands.clone()
     }
 
-    /// Stops the core now: commands still queued are dropped unanswered.
+    /// Stops the core soon: it answers the commands already queued (and the one it is
+    /// running), for at most [`SHUTDOWN_DRAIN_LIMIT`], then stops. Updates are no longer
+    /// pushed, and whatever is still running or queued at the limit is dropped
+    /// unanswered. Blocks until the core thread has stopped.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::Panicked`] if the core thread panicked.
     pub fn shutdown(self) -> Result<(), CoreError> {
-        self.cancel.cancel();
+        self.drain.cancel();
         self.thread.join().map_err(|_| CoreError::Panicked)
     }
 
@@ -665,12 +672,21 @@ async fn run<B, F, S>(
     allow: SendAllowList,
     mut commands: mpsc::Receiver<Command>,
     events: mpsc::Sender<Event>,
-    cancel: CancellationToken,
+    drain: CancellationToken,
 ) where
     B: Backend,
     F: FnOnce() -> B,
     S: SecretStore,
 {
+    // Shutdown first drains the queue; this stops everything once the drain's time is up.
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let deadline = drain.clone();
+    let _timer = tokio::task::spawn_local(async move {
+        deadline.cancelled().await;
+        tokio::time::sleep(SHUTDOWN_DRAIN_LIMIT).await;
+        stop.cancel();
+    });
     let backend = make_backend();
     tracing::info!(
         backend = backend.name(),
@@ -687,6 +703,7 @@ async fn run<B, F, S>(
             &mut commands,
             &events,
             &cancel,
+            &drain,
         )
         .await;
     }
@@ -933,6 +950,7 @@ async fn run_commands<B: Backend, S: SecretStore>(
     commands: &mut mpsc::Receiver<Command>,
     events: &mpsc::Sender<Event>,
     cancel: &CancellationToken,
+    drain: &CancellationToken,
 ) {
     // Attachment loads run beside the other commands, a few at a time: a download (400 ms
     // in the demo, a CDN round trip on Signal) must not hold up opening a chat.
@@ -941,12 +959,34 @@ async fn run_commands<B: Backend, S: SecretStore>(
     loop {
         let waits = startup.progress.waits_on_backend();
         let seen = startup.progress.seen;
+        // Shutting down: answer what is already queued, nothing new from the backend
+        // (`cancel` still ends it at SHUTDOWN_DRAIN_LIMIT).
+        if drain.is_cancelled() {
+            match commands.try_recv() {
+                Ok(command) if cancel.is_cancelled() => drop(command),
+                Ok(Command::GetStartupState { request_id }) => {
+                    if !send(events, cancel, startup.progress.event(Some(request_id))).await {
+                        break;
+                    }
+                    continue;
+                }
+                Ok(command) => {
+                    if !answer_while_draining(backend, allow, command, events, cancel).await {
+                        break;
+                    }
+                    continue;
+                }
+                Err(_) => break,
+            }
+            break;
+        }
         // `recv`, `cancelled`, `next_update` and `catch_up` are all cancellation safe
         // (the last two by the Backend contract), and so is polling `loading`. Commands
         // come first, then updates, so the backlog is pushed before `ready`.
         let command = tokio::select! {
             biased;
             () = cancel.cancelled() => break,
+            () = drain.cancelled() => continue,
             command = commands.recv() => match command {
                 Some(command) => command,
                 None => break,
@@ -1047,6 +1087,37 @@ async fn run_commands<B: Backend, S: SecretStore>(
             startup.open_linked(backend, &account, events, cancel).await;
         }
     }
+}
+
+/// Answers one command queued before shutdown, startup's own commands included as plain
+/// answers (no retry while stopping). Returns whether the core should keep draining.
+async fn answer_while_draining<B: Backend>(
+    backend: &B,
+    allow: &SendAllowList,
+    command: Command,
+    events: &mpsc::Sender<Event>,
+    cancel: &CancellationToken,
+) -> bool {
+    tracing::debug!(kind = <&str>::from(command.kind()), request_id = %command.request_id(), "command while stopping");
+    let event = match command {
+        // Nothing starts while stopping: a retry or a passphrase would open databases.
+        Command::RetryStartup { request_id } | Command::UsePassphrase { request_id, .. } => {
+            Event::Error {
+                request_id: Some(request_id),
+                code: ErrorCode::Unavailable,
+                message: "Lunfa is stopping".to_owned(),
+            }
+        }
+        command => {
+            let mut no_progress = |_: Event| {};
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return false,
+                event = dispatch(backend, allow, command, &mut no_progress) => event,
+            }
+        }
+    };
+    send(events, cancel, event).await
 }
 
 /// How many attachment loads run at once; more wait their turn, in order.

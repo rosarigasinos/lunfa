@@ -220,8 +220,7 @@ Legend: **M** = must-have for v1, **L** = later, **S** = skip for v1.
   - Molly went 3 months without a release (to 11/2026) and missed Signal's security fixes
     ([AlternativeTo](https://alternativeto.net/news/2026/11/signal-fork-molly-goes-3-months-without-updates-leaving-users-exposed-to-vulnerabilities/)).
 - Consequences for Lunfa:
-  - "signaal" (the old code name) is Dutch for "signal": the LibreSignal case applies. Treat it as a codename. Pick a distinct public name
-    before release. Don't use Signal's logo or blue bubble. Say "unofficial, not affiliated with Signal".
+  - The LibreSignal case applies to any name built on "Signal", in any language: keep the distinct public name (Lunfa). Don't use Signal's logo or blue bubble. Say "unofficial, not affiliated with Signal".
   - Send our own user agent (`lunfa/<version>`). Never pose as `Signal-Desktop`: that misrepresents the client,
     and the server would apply Desktop's version rules to us.
   - Budget for following libsignal and server changes every few weeks, permanently.

@@ -303,7 +303,10 @@ async fn push_text(
             0
         }
     };
-    let chat = history::chat_row(store, &text.chat, &text, unread).await;
+    let mut chat = history::chat_row(store, &text.chat, &text, unread).await;
+    if let Some(row) = &mut chat {
+        row.muted_until_ms = live.muted_until(&row.id).await;
+    }
     let message = history::message(store, &mut history::Names::default(), live.me, text).await;
     let (Some(message), Some(chat)) = (message, chat) else {
         return true;

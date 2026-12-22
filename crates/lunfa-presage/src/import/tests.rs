@@ -65,9 +65,16 @@ fn group(title: &str) -> Vec<u8> {
 }
 
 fn chat(out: &mut Vec<u8>, id: u64, recipient: u64) {
+    muted_chat(out, id, recipient, None);
+}
+
+fn muted_chat(out: &mut Vec<u8>, id: u64, recipient: u64, mute_until_ms: Option<u64>) {
     let mut c = Vec::new();
     number(&mut c, 1, id);
     number(&mut c, 2, recipient);
+    if let Some(ms) = mute_until_ms {
+        number(&mut c, 6, ms);
+    }
     frame(out, 3, &c);
 }
 
@@ -661,4 +668,217 @@ async fn a_history_bigger_than_one_batch_arrives_whole() {
     assert_eq!(chats.len(), 1);
     assert_eq!(chats[0].last_activity_ms, total * 10);
     db.close().await;
+}
+
+/// `StickerMessage` with an optional emoji and reactions.
+fn sticker(emoji: Option<&str>, reactions: &[(u64, &str, u64)]) -> Vec<u8> {
+    let mut s = Vec::new();
+    field(&mut s, 1, &[0xaa; 16]); // packId
+    field(&mut s, 2, &[0xbb; 32]); // packKey
+    number(&mut s, 3, 7); // stickerId
+    if let Some(emoji) = emoji {
+        field(&mut s, 4, emoji.as_bytes());
+    }
+    let mut m = Vec::new();
+    field(&mut m, 1, &s);
+    for (author, emoji, sent) in reactions {
+        let mut r = Vec::new();
+        field(&mut r, 1, emoji.as_bytes());
+        number(&mut r, 2, *author);
+        number(&mut r, 3, *sent);
+        field(&mut m, 2, &r);
+    }
+    m
+}
+
+fn stickers_and_deletes() -> Vec<u8> {
+    let mut f = Vec::new();
+    recipient(&mut f, 1, 5, &[]); // Self
+    recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
+    chat(&mut f, 10, 2);
+    let mut s = Item::incoming(10, 2, 1000, sticker(Some("🧉"), &[(1, "❤️", 1100)]));
+    s.kind = 13;
+    s.write(&mut f);
+    let mut bare = Item::outgoing(10, 2000, 4, sticker(None, &[]));
+    bare.kind = 13;
+    bare.write(&mut f);
+    let mut gone = Item::incoming(10, 2, 3000, Vec::new());
+    gone.kind = 14; // RemoteDeletedMessage
+    gone.write(&mut f);
+    let mut by_admin = Item::incoming(10, 2, 4000, Vec::new());
+    by_admin.kind = 22; // AdminDeletedMessage
+    by_admin.write(&mut f);
+    archive(&f)
+}
+
+#[tokio::test]
+async fn stickers_and_deleted_messages_are_imported_as_live_ones_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let report = import(&*stickers_and_deletes(), me(), &db).await.unwrap();
+    assert_eq!(report.messages_inserted, 4);
+    assert_eq!(report.reactions, 1);
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+
+    let chats = db.chats().await.unwrap();
+    let ana = chat_of(&chats, "Ana");
+    let page = db.messages(&ana.id, None, 10).await.unwrap();
+    let rows: Vec<_> = page
+        .messages
+        .iter()
+        .map(|m| {
+            (
+                m.text.as_str(),
+                m.from_me,
+                m.extras.kind,
+                m.extras.deleted,
+                m.extras.reactions.len(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("🧉", false, MessageKind::Sticker, false, 1),
+            ("", true, MessageKind::Sticker, false, 0),
+            ("", false, MessageKind::Text, true, 0),
+            ("", false, MessageKind::Text, true, 0),
+        ]
+    );
+    // The same ids the live path gives them, so a live copy merges.
+    let ana_sid: ServiceId = Aci::from_uuid_bytes(ANA).into();
+    assert_eq!(
+        page.messages[2].id,
+        convert::message_id(3000, &ana_sid).unwrap()
+    );
+
+    let again = import(&*stickers_and_deletes(), me(), &db).await.unwrap();
+    assert_eq!((again.messages_inserted, again.messages_merged), (0, 4));
+    assert_eq!(db.messages(&ana.id, None, 10).await.unwrap(), page);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_message_seen_live_then_deleted_in_history_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let ana_sid: ServiceId = Aci::from_uuid_bytes(ANA).into();
+    let mut f = Vec::new();
+    recipient(&mut f, 1, 5, &[]);
+    recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
+    chat(&mut f, 10, 2);
+    Item::incoming(10, 2, 3000, standard("ups", &[], &[])).write(&mut f);
+    import(&*archive(&f), me(), &db).await.unwrap();
+
+    let mut f = Vec::new();
+    recipient(&mut f, 1, 5, &[]);
+    recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
+    chat(&mut f, 10, 2);
+    let mut gone = Item::incoming(10, 2, 3000, Vec::new());
+    gone.kind = 14;
+    gone.write(&mut f);
+    import(&*archive(&f), me(), &db).await.unwrap();
+
+    let id = convert::message_id(3000, &ana_sid).unwrap();
+    let message = db.message(&id).await.unwrap().unwrap();
+    assert!(message.extras.deleted);
+    assert_eq!(message.text, "");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn chats_muted_on_the_phone_stay_muted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let mut f = Vec::new();
+    recipient(&mut f, 1, 5, &[]);
+    recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
+    recipient(&mut f, 3, 3, &group("Asado"));
+    muted_chat(&mut f, 10, 2, Some(9_000));
+    muted_chat(&mut f, 11, 3, Some(lunfa_core::chat::MUTED_FOREVER_MS));
+    muted_chat(&mut f, 12, 1, Some(0));
+    import(&*archive(&f), me(), &db).await.unwrap();
+
+    let chats = db.chats().await.unwrap();
+    let mutes: Vec<_> = ["Ana", "Asado", "Note to Self"]
+        .iter()
+        .map(|title| chat_of(&chats, title).muted_until_ms)
+        .collect();
+    assert_eq!(
+        mutes,
+        [Some(9_000), Some(lunfa_core::chat::MUTED_FOREVER_MS), None]
+    );
+    db.close().await;
+}
+
+/// A `MessageAttachment` whose locator has `locator`'s extra fields.
+fn located(extra: impl FnOnce(&mut Vec<u8>)) -> proto::MessageAttachment {
+    let mut locator = Vec::new();
+    number(&mut locator, 3, 5000);
+    extra(&mut locator);
+    let mut pointer = Vec::new();
+    field(&mut pointer, 4, b"image/jpeg");
+    field(&mut pointer, 13, &locator);
+    let mut a = Vec::new();
+    field(&mut a, 1, &pointer);
+    proto::MessageAttachment::decode(a.as_slice()).unwrap()
+}
+
+#[test]
+fn attachments_on_the_transit_cdn_keep_where_they_are_and_how_to_check_them() {
+    let on_cdn = |check_tag: u32| {
+        located(|l| {
+            field(l, 1, &[9; 64]);
+            field(l, check_tag, &[6; 32]);
+            field(l, 4, b"cdn-key");
+            number(l, 5, 3);
+        })
+    };
+    let stored = |a: &proto::MessageAttachment| {
+        attachment(a)
+            .unwrap()
+            .pointer
+            .map(|p| StoredPointer::decode(p.as_slice()).unwrap())
+    };
+
+    // The phone checked the plaintext: a hash of it.
+    let hashed = stored(&on_cdn(10)).unwrap();
+    let pointer = hashed.pointer.as_ref().unwrap();
+    assert_eq!(
+        pointer.attachment_identifier,
+        Some(AttachmentIdentifier::CdnKey("cdn-key".into()))
+    );
+    assert_eq!(
+        (pointer.cdn_number, pointer.size, pointer.key.as_deref()),
+        (Some(3), Some(5000), Some(&[9_u8; 64][..]))
+    );
+    assert_eq!(pointer.digest, None);
+    assert_eq!(hashed.plaintext_hash, Some(vec![6; 32]));
+
+    // Never downloaded on the phone: the sender's digest.
+    let digested = stored(&on_cdn(11)).unwrap();
+    assert_eq!(digested.pointer.unwrap().digest, Some(vec![6; 32]));
+    assert_eq!(digested.plaintext_hash, None);
+
+    // No CDN copy, a short key or nothing to check against: a description only.
+    let no_cdn = located(|l| {
+        field(l, 1, &[9; 64]);
+        field(l, 10, &[6; 32]);
+    });
+    let short_key = located(|l| {
+        field(l, 1, &[9; 32]);
+        field(l, 10, &[6; 32]);
+        field(l, 4, b"cdn-key");
+        number(l, 5, 3);
+    });
+    let unchecked = located(|l| {
+        field(l, 1, &[9; 64]);
+        field(l, 4, b"cdn-key");
+        number(l, 5, 3);
+    });
+    for a in [no_cdn, short_key, unchecked] {
+        assert_eq!(stored(&a), None);
+    }
+    // The key never reaches a log.
+    assert!(!format!("{:?}", on_cdn(10)).contains("cdn-key"));
 }

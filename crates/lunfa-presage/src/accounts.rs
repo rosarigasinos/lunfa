@@ -1,0 +1,204 @@
+//! Accounts on one server: their slots (`acc-1`, `acc-2`, …), presage stores and links.
+
+use std::path::{Path, PathBuf};
+
+use futures::channel::oneshot;
+use lunfa_core::{AccountId, AccountSummary, BackendError, Server};
+use presage::Manager;
+use presage::libsignal_service::configuration::SignalServers;
+use presage::model::identity::OnNewIdentity;
+use presage::store::{ContentsStore as _, StateStore};
+use presage_store_sqlite::SqliteStore;
+
+use crate::{PresageBackend, transfer};
+
+/// The first account slot. Each new link takes the next free one: `acc-2`, `acc-3`, …
+pub const ACCOUNT_SLOT: &str = "acc-1";
+/// What every account slot's name starts with.
+const SLOT_PREFIX: &str = "acc-";
+/// The most accounts one server directory holds.
+pub const MAX_ACCOUNTS: u32 = 16;
+/// The account store's file inside an account directory.
+pub const STORE_FILE: &str = "presage.sqlite";
+
+impl PresageBackend {
+    /// Every linked account, in slot order ([`lunfa_core::Backend::accounts`]).
+    pub(crate) async fn list_accounts(&self) -> Result<Vec<AccountSummary>, BackendError> {
+        let mut accounts = Vec::new();
+        for id in self.slots()? {
+            let path = self.store_path(&id);
+            if !path.exists() {
+                continue;
+            }
+            let store = Self::open_store(&path).await?;
+            if store.is_registered().await {
+                let name = own_name(&store).await;
+                accounts.push(AccountSummary { id, name });
+            }
+            // Closed here, not left to sqlx's worker threads (see `Backend::close`).
+            if let Err(err) = presage::store::Store::close(&store).await {
+                tracing::warn!(error = %err, "could not close the presage store");
+            }
+        }
+        Ok(accounts)
+    }
+
+    /// Links a new account in the first free slot ([`lunfa_core::Backend::link_device`]).
+    pub(crate) async fn link(
+        &self,
+        device_name: &str,
+        on_url: &mut dyn FnMut(String),
+    ) -> Result<AccountSummary, BackendError> {
+        if self.server == Server::Production {
+            return Err(BackendError::new(
+                "linking to production is not allowed yet: the account store is not \
+                 encrypted until the keyring lands (M1). Use --servers staging.",
+            ));
+        }
+        // presage's link_secondary_device starts by wiping the store's registration, so
+        // a new link always takes a slot with no linked account.
+        let account = self.free_slot().await?;
+        let path = self.store_path(&account);
+        let store = Self::open_store(&path).await?;
+
+        let (url_tx, url_rx) = oneshot::channel();
+        let link = Manager::link_secondary_device(
+            store,
+            signal_servers(self.server),
+            device_name.to_owned(),
+            url_tx,
+        );
+        let offer_history = self.history.is_some();
+        let show_url = async {
+            // An Err here means linking failed before it had a URL; `link` reports why.
+            if let Ok(url) = url_rx.await {
+                let url = if offer_history {
+                    transfer::offer_history(&url)
+                } else {
+                    url
+                };
+                on_url(url.to_string());
+            }
+        };
+        let (linked, ()) = futures::join!(link, show_url);
+        match linked {
+            Ok(manager) => {
+                tracing::info!(%account, server = %self.server, "linked");
+                if let Some(report) = &self.history {
+                    self.start_transfer(&account, &manager, report.clone());
+                }
+                // Received from now on, like the accounts linked before it.
+                drop(manager);
+                if let Err(err) = self.live(&account).await {
+                    tracing::warn!(%account, error = %err, "could not start receiving");
+                }
+                Ok(AccountSummary {
+                    id: account,
+                    name: None,
+                })
+            }
+            Err(err) => Err(BackendError::new(format!("linking failed: {err}"))),
+        }
+    }
+
+    /// Every slot with an account directory, in slot order.
+    pub(crate) fn slots(&self) -> Result<Vec<AccountId>, BackendError> {
+        let mut slots = Vec::new();
+        for n in 1..=MAX_ACCOUNTS {
+            let id = slot(n)?;
+            if lunfa_core::storage::account_dir(&self.server_dir, &id).exists() {
+                slots.push(id);
+            }
+        }
+        Ok(slots)
+    }
+
+    /// Whether `account`'s store exists and holds a linked account.
+    pub(crate) async fn is_linked(&self, account: &AccountId) -> Result<bool, BackendError> {
+        let path = self.store_path(account);
+        if !path.exists() {
+            return Ok(false);
+        }
+        Ok(Self::open_store(&path).await?.is_registered().await)
+    }
+
+    /// The first slot with no linked account, for a new link.
+    pub(crate) async fn free_slot(&self) -> Result<AccountId, BackendError> {
+        for n in 1..=MAX_ACCOUNTS {
+            let id = slot(n)?;
+            if !self.is_linked(&id).await? {
+                return Ok(id);
+            }
+        }
+        Err(BackendError::new(format!(
+            "{} already holds {MAX_ACCOUNTS} accounts, the most Lunfa links per server",
+            self.server
+        )))
+    }
+
+    pub(crate) fn store_path(&self, account: &AccountId) -> PathBuf {
+        lunfa_core::storage::account_dir(&self.server_dir, account).join(STORE_FILE)
+    }
+
+    pub(crate) async fn open_store(path: &Path) -> Result<SqliteStore, BackendError> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|err| {
+                BackendError::new(format!("could not create the account directory: {err}"))
+            })?;
+        }
+        let url = store_url(path)?;
+        SqliteStore::open(&url, OnNewIdentity::Trust)
+            .await
+            .map_err(|err| BackendError::new(format!("could not open the account store: {err}")))
+    }
+}
+
+/// Account slot `n` (from 1).
+pub(crate) fn slot(n: u32) -> Result<AccountId, BackendError> {
+    AccountId::try_from(format!("{SLOT_PREFIX}{n}"))
+        .map_err(|_| BackendError::new("bad account slot (a bug)"))
+}
+
+/// The slot number of an account id this backend makes, or `None`.
+pub(crate) fn slot_number(account: &AccountId) -> Option<u32> {
+    let n: u32 = account.as_str().strip_prefix(SLOT_PREFIX)?.parse().ok()?;
+    let canonical = format!("{SLOT_PREFIX}{n}");
+    ((1..=MAX_ACCOUNTS).contains(&n) && canonical == account.as_str()).then_some(n)
+}
+
+/// The URL presage's store expects for a database file.
+pub(crate) fn store_url(path: &Path) -> Result<String, BackendError> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| BackendError::new("the data directory path is not valid UTF-8"))?;
+    // sqlx reads `?` as the start of connection options.
+    if text.contains('?') {
+        return Err(BackendError::new(
+            "the data directory path contains '?', which SQLite URLs cannot hold",
+        ));
+    }
+    Ok(format!("sqlite://{text}"))
+}
+
+pub(crate) fn signal_servers(server: Server) -> SignalServers {
+    match server {
+        Server::Staging => SignalServers::Staging,
+        Server::Production => SignalServers::Production,
+    }
+}
+
+/// The profile name the account's owner set in Signal, as stored the last time it was
+/// fetched (see [`PresageBackend::live`]). `None` before the first fetch, or if it is
+/// empty. Never the phone number.
+pub(crate) async fn own_name(store: &SqliteStore) -> Option<String> {
+    let data = store.load_registration_data().await.ok().flatten()?;
+    let aci = data.service_ids.aci();
+    let profile = store
+        .profile(aci.into(), data.profile_key())
+        .await
+        .ok()
+        .flatten()?;
+    let name = profile.name?.to_string();
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}

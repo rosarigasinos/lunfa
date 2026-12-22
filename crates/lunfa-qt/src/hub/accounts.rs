@@ -146,9 +146,11 @@ impl UiHub {
                     Some(name) => format::initials(name),
                     None => i.saturating_add(1).to_string(),
                 };
+                let menu_text = tray_menu_text(&label, unread);
                 serde_json::json!({
                     "id": id.as_str(),
                     "label": label,
+                    "menuText": menu_text,
                     "initials": initials,
                     "unread": unread,
                     "current": current,
@@ -166,5 +168,17 @@ impl UiHub {
             self.current_account = current;
             self.account_list_changed();
         }
+    }
+}
+
+/// Unread counts above this show as "99+" in the tray menu.
+const TRAY_MENU_UNREAD_MAX: u32 = 99;
+
+/// An account's line in the tray menu: its label, and its unread count when there is one.
+pub(super) fn tray_menu_text(label: &str, unread: u32) -> String {
+    match unread {
+        0 => label.to_owned(),
+        n if n > TRAY_MENU_UNREAD_MAX => format!("{label} ({TRAY_MENU_UNREAD_MAX}+)"),
+        n => format!("{label} ({n})"),
     }
 }

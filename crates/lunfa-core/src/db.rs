@@ -33,10 +33,10 @@ mod read;
 mod write;
 
 pub use history::PendingHistory;
-pub use read::PREVIEW_MAX_CHARS;
+pub use read::{PREVIEW_MAX_CHARS, StoredAttachment};
 pub use write::{
     Batch, Change, NewAttachment, NewChat, NewExtras, NewMention, NewMessage, NewQuote,
-    RecipientId, Saved,
+    PENDING_CHANGE_MAX_AGE_MS, RecipientId, Saved,
 };
 
 /// The app database's file name inside an account directory.
@@ -319,7 +319,7 @@ mod tests {
     async fn a_new_database_is_created_with_the_schema() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_new(&dir).await;
-        assert_eq!(db.schema_version().await.unwrap(), 20_261_215_120_000);
+        assert_eq!(db.schema_version().await.unwrap(), 20_261_215_180_000);
         sample(&db).await;
         db.close().await;
     }
@@ -341,7 +341,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(applied, 3);
+        assert_eq!(applied, 4);
         db.close().await;
     }
 

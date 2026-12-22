@@ -24,30 +24,17 @@ pub mod session;
 pub mod startup;
 pub mod storage;
 
-pub use api::{
-    API_VERSION, AccountSummary, Command, CommandInfo, CommandKind, ConnectionState,
-    DEVICE_NAME_MAX_CHARS, EDIT_WINDOW_MS, ErrorCode, Event, EventKind, HistoryImport,
-    HistoryImportFailure, LINK_TIMEOUT_DEFAULT_SECS, LINK_TIMEOUT_MAX_SECS, LOAD_MESSAGES_DEFAULT,
-    LOAD_MESSAGES_MAX, LOG_LINES_DEFAULT, LOG_LINES_MAX, StartupFailure, StartupState,
-    TEXT_MAX_CHARS, registry,
-};
-pub use backend::{
-    AttachmentBytes, Backend, BackendError, BackendErrorKind, CatchUp, MessagePage, NewerPage,
-    Update,
-};
-pub use chat::{
-    ATTACHMENT_DATA_MAX_BYTES, AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant,
-    ChatId, ChatKind, ChatSummary, InvalidId, Mention, Message, MessageExtras, MessageId,
-    MessageKind, MessageStatus, Quote, Reaction, THUMBNAIL_MAX_PX,
-};
-pub use engine::{CommandSender, Core, SubmitError, dispatch};
-pub use error::CoreError;
-pub use fake::{
-    DEMO_ACCOUNT, DEMO_ACCOUNT_NAME, DEMO_ATTACHMENT, DEMO_ATTACHMENT_CHAT,
-    DEMO_ATTACHMENT_MESSAGE, DEMO_EDITABLE_MESSAGE, DEMO_EXAMPLE_CHAT, DEMO_EXAMPLE_MESSAGE,
-    DEMO_SECOND_ACCOUNT, DEMO_SECOND_ACCOUNT_NAME, DEMO_STATIC_NOW_MS, FAKE_LINK_URL, FakeBackend,
-};
-pub use guard::{SEND_ALLOW_LIST_ENV, SendAllowList};
-pub use ids::{AccountId, InvalidAccountId, RequestId};
-pub use server::{Server, UnknownServer};
+// The crate root re-exports each module's public items whole, so a PR that adds a type
+// to a module doesn't also edit this list (it was a merge-conflict hotspot). `storage`
+// is the exception: its paths and locks are called as `storage::…`, so only its error
+// type is at the root.
+pub use api::*;
+pub use backend::*;
+pub use chat::*;
+pub use engine::*;
+pub use error::*;
+pub use fake::*;
+pub use guard::*;
+pub use ids::*;
+pub use server::*;
 pub use storage::StorageError;

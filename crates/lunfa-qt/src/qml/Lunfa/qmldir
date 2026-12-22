@@ -8,6 +8,7 @@ ChatDelegate 1.0 ChatDelegate.qml
 ChatListPane 1.0 ChatListPane.qml
 Composer 1.0 Composer.qml
 ConversationPane 1.0 ConversationPane.qml
+FocusRing 1.0 FocusRing.qml
 HistoryBanner 1.0 HistoryBanner.qml
 Main 1.0 Main.qml
 MessageDelegate 1.0 MessageDelegate.qml
@@ -15,6 +16,7 @@ MessageMeta 1.0 MessageMeta.qml
 PictureViewer 1.0 PictureViewer.qml
 QuoteBlock 1.0 QuoteBlock.qml
 ReactionRow 1.0 ReactionRow.qml
+ScreenshotRun 1.0 ScreenshotRun.qml
 SettingsScreen 1.0 SettingsScreen.qml
 ShortcutsSheet 1.0 ShortcutsSheet.qml
 StartupScreen 1.0 StartupScreen.qml

@@ -16,7 +16,8 @@ use std::ops::Bound;
 use std::path::Path;
 
 use lunfa_core::{
-    BackendError, ChatSummary, Mention, Message, MessageExtras, MessageStatus, Quote,
+    AttachmentId, AttachmentState, AttachmentSummary, BackendError, ChatSummary, Mention, Message,
+    MessageExtras, MessageStatus, Quote,
 };
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
@@ -289,9 +290,46 @@ pub(crate) async fn message(
         sent_at_ms: text.sent_at_ms,
         // No receipts yet: our own messages stay "sent".
         status: text.from_me.then_some(MessageStatus::Sent),
-        attachments: Vec::new(),
+        attachments: summaries(&text.attachments),
         extras,
     })
+}
+
+/// A text's attachments as the timeline shows them: ids are positions, as in the app
+/// database. Not fetched yet: the bytes load when shown ([`crate::attachments`]).
+pub(crate) fn summaries(attachments: &[convert::RawAttachment]) -> Vec<AttachmentSummary> {
+    (0_u32..)
+        .zip(attachments)
+        .filter_map(|(position, a)| {
+            Some(AttachmentSummary {
+                id: AttachmentId::try_from(position.to_string()).ok()?,
+                content_type: a.content_type.clone(),
+                size_bytes: a.size_bytes,
+                width: a.width,
+                height: a.height,
+                blurhash: a.blurhash.clone(),
+                file_name: a.file_name.clone(),
+                voice_note: a.voice_note,
+                state: AttachmentState::NotDownloaded,
+            })
+        })
+        .collect()
+}
+
+/// A chat-list preview for a text: its body, or what its first attachment is when it
+/// has none (the same words as the app database's previews).
+fn preview(text: &Text) -> String {
+    match text.attachments.first() {
+        Some(a) if text.body.trim().is_empty() => if a.voice_note {
+            "Voice message"
+        } else if a.content_type.starts_with("image/") {
+            "Photo"
+        } else {
+            "File"
+        }
+        .to_owned(),
+        _ => convert::preview(&text.body),
+    }
 }
 
 /// A quote as the UI sees it. It links to the quoted message only when that message is
@@ -332,7 +370,9 @@ async fn quote(
     }
 }
 
-/// A chat-list row for a chat whose newest text is `newest`.
+/// A chat-list row for a chat whose newest text is `newest`. Not muted: presage's store
+/// doesn't keep mutes, so callers with a [`crate::live::Handle`] fill it in
+/// ([`crate::live::Handle::muted_until`]).
 pub(crate) async fn chat_row(
     store: &SqliteStore,
     chat: &Chat,
@@ -343,9 +383,10 @@ pub(crate) async fn chat_row(
         id: chat.id()?,
         kind: chat.kind(),
         title: chat_title(store, chat).await,
-        last_message_preview: Some(convert::preview(&newest.body)),
+        last_message_preview: Some(preview(newest)),
         last_activity_ms: newest.sent_at_ms,
         unread_count,
+        muted_until_ms: None,
     })
 }
 

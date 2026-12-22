@@ -1,0 +1,195 @@
+//! The background tasks beside each account's receive loop: the Link & Sync history
+//! transfer (`src/transfer.rs`) and the mirror that keeps the app database in step
+//! (`src/mirror.rs`).
+
+use std::path::PathBuf;
+
+use lunfa_core::db::AppDb;
+use lunfa_core::{AccountId, Update};
+use tokio::sync::{mpsc, watch};
+
+use crate::live::Handle;
+use crate::transfer::{self, HistoryReport, HistoryTransfer};
+use crate::{PresageBackend, Registered, mirror};
+
+/// Written in the account directory once presage's store has been copied into the app
+/// database in full; after that, startup copies only what's new.
+pub const BACKFILL_MARKER: &str = "app-db-backfilled";
+
+/// A history transfer running on the core's `LocalSet`; aborted when dropped.
+#[derive(Debug)]
+pub(crate) struct Transfer(tokio::task::JoinHandle<()>);
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Transfer {
+    /// Aborts the task and waits until it is gone, so whatever it held (database
+    /// connections) is dropped.
+    pub(crate) async fn stop(mut self) {
+        self.0.abort();
+        let _ = (&mut self.0).await;
+    }
+}
+
+impl PresageBackend {
+    /// Pushes the end state of a transfer that ended before it started.
+    pub(crate) fn push_history_end(&self, account: AccountId, ended: &HistoryReport) {
+        let progress = transfer::end_state(ended, None);
+        if self
+            .updates_tx
+            .try_send(Update::HistoryImport { account, progress })
+            .is_err()
+        {
+            tracing::warn!("the update queue is full: the history import's end not pushed");
+        }
+    }
+
+    /// Starts the history transfer the phone offered when linking `manager`, or reports
+    /// that it offered none.
+    pub(crate) fn start_transfer(
+        &self,
+        account: &AccountId,
+        manager: &Registered,
+        report: std::sync::mpsc::Sender<HistoryReport>,
+    ) {
+        // This run owns the account's transfer: no resume of an older one.
+        self.history_checked.borrow_mut().insert(account.clone());
+        let pending = match transfer::Pending::from_linked(manager, self.archive_path(account)) {
+            Ok(Some(pending)) => pending,
+            Ok(None) => {
+                tracing::info!("the phone did not offer message history");
+                let ended = Ok(HistoryTransfer::NotOffered);
+                self.push_history_end(account.clone(), &ended);
+                send_report(&report, ended);
+                return;
+            }
+            Err(err) => {
+                let ended = Err(err);
+                self.push_history_end(account.clone(), &ended);
+                send_report(&report, ended);
+                return;
+            }
+        };
+        let app_db = self.app_db_watch(account).subscribe();
+        let progress = transfer::Progress::new(self.updates_tx.clone(), account.clone());
+        let task = tokio::task::spawn_local(async move {
+            send_report(&report, Box::pin(pending.run(app_db, &progress)).await);
+        });
+        self.transfers.borrow_mut().push(Transfer(task));
+    }
+
+    /// Where `account`'s downloaded history archive is kept until its import commits.
+    pub(crate) fn archive_path(&self, account: &AccountId) -> PathBuf {
+        lunfa_core::storage::account_dir(&self.server_dir, account).join(transfer::ARCHIVE_FILE)
+    }
+
+    /// Resumes a history transfer an earlier run kept in `account`'s app database (a
+    /// quit or crash before its import committed), once the database and the account
+    /// are both open, and only once per run.
+    pub(crate) fn resume_transfer(&self, account: &AccountId, live: &Handle) {
+        if self.history_checked.borrow().contains(account) {
+            return;
+        }
+        let watch = self.app_db_watch(account);
+        let Some(db) = watch.borrow().clone() else {
+            return;
+        };
+        self.history_checked.borrow_mut().insert(account.clone());
+        let manager = live.manager.clone();
+        let archive_path = self.archive_path(account);
+        let app_db = watch.subscribe();
+        let progress = transfer::Progress::new(self.updates_tx.clone(), account.clone());
+        let report = self.history.clone();
+        let task = tokio::task::spawn_local(async move {
+            let kept = match db.pending_history().await {
+                Ok(Some(kept)) => kept,
+                Ok(None) => return,
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not read a kept history transfer");
+                    return;
+                }
+            };
+            tracing::info!(?kept, "resuming the history transfer");
+            let pending = match transfer::Pending::resume(&manager, kept, archive_path) {
+                Ok(pending) => pending,
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not resume the history transfer");
+                    return;
+                }
+            };
+            drop(manager);
+            let ended = Box::pin(pending.run(app_db, &progress)).await;
+            if let Some(report) = &report {
+                send_report(report, ended);
+            }
+        });
+        self.transfers.borrow_mut().push(Transfer(task));
+    }
+
+    /// Starts the task that keeps the app database in step, once it and the account are
+    /// both open, and only once per run.
+    pub(crate) fn start_mirror(&self, account: &AccountId, live: &Handle) {
+        if self.mirrors.borrow().contains_key(account) {
+            return;
+        }
+        let Some(db) = self.app_db_watch(account).borrow().clone() else {
+            return;
+        };
+        let marker =
+            lunfa_core::storage::account_dir(&self.server_dir, account).join(BACKFILL_MARKER);
+        let Some(side) = self.sides.borrow_mut().remove(account) else {
+            return;
+        };
+        let (jobs_tx, jobs) = mpsc::unbounded_channel();
+        let task = tokio::task::spawn_local(mirror::run(
+            live.clone(),
+            db,
+            marker,
+            jobs,
+            side,
+            self.updates_tx.clone(),
+            account.clone(),
+        ));
+        self.mirrors
+            .borrow_mut()
+            .insert(account.clone(), (jobs_tx, Transfer(task)));
+    }
+
+    /// The watch holding `account`'s app database, made empty the first time.
+    pub(crate) fn app_db_watch(&self, account: &AccountId) -> watch::Sender<Option<AppDb>> {
+        self.app_dbs
+            .borrow_mut()
+            .entry(account.clone())
+            .or_insert_with(|| watch::Sender::new(None))
+            .clone()
+    }
+
+    /// The app database, once it holds everything presage's store does: attached, and
+    /// one full copy finished ([`BACKFILL_MARKER`]). Until then the chat list and
+    /// timeline read presage's store, so nothing disappears while the first copy runs.
+    pub(crate) fn readable_db(&self, account: &AccountId) -> Option<AppDb> {
+        let db = self.app_dbs.borrow().get(account)?.borrow().clone()?;
+        let marker =
+            lunfa_core::storage::account_dir(&self.server_dir, account).join(BACKFILL_MARKER);
+        marker.exists().then_some(db)
+    }
+
+    /// Hands a job to `account`'s mirror task, if it runs. Never waits.
+    pub(crate) fn queue_mirror(&self, account: &AccountId, job: mirror::Job) {
+        if let Some((jobs, _)) = self.mirrors.borrow().get(account) {
+            // Fails only once the task is gone; the next backfill copies what's missed.
+            let _ = jobs.send(job);
+        }
+    }
+}
+
+/// Sends a transfer report; nobody waiting for it is not an error.
+fn send_report(report: &std::sync::mpsc::Sender<HistoryReport>, outcome: HistoryReport) {
+    if report.send(outcome).is_err() {
+        tracing::info!("a history transfer ended with nobody waiting for its report");
+    }
+}

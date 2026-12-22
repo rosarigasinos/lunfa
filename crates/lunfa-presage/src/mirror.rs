@@ -13,9 +13,12 @@
 //! and the next backfill copies what was missed.
 
 use lunfa_core::db::{
-    AppDb, Change, NewChat, NewExtras, NewMention, NewMessage, NewQuote, RecipientId, Saved,
+    AppDb, Change, NewAttachment, NewChat, NewExtras, NewMention, NewMessage, NewQuote,
+    RecipientId, Saved,
 };
-use lunfa_core::{AccountId, BackendError, ChatSummary, Message, MessageStatus, Update};
+use lunfa_core::{
+    AccountId, AttachmentState, BackendError, ChatSummary, Message, MessageStatus, Update,
+};
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage_store_sqlite::SqliteStore;
 use std::path::{Path, PathBuf};
@@ -128,6 +131,15 @@ pub(crate) async fn run(
             }
         }
         Err(err) => tracing::warn!(error = %err, "could not copy history into the app database"),
+    }
+    // Reactions, edits and deletes that waited too long for their message: once per run.
+    match crate::now_ms() {
+        Ok(now) => match db.drop_stale_changes(now).await {
+            Ok(0) => {}
+            Ok(dropped) => tracing::info!(dropped, "dropped changes whose message never came"),
+            Err(err) => tracing::warn!(error = %err, "could not drop stale waiting changes"),
+        },
+        Err(err) => tracing::warn!(error = %err, "could not drop stale waiting changes"),
     }
     // Group messages that came before their group's chat row (the receive path pushes
     // the message first), saved once the row arrives.
@@ -315,6 +327,21 @@ async fn apply_change(
         }
     };
     Ok(changed)
+}
+
+/// An attachment as the database keeps it, with its pointer so it can be fetched.
+fn new_attachment(a: &convert::RawAttachment) -> NewAttachment {
+    NewAttachment {
+        content_type: a.content_type.clone(),
+        size_bytes: a.size_bytes,
+        width: a.width,
+        height: a.height,
+        blurhash: a.blurhash.clone(),
+        file_name: a.file_name.clone(),
+        voice_note: a.voice_note,
+        state: AttachmentState::NotDownloaded,
+        pointer: Some(a.pointer.clone()),
+    }
 }
 
 /// A text's kind, quote and mentions, for the database.
@@ -555,7 +582,7 @@ async fn save_text(
             body: Some(text.body.clone()).filter(|b| !b.is_empty()),
             // No receipts in presage's store yet: ours stay "sent", as the UI shows them.
             status: text.from_me.then_some(MessageStatus::Sent),
-            attachments: Vec::new(),
+            attachments: text.attachments.iter().map(new_attachment).collect(),
             extras: new_extras(text),
         })
         .await
@@ -719,6 +746,38 @@ mod tests {
             .unwrap();
         assert_eq!(done.inserted, 250);
         assert_eq!(all(&f.db).await.len(), 450);
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_live_photo_is_saved_with_its_pointer_after_its_message() {
+        let f = fixture().await;
+        let mut names = history::Names::default();
+        let mut d = data("", 1000);
+        d.body = None;
+        d.attachments = vec![crate::convert::tests::photo_pointer()];
+        let photo =
+            convert::text(&content(aci(THEM), ContentBody::DataMessage(d)), aci(ME)).unwrap();
+        // The UI's message lands first, without pointers; the text fills them in.
+        let shown = history::message(&f.store, &mut names, aci(ME), photo.clone())
+            .await
+            .unwrap();
+        assert_eq!(shown.attachments.len(), 1);
+        message(&f.db, &f.store, aci(ME), &shown).await.unwrap();
+        save_text(&f.db, &f.store, &mut names, &photo)
+            .await
+            .unwrap();
+
+        let id = lunfa_core::AttachmentId::try_from("0").unwrap();
+        let stored =
+            f.db.attachment(&them_chat(), &shown.id, &id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(stored.summary.content_type, "image/jpeg");
+        assert_eq!(stored.pointer, Some(photo.attachments[0].pointer.clone()));
+        let row = f.db.chat(&them_chat()).await.unwrap().unwrap();
+        assert_eq!(row.last_message_preview.as_deref(), Some("Photo"));
         f.close().await;
     }
 

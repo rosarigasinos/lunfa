@@ -4,7 +4,8 @@
 //! - [`describe`] turns a message's [`AttachmentSummary`]s into the JSON its bubble draws:
 //!   pictures as one album (tile positions worked out here, so they have tests), and
 //!   everything else (voice notes, files, videos) as a row each, below it.
-//! - Before a picture arrives its tile shows the blurhash's average colour.
+//! - Before a picture arrives its tile shows its blurhash, blurred (blurhash.rs), over the
+//!   blurhash's average colour.
 //! - [`ThumbnailCache`] keeps the thumbnails as `data:` URLs, in memory only (never on
 //!   disk: SPEC.md, Storage and secrets), bounded in bytes.
 //!
@@ -84,6 +85,9 @@ struct Tile {
     state: &'static str,
     /// The colour to show before the picture arrives (`#rrggbb`), or empty.
     color: String,
+    /// The blurhash drawn small, as a `data:` URL (blurhash.rs), or empty: shown over the
+    /// colour, stretched and smoothed, until the picture arrives.
+    blur: String,
     /// The file's size (`1.2 MB`), shown while it loads.
     size: String,
     x: f64,
@@ -172,6 +176,11 @@ fn album(pictures: &[&AttachmentSummary]) -> Option<Album> {
             .blurhash
             .as_deref()
             .and_then(blurhash_color)
+            .unwrap_or_default(),
+        blur: a
+            .blurhash
+            .as_deref()
+            .and_then(|hash| crate::blurhash::placeholder_url(hash, aspect(a)))
             .unwrap_or_default(),
         size: size_text(a.size_bytes),
         x,
@@ -314,23 +323,29 @@ const BASE83: &[u8; 83] =
 /// `None` if the hash is not valid.
 pub(crate) fn blurhash_color(hash: &str) -> Option<String> {
     let bytes = hash.as_bytes();
-    if bytes.len() < 6 {
-        return None;
-    }
-    // The size flag says how long the whole hash must be.
-    let size = digit(*bytes.first()?)?;
-    let (x, y) = (size % 9 + 1, size / 9 + 1);
-    if bytes.len() != 4 + 2 * usize::try_from(x * y).ok()? {
-        return None;
-    }
-    let mut value: u32 = 0;
-    for &b in bytes.get(2..6)? {
-        value = value.checked_mul(83)?.checked_add(digit(b)?)?;
-    }
+    components(bytes)?;
+    let value = base83(bytes.get(2..6)?)?;
     if value > 0x00ff_ffff {
         return None;
     }
     Some(format!("#{value:06x}"))
+}
+
+/// A blurhash's component counts (x, y), from its size flag, if the hash is that long.
+pub(crate) fn components(hash: &[u8]) -> Option<(u32, u32)> {
+    if hash.len() < 6 {
+        return None;
+    }
+    let size = digit(*hash.first()?)?;
+    let (x, y) = (size % 9 + 1, size / 9 + 1);
+    (hash.len() == 4 + 2 * usize::try_from(x * y).ok()?).then_some((x, y))
+}
+
+/// Base 83 digits to a number (blurhash's encoding).
+pub(crate) fn base83(digits: &[u8]) -> Option<u32> {
+    digits.iter().try_fold(0_u32, |value, &b| {
+        value.checked_mul(83)?.checked_add(digit(b)?)
+    })
 }
 
 fn digit(b: u8) -> Option<u32> {

@@ -2,8 +2,8 @@
 // chats. Every account stays connected, so each shows its own unread count.
 // Shown only with two or more accounts (Main.qml).
 //
-// Reads the hub's `accountList` (hub.rs, sync_accounts): [{id, label, initials, unread,
-// current}]. Ctrl+Shift+1..9 picks an account by its place.
+// Reads the hub's `accountList` (hub.rs, sync_accounts): [{id, label, menuText, initials,
+// unread, current}]. Ctrl+Shift+1..9 picks an account by its place.
 import QtQuick
 import QtQuick.Controls
 
@@ -39,6 +39,20 @@ Rectangle {
                 width: 44
                 height: 44
 
+                activeFocusOnTab: true
+                Keys.onReturnPressed: rail.accountPicked(entry.modelData.id)
+                Keys.onEnterPressed: rail.accountPicked(entry.modelData.id)
+                Keys.onSpacePressed: rail.accountPicked(entry.modelData.id)
+                Accessible.role: Accessible.Button
+                Accessible.name: entry.modelData.unread > 0
+                    ? qsTr("%1: %n unread", "", entry.modelData.unread).arg(entry.modelData.label)
+                    : entry.modelData.label
+                Accessible.checkable: true
+                Accessible.checked: entry.modelData.current
+                Accessible.onPressAction: rail.accountPicked(entry.modelData.id)
+
+                FocusRing { ringRadius: 22 }
+
                 // Which one is shown: a bar on the edge, as Telegram marks its folders.
                 Rectangle {
                     visible: entry.modelData.current
@@ -64,7 +78,7 @@ Rectangle {
                     height: 18
                     width: Math.max(height, count.implicitWidth + 10)
                     radius: height / 2
-                    color: Theme.accent
+                    color: Theme.accentFill
                     border.color: rail.color
                     border.width: 2
 

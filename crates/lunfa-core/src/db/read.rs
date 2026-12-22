@@ -13,7 +13,7 @@ use sqlx::Row as _;
 use sqlx::sqlite::SqliteRow;
 
 use super::{AppDb, DbError};
-use crate::backend::MessagePage;
+use crate::backend::{MessagePage, NewerPage};
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, ChatId, ChatKind, ChatSummary, Mention,
     Message, MessageExtras, MessageId, MessageKind, MessageStatus, Quote, Reaction,
@@ -25,6 +25,15 @@ const UNKNOWN_NAME: &str = "Unknown";
 /// The longest chat-list preview, in characters (the same as the presage backend's).
 pub const PREVIEW_MAX_CHARS: usize = 100;
 
+/// Which messages a timeline page holds, from an anchor's (`sent_at_ms`, `seq`).
+#[derive(Debug, Clone, Copy)]
+enum Window {
+    /// Those just before the anchor, going older.
+    Before(i64, i64),
+    /// The anchor itself and those after it, going newer.
+    From(i64, i64),
+}
+
 impl AppDb {
     /// The chat list, most recent activity first.
     ///
@@ -34,7 +43,7 @@ impl AppDb {
     /// allow.
     pub async fn chats(&self) -> Result<Vec<ChatSummary>, DbError> {
         let rows = sqlx::query(
-            "SELECT c.id, c.kind, c.title, c.last_activity_ms, \
+            "SELECT c.id, c.kind, c.title, c.last_activity_ms, c.muted_until_ms, \
                  (SELECT count(*) FROM messages u \
                   WHERE u.chat = c.id AND u.from_me = 0 AND u.sent_at_ms > c.read_up_to_ms \
                     AND u.kind NOT IN ('group_update', 'call')) \
@@ -87,7 +96,68 @@ impl AppDb {
             .ok_or(DbError::NotFound("message"))?,
         };
         drop(conn);
-        self.page(chat, before_sent, before_seq, limit).await
+        let (messages, has_more) = self
+            .page(chat, Window::Before(before_sent, before_seq), limit)
+            .await?;
+        Ok(MessagePage { messages, has_more })
+    }
+
+    /// Up to `limit` messages in `chat`, oldest first, starting with `from` itself and
+    /// going newer. `has_newer` says whether newer ones remain. With [`AppDb::messages`],
+    /// this builds the `after` and `around` windows of `LoadMessages`.
+    ///
+    /// # Errors
+    ///
+    /// As [`AppDb::messages`]: [`DbError::NotFound`] if the chat is not saved, or `from`
+    /// is not a message in it.
+    pub async fn messages_from(
+        &self,
+        chat: &ChatId,
+        from: &MessageId,
+        limit: u32,
+    ) -> Result<NewerPage, DbError> {
+        let mut conn = self.pool.acquire().await?;
+        let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chats WHERE id = ?)")
+            .bind(chat.as_str())
+            .fetch_one(&mut *conn)
+            .await?;
+        if !known {
+            return Err(DbError::NotFound("chat"));
+        }
+        let (from_sent, from_seq) = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT sent_at_ms, seq FROM messages WHERE id = ? AND chat = ?",
+        )
+        .bind(from.as_str())
+        .bind(chat.as_str())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(DbError::NotFound("message"))?;
+        drop(conn);
+        let (messages, has_newer) = self
+            .page(chat, Window::From(from_sent, from_seq), limit)
+            .await?;
+        Ok(NewerPage {
+            messages,
+            has_newer,
+        })
+    }
+
+    /// Until when `chat` is muted ([`ChatSummary::muted_until_ms`]); `None` if it isn't,
+    /// or is not saved. For a backend that builds a list row elsewhere.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read, or holds a negative time.
+    pub async fn muted_until(&self, chat: &ChatId) -> Result<Option<u64>, DbError> {
+        let until: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT muted_until_ms FROM chats WHERE id = ?")
+                .bind(chat.as_str())
+                .fetch_optional(&self.pool)
+                .await?;
+        until
+            .flatten()
+            .map(|ms| to_u64(ms, "chats.muted_until_ms"))
+            .transpose()
     }
 
     /// One chat's list row; `None` if it is not saved.
@@ -150,47 +220,101 @@ impl AppDb {
             return Ok(None);
         };
         let chat = ChatId::try_from(chat).map_err(|_| corrupt("messages.chat"))?;
-        // The newest message before (sent_at, seq + 1) is this one.
-        let page = self.page(&chat, sent_at, seq.saturating_add(1), 1).await?;
-        Ok(page.messages.into_iter().next())
+        let (messages, _) = self.page(&chat, Window::From(sent_at, seq), 1).await?;
+        Ok(messages.into_iter().next())
     }
 
-    /// Up to `limit` messages of `chat` before (`before_sent`, `before_seq`), oldest
-    /// first, with their attachments, reactions and mentions.
+    /// One attachment of a message in `chat`, with the backend's pointer to fetch it;
+    /// `None` if there is no such chat, message or attachment.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read, or holds a value it does not allow.
+    pub async fn attachment(
+        &self,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<Option<StoredAttachment>, DbError> {
+        // Ids are positions ("0", "1", ...); anything else names no attachment.
+        let Ok(position) = attachment.as_str().parse::<u32>() else {
+            return Ok(None);
+        };
+        let row = sqlx::query(
+            "SELECT a.position, a.content_type, a.size_bytes, a.width, a.height, a.blurhash, \
+                 a.file_name, a.voice_note, a.state, a.pointer \
+             FROM attachments a JOIN messages m ON m.seq = a.message \
+             WHERE m.id = ? AND m.chat = ? AND a.position = ?",
+        )
+        .bind(message.as_str())
+        .bind(chat.as_str())
+        .bind(i64::from(position))
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(StoredAttachment {
+            summary: self::attachment(&row)?,
+            pointer: row.try_get("pointer")?,
+        }))
+    }
+
+    /// Up to `limit` messages of `chat` in `window`, oldest first, with their
+    /// attachments, reactions and mentions, and whether more remain past the far end
+    /// (older for [`Window::Before`], newer for [`Window::From`]).
     async fn page(
         &self,
         chat: &ChatId,
-        before_sent: i64,
-        before_seq: i64,
+        window: Window,
         limit: u32,
-    ) -> Result<MessagePage, DbError> {
+    ) -> Result<(Vec<Message>, bool), DbError> {
         let mut conn = self.pool.acquire().await?;
         let me: Option<String> = sqlx::query_scalar("SELECT value FROM account WHERE key = 'me'")
             .fetch_optional(&mut *conn)
             .await?;
         let me = me.as_deref();
 
-        // One more than asked, to know whether older ones remain. A quote links to the
-        // quoted message only when it is saved in the same chat.
-        let rows = sqlx::query(
-            "SELECT m.seq, m.id, m.from_me, m.sent_at_ms, m.body, m.status, r.name, \
-                 m.kind, m.edited_at_ms, m.deleted, m.quote_author, m.quote_sent_at_ms, \
-                 m.quote_text, m.quote_has_attachments, q.id AS quote_id, \
-                 qr.name AS quote_name \
-             FROM messages m LEFT JOIN recipients r ON r.id = m.author \
-             LEFT JOIN messages q ON q.author = m.quote_author \
-                 AND q.sent_at_ms = m.quote_sent_at_ms AND q.chat = m.chat \
-             LEFT JOIN recipients qr ON qr.id = m.quote_author \
-             WHERE m.chat = ? AND (m.sent_at_ms, m.seq) < (?, ?) \
-             ORDER BY m.sent_at_ms DESC, m.seq DESC LIMIT ?",
-        )
-        .bind(chat.as_str())
-        .bind(before_sent)
-        .bind(before_seq)
-        .bind(i64::from(limit).saturating_add(1))
-        .fetch_all(&mut *conn)
-        .await?;
-        let has_more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
+        // One more than asked, to know whether more remain. A quote links to the quoted
+        // message only when it is saved in the same chat.
+        // Two static queries (sqlx takes only audited SQL), alike but for the range.
+        macro_rules! page_sql {
+            ($range:literal) => {
+                concat!(
+                    "SELECT m.seq, m.id, m.from_me, m.sent_at_ms, m.body, m.status, r.name, \
+                         m.kind, m.edited_at_ms, m.deleted, m.quote_author, \
+                         m.quote_sent_at_ms, m.quote_text, m.quote_has_attachments, \
+                         q.id AS quote_id, qr.name AS quote_name \
+                     FROM messages m LEFT JOIN recipients r ON r.id = m.author \
+                     LEFT JOIN messages q ON q.author = m.quote_author \
+                         AND q.sent_at_ms = m.quote_sent_at_ms AND q.chat = m.chat \
+                     LEFT JOIN recipients qr ON qr.id = m.quote_author \
+                     WHERE m.chat = ? AND ",
+                    $range,
+                    " LIMIT ?"
+                )
+            };
+        }
+        let (sql, anchor_sent, anchor_seq) = match window {
+            Window::Before(sent, seq) => (
+                page_sql!("(m.sent_at_ms, m.seq) < (?, ?) ORDER BY m.sent_at_ms DESC, m.seq DESC"),
+                sent,
+                seq,
+            ),
+            Window::From(sent, seq) => (
+                page_sql!("(m.sent_at_ms, m.seq) >= (?, ?) ORDER BY m.sent_at_ms, m.seq"),
+                sent,
+                seq,
+            ),
+        };
+        let rows = sqlx::query(sql)
+            .bind(chat.as_str())
+            .bind(anchor_sent)
+            .bind(anchor_seq)
+            .bind(i64::from(limit).saturating_add(1))
+            .fetch_all(&mut *conn)
+            .await?;
+        let more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
 
         let mut messages = Vec::with_capacity(rows.len());
         let mut seqs = Vec::with_capacity(rows.len());
@@ -201,8 +325,10 @@ impl AppDb {
             seqs.push(row.try_get::<i64, _>("seq")?);
             messages.push(message(row, chat, me)?);
         }
-        messages.reverse();
-        seqs.reverse();
+        if matches!(window, Window::Before(..)) {
+            messages.reverse();
+            seqs.reverse();
+        }
 
         // All the page's attachments in one query.
         let seq_list = serde_json::to_string(&seqs)
@@ -273,7 +399,7 @@ impl AppDb {
                 });
             }
         }
-        Ok(MessagePage { messages, has_more })
+        Ok((messages, more))
     }
 }
 
@@ -297,6 +423,10 @@ fn chat_summary(row: &SqliteRow) -> Result<ChatSummary, DbError> {
         last_message_preview,
         last_activity_ms: to_u64(row.try_get("last_activity_ms")?, "chats.last_activity_ms")?,
         unread_count: u32::try_from(row.try_get::<i64, _>("unread")?).unwrap_or(u32::MAX),
+        muted_until_ms: row
+            .try_get::<Option<i64>, _>("muted_until_ms")?
+            .map(|ms| to_u64(ms, "chats.muted_until_ms"))
+            .transpose()?,
     })
 }
 
@@ -383,6 +513,26 @@ fn message_kind_from_str(value: &str) -> Option<MessageKind> {
     ]
     .into_iter()
     .find(|kind| super::write::message_kind_str(*kind) == value)
+}
+
+/// An attachment as [`AppDb::attachment`] reads it: what the timeline shows, and the
+/// backend's pointer to fetch its bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoredAttachment {
+    /// What the timeline shows.
+    pub summary: AttachmentSummary,
+    /// What the backend saved to fetch it ([`NewAttachment::pointer`](super::NewAttachment::pointer));
+    /// `None` if it can't be fetched. Holds its key: never log it.
+    pub pointer: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for StoredAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredAttachment")
+            .field("summary", &self.summary)
+            .field("pointer", &self.pointer.as_ref().map(|_| ".."))
+            .finish()
+    }
 }
 
 fn attachment(row: &SqliteRow) -> Result<AttachmentSummary, DbError> {

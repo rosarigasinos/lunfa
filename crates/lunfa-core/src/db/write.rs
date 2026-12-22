@@ -18,7 +18,8 @@
 //!
 //! - **Changes wait for their message** (#32, `SPEC.md` Receiving). A reaction, edit or
 //!   delete for a message not saved yet is kept in `pending_changes` and applied when the
-//!   message is saved. Only a message's author may edit or delete it.
+//!   message is saved. Only a message's author may edit or delete it. A change that
+//!   waited [`PENDING_CHANGE_MAX_AGE_MS`] is dropped ([`AppDb::drop_stale_changes`]).
 //!
 //! Reading back (the chat list and timeline) is in `read.rs`.
 
@@ -28,6 +29,12 @@ use sqlx::sqlite::SqliteConnection;
 use sqlx::{Connection as _, Sqlite, Transaction};
 
 use super::{AppDb, DbError};
+
+/// How long a reaction, edit or delete waits for a message not saved yet before
+/// [`AppDb::drop_stale_changes`] drops it: 30 days. Long enough for a Link & Sync import
+/// that resumes days later to bring the message; a change older than that waits for a
+/// message that won't come.
+pub const PENDING_CHANGE_MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 use crate::chat::{
     AttachmentState, ChatId, ChatKind, InvalidId, MessageId, MessageKind, MessageStatus,
     check_opaque,
@@ -217,7 +224,9 @@ pub struct NewAttachment {
     pub voice_note: bool,
     /// Whether the bytes are here yet.
     pub state: AttachmentState,
-    /// Signal's `AttachmentPointer` (protobuf), to download it later. Holds its key.
+    /// What the backend needs to download it later, in the backend's own format (the
+    /// presage backend: Signal's `AttachmentPointer` and how to check the bytes, as
+    /// protobuf). Holds its key. `None` if it can't be downloaded.
     pub pointer: Option<Vec<u8>>,
 }
 
@@ -328,6 +337,19 @@ impl AppDb {
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    /// Sets until when `chat` is muted (ms since the epoch,
+    /// [`MUTED_FOREVER_MS`](crate::chat::MUTED_FOREVER_MS) for "always"), or unmutes it
+    /// with `None`. Returns whether it changed; an unsaved chat changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Invalid`] if the time does not fit; [`DbError::Sql`] if the database
+    /// cannot be written.
+    pub async fn set_muted(&self, chat: &ChatId, until_ms: Option<u64>) -> Result<bool, DbError> {
+        let mut conn = self.pool.acquire().await?;
+        set_muted(&mut conn, chat, until_ms).await
     }
 
     /// Marks a chat read up to `up_to_ms` (a message's sent time). Never moves back.
@@ -510,6 +532,24 @@ impl AppDb {
         Ok(change)
     }
 
+    /// Drops the reactions, edits and deletes that waited longer than
+    /// [`PENDING_CHANGE_MAX_AGE_MS`] for their message (by our clock when they arrived,
+    /// up to `now_ms`): that message is not coming. Returns how many were dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Invalid`] if `now_ms` does not fit; [`DbError::Sql`] if the database
+    /// cannot be written.
+    pub async fn drop_stale_changes(&self, now_ms: u64) -> Result<u64, DbError> {
+        let now = to_i64(now_ms, "now_ms")?;
+        let max_age = to_i64(PENDING_CHANGE_MAX_AGE_MS, "max age")?;
+        let done = sqlx::query("DELETE FROM pending_changes WHERE received_at_ms < ?")
+            .bind(now.saturating_sub(max_age))
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected())
+    }
+
     /// Rewrites a call's line once its outcome is known, as "Missed voice call" (#32).
     /// Only a call row is touched, and only if its text changes. Returns whether it did.
     ///
@@ -614,6 +654,25 @@ async fn save_chat(conn: &mut SqliteConnection, chat: &NewChat) -> Result<(), Db
     Ok(())
 }
 
+/// [`AppDb::set_muted`] on one connection.
+async fn set_muted(
+    conn: &mut SqliteConnection,
+    chat: &ChatId,
+    until_ms: Option<u64>,
+) -> Result<bool, DbError> {
+    let until = until_ms
+        .map(|ms| to_i64(ms, "muted_until_ms"))
+        .transpose()?;
+    let done =
+        sqlx::query("UPDATE chats SET muted_until_ms = ? WHERE id = ? AND muted_until_ms IS NOT ?")
+            .bind(until)
+            .bind(chat.as_str())
+            .bind(until)
+            .execute(&mut *conn)
+            .await?;
+    Ok(done.rows_affected() > 0)
+}
+
 /// [`AppDb::save_recipient`] on one connection.
 async fn save_recipient(
     conn: &mut SqliteConnection,
@@ -704,7 +763,9 @@ async fn save_message(conn: &mut SqliteConnection, message: &NewMessage) -> Resu
             .bind(seq)
             .fetch_one(&mut *tx)
             .await?;
-            if !has_attachments {
+            if has_attachments {
+                fill_pointers(&mut tx, seq, &message.attachments).await?;
+            } else {
                 insert_attachments(&mut tx, seq, &message.attachments).await?;
             }
             fill_extras(&mut tx, seq, &message.extras).await?;
@@ -782,6 +843,19 @@ impl Batch {
         save_chat(&mut self.tx, chat).await
     }
 
+    /// [`AppDb::set_muted`], in this batch.
+    ///
+    /// # Errors
+    ///
+    /// As [`AppDb::set_muted`].
+    pub async fn set_muted(
+        &mut self,
+        chat: &ChatId,
+        until_ms: Option<u64>,
+    ) -> Result<bool, DbError> {
+        set_muted(&mut self.tx, chat, until_ms).await
+    }
+
     /// [`AppDb::save_recipient`], in this batch.
     ///
     /// # Errors
@@ -813,6 +887,26 @@ impl Batch {
         sent_at_ms: u64,
     ) -> Result<bool, DbError> {
         save_reaction(&mut self.tx, message, author, emoji, sent_at_ms).await
+    }
+
+    /// Marks `target` deleted for everyone, as [`AppDb::delete_message`] does, for a
+    /// tombstone in imported history: its row stays, its body, attachments, quote,
+    /// mentions and reactions go. Only the author may. Unlike a live delete, nothing is
+    /// kept for a message not saved yet: history has no later copy to wait for, so that
+    /// is [`Change::Ignored`].
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written; the batch stays usable.
+    pub async fn mark_deleted(
+        &mut self,
+        target: &MessageId,
+        author: &RecipientId,
+    ) -> Result<Change, DbError> {
+        match target_seq(&mut self.tx, target, author).await? {
+            Target::Found(seq) => apply_delete(&mut self.tx, seq).await,
+            Target::Missing | Target::NotTheirs => Ok(Change::Ignored),
+        }
     }
 
     /// Commits everything saved in this batch.
@@ -1115,6 +1209,31 @@ async fn insert_attachments(
         .bind(attachment.voice_note)
         .bind(attachment_state_str(attachment.state))
         .bind(attachment.pointer.as_deref())
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Gives attachments saved without a pointer the one `attachments` has at the same
+/// position (a gap, as everywhere in a merge): history imported before imports kept
+/// pointers can then be fetched once imported again. A pointer already there stays.
+async fn fill_pointers(
+    tx: &mut Transaction<'_, Sqlite>,
+    seq: i64,
+    attachments: &[NewAttachment],
+) -> Result<(), DbError> {
+    for (position, attachment) in (0_i64..).zip(attachments) {
+        let Some(pointer) = attachment.pointer.as_deref() else {
+            continue;
+        };
+        sqlx::query(
+            "UPDATE attachments SET pointer = ? \
+             WHERE message = ? AND position = ? AND pointer IS NULL",
+        )
+        .bind(pointer)
+        .bind(seq)
+        .bind(position)
         .execute(&mut **tx)
         .await?;
     }

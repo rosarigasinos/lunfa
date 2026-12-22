@@ -1,0 +1,402 @@
+use std::path::Path;
+
+use lunfa_core::MessageStatus;
+use presage::libsignal_service::configuration::SignalServers;
+use presage::libsignal_service::protocol::ServiceId;
+use presage::store::{ContentsStore as _, StateStore};
+
+use super::*;
+use crate::accounts::{signal_servers, slot, store_url};
+use crate::convert;
+use crate::mark_read::mark_read_in_db;
+use crate::marks::Marks;
+
+fn backend(server: Server) -> (tempfile::TempDir, PresageBackend) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = lunfa_core::storage::open_server_dir(root.path(), server).unwrap();
+    (root, PresageBackend::new(server, dir))
+}
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    tokio::task::LocalSet::new().block_on(&rt, future)
+}
+
+/// Links `account` in presage's store from fake registration data, as a link would.
+/// Deserialised because some of its fields are crate-private (see transfer.rs).
+async fn fake_link(b: &PresageBackend, account: &AccountId) -> SqliteStore {
+    use presage::libsignal_service::prelude::phonenumber;
+    let path = b.store_path(account);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut store = PresageBackend::open_store(&path).await.unwrap();
+    let json = serde_json::json!({
+        "signal_servers": "Staging",
+        "device_name": "lunfa test",
+        "phone_number": phonenumber::parse(None, "+15555550100").unwrap(),
+        "uuid": "00000000-0000-4000-8000-000000000001",
+        "pni": "00000000-0000-4000-8000-000000000002",
+        "password": "not-a-real-password",
+        "device_id": 2,
+        "registration_id": 1234,
+        "profile_key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+    });
+    let data: presage::manager::RegistrationData = serde_json::from_str(&json.to_string()).unwrap();
+    store.save_registration_data(&data).await.unwrap();
+    store
+}
+
+/// Saves `name` as our own profile, as `retrieve_profile` does after a fetch.
+async fn save_own_profile(store: &mut SqliteStore, given: &str, family: Option<&str>) {
+    use presage::libsignal_service::Profile;
+    use presage::libsignal_service::profile_name::ProfileName;
+    let data = store.load_registration_data().await.unwrap().unwrap();
+    let profile = Profile {
+        name: Some(ProfileName {
+            given_name: given.to_owned(),
+            family_name: family.map(str::to_owned),
+        }),
+        about: None,
+        about_emoji: None,
+        avatar: None,
+        unrestricted_unidentified_access: false,
+    };
+    store
+        .save_profile(
+            data.service_ids.aci().into(),
+            data.profile_key(),
+            profile,
+            // presage's chrono time, built from text: Lunfa has no chrono dependency
+            // of its own (unmaintained, RUSTSEC-2026-0543).
+            serde_json::from_value(serde_json::json!("2026-12-14T12:00:00Z")).unwrap(),
+        )
+        .await
+        .unwrap();
+}
+
+#[test]
+fn an_account_is_listed_by_its_own_profile_name_once_it_is_known() {
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        let ana = slot(1).unwrap();
+        let mut store = fake_link(&b, &ana).await;
+        drop(fake_link(&b, &slot(2).unwrap()).await);
+
+        // Not fetched yet: no name, and never the phone number.
+        let accounts = b.accounts().await.unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert!(accounts.iter().all(|a| a.name.is_none()));
+
+        save_own_profile(&mut store, "Ana", Some("Pérez")).await;
+        let accounts = b.accounts().await.unwrap();
+        assert_eq!(accounts[0].id, ana);
+        assert_eq!(accounts[0].name.as_deref(), Some("Ana Pérez"));
+        assert_eq!(accounts[1].name, None);
+
+        // A profile with no name set is no name.
+        save_own_profile(&mut store, "  ", None).await;
+        assert_eq!(b.accounts().await.unwrap()[0].name, None);
+    });
+}
+
+#[test]
+fn chats_and_messages_come_from_the_app_db_once_it_holds_everything() {
+    use lunfa_core::db::{APP_DB_FILE, DbKey, NewChat, NewMessage, RecipientId};
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        let account = slot(1).unwrap();
+        let dir = lunfa_core::storage::account_dir(&b.server_dir, &account);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = AppDb::open(&dir.join(APP_DB_FILE), &DbKey::from_bytes([6; 32]))
+            .await
+            .unwrap();
+        let chat = ChatId::try_from("note-to-self").unwrap();
+        db.save_chat(&NewChat {
+            id: chat.clone(),
+            kind: lunfa_core::ChatKind::NoteToSelf,
+            title: "Note to Self".into(),
+        })
+        .await
+        .unwrap();
+        db.save_message(&NewMessage {
+            id: MessageId::try_from("5:me").unwrap(),
+            chat: chat.clone(),
+            author: RecipientId::try_from("aci:me").unwrap(),
+            from_me: true,
+            sent_at_ms: 5,
+            received_at_ms: 5,
+            body: Some("yerba".into()),
+            status: Some(MessageStatus::Sent),
+            attachments: Vec::new(),
+            extras: lunfa_core::db::NewExtras::default(),
+        })
+        .await
+        .unwrap();
+        b.attach_app_db(&account, db.clone());
+
+        // The first full copy hasn't finished: presage's store answers (no account).
+        assert!(Box::pin(b.chats(&account)).await.is_err());
+        let err =
+            Box::pin(b.messages_from(&account, &chat, &MessageId::try_from("5:me").unwrap(), 10))
+                .await
+                .unwrap_err();
+        assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound);
+
+        std::fs::write(dir.join(BACKFILL_MARKER), b"").unwrap();
+        let chats = Box::pin(b.chats(&account)).await.unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].last_message_preview.as_deref(), Some("yerba"));
+        let page = Box::pin(b.messages(&account, &chat, None, 10))
+            .await
+            .unwrap();
+        assert_eq!(page.messages[0].text, "yerba");
+        let from = MessageId::try_from("5:me").unwrap();
+        let newer = Box::pin(b.messages_from(&account, &chat, &from, 10))
+            .await
+            .unwrap();
+        assert_eq!(newer.messages[0].text, "yerba");
+        assert!(!newer.has_newer);
+
+        let unknown = ChatId::try_from("aci:nobody").unwrap();
+        let err = Box::pin(b.messages(&account, &unknown, None, 10))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound);
+        db.close().await;
+    });
+}
+
+#[test]
+fn a_group_only_the_import_knows_is_marked_read_from_the_app_db() {
+    use lunfa_core::db::{APP_DB_FILE, DbKey, NewChat, NewMessage, RecipientId};
+    let dir = tempfile::tempdir().unwrap();
+    block_on(async {
+        let db = AppDb::open(&dir.path().join(APP_DB_FILE), &DbKey::from_bytes([6; 32]))
+            .await
+            .unwrap();
+        let marks = Marks::open(&dir.path().join(MARKS_FILE)).await.unwrap();
+        // No presage thread or group: only the import saved it.
+        let group = ChatId::try_from("group:imported").unwrap();
+        db.save_chat(&NewChat {
+            id: group.clone(),
+            kind: lunfa_core::ChatKind::Group,
+            title: "Asado".into(),
+        })
+        .await
+        .unwrap();
+        let ana = convert::tests::aci("2f2f2f2f-0000-4000-8000-00000000000a");
+        let me = convert::tests::aci("2f2f2f2f-0000-4000-8000-0000000000ee");
+        let mut ids = Vec::new();
+        for (author, sent) in [(ana, 10), (me, 20), (ana, 30), (ana, 40)] {
+            let author = ServiceId::from(author);
+            let id = convert::message_id(sent, &author).unwrap();
+            db.save_message(&NewMessage {
+                id: id.clone(),
+                chat: group.clone(),
+                author: RecipientId::try_from(
+                    format!("aci:{}", author.service_id_string()).as_str(),
+                )
+                .unwrap(),
+                from_me: author == ServiceId::from(me),
+                sent_at_ms: sent,
+                received_at_ms: sent,
+                body: Some("x".into()),
+                status: (author == ServiceId::from(me)).then_some(MessageStatus::Sent),
+                attachments: Vec::new(),
+                extras: lunfa_core::db::NewExtras::default(),
+            })
+            .await
+            .unwrap();
+            ids.push(id);
+        }
+        assert_eq!(db.chat(&group).await.unwrap().unwrap().unread_count, 3);
+
+        let (read, row) = mark_read_in_db(&db, &marks, &group, &ids[2]).await.unwrap();
+        assert_eq!(
+            read,
+            [(ServiceId::from(ana), 10), (ServiceId::from(ana), 30)]
+        );
+        assert_eq!(row.unwrap().unread_count, 1);
+        assert_eq!(marks.get(&group).await.unwrap(), 30);
+
+        // Again, or further back: nothing more is read or reported.
+        let (read, _) = mark_read_in_db(&db, &marks, &group, &ids[0]).await.unwrap();
+        assert!(read.is_empty());
+        assert_eq!(db.chat(&group).await.unwrap().unwrap().unread_count, 1);
+
+        // A message that isn't in this chat is not found, and moves nothing.
+        let elsewhere = convert::message_id(40, &ServiceId::from(me)).unwrap();
+        let err = mark_read_in_db(&db, &marks, &group, &elsewhere)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound, "{err}");
+        assert_eq!(marks.get(&group).await.unwrap(), 30);
+        db.close().await;
+    });
+}
+
+#[test]
+fn account_slots_are_acc_1_to_the_limit_and_nothing_else() {
+    assert_eq!(slot(1).unwrap().as_str(), ACCOUNT_SLOT);
+    assert_eq!(slot_number(&slot(7).unwrap()), Some(7));
+    assert_eq!(
+        slot_number(&slot(MAX_ACCOUNTS).unwrap()),
+        Some(MAX_ACCOUNTS)
+    );
+    for other in ["acc-0", "acc-01", "acc-17", "acc-", "fake-1", "acc-x"] {
+        let id = AccountId::try_from(other).unwrap();
+        assert_eq!(slot_number(&id), None, "{other}");
+    }
+}
+
+#[test]
+fn a_new_link_takes_the_first_slot_with_no_linked_account() {
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        assert_eq!(b.free_slot().await.unwrap().as_str(), "acc-1");
+        // Directories and stores that hold no linked account are not accounts.
+        for n in [1, 2, 5] {
+            let path = b.store_path(&slot(n).unwrap());
+            PresageBackend::open_store(&path).await.unwrap();
+        }
+        assert_eq!(b.slots().unwrap().len(), 3);
+        assert!(b.accounts().await.unwrap().is_empty());
+        assert_eq!(b.free_slot().await.unwrap().as_str(), "acc-1");
+    });
+}
+
+#[test]
+fn an_account_that_is_not_a_slot_is_not_found() {
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        let err = Box::pin(b.chats(&AccountId::try_from("fake-1").unwrap()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound);
+        assert!(err.message.contains("no account"), "{}", err.message);
+        let err = Box::pin(b.chats(&slot(3).unwrap())).await.unwrap_err();
+        assert!(
+            err.message.contains("acc-3 is not linked"),
+            "{}",
+            err.message
+        );
+    });
+}
+
+#[test]
+fn says_which_server_it_uses() {
+    let (_root, b) = backend(Server::Staging);
+    assert_eq!(b.server(), Some(Server::Staging));
+    assert_eq!(b.name(), "presage");
+}
+
+#[test]
+fn a_fresh_data_dir_has_no_accounts_and_creates_no_store() {
+    let (_root, b) = backend(Server::Staging);
+    assert_eq!(block_on(b.accounts()).unwrap(), Vec::new());
+    let path = b.store_path(&slot(1).unwrap());
+    assert!(!path.exists(), "listing accounts must not create a store");
+}
+
+#[test]
+fn closing_a_backend_with_nothing_loaded_is_harmless() {
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        assert_eq!(b.accounts().await.unwrap(), Vec::new());
+        b.close().await;
+        b.close().await;
+    });
+}
+
+#[test]
+fn an_unregistered_store_opens_and_lists_no_accounts() {
+    let (_root, b) = backend(Server::Staging);
+    let path = b.store_path(&slot(1).unwrap());
+    block_on(async {
+        let store = PresageBackend::open_store(&path).await.unwrap();
+        presage::store::Store::close(&store).await.unwrap();
+        assert!(path.exists());
+        assert_eq!(b.accounts().await.unwrap(), Vec::new());
+    });
+}
+
+#[test]
+fn production_linking_is_refused_before_touching_the_network_or_disk() {
+    let (_root, b) = backend(Server::Production);
+    let mut urls = Vec::new();
+    let err = block_on(b.link_device("Lunfa", &mut |url| urls.push(url))).unwrap_err();
+    assert!(err.message.contains("not encrypted"), "{err}");
+    assert!(urls.is_empty());
+    assert!(!b.store_path(&slot(1).unwrap()).exists());
+}
+
+#[test]
+fn production_linking_with_history_is_refused_and_reports_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = lunfa_core::storage::open_server_dir(root.path(), Server::Production).unwrap();
+    let (report_tx, report_rx) = std::sync::mpsc::channel();
+    let b = PresageBackend::new(Server::Production, dir).with_history_transfer(report_tx);
+    let mut urls = Vec::new();
+    let err = block_on(b.link_device("Lunfa", &mut |url| urls.push(url))).unwrap_err();
+    assert!(err.message.contains("not encrypted"), "{err}");
+    assert!(urls.is_empty());
+    assert!(b.transfers.borrow().is_empty());
+    assert!(report_rx.try_recv().is_err());
+}
+
+#[test]
+fn with_no_account_nothing_is_received_and_no_store_is_created() {
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_millis(50), b.next_update()).await;
+        assert!(waited.is_err(), "nothing can arrive without an account");
+    });
+    assert!(!b.store_path(&slot(1).unwrap()).exists());
+}
+
+#[test]
+fn sending_without_a_linked_account_is_not_found() {
+    let (_root, b) = backend(Server::Staging);
+    let chat = ChatId::try_from(convert::NOTE_TO_SELF).unwrap();
+    let err = block_on(b.send_text(&slot(1).unwrap(), &chat, "x")).unwrap_err();
+    assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound, "{err}");
+    let other = AccountId::try_from("acc-2").unwrap();
+    let err = block_on(b.send_text(&other, &chat, "x")).unwrap_err();
+    assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound, "{err}");
+}
+
+#[test]
+fn marking_read_without_a_linked_account_is_not_found_and_writes_nothing() {
+    let (_root, b) = backend(Server::Staging);
+    let account = slot(1).unwrap();
+    let chat = ChatId::try_from(convert::NOTE_TO_SELF).unwrap();
+    let up_to = MessageId::try_from("1:x").unwrap();
+    let err = block_on(b.mark_read(&account, &chat, &up_to)).unwrap_err();
+    assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound, "{err}");
+    let dir = lunfa_core::storage::account_dir(&b.server_dir, &account);
+    assert!(!dir.join(MARKS_FILE).exists());
+}
+
+#[test]
+fn store_urls() {
+    assert_eq!(
+        store_url(Path::new("/d/acc-1/presage.sqlite")).unwrap(),
+        "sqlite:///d/acc-1/presage.sqlite"
+    );
+    assert!(store_url(Path::new("/d?x/presage.sqlite")).is_err());
+}
+
+#[test]
+fn servers_map_one_to_one() {
+    assert!(matches!(
+        signal_servers(Server::Staging),
+        SignalServers::Staging
+    ));
+    assert!(matches!(
+        signal_servers(Server::Production),
+        SignalServers::Production
+    ));
+}

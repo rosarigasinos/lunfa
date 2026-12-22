@@ -1,6 +1,7 @@
-//! Pictures: thumbnails in the timeline and the picture viewer (#33).
+//! Attachments (#33): thumbnails in the timeline, the picture viewer, and Save as….
 
 use super::*;
+use lunfa_core::AttachmentSummary;
 
 /// What a picture's tile or the viewer says when its bytes could not be loaded.
 pub(super) fn attachment_problem_text(code: ErrorCode) -> String {
@@ -89,7 +90,92 @@ pub(super) fn close_viewer(hub: &mut UiHub) {
     hub.viewer_changed();
 }
 
+pub(super) fn attachment_save_name(hub: &mut UiHub, message: String, attachment: String) -> String {
+    hub.attachment_summary(&message, &attachment)
+        .map(|(_, a)| crate::save::save_name(&a))
+        .unwrap_or_default()
+}
+
+pub(super) fn viewer_keys(hub: &mut UiHub) -> Vec<String> {
+    hub.viewer
+        .as_ref()
+        .map(|(_, m, a)| vec![m.as_str().to_owned(), a.as_str().to_owned()])
+        .unwrap_or_default()
+}
+
+pub(super) fn save_attachment(
+    hub: &mut UiHub,
+    message: String,
+    attachment: String,
+    file_url: String,
+) {
+    let Some((chat, summary)) = hub.attachment_summary(&message, &attachment) else {
+        return;
+    };
+    let name = crate::save::save_name(&summary);
+    if !crate::save::fits(&summary) {
+        hub.report_error(
+            None,
+            format!(
+                "Can't save {name} yet: it is {}, and Lunfa saves files of up to 16 MB for now.",
+                crate::attachments::size_text(summary.size_bytes)
+            ),
+        );
+        return;
+    }
+    let Some(path) = crate::save::path_from_file_url(&file_url) else {
+        hub.report_error(None, format!("Can't save {name} there: not a local file."));
+        return;
+    };
+    let (Some(account), Ok(message)) = (hub.account.clone(), MessageId::try_from(message)) else {
+        return;
+    };
+    let name = path
+        .file_name()
+        .map_or(name, |n| n.to_string_lossy().into_owned());
+    let request_id = hub.request_id();
+    hub.pending.insert(request_id, Pending::Save { path, name });
+    hub.submit(Command::LoadAttachment {
+        request_id,
+        account,
+        chat,
+        message,
+        attachment: summary.id,
+        variant: AttachmentVariant::Full,
+    });
+}
+
 impl UiHub {
+    /// An attachment of a loaded message of the open chat, with its chat.
+    pub(super) fn attachment_summary(
+        &self,
+        message: &str,
+        attachment: &str,
+    ) -> Option<(ChatId, AttachmentSummary)> {
+        let message = MessageId::try_from(message).ok()?;
+        let attachment = AttachmentId::try_from(attachment).ok()?;
+        let found = self.timeline.find(&message)?;
+        let summary = found.attachments.iter().find(|a| a.id == attachment)?;
+        Some((found.chat.clone(), summary.clone()))
+    }
+
+    /// Writes a saved attachment's bytes where the person chose (save.rs does the
+    /// writing: no other hub code touches files).
+    pub(super) fn write_saved(
+        &mut self,
+        request_id: RequestId,
+        path: &std::path::Path,
+        name: &str,
+        data: &str,
+    ) {
+        match crate::save::write_file(path, data) {
+            Ok(()) => self.notice(format!("Saved {name}")),
+            Err(problem) => {
+                self.report_error(Some(request_id), format!("Couldn't save {name}{problem}"))
+            }
+        }
+    }
+
     /// The key of a picture in the open chat, or `None` if `message` is not loaded,
     /// has no such attachment, or it is not a picture the window draws.
     pub(super) fn picture_key(&self, message: &str, attachment: &str) -> Option<ThumbnailKey> {

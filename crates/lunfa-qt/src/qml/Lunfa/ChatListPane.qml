@@ -240,6 +240,24 @@ Rectangle {
         move: Transition { NumberAnimation { properties: "y"; duration: 160; easing.type: Easing.OutCubic } }
         displaced: Transition { NumberAnimation { properties: "y"; duration: 160; easing.type: Easing.OutCubic } }
 
+        // Keyboard: Tab reaches the list, Up/Down move through it, Enter opens a chat.
+        activeFocusOnTab: true
+        keyNavigationEnabled: true
+        highlightFollowsCurrentItem: true
+        currentIndex: -1
+        onActiveFocusChanged: if (activeFocus && currentIndex < 0 && count > 0) currentIndex = 0
+        Keys.onReturnPressed: if (currentItem) pane.chatActivated(currentItem.key)
+        Keys.onEnterPressed: if (currentItem) pane.chatActivated(currentItem.key)
+        Keys.onSpacePressed: if (currentItem) pane.chatActivated(currentItem.key)
+        Accessible.role: Accessible.List
+        Accessible.name: qsTr("Chats")
+
+        // The keyboard's place in the list, only while the list has the focus.
+        highlight: Item {
+            z: 2
+            FocusRing { ringRadius: 0; anchors.margins: 1; visible: list.activeFocus }
+        }
+
         delegate: ChatDelegate {
             width: ListView.view.width
             selected: key === pane.currentChatId
