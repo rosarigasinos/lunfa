@@ -1072,3 +1072,39 @@ fn shutdown_closes_the_backend_once() {
     core.shutdown().unwrap();
     assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[test]
+fn shutdown_answers_the_commands_already_queued() {
+    let (core, mut events) = Core::spawn(FakeBackend::demo_static).unwrap();
+    let _startup = until_ready_or_failed(&mut events);
+    let sender = core.sender();
+    for n in 1..=20 {
+        sender
+            .submit_blocking(Command::Ping {
+                request_id: RequestId(n),
+            })
+            .unwrap();
+    }
+    let started = Instant::now();
+    core.shutdown().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let mut answered = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let Event::Pong { request_id } = event {
+            answered.push(request_id.0);
+        }
+    }
+    assert_eq!(answered, (1..=20).collect::<Vec<_>>());
+}
+
+#[test]
+fn shutdown_with_nothing_queued_is_quick() {
+    let (core, mut events) = Core::spawn(FakeBackend::demo_static).unwrap();
+    let _startup = until_ready_or_failed(&mut events);
+    let started = Instant::now();
+    core.shutdown().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "an idle core waited for the drain limit"
+    );
+}
