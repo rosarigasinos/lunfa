@@ -353,3 +353,113 @@ fn the_sound_switch_shows_only_with_a_notifier_that_controls_sound() {
     assert!(!rig.hub.sound_available);
     rig.finish();
 }
+
+/// One of our messages in `chat`, with these reactions: (who, emoji, minutes after start).
+fn ours_with(chat: &str, text: &str, reactions: &[(Option<&str>, &str, u64)]) -> Message {
+    let mut message = Message {
+        from_me: true,
+        sender_name: None,
+        text: text.into(),
+        ..incoming("r-1", chat)
+    };
+    message.extras.reactions = reactions
+        .iter()
+        .map(|(who, emoji, minutes)| lunfa_core::Reaction {
+            emoji: (*emoji).to_owned(),
+            from_me: who.is_none(),
+            sender_name: who.map(str::to_owned),
+            sent_at_ms: crate::format::tests::NOW + minutes * 60_000,
+        })
+        .collect();
+    message
+}
+
+fn update(rig: &mut Rig, message: Message) {
+    rig.hub.apply_events(vec![Event::MessageUpdated {
+        account: Rig::account(),
+        message,
+    }]);
+}
+
+#[test]
+fn a_reaction_to_our_message_notifies_once() {
+    let mut rig = Rig::demo();
+    rig.take_notes();
+    let heart = ours_with("chat-martin", "hola", &[(Some("Martín"), "❤️", 1)]);
+    update(&mut rig, heart.clone());
+    assert_eq!(
+        rig.take_shown(),
+        [("Martín".into(), "Reacted ❤️ to: hola".into())]
+    );
+    // The same reaction in the message's next update (a receipt, say): not again.
+    update(&mut rig, heart);
+    assert_eq!(rig.take_shown(), Vec::<(String, String)>::new());
+    // In a group, the sender's name leads.
+    update(
+        &mut rig,
+        ours_with("group-asado", "", &[(Some("Lucía"), "👍", 2)]),
+    );
+    assert_eq!(
+        rig.take_shown(),
+        [(
+            "Asado del domingo".into(),
+            "Lucía: Reacted 👍 to your message".into()
+        )]
+    );
+    rig.finish();
+}
+
+#[test]
+fn only_new_reactions_from_others_to_our_messages_notify() {
+    let mut rig = Rig::demo();
+    rig.take_notes();
+    // Ours, from the phone.
+    update(&mut rig, ours_with("chat-martin", "a", &[(None, "😂", 1)]));
+    // From before this run started: the phone showed it already.
+    let mut old = ours_with("chat-martin", "b", &[(Some("Martín"), "😮", 0)]);
+    old.extras.reactions[0].sent_at_ms = crate::format::tests::NOW - 60_000;
+    update(&mut rig, old);
+    // On someone else's message.
+    let mut theirs = incoming("t-1", "chat-martin");
+    theirs.extras = ours_with("chat-martin", "", &[(Some("Ana"), "🔥", 1)]).extras;
+    update(&mut rig, theirs);
+    assert_eq!(rig.take_shown(), Vec::<(String, String)>::new());
+    // While the chat is on screen: seen there, and not notified later either.
+    rig.hub.open_chat("chat-martin".to_owned());
+    rig.settle();
+    rig.hub.set_viewing(true);
+    rig.take_notes();
+    let seen = ours_with("chat-martin", "c", &[(Some("Martín"), "🙏", 3)]);
+    update(&mut rig, seen.clone());
+    rig.hub.set_viewing(false);
+    update(&mut rig, seen);
+    assert_eq!(rig.take_shown(), Vec::<(String, String)>::new());
+    rig.finish();
+}
+
+#[test]
+fn reaction_notifications_can_be_turned_off_and_the_switch_is_saved() {
+    let mut rig = Rig::demo();
+    let saved = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&saved);
+    rig.hub.on_settings_changed(Box::new(move |change| {
+        if let Change::Prefs(p) = change {
+            log.borrow_mut().push(p.reactions);
+        }
+    }));
+    assert!(rig.hub.reaction_notifications, "on by default");
+    rig.hub.set_reaction_notifications(false);
+    rig.hub.set_reaction_notifications(false);
+    rig.take_notes();
+    update(
+        &mut rig,
+        ours_with("chat-martin", "hola", &[(Some("Martín"), "❤️", 1)]),
+    );
+    assert_eq!(rig.take_shown(), Vec::<(String, String)>::new());
+    assert!(!rig.hub.reaction_notifications);
+    assert_eq!(*saved.borrow(), [false]);
+    // Messages still notify.
+    rig.arrive(from("n-1", "chat-martin", "Martín", "uno"));
+    assert_eq!(rig.take_shown(), [("Martín".into(), "uno".into())]);
+    rig.finish();
+}

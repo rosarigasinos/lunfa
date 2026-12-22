@@ -2,8 +2,8 @@
 // chats. Every account stays connected, so each shows its own unread count.
 // Shown only with two or more accounts (Main.qml).
 //
-// Reads the hub's `accountList` (hub.rs, sync_accounts): [{id, label, initials, unread,
-// current}]. Ctrl+Shift+1..9 picks an account by its place.
+// Reads the hub's `accountList` (hub.rs, sync_accounts): [{id, label, menuText, initials,
+// unread, current}]. Ctrl+Shift+1..9 picks an account by its place.
 import QtQuick
 import QtQuick.Controls
 

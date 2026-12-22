@@ -16,15 +16,21 @@
 //!   Signal Desktop, where attention needs notifications): with notifications off and
 //!   attention on, the taskbar flashes but nothing pops up.
 //!
+//! - **Reactions to our messages** notify like a message in that chat ("Reacted ❤️ to:
+//!   …"), unless the person turned them off ([`Prefs::reactions`]).
+//!
 //! Which messages count (not our own, not the chat being looked at) is the hub's call: it
 //! knows what is on screen.
 
 use std::collections::{BTreeSet, HashMap};
 
-use lunfa_core::{AccountId, ChatId, ChatKind, ConnectionState, Message};
+use lunfa_core::{AccountId, ChatId, ChatKind, ConnectionState, Message, Reaction};
 
 /// The most characters of a message a notification shows.
 const BODY_MAX_CHARS: usize = 200;
+
+/// The most characters of the reacted-to message a reaction's notification quotes.
+const REACTION_QUOTE_MAX_CHARS: usize = 60;
 
 /// What a notification may say about a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -101,6 +107,9 @@ pub(crate) struct Prefs {
     pub(crate) sound: bool,
     /// What the tray badge counts.
     pub(crate) badge: BadgeCount,
+    /// Someone reacting to one of our messages notifies too. On by default, like Telegram
+    /// Desktop's "Reactions" switch; Signal Desktop notifies reactions to your messages.
+    pub(crate) reactions: bool,
 }
 
 impl Default for Prefs {
@@ -113,6 +122,7 @@ impl Default for Prefs {
             draw_attention: false,
             sound: false,
             badge: BadgeCount::default(),
+            reactions: true,
         }
     }
 }
@@ -257,6 +267,34 @@ impl Notifications {
         })
     }
 
+    /// Someone reacted to `message`, one of ours: notifies like a message in its chat
+    /// ("Reacted ❤️ to: …"). `None` when reaction notifications are off, and whenever
+    /// [`Notifications::incoming`] would say `None`.
+    pub(crate) fn reaction(
+        &mut self,
+        account: &AccountId,
+        chat: ChatInfo<'_>,
+        message: &Message,
+        reaction: &Reaction,
+    ) -> Option<Alert> {
+        if !self.prefs.reactions {
+            return None;
+        }
+        let quoted = one_line(&message.text, REACTION_QUOTE_MAX_CHARS);
+        let text = if quoted.is_empty() {
+            format!("Reacted {} to your message", reaction.emoji)
+        } else {
+            format!("Reacted {} to: {quoted}", reaction.emoji)
+        };
+        let as_message = Message {
+            text,
+            sender_name: reaction.sender_name.clone(),
+            from_me: false,
+            ..message.clone()
+        };
+        self.incoming(account, chat, &as_message)
+    }
+
     /// `chat` now has `unread` unread messages. At 0 its notification closes: it was read,
     /// here or on another device. With [`Privacy::Nothing`] the shared notification closes
     /// once every chat in it is read.
@@ -312,6 +350,11 @@ impl Notifications {
     /// What the tray badge counts. Only the hub uses it; kept here with the other switches.
     pub(crate) fn set_badge(&mut self, badge: BadgeCount) {
         self.prefs.badge = badge;
+    }
+
+    /// Whether reactions to our messages notify.
+    pub(crate) fn set_reactions(&mut self, reactions: bool) {
+        self.prefs.reactions = reactions;
     }
 
     /// Whether incoming messages also draw attention to the window.

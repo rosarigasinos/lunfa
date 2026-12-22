@@ -1,6 +1,10 @@
 //! Desktop notifications, the tray message and the notification settings.
 
 use super::*;
+use lunfa_core::Reaction;
+
+/// How many notified reactions the hub remembers before it starts over.
+const SEEN_REACTIONS_MAX: usize = 10_000;
 
 /// How long a notification draws attention to the window, as Telegram Desktop does it
 /// (`window/notifications_manager.cpp`): until the window is activated, except on macOS,
@@ -93,6 +97,18 @@ pub(super) fn tray_message_clicked(hub: &mut UiHub) {
     }
 }
 
+pub(super) fn set_reaction_notifications(hub: &mut UiHub, on: bool) {
+    if on == hub.notifications.prefs().reactions {
+        return;
+    }
+    hub.notifications.set_reactions(on);
+    update!(
+        hub.reaction_notifications = on,
+        reaction_notifications_changed
+    );
+    (hub.save_settings)(Change::Prefs(hub.notifications.prefs()));
+}
+
 impl UiHub {
     /// Notifies about `message` unless it is ours or its chat is on screen. Before the
     /// queue is drained [`Notifications`] says no.
@@ -127,6 +143,70 @@ impl UiHub {
             }
             if alert.attention {
                 self.attention_requested(ATTENTION_MSEC);
+            }
+        }
+    }
+
+    /// One of our messages changed: notifies about each reaction from someone else that
+    /// is new since this run started and wasn't notified yet. Not while its chat is on
+    /// screen: the person sees the reaction there.
+    pub(super) fn maybe_notify_reactions(&mut self, account: &AccountId, message: &Message) {
+        if !message.from_me {
+            return;
+        }
+        let shown = self.account.as_ref() == Some(account);
+        let on_screen = shown && self.viewing && self.timeline.chat() == Some(&message.chat);
+        let fresh: Vec<Reaction> = message
+            .extras
+            .reactions
+            .iter()
+            .filter(|r| !r.from_me && r.sent_at_ms >= self.started_ms)
+            .filter(|r| {
+                self.seen_reactions.insert((
+                    message.id.clone(),
+                    r.sender_name.clone(),
+                    r.sent_at_ms,
+                ))
+            })
+            .cloned()
+            .collect();
+        if self.seen_reactions.len() > SEEN_REACTIONS_MAX {
+            // Old entries only matter for messages updated again within this run.
+            self.seen_reactions.clear();
+        }
+        if on_screen {
+            return;
+        }
+        for reaction in fresh {
+            let label = self.account_label(account);
+            let list = if shown {
+                Some(&self.chats)
+            } else {
+                self.others.get(account)
+            };
+            let fallback = reaction.sender_name.as_deref().unwrap_or("Someone");
+            let info = match list.and_then(|l| l.get(&message.chat)) {
+                Some(chat) => ChatInfo {
+                    title: &chat.title,
+                    kind: chat.kind,
+                    account: label.as_deref(),
+                },
+                None => ChatInfo {
+                    title: fallback,
+                    kind: ChatKind::Direct,
+                    account: label.as_deref(),
+                },
+            };
+            if let Some(alert) = self
+                .notifications
+                .reaction(account, info, message, &reaction)
+            {
+                if let Some(show) = alert.show {
+                    self.notifier.apply(vec![show]);
+                }
+                if alert.attention {
+                    self.attention_requested(ATTENTION_MSEC);
+                }
             }
         }
     }
