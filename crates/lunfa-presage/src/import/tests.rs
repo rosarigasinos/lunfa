@@ -778,3 +778,75 @@ async fn a_message_seen_live_then_deleted_in_history_is_deleted() {
     assert_eq!(message.text, "");
     db.close().await;
 }
+
+/// A `MessageAttachment` whose locator has `locator`'s extra fields.
+fn located(extra: impl FnOnce(&mut Vec<u8>)) -> proto::MessageAttachment {
+    let mut locator = Vec::new();
+    number(&mut locator, 3, 5000);
+    extra(&mut locator);
+    let mut pointer = Vec::new();
+    field(&mut pointer, 4, b"image/jpeg");
+    field(&mut pointer, 13, &locator);
+    let mut a = Vec::new();
+    field(&mut a, 1, &pointer);
+    proto::MessageAttachment::decode(a.as_slice()).unwrap()
+}
+
+#[test]
+fn attachments_on_the_transit_cdn_keep_where_they_are_and_how_to_check_them() {
+    let on_cdn = |check_tag: u32| {
+        located(|l| {
+            field(l, 1, &[9; 64]);
+            field(l, check_tag, &[6; 32]);
+            field(l, 4, b"cdn-key");
+            number(l, 5, 3);
+        })
+    };
+    let stored = |a: &proto::MessageAttachment| {
+        attachment(a)
+            .unwrap()
+            .pointer
+            .map(|p| StoredPointer::decode(p.as_slice()).unwrap())
+    };
+
+    // The phone checked the plaintext: a hash of it.
+    let hashed = stored(&on_cdn(10)).unwrap();
+    let pointer = hashed.pointer.as_ref().unwrap();
+    assert_eq!(
+        pointer.attachment_identifier,
+        Some(AttachmentIdentifier::CdnKey("cdn-key".into()))
+    );
+    assert_eq!(
+        (pointer.cdn_number, pointer.size, pointer.key.as_deref()),
+        (Some(3), Some(5000), Some(&[9_u8; 64][..]))
+    );
+    assert_eq!(pointer.digest, None);
+    assert_eq!(hashed.plaintext_hash, Some(vec![6; 32]));
+
+    // Never downloaded on the phone: the sender's digest.
+    let digested = stored(&on_cdn(11)).unwrap();
+    assert_eq!(digested.pointer.unwrap().digest, Some(vec![6; 32]));
+    assert_eq!(digested.plaintext_hash, None);
+
+    // No CDN copy, a short key or nothing to check against: a description only.
+    let no_cdn = located(|l| {
+        field(l, 1, &[9; 64]);
+        field(l, 10, &[6; 32]);
+    });
+    let short_key = located(|l| {
+        field(l, 1, &[9; 32]);
+        field(l, 10, &[6; 32]);
+        field(l, 4, b"cdn-key");
+        number(l, 5, 3);
+    });
+    let unchecked = located(|l| {
+        field(l, 1, &[9; 64]);
+        field(l, 4, b"cdn-key");
+        number(l, 5, 3);
+    });
+    for a in [no_cdn, short_key, unchecked] {
+        assert_eq!(stored(&a), None);
+    }
+    // The key never reaches a log.
+    assert!(!format!("{:?}", on_cdn(10)).contains("cdn-key"));
+}

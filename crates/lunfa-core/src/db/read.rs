@@ -206,6 +206,42 @@ impl AppDb {
         Ok(messages.into_iter().next())
     }
 
+    /// One attachment of a message in `chat`, with the backend's pointer to fetch it;
+    /// `None` if there is no such chat, message or attachment.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read, or holds a value it does not allow.
+    pub async fn attachment(
+        &self,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<Option<StoredAttachment>, DbError> {
+        // Ids are positions ("0", "1", ...); anything else names no attachment.
+        let Ok(position) = attachment.as_str().parse::<u32>() else {
+            return Ok(None);
+        };
+        let row = sqlx::query(
+            "SELECT a.position, a.content_type, a.size_bytes, a.width, a.height, a.blurhash, \
+                 a.file_name, a.voice_note, a.state, a.pointer \
+             FROM attachments a JOIN messages m ON m.seq = a.message \
+             WHERE m.id = ? AND m.chat = ? AND a.position = ?",
+        )
+        .bind(message.as_str())
+        .bind(chat.as_str())
+        .bind(i64::from(position))
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(StoredAttachment {
+            summary: self::attachment(&row)?,
+            pointer: row.try_get("pointer")?,
+        }))
+    }
+
     /// Up to `limit` messages of `chat` in `window`, oldest first, with their
     /// attachments, reactions and mentions, and whether more remain past the far end
     /// (older for [`Window::Before`], newer for [`Window::From`]).
@@ -455,6 +491,26 @@ fn message_kind_from_str(value: &str) -> Option<MessageKind> {
     ]
     .into_iter()
     .find(|kind| super::write::message_kind_str(*kind) == value)
+}
+
+/// An attachment as [`AppDb::attachment`] reads it: what the timeline shows, and the
+/// backend's pointer to fetch its bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoredAttachment {
+    /// What the timeline shows.
+    pub summary: AttachmentSummary,
+    /// What the backend saved to fetch it ([`NewAttachment::pointer`](super::NewAttachment::pointer));
+    /// `None` if it can't be fetched. Holds its key: never log it.
+    pub pointer: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for StoredAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredAttachment")
+            .field("summary", &self.summary)
+            .field("pointer", &self.pointer.as_ref().map(|_| ".."))
+            .finish()
+    }
 }
 
 fn attachment(row: &SqliteRow) -> Result<AttachmentSummary, DbError> {

@@ -21,9 +21,10 @@
 //!   and a message must not outlive its timer), view-once media, chat updates,
 //!   payments, polls and the rest of `ChatItem.item`; SMS history; frames that don't
 //!   decode (one bad frame costs only itself).
-//! - **Attachments** are described (type, size, dimensions, blurhash) but not yet
-//!   downloadable: the archive's `FilePointer` is not Signal's `AttachmentPointer`, and
-//!   fetching imported media is #32 and #61.
+//! - **Attachments** are described (type, size, dimensions, blurhash), and those the
+//!   phone put on Signal's transit CDN (about the last 45 days of media) keep where they
+//!   are and their key, so they load when shown (#166, `src/attachments.rs`). Older ones
+//!   stay descriptions only: they need Signal's paid media backups.
 //! - **Nothing identifying is kept from contacts but a display name.** Phone numbers in
 //!   the archive are never read (`Contact.e164` is not decoded).
 
@@ -37,7 +38,11 @@ use lunfa_core::{AttachmentState, ChatId, ChatKind, MessageKind, MessageStatus};
 use presage::libsignal_service::protocol::{Aci, Pni, ServiceId};
 use prost::Message as _;
 
+use presage::proto::AttachmentPointer;
+use presage::proto::attachment_pointer::AttachmentIdentifier;
+
 use crate::archive::{ArchiveError, FrameReader};
+use crate::attachments::StoredPointer;
 use crate::convert::{self, Chat};
 
 /// The title of an imported group without one.
@@ -562,6 +567,11 @@ fn attachment(attachment: &proto::MessageAttachment) -> Option<NewAttachment> {
         || ["image/", "video/", "audio/"]
             .iter()
             .any(|p| content_type.starts_with(p));
+    let stored = pointer
+        .locator_info
+        .as_ref()
+        .and_then(|l| stored_pointer(l, &content_type))
+        .map(|p| p.to_bytes());
     Some(NewAttachment {
         size_bytes: pointer
             .locator_info
@@ -578,7 +588,38 @@ fn attachment(attachment: &proto::MessageAttachment) -> Option<NewAttachment> {
         voice_note,
         content_type,
         state: AttachmentState::NotDownloaded,
-        pointer: None,
+        pointer: stored,
+    })
+}
+
+/// Where a transit-CDN copy of the attachment is and how to check and decrypt it; `None`
+/// if the archive gives no CDN copy, no key, or nothing to check the bytes against.
+fn stored_pointer(locator: &proto::LocatorInfo, content_type: &str) -> Option<StoredPointer> {
+    let cdn_key = locator.transit_cdn_key.clone().filter(|k| !k.is_empty())?;
+    let cdn_number = locator.transit_cdn_number?;
+    if locator.key.len() != 64 {
+        return None;
+    }
+    let (digest, plaintext_hash) = match &locator.integrity_check {
+        Some(proto::IntegrityCheck::PlaintextHash(hash)) if !hash.is_empty() => {
+            (None, Some(hash.clone()))
+        }
+        Some(proto::IntegrityCheck::EncryptedDigest(digest)) if !digest.is_empty() => {
+            (Some(digest.clone()), None)
+        }
+        _ => return None,
+    };
+    Some(StoredPointer {
+        pointer: Some(AttachmentPointer {
+            attachment_identifier: Some(AttachmentIdentifier::CdnKey(cdn_key)),
+            cdn_number: Some(cdn_number),
+            content_type: Some(content_type.to_owned()),
+            key: Some(locator.key.clone()),
+            size: Some(locator.size),
+            digest,
+            ..AttachmentPointer::default()
+        }),
+        plaintext_hash,
     })
 }
 
@@ -895,10 +936,44 @@ mod proto {
         pub(super) locator_info: Option<LocatorInfo>,
     }
 
+    /// Holds the attachment's key and CDN location: never logged.
     #[derive(Clone, PartialEq, prost::Message)]
+    #[prost(skip_debug)]
     pub(super) struct LocatorInfo {
+        #[prost(bytes = "vec", tag = "1")]
+        pub(super) key: Vec<u8>,
+        #[prost(oneof = "IntegrityCheck", tags = "10, 11")]
+        pub(super) integrity_check: Option<IntegrityCheck>,
         #[prost(uint32, tag = "3")]
         pub(super) size: u32,
+        #[prost(string, optional, tag = "4")]
+        pub(super) transit_cdn_key: Option<String>,
+        #[prost(uint32, optional, tag = "5")]
+        pub(super) transit_cdn_number: Option<u32>,
+    }
+
+    impl std::fmt::Debug for LocatorInfo {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("LocatorInfo")
+                .field("size", &self.size)
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// `LocatorInfo.integrityCheck`.
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[prost(skip_debug)]
+    pub(super) enum IntegrityCheck {
+        #[prost(bytes, tag = "10")]
+        PlaintextHash(Vec<u8>),
+        #[prost(bytes, tag = "11")]
+        EncryptedDigest(Vec<u8>),
+    }
+
+    impl std::fmt::Debug for IntegrityCheck {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("IntegrityCheck")
+        }
     }
 }
 
