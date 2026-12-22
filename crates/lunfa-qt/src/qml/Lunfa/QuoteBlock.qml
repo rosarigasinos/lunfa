@@ -56,6 +56,10 @@ Rectangle {
         }
     }
 
+    Accessible.role: block.canJump ? Accessible.Button : Accessible.StaticText
+    Accessible.name: qsTr("Reply to %1: %2").arg(who.text).arg(what.text)
+    Accessible.onPressAction: if (block.canJump) block.activated(block.quote.key)
+
     MouseArea {
         anchors.fill: parent
         enabled: block.canJump

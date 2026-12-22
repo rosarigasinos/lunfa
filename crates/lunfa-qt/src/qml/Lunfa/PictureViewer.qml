@@ -107,8 +107,12 @@ Rectangle {
         text: "✕"
         color: "white"
         font.pixelSize: 20
+        Accessible.role: Accessible.Button
+        Accessible.name: qsTr("Close picture")
+        Accessible.onPressAction: viewer.closeRequested()
     }
 
+    // a11y: backdrop (Esc and the ✕ close it)
     MouseArea {
         anchors.fill: parent
         onClicked: viewer.closeRequested()

@@ -262,6 +262,8 @@ Rectangle {
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
         readonly property real sideMargin: Math.max(16, (width - 760) / 2)
+        Accessible.role: Accessible.List
+        Accessible.name: qsTr("Messages")
 
         delegate: MessageDelegate {
             width: timeline.width
@@ -365,6 +367,10 @@ Rectangle {
         visible: opacity > 0
         Behavior on opacity { NumberAnimation { duration: 120 } }
 
+        Accessible.role: Accessible.Button
+        Accessible.name: pane.canJumpBack ? qsTr("Back to where you were") : qsTr("Go to the newest message")
+        Accessible.onPressAction: jumpArea.clicked(null)
+
         Text {
             anchors.centerIn: parent
             text: "⌄"
@@ -374,6 +380,7 @@ Rectangle {
         }
 
         MouseArea {
+            id: jumpArea
             anchors.fill: parent
             cursorShape: Qt.PointingHandCursor
             onClicked: {
@@ -403,6 +410,11 @@ Rectangle {
         visible: height > 0
         color: notice ? Theme.field : Theme.dangerSoft
         Behavior on height { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+        // Read out when it appears; pressing it dismisses it, like a click.
+        Accessible.role: Accessible.AlertMessage
+        Accessible.name: errorBar.message
+        Accessible.description: qsTr("Click to dismiss")
+        Accessible.onPressAction: errorBar.message = ""
 
         Rectangle {
             anchors { left: parent.left; right: parent.right; top: parent.top }

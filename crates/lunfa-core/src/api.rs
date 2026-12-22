@@ -189,6 +189,39 @@ pub enum Command {
         /// The newest message read; every message up to it counts as read.
         up_to: MessageId,
     },
+    /// Keep a chat's unsent draft on this device, so it's back when the chat (or Lunfa)
+    /// opens again; an empty `text` clears it. Never sent anywhere. The answer is
+    /// [`Event::ChatStateSaved`]; the chat's rows carry it as `draft` from then on.
+    SetDraft {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// The draft: at most [`TEXT_MAX_CHARS`] characters; empty clears it.
+        text: String,
+    },
+    /// Keep where a chat's timeline was left on this device: `message` and an `offset`.
+    /// No `message` clears it (at the newest message). The answer is [`Event::ChatStateSaved`]; the chat's rows carry it as
+    /// `scroll_anchor` from then on.
+    SetScrollAnchor {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// The message at the anchor; none clears it.
+        #[serde(default)]
+        message: Option<MessageId>,
+        /// An opaque number the UI owns and reads back as it wrote it; the core never
+        /// interprets it. It only makes sense on this device, at this window size. (The
+        /// Qt UI stores how far the message's bottom is below the view's bottom edge,
+        /// in pixels.)
+        #[serde(default)]
+        offset: i32,
+    },
     /// Load an attachment's bytes, in memory, for the UI to draw or play. The answer is
     /// [`Event::AttachmentData`]. If the bytes are not on this device yet the backend
     /// fetches them first, and answers when the fetch is done. The attachment's new state
@@ -273,6 +306,8 @@ impl Command {
             | Self::SendText { request_id, .. }
             | Self::EditText { request_id, .. }
             | Self::MarkRead { request_id, .. }
+            | Self::SetDraft { request_id, .. }
+            | Self::SetScrollAnchor { request_id, .. }
             | Self::LoadAttachment { request_id, .. } => *request_id,
         }
     }
@@ -440,6 +475,16 @@ pub enum Event {
         /// The message as it is now.
         message: Message,
     },
+    /// Answer to [`Command::SetDraft`] and [`Command::SetScrollAnchor`]: saved. Nothing
+    /// is pushed: the UI that set it already knows.
+    ChatStateSaved {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+    },
     /// Answer to [`Command::MarkRead`]. The new unread count follows as
     /// [`Event::ChatUpdated`].
     MarkedRead {
@@ -518,6 +563,7 @@ impl Event {
             | Self::MessageSent { request_id, .. }
             | Self::MessageEdited { request_id, .. }
             | Self::MarkedRead { request_id, .. }
+            | Self::ChatStateSaved { request_id, .. }
             | Self::AttachmentData { request_id, .. }
             | Self::Log { request_id, .. } => Some(*request_id),
             Self::StartupState { request_id, .. }
@@ -787,6 +833,14 @@ impl CommandKind {
                 "Mark a chat read up to a message; the new unread count follows as chat_updated.",
                 EventKind::MarkedRead,
             ),
+            Self::SetDraft => (
+                "Keep a chat's unsent draft on this device (empty clears it).",
+                EventKind::ChatStateSaved,
+            ),
+            Self::SetScrollAnchor => (
+                "Keep where a chat's timeline was left on this device (no message clears it).",
+                EventKind::ChatStateSaved,
+            ),
             Self::LoadAttachment => (
                 "Load an attachment's thumbnail or whole file, in memory (base64).",
                 EventKind::AttachmentData,
@@ -857,6 +911,19 @@ impl CommandKind {
                 account: example_account(),
                 chat: example_chat(),
                 up_to: MessageId::new_unchecked(crate::fake::DEMO_EXAMPLE_MESSAGE),
+            },
+            Self::SetDraft => Command::SetDraft {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                text: "nos vemos el sáb".to_owned(),
+            },
+            Self::SetScrollAnchor => Command::SetScrollAnchor {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                message: Some(MessageId::new_unchecked(crate::fake::DEMO_EXAMPLE_MESSAGE)),
+                offset: -24,
             },
             Self::LoadAttachment => Command::LoadAttachment {
                 request_id,

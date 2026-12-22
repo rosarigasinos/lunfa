@@ -472,6 +472,7 @@ impl Pending {
             chats = report.chats,
             inserted = report.messages_inserted,
             merged = report.messages_merged,
+            edited = report.edited,
             "imported the history archive"
         );
         Ok(HistoryTransfer::Imported(summary, report))

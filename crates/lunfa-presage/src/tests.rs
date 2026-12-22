@@ -164,6 +164,27 @@ fn chats_and_messages_come_from_the_app_db_once_it_holds_everything() {
             .await
             .unwrap_err();
         assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound);
+
+        // Drafts and scroll anchors go to the app database and come back on the rows.
+        Box::pin(b.set_draft(&account, &chat, Some("mate")))
+            .await
+            .unwrap();
+        let from = MessageId::try_from("5:me").unwrap();
+        Box::pin(b.set_scroll_anchor(&account, &chat, Some((&from, 8))))
+            .await
+            .unwrap();
+        let chats = Box::pin(b.chats(&account)).await.unwrap();
+        assert_eq!(chats[0].draft.as_deref(), Some("mate"));
+        assert_eq!(chats[0].scroll_anchor, Some((from, 8)));
+        let err = Box::pin(b.set_draft(&account, &unknown, Some("x")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound);
+        let other = AccountId::try_from("nobody").unwrap();
+        let err = Box::pin(b.set_draft(&other, &chat, Some("x")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound);
         db.close().await;
     });
 }

@@ -222,6 +222,24 @@ impl Backend for PresageBackend {
         Box::pin(self.send(account, chat, text)).await
     }
 
+    async fn set_draft(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: Option<&str>,
+    ) -> Result<(), BackendError> {
+        Box::pin(self.save_draft(account, chat, text)).await
+    }
+
+    async fn set_scroll_anchor(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        anchor: Option<(&MessageId, i32)>,
+    ) -> Result<(), BackendError> {
+        Box::pin(self.save_scroll_anchor(account, chat, anchor)).await
+    }
+
     async fn mark_read(
         &self,
         account: &AccountId,
