@@ -36,6 +36,8 @@ struct UiSettings {
     notification_sound: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     badge_count: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notification_reactions: Option<bool>,
     /// Shortcut overrides: action id → keys ("" turns one off).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     shortcuts: BTreeMap<String, String>,
@@ -92,6 +94,9 @@ pub(crate) fn load(path: &Path) -> Prefs {
         draw_attention: settings
             .notification_draw_attention
             .unwrap_or(defaults.draw_attention),
+        reactions: settings
+            .notification_reactions
+            .unwrap_or(defaults.reactions),
     }
 }
 
@@ -134,6 +139,7 @@ fn save(path: &Path, pending: Pending) -> Result<()> {
         settings.notification_draw_attention = Some(prefs.draw_attention);
         settings.notification_sound = Some(prefs.sound);
         settings.badge_count = Some(prefs.badge.as_str().to_owned());
+        settings.notification_reactions = Some(prefs.reactions);
     }
     if let Some(shortcuts) = pending.shortcuts {
         settings.shortcuts = shortcuts;
@@ -207,6 +213,7 @@ mod tests {
         draw_attention: true,
         sound: true,
         badge: BadgeCount::Chats,
+        reactions: false,
     };
 
     #[test]
