@@ -125,6 +125,9 @@ fn the_unread_total_follows_the_chat_list() {
     rig.hub.set_viewing(true);
     rig.hub.open_chat("chat-martin".to_owned());
     rig.settle();
+    // It opens at the unread line; scrolled down to the newest, QML reports viewing.
+    rig.hub.set_viewing(true);
+    rig.settle();
     assert_eq!(rig.hub.unread_total, sum - 2, "Martín's 2 were read");
     let total = u32::try_from(sum - 2).unwrap();
     assert_eq!(rig.hub.tray_icon, crate::tray::icon_file(total));

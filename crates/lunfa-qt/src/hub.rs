@@ -710,6 +710,10 @@ impl UiHub {
     /// a quote pointed to.
     #[qsignal]
     fn message_jump(&mut self, index: i32);
+    /// Open the chat at row `index` (newest is 0), the first unread message: its "unread
+    /// messages" line near the top of the view.
+    #[qsignal]
+    fn scroll_to_unread(&mut self, index: i32);
     #[qsignal]
     fn unread_total_changed(&mut self);
     #[qsignal]
