@@ -249,7 +249,7 @@ impl Importer<'_> {
 
     async fn item(&mut self, item: proto::ChatItem) -> Result<(), ImportError> {
         use proto::chat_item::{Direction, Item};
-        let Some((_, chat)) = self.chats.get(&item.chat_id).cloned() else {
+        let Some((target, chat)) = self.chats.get(&item.chat_id).cloned() else {
             self.report.skip("no_chat");
             return Ok(());
         };
@@ -257,6 +257,9 @@ impl Importer<'_> {
             Some(Item::StandardMessage(message)) => Content::Standard(message),
             Some(Item::StickerMessage(sticker)) => Content::Sticker(sticker),
             Some(Item::RemoteDeletedMessage(_) | Item::AdminDeletedMessage(_)) => Content::Deleted,
+            Some(Item::UpdateMessage(proto::ChatUpdateMessage {
+                individual_call: Some(call),
+            })) => Content::Call(call),
             other => {
                 self.report.skip(match other {
                     Some(Item::ViewOnceMessage(_)) => "view_once",
@@ -275,9 +278,23 @@ impl Importer<'_> {
             self.report.skip("disappearing");
             return Ok(());
         }
-        let (author, from_me) = match (self.recipients.get(&item.author_id), &item.direction) {
-            (Some(Who::Me), Some(Direction::Outgoing(_))) => (ServiceId::from(self.me), true),
-            (Some(Who::Person(id, _)), Some(Direction::Incoming(_))) => (*id, false),
+        let (author, from_me) = match (
+            &content,
+            self.recipients.get(&item.author_id),
+            &item.direction,
+        ) {
+            // A call's row is directionless; the call says which way it went, and a
+            // 1:1 call is always between us and the chat's person.
+            (Content::Call(call), _, _) => match (call.outgoing(), &target) {
+                (true, Chat::Direct(_)) => (ServiceId::from(self.me), true),
+                (false, Chat::Direct(person)) => (*person, false),
+                _ => {
+                    self.report.skip("call_not_direct");
+                    return Ok(());
+                }
+            },
+            (_, Some(Who::Me), Some(Direction::Outgoing(_))) => (ServiceId::from(self.me), true),
+            (_, Some(Who::Person(id, _)), Some(Direction::Incoming(_))) => (*id, false),
             _ => {
                 self.report.skip("no_author");
                 return Ok(());
@@ -331,6 +348,14 @@ impl Importer<'_> {
                 None,
                 Vec::new(),
                 sticker.reactions,
+            ),
+            Content::Call(call) => (
+                MessageKind::Call,
+                Some(call.text().to_owned()),
+                Vec::new(),
+                None,
+                Vec::new(),
+                Vec::new(),
             ),
             Content::Deleted => (
                 MessageKind::Text,
@@ -444,6 +469,33 @@ enum Content {
     Sticker(proto::StickerMessage),
     /// Deleted for everyone, by its author or a group admin.
     Deleted,
+    /// A 1:1 voice or video call.
+    Call(proto::IndividualCall),
+}
+
+impl proto::IndividualCall {
+    /// `Direction.OUTGOING`; anything else counts as incoming, as Backups.proto says.
+    fn outgoing(&self) -> bool {
+        self.direction == 2
+    }
+
+    /// Its row's text, as the live path words it (`convert`): `State.NOT_ACCEPTED`
+    /// of an incoming call is "Declined", `MISSED` and `MISSED_NOTIFICATION_PROFILE`
+    /// "Missed"; accepted and unknown keep "Incoming". `Type.VIDEO_CALL` is video,
+    /// anything else voice.
+    fn text(&self) -> &'static str {
+        let video = self.r#type == 2;
+        match (self.outgoing(), self.state, video) {
+            (true, _, false) => convert::OUTGOING_VOICE_CALL,
+            (true, _, true) => convert::OUTGOING_VIDEO_CALL,
+            (false, 2, false) => convert::DECLINED_VOICE_CALL,
+            (false, 2, true) => convert::DECLINED_VIDEO_CALL,
+            (false, 3 | 4, false) => convert::MISSED_VOICE_CALL,
+            (false, 3 | 4, true) => convert::MISSED_VIDEO_CALL,
+            (false, _, false) => convert::INCOMING_VOICE_CALL,
+            (false, _, true) => convert::INCOMING_VIDEO_CALL,
+        }
+    }
 }
 
 /// The @mentions among a body's ranges (the rest are styles), in order. A mention
@@ -685,6 +737,25 @@ mod proto {
         }
     }
 
+    /// `ChatUpdateMessage`: only its `individualCall` (tag 7) is read; the other
+    /// updates are skipped.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct ChatUpdateMessage {
+        #[prost(message, optional, tag = "7")]
+        pub(super) individual_call: Option<IndividualCall>,
+    }
+
+    /// `IndividualCall`, with its enums as numbers (see `IndividualCall::text`).
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct IndividualCall {
+        #[prost(int32, tag = "2")]
+        pub(super) r#type: i32,
+        #[prost(int32, tag = "3")]
+        pub(super) direction: i32,
+        #[prost(int32, tag = "4")]
+        pub(super) state: i32,
+    }
+
     #[derive(Clone, PartialEq, prost::Message)]
     pub(super) struct Chat {
         #[prost(uint64, tag = "1")]
@@ -736,7 +807,7 @@ mod proto {
             #[prost(message, tag = "14")]
             RemoteDeletedMessage(super::Opaque),
             #[prost(message, tag = "15")]
-            UpdateMessage(super::Opaque),
+            UpdateMessage(super::ChatUpdateMessage),
             #[prost(message, tag = "16")]
             PaymentNotification(super::Opaque),
             #[prost(message, tag = "17")]
