@@ -129,6 +129,15 @@ pub(crate) async fn run(
         }
         Err(err) => tracing::warn!(error = %err, "could not copy history into the app database"),
     }
+    // Reactions, edits and deletes that waited too long for their message: once per run.
+    match crate::now_ms() {
+        Ok(now) => match db.drop_stale_changes(now).await {
+            Ok(0) => {}
+            Ok(dropped) => tracing::info!(dropped, "dropped changes whose message never came"),
+            Err(err) => tracing::warn!(error = %err, "could not drop stale waiting changes"),
+        },
+        Err(err) => tracing::warn!(error = %err, "could not drop stale waiting changes"),
+    }
     // Group messages that came before their group's chat row (the receive path pushes
     // the message first), saved once the row arrives.
     let mut waiting: Vec<Message> = Vec::new();

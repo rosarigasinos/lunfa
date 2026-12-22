@@ -670,6 +670,122 @@ async fn a_history_bigger_than_one_batch_arrives_whole() {
     db.close().await;
 }
 
+/// `StickerMessage` with an optional emoji and reactions.
+fn sticker(emoji: Option<&str>, reactions: &[(u64, &str, u64)]) -> Vec<u8> {
+    let mut s = Vec::new();
+    field(&mut s, 1, &[0xaa; 16]); // packId
+    field(&mut s, 2, &[0xbb; 32]); // packKey
+    number(&mut s, 3, 7); // stickerId
+    if let Some(emoji) = emoji {
+        field(&mut s, 4, emoji.as_bytes());
+    }
+    let mut m = Vec::new();
+    field(&mut m, 1, &s);
+    for (author, emoji, sent) in reactions {
+        let mut r = Vec::new();
+        field(&mut r, 1, emoji.as_bytes());
+        number(&mut r, 2, *author);
+        number(&mut r, 3, *sent);
+        field(&mut m, 2, &r);
+    }
+    m
+}
+
+fn stickers_and_deletes() -> Vec<u8> {
+    let mut f = Vec::new();
+    recipient(&mut f, 1, 5, &[]); // Self
+    recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
+    chat(&mut f, 10, 2);
+    let mut s = Item::incoming(10, 2, 1000, sticker(Some("🧉"), &[(1, "❤️", 1100)]));
+    s.kind = 13;
+    s.write(&mut f);
+    let mut bare = Item::outgoing(10, 2000, 4, sticker(None, &[]));
+    bare.kind = 13;
+    bare.write(&mut f);
+    let mut gone = Item::incoming(10, 2, 3000, Vec::new());
+    gone.kind = 14; // RemoteDeletedMessage
+    gone.write(&mut f);
+    let mut by_admin = Item::incoming(10, 2, 4000, Vec::new());
+    by_admin.kind = 22; // AdminDeletedMessage
+    by_admin.write(&mut f);
+    archive(&f)
+}
+
+#[tokio::test]
+async fn stickers_and_deleted_messages_are_imported_as_live_ones_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let report = import(&*stickers_and_deletes(), me(), &db).await.unwrap();
+    assert_eq!(report.messages_inserted, 4);
+    assert_eq!(report.reactions, 1);
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+
+    let chats = db.chats().await.unwrap();
+    let ana = chat_of(&chats, "Ana");
+    let page = db.messages(&ana.id, None, 10).await.unwrap();
+    let rows: Vec<_> = page
+        .messages
+        .iter()
+        .map(|m| {
+            (
+                m.text.as_str(),
+                m.from_me,
+                m.extras.kind,
+                m.extras.deleted,
+                m.extras.reactions.len(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("🧉", false, MessageKind::Sticker, false, 1),
+            ("", true, MessageKind::Sticker, false, 0),
+            ("", false, MessageKind::Text, true, 0),
+            ("", false, MessageKind::Text, true, 0),
+        ]
+    );
+    // The same ids the live path gives them, so a live copy merges.
+    let ana_sid: ServiceId = Aci::from_uuid_bytes(ANA).into();
+    assert_eq!(
+        page.messages[2].id,
+        convert::message_id(3000, &ana_sid).unwrap()
+    );
+
+    let again = import(&*stickers_and_deletes(), me(), &db).await.unwrap();
+    assert_eq!((again.messages_inserted, again.messages_merged), (0, 4));
+    assert_eq!(db.messages(&ana.id, None, 10).await.unwrap(), page);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_message_seen_live_then_deleted_in_history_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let ana_sid: ServiceId = Aci::from_uuid_bytes(ANA).into();
+    let mut f = Vec::new();
+    recipient(&mut f, 1, 5, &[]);
+    recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
+    chat(&mut f, 10, 2);
+    Item::incoming(10, 2, 3000, standard("ups", &[], &[])).write(&mut f);
+    import(&*archive(&f), me(), &db).await.unwrap();
+
+    let mut f = Vec::new();
+    recipient(&mut f, 1, 5, &[]);
+    recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
+    chat(&mut f, 10, 2);
+    let mut gone = Item::incoming(10, 2, 3000, Vec::new());
+    gone.kind = 14;
+    gone.write(&mut f);
+    import(&*archive(&f), me(), &db).await.unwrap();
+
+    let id = convert::message_id(3000, &ana_sid).unwrap();
+    let message = db.message(&id).await.unwrap().unwrap();
+    assert!(message.extras.deleted);
+    assert_eq!(message.text, "");
+    db.close().await;
+}
+
 #[tokio::test]
 async fn chats_muted_on_the_phone_stay_muted() {
     let dir = tempfile::tempdir().unwrap();

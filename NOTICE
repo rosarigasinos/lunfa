@@ -56,3 +56,6 @@ Where code is copied, the original copyright notice is kept in the file.
   (ts/services/backups/crypto.preload.ts), followed in
   crates/lunfa-presage/src/archive.rs and transfer.rs. Copyright Signal
   Messenger, LLC, AGPL-3.0-only.
+- blurhash (https://github.com/woltapp/blurhash, MIT, Copyright (c) 2018 Wolt
+  Enterprises), Algorithm.md and C/decode.c: the decoding algorithm, written anew in
+  crates/lunfa-qt/src/blurhash.rs.

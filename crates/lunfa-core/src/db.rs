@@ -36,7 +36,7 @@ pub use history::PendingHistory;
 pub use read::PREVIEW_MAX_CHARS;
 pub use write::{
     Batch, Change, NewAttachment, NewChat, NewExtras, NewMention, NewMessage, NewQuote,
-    RecipientId, Saved,
+    PENDING_CHANGE_MAX_AGE_MS, RecipientId, Saved,
 };
 
 /// The app database's file name inside an account directory.

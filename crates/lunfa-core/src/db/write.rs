@@ -18,7 +18,8 @@
 //!
 //! - **Changes wait for their message** (#32, `SPEC.md` Receiving). A reaction, edit or
 //!   delete for a message not saved yet is kept in `pending_changes` and applied when the
-//!   message is saved. Only a message's author may edit or delete it.
+//!   message is saved. Only a message's author may edit or delete it. A change that
+//!   waited [`PENDING_CHANGE_MAX_AGE_MS`] is dropped ([`AppDb::drop_stale_changes`]).
 //!
 //! Reading back (the chat list and timeline) is in `read.rs`.
 
@@ -28,6 +29,12 @@ use sqlx::sqlite::SqliteConnection;
 use sqlx::{Connection as _, Sqlite, Transaction};
 
 use super::{AppDb, DbError};
+
+/// How long a reaction, edit or delete waits for a message not saved yet before
+/// [`AppDb::drop_stale_changes`] drops it: 30 days. Long enough for a Link & Sync import
+/// that resumes days later to bring the message; a change older than that waits for a
+/// message that won't come.
+pub const PENDING_CHANGE_MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 use crate::chat::{
     AttachmentState, ChatId, ChatKind, InvalidId, MessageId, MessageKind, MessageStatus,
     check_opaque,
@@ -523,6 +530,24 @@ impl AppDb {
         Ok(change)
     }
 
+    /// Drops the reactions, edits and deletes that waited longer than
+    /// [`PENDING_CHANGE_MAX_AGE_MS`] for their message (by our clock when they arrived,
+    /// up to `now_ms`): that message is not coming. Returns how many were dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Invalid`] if `now_ms` does not fit; [`DbError::Sql`] if the database
+    /// cannot be written.
+    pub async fn drop_stale_changes(&self, now_ms: u64) -> Result<u64, DbError> {
+        let now = to_i64(now_ms, "now_ms")?;
+        let max_age = to_i64(PENDING_CHANGE_MAX_AGE_MS, "max age")?;
+        let done = sqlx::query("DELETE FROM pending_changes WHERE received_at_ms < ?")
+            .bind(now.saturating_sub(max_age))
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected())
+    }
+
     /// Rewrites a call's line once its outcome is known, as "Missed voice call" (#32).
     /// Only a call row is touched, and only if its text changes. Returns whether it did.
     ///
@@ -858,6 +883,26 @@ impl Batch {
         sent_at_ms: u64,
     ) -> Result<bool, DbError> {
         save_reaction(&mut self.tx, message, author, emoji, sent_at_ms).await
+    }
+
+    /// Marks `target` deleted for everyone, as [`AppDb::delete_message`] does, for a
+    /// tombstone in imported history: its row stays, its body, attachments, quote,
+    /// mentions and reactions go. Only the author may. Unlike a live delete, nothing is
+    /// kept for a message not saved yet: history has no later copy to wait for, so that
+    /// is [`Change::Ignored`].
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written; the batch stays usable.
+    pub async fn mark_deleted(
+        &mut self,
+        target: &MessageId,
+        author: &RecipientId,
+    ) -> Result<Change, DbError> {
+        match target_seq(&mut self.tx, target, author).await? {
+            Target::Found(seq) => apply_delete(&mut self.tx, seq).await,
+            Target::Missing | Target::NotTheirs => Ok(Change::Ignored),
+        }
     }
 
     /// Commits everything saved in this batch.

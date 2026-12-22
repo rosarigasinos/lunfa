@@ -6,6 +6,7 @@
 //! on its own thread, outside every QML object, and events reach the UI in batches.
 
 mod attachments;
+mod blurhash;
 mod chats;
 mod demo;
 mod desktop;
@@ -430,10 +431,9 @@ fn run(args: &Args) -> Result<ExitCode> {
     app.set_initial_property("screenshotPath", &QString::from(screenshot.as_str()));
     let delay = i32::try_from(args.screenshot_delay_ms).unwrap_or(i32::MAX);
     app.set_initial_property("screenshotDelay", &delay);
-    let send = args.screenshot_failed_send.as_deref().unwrap_or_default();
-    app.set_initial_property("screenshotFailedSend", &QString::from(send));
-    let picture = args.screenshot_open_picture.as_deref().unwrap_or_default();
-    app.set_initial_property("screenshotOpenPicture", &QString::from(picture));
+    let (mode, arg) = screenshot_mode(args);
+    app.set_initial_property("screenshotMode", &QString::from(mode));
+    app.set_initial_property("screenshotArg", &QString::from(arg));
     // Force light or dark (`LUNFA_COLOR_SCHEME`); empty follows the system.
     let scheme = match std::env::var("LUNFA_COLOR_SCHEME").as_deref() {
         Ok("light") => "light",
@@ -442,12 +442,6 @@ fn run(args: &Args) -> Result<ExitCode> {
     };
     app.set_initial_property("colorScheme", &QString::from(scheme));
     app.set_initial_property("trayAvailable", &tray_available());
-    app.set_initial_property("screenshotShortcuts", &args.screenshot_shortcuts);
-    app.set_initial_property("screenshotSettings", &args.screenshot_settings);
-    app.set_initial_property("screenshotScrollCheck", &args.screenshot_scroll_check);
-    app.set_initial_property("screenshotEditJump", &args.screenshot_edit_jump);
-    let search = args.screenshot_search.as_deref().unwrap_or_default();
-    app.set_initial_property("screenshotSearch", &QString::from(search));
     load_main_qml(&mut app)?;
 
     let code = app.run();
@@ -462,6 +456,27 @@ fn run(args: &Args) -> Result<ExitCode> {
         Ok(code) => ExitCode::from(code),
         Err(_) => ExitCode::FAILURE,
     })
+}
+
+/// The screenshot run's mode (ScreenshotRun.qml, `modes`) and its argument, from the
+/// `--screenshot-*` flags. One mode per run: when several are given, the first in this
+/// order wins, as before the modes were a table.
+fn screenshot_mode(args: &Args) -> (&'static str, &str) {
+    let flag = |on: bool, mode| on.then_some((mode, ""));
+    fn text<'a>(value: &'a Option<String>, mode: &'static str) -> Option<(&'static str, &'a str)> {
+        value
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .map(|v| (mode, v))
+    }
+    text(&args.screenshot_search, "search")
+        .or_else(|| flag(args.screenshot_scroll_check, "scroll-check"))
+        .or_else(|| flag(args.screenshot_settings, "settings"))
+        .or_else(|| flag(args.screenshot_edit_jump, "edit-jump"))
+        .or_else(|| flag(args.screenshot_shortcuts, "shortcuts"))
+        .or_else(|| text(&args.screenshot_failed_send, "failed-send"))
+        .or_else(|| text(&args.screenshot_open_picture, "open-picture"))
+        .unwrap_or(("", ""))
 }
 
 /// Where notifications go: the desktop's notification service on Linux, else the tray
@@ -532,6 +547,37 @@ mod tests {
     use super::*;
     use lunfa_core::RequestId;
     use std::cell::RefCell;
+
+    /// Each `--screenshot-*` flag picks its mode in ScreenshotRun.qml, and the first one in
+    /// the old order wins when several are given.
+    #[test]
+    fn screenshot_flags_pick_one_mode() {
+        let mode = |extra: &[&str]| {
+            let base = ["lunfa", "--screenshot", "x.png", "--open-chat", "c"];
+            let args = Args::try_parse_from(base.iter().chain(extra)).unwrap();
+            let (mode, arg) = screenshot_mode(&args);
+            (mode.to_owned(), arg.to_owned())
+        };
+        let m = |mode: &str, arg: &str| (mode.to_owned(), arg.to_owned());
+        assert_eq!(mode(&[]), m("", ""));
+        assert_eq!(mode(&["--screenshot-search", "mar"]), m("search", "mar"));
+        assert_eq!(mode(&["--screenshot-scroll-check"]), m("scroll-check", ""));
+        assert_eq!(mode(&["--screenshot-settings"]), m("settings", ""));
+        assert_eq!(mode(&["--screenshot-edit-jump"]), m("edit-jump", ""));
+        assert_eq!(mode(&["--screenshot-shortcuts"]), m("shortcuts", ""));
+        assert_eq!(
+            mode(&["--demo-fail-sends", "--screenshot-failed-send", "hi"]),
+            m("failed-send", "hi")
+        );
+        assert_eq!(
+            mode(&["--screenshot-open-picture", "m/a"]),
+            m("open-picture", "m/a")
+        );
+        assert_eq!(
+            mode(&["--screenshot-shortcuts", "--screenshot-search", "x"]),
+            m("search", "x")
+        );
+    }
 
     #[test]
     fn pump_batches_what_is_queued_and_stops_with_the_core() {

@@ -7,8 +7,8 @@ Lunfa is a native, cross-platform Signal desktop client, written by Nico (gilgam
   local backups, voice-to-text, and an MCP server for your own AI agents.
 
 The name is short for *lunfardo*, the Buenos Aires slang that began as a private code.
-Until 05/12/2026 the code name was "signaal". It was dropped because it means "signal"
-(see the LibreSignal precedent in `research/signal-desktop.md`).
+Never put "Signal" or a translation of it in the app's name (see the LibreSignal precedent in
+`research/signal-desktop.md`).
 
 **Status (07/12/2026):** M0 is nearly done on staging: link, send and receive text,
 chats and history, mark read, and a Link & Sync spike. **The tasks and the plan are

@@ -14,11 +14,13 @@
 //!
 //! - **Imported:** one-to-one chats, groups and Note to Self; text messages with their
 //!   attachments' descriptions; replies' quotes; @mentions; reactions; delivery status
-//!   of our messages; read state.
+//!   of our messages; read state. Stickers, as the live path saves them: their emoji,
+//!   no image yet (#32). Messages deleted for everyone, as "deleted" rows, as a live
+//!   delete leaves them.
 //! - **Skipped, and counted:** disappearing messages (their timers are enforced in #38,
-//!   and a message must not outlive its timer), view-once media, stickers, chat updates,
-//!   deleted messages, payments, polls and the rest of `ChatItem.item`; SMS history;
-//!   frames that don't decode (one bad frame costs only itself).
+//!   and a message must not outlive its timer), view-once media, chat updates,
+//!   payments, polls and the rest of `ChatItem.item`; SMS history; frames that don't
+//!   decode (one bad frame costs only itself).
 //! - **Attachments** are described (type, size, dimensions, blurhash) but not yet
 //!   downloadable: the archive's `FilePointer` is not Signal's `AttachmentPointer`, and
 //!   fetching imported media is #32 and #61.
@@ -256,14 +258,14 @@ impl Importer<'_> {
             self.report.skip("no_chat");
             return Ok(());
         };
-        let message = match item.item {
-            Some(Item::StandardMessage(message)) => message,
+        let content = match item.item {
+            Some(Item::StandardMessage(message)) => Content::Standard(message),
+            Some(Item::StickerMessage(sticker)) => Content::Sticker(sticker),
+            Some(Item::RemoteDeletedMessage(_) | Item::AdminDeletedMessage(_)) => Content::Deleted,
             other => {
                 self.report.skip(match other {
                     Some(Item::ViewOnceMessage(_)) => "view_once",
                     Some(Item::UpdateMessage(_)) => "update",
-                    Some(Item::StickerMessage(_)) => "sticker",
-                    Some(Item::RemoteDeletedMessage(_) | Item::AdminDeletedMessage(_)) => "deleted",
                     _ => "other",
                 });
                 return Ok(());
@@ -295,20 +297,55 @@ impl Importer<'_> {
             ),
             _ => (item.date_sent, None, false),
         };
-        let (body, mentions) = match message.text {
-            Some(text) if !text.body.trim().is_empty() => {
-                let mentions = mentions(&text.body_ranges);
-                (Some(text.body), mentions)
+        let deleted = matches!(content, Content::Deleted);
+        let (kind, body, mentions, quote, attachments, reactions) = match content {
+            Content::Standard(message) => {
+                let (body, mentions) = match message.text {
+                    Some(text) if !text.body.trim().is_empty() => {
+                        let mentions = mentions(&text.body_ranges);
+                        (Some(text.body), mentions)
+                    }
+                    _ => (None, Vec::new()),
+                };
+                let quote = message.quote.as_ref().and_then(|quote| self.quote(quote));
+                let attachments: Vec<NewAttachment> =
+                    message.attachments.iter().filter_map(attachment).collect();
+                if body.is_none() && attachments.is_empty() {
+                    self.report.skip("empty");
+                    return Ok(());
+                }
+                (
+                    MessageKind::Text,
+                    body,
+                    mentions,
+                    quote,
+                    attachments,
+                    message.reactions,
+                )
             }
-            _ => (None, Vec::new()),
+            // Its emoji as the body, as `convert` does for a live sticker.
+            Content::Sticker(sticker) => (
+                MessageKind::Sticker,
+                Some(
+                    sticker
+                        .sticker
+                        .and_then(|sticker| sticker.emoji)
+                        .unwrap_or_default(),
+                ),
+                Vec::new(),
+                None,
+                Vec::new(),
+                sticker.reactions,
+            ),
+            Content::Deleted => (
+                MessageKind::Text,
+                None,
+                Vec::new(),
+                None,
+                Vec::new(),
+                Vec::new(),
+            ),
         };
-        let quote = message.quote.as_ref().and_then(|quote| self.quote(quote));
-        let attachments: Vec<NewAttachment> =
-            message.attachments.iter().filter_map(attachment).collect();
-        if body.is_none() && attachments.is_empty() {
-            self.report.skip("empty");
-            return Ok(());
-        }
         let (Some(id), Some(author_id)) = (
             convert::message_id(item.date_sent, &author),
             recipient_id(author),
@@ -322,7 +359,7 @@ impl Importer<'_> {
             .save_message(&NewMessage {
                 id: id.clone(),
                 chat: chat.clone(),
-                author: author_id,
+                author: author_id.clone(),
                 from_me,
                 sent_at_ms: item.date_sent,
                 received_at_ms: if received_at_ms == 0 {
@@ -334,12 +371,15 @@ impl Importer<'_> {
                 status,
                 attachments,
                 extras: NewExtras {
-                    kind: MessageKind::Text,
+                    kind,
                     quote,
                     mentions,
                 },
             })
             .await?;
+        if deleted {
+            self.batch().await?.mark_deleted(&id, &author_id).await?;
+        }
         match saved {
             Saved::Inserted => {
                 self.report.messages_inserted = self.report.messages_inserted.saturating_add(1);
@@ -353,7 +393,7 @@ impl Importer<'_> {
             let mark = self.read_up_to.entry(chat).or_default();
             *mark = (*mark).max(item.date_sent);
         }
-        for reaction in &message.reactions {
+        for reaction in &reactions {
             let author = match self.recipients.get(&reaction.author_id) {
                 Some(Who::Me) => recipient_id(ServiceId::from(self.me)),
                 Some(Who::Person(id, _)) => recipient_id(*id),
@@ -401,6 +441,14 @@ impl Importer<'_> {
             has_attachments: !quote.attachments.is_empty(),
         })
     }
+}
+
+/// What an imported chat item holds, among the kinds Lunfa imports.
+enum Content {
+    Standard(proto::StandardMessage),
+    Sticker(proto::StickerMessage),
+    /// Deleted for everyone, by its author or a group admin.
+    Deleted,
 }
 
 /// The @mentions among a body's ranges (the rest are styles), in order. A mention
@@ -692,7 +740,7 @@ mod proto {
             #[prost(message, tag = "12")]
             ContactMessage(super::Opaque),
             #[prost(message, tag = "13")]
-            StickerMessage(super::Opaque),
+            StickerMessage(super::StickerMessage),
             #[prost(message, tag = "14")]
             RemoteDeletedMessage(super::Opaque),
             #[prost(message, tag = "15")]
@@ -764,6 +812,21 @@ mod proto {
         pub(super) attachments: Vec<MessageAttachment>,
         #[prost(message, repeated, tag = "6")]
         pub(super) reactions: Vec<Reaction>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct StickerMessage {
+        #[prost(message, optional, tag = "1")]
+        pub(super) sticker: Option<Sticker>,
+        #[prost(message, repeated, tag = "2")]
+        pub(super) reactions: Vec<Reaction>,
+    }
+
+    /// Only the emoji: the pack and the image (`data`, a `FilePointer`) come with #32.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct Sticker {
+        #[prost(string, optional, tag = "4")]
+        pub(super) emoji: Option<String>,
     }
 
     #[derive(Clone, PartialEq, prost::Message)]
