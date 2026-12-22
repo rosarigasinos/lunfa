@@ -265,6 +265,65 @@ Rectangle {
         Accessible.role: Accessible.List
         Accessible.name: qsTr("Messages")
 
+        // Keyboard reading (#41, accessibility): Tab reaches the messages; Up/Down walk them
+        // one at a time (a screen reader reads each, MessageDelegate's Accessible.name),
+        // Page Up/Down a screenful, Home the oldest loaded, End the newest; Enter on a
+        // reply shows the message it quotes.
+        activeFocusOnTab: true
+        keyNavigationEnabled: true
+        currentIndex: -1
+        highlightFollowsCurrentItem: true
+        highlightMoveDuration: 0
+        // Start from the message at the bottom of the view: where the reader is.
+        onActiveFocusChanged: {
+            if (activeFocus && (currentIndex < 0 || currentIndex >= count) && count > 0)
+                currentIndex = Math.max(0, indexAt(width / 2, contentY + height - 16))
+        }
+        // A screenful, in rows: the view's height over a typical message.
+        readonly property int pageRows: Math.max(1, Math.floor(height / 56))
+        Keys.onPressed: (event) => {
+            if (count === 0)
+                return
+            switch (event.key) {
+            case Qt.Key_PageUp:
+                currentIndex = Math.min(count - 1, currentIndex + pageRows)
+                break
+            case Qt.Key_PageDown:
+                currentIndex = Math.max(0, currentIndex - pageRows)
+                break
+            case Qt.Key_Home:
+                currentIndex = count - 1
+                break
+            case Qt.Key_End:
+                currentIndex = 0
+                positionViewAtBeginning()
+                break
+            case Qt.Key_Return:
+            case Qt.Key_Enter: {
+                const item = currentItem
+                if (item === null || item.more.quote === undefined || !item.more.quote.key)
+                    return
+                pane.jumpTo(item.more.quote.key, item.key)
+                break
+            }
+            default:
+                return
+            }
+            event.accepted = true
+        }
+        // The keyboard's place, only while the messages have the focus.
+        highlight: Item {
+            z: 2
+            Rectangle {
+                anchors { fill: parent; leftMargin: timeline.sideMargin - 6; rightMargin: timeline.sideMargin - 6; topMargin: 1; bottomMargin: 1 }
+                radius: Theme.bubbleRadius + 2
+                color: "transparent"
+                border.color: Theme.accent
+                border.width: 2
+                visible: timeline.activeFocus
+            }
+        }
+
         delegate: MessageDelegate {
             width: timeline.width
             sideMargin: timeline.sideMargin
