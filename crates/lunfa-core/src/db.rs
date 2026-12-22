@@ -33,7 +33,7 @@ mod read;
 mod write;
 
 pub use history::PendingHistory;
-pub use read::{ChatLocalState, PREVIEW_MAX_CHARS};
+pub use read::{ChatLocalState, PREVIEW_MAX_CHARS, StoredAttachment};
 pub use write::{
     Batch, Change, NewAttachment, NewChat, NewExtras, NewMention, NewMessage, NewQuote,
     PENDING_CHANGE_MAX_AGE_MS, RecipientId, Saved,

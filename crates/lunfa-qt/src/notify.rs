@@ -406,10 +406,16 @@ fn toast(
     let (title, body) = match privacy {
         Privacy::NameAndMessage => {
             let text = one_line(&message.text, BODY_MAX_CHARS);
-            let text = if text.is_empty() {
-                String::from("Message")
-            } else {
+            let text = if !text.is_empty() {
                 text
+            } else {
+                // A photo or file with no caption says what it is.
+                match message.attachments.first() {
+                    Some(a) if a.voice_note => String::from("Voice message"),
+                    Some(a) if a.is_image() => String::from("Photo"),
+                    Some(_) => String::from("File"),
+                    None => String::from("Message"),
+                }
             };
             let body = match (chat.kind, message.sender_name.as_deref()) {
                 (ChatKind::Group, Some(sender)) => format!("{sender}: {text}"),
@@ -547,6 +553,25 @@ mod tests {
             Group::Chat(acc(), id("chat-martin")),
             "the backlog was not counted"
         );
+    }
+
+    #[test]
+    fn a_photo_without_a_caption_says_photo() {
+        let mut n = live(Privacy::NameAndMessage);
+        let mut photo = message("chat-martin", None, "");
+        photo.attachments = vec![lunfa_core::AttachmentSummary {
+            id: lunfa_core::AttachmentId::try_from("0").unwrap(),
+            content_type: "image/jpeg".into(),
+            size_bytes: 1,
+            width: None,
+            height: None,
+            blurhash: None,
+            file_name: None,
+            voice_note: false,
+            state: lunfa_core::AttachmentState::NotDownloaded,
+        }];
+        let toast = shown(n.incoming(&acc(), MARTIN, &photo));
+        assert_eq!(toast.body, "Photo");
     }
 
     #[test]
