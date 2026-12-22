@@ -204,9 +204,16 @@ impl UiHub {
                         let row = self.timeline.position(&id)?;
                         Some((i32::try_from(row).ok()?, offset))
                     });
-                    match place {
-                        Some((row, offset)) => self.scroll_restore(row, offset),
-                        None => self.maybe_mark_read(),
+                    // Otherwise at the "unread messages" line, if there is one: marked read
+                    // once the person scrolls down to the newest.
+                    let unread = self
+                        .timeline
+                        .unread_row()
+                        .and_then(|row| i32::try_from(row).ok());
+                    match (place, unread) {
+                        (Some((row, offset)), _) => self.scroll_restore(row, offset),
+                        (None, Some(row)) => self.scroll_to_unread(row),
+                        (None, None) => self.maybe_mark_read(),
                     }
                 }
                 Some(Pending::LoadOlder(chat)) => {

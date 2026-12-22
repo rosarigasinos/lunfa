@@ -69,7 +69,7 @@ impl UiHub {
             .and_then(|a| self.others.remove(a))
             .unwrap_or_default();
         self.sink.chats(vec![ModelOp::Reset(self.chats.rows())]);
-        let ops = self.timeline.open(None, false);
+        let ops = self.timeline.open(None, false, 0);
         self.jump_returns.clear();
         self.sync_jump_back();
         self.sink.messages(ops);

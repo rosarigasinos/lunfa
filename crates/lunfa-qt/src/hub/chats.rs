@@ -16,12 +16,11 @@ pub(super) fn open_chat(hub: &mut UiHub, chat_id: String) {
     hub.save_chat_state();
     let (draft, cursor) = hub.drafts.get(&chat).cloned().unwrap_or_default();
     hub.restore_scroll = hub.scroll_anchors.get(&chat).cloned();
-    let group = hub
-        .chats
-        .get(&chat)
-        .is_some_and(|c| c.kind == ChatKind::Group);
+    let summary = hub.chats.get(&chat);
+    let group = summary.is_some_and(|c| c.kind == ChatKind::Group);
+    let unread = summary.map_or(0, |c| c.unread_count);
     hub.close_viewer();
-    let ops = hub.timeline.open(Some(chat.clone()), group);
+    let ops = hub.timeline.open(Some(chat.clone()), group, unread);
     hub.jump_returns.clear();
     hub.sync_jump_back();
     hub.sink.messages(ops);
@@ -53,7 +52,7 @@ pub(super) fn close_chat(hub: &mut UiHub) {
     if hub.timeline.chat().is_none() {
         return;
     }
-    let ops = hub.timeline.open(None, false);
+    let ops = hub.timeline.open(None, false, 0);
     hub.jump_returns.clear();
     hub.sync_jump_back();
     hub.sink.messages(ops);

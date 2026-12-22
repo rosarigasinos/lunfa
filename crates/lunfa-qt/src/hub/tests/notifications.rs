@@ -136,6 +136,9 @@ fn reading_the_chat_closes_its_notification() {
     rig.hub.set_viewing(true);
     rig.hub.open_chat("chat-martin".to_owned());
     rig.settle();
+    // It opens at the unread line; scrolled down to the newest, QML reports viewing.
+    rig.hub.set_viewing(true);
+    rig.settle();
     assert_eq!(rig.badge("chat-martin"), (0, String::new()));
     let martin = ChatId::try_from("chat-martin").unwrap();
     assert_eq!(
