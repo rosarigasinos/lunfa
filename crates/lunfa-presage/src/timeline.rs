@@ -1,7 +1,7 @@
 //! The chat list and each chat's messages: from the app database once it holds
 //! everything, from presage's store until then.
 
-use lunfa_core::{AccountId, BackendError, ChatId, ChatSummary, MessageId, MessagePage};
+use lunfa_core::{AccountId, BackendError, ChatId, ChatSummary, MessageId, MessagePage, NewerPage};
 
 use crate::convert::Chat;
 use crate::live::Handle;
@@ -56,6 +56,28 @@ impl PresageBackend {
             }
         }
         Ok(MessagePage { messages, has_more })
+    }
+    /// A chat's messages from one on, going newer ([`lunfa_core::Backend::messages_from`]):
+    /// from the app database only. Until its first full copy finishes, presage's store
+    /// has no index by time to page forward on, so this answers `unsupported` then.
+    pub(crate) async fn message_page_from(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        from: &MessageId,
+        limit: u32,
+    ) -> Result<NewerPage, BackendError> {
+        if let Some(db) = self.readable_db(account) {
+            return db
+                .messages_from(chat, from, limit)
+                .await
+                .map_err(read_failed);
+        }
+        self.linked(account).await?;
+        Err(BackendError::unsupported(
+            "newer messages load once the app database holds this account's history; \
+             try again in a moment",
+        ))
     }
 }
 

@@ -67,7 +67,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use lunfa_core::db::AppDb;
 use lunfa_core::{
     AccountId, AccountSummary, Backend, BackendError, CatchUp, ChatId, ChatSummary,
-    ConnectionState, Message, MessageId, MessagePage, Server, Update,
+    ConnectionState, Message, MessageId, MessagePage, NewerPage, Server, Update,
 };
 use presage::Manager;
 use presage_store_sqlite::SqliteStore;
@@ -194,6 +194,16 @@ impl Backend for PresageBackend {
         limit: u32,
     ) -> Result<MessagePage, BackendError> {
         Box::pin(self.message_page(account, chat, before, limit)).await
+    }
+
+    async fn messages_from(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        from: &MessageId,
+        limit: u32,
+    ) -> Result<NewerPage, BackendError> {
+        Box::pin(self.message_page_from(account, chat, from, limit)).await
     }
 
     async fn send_text(

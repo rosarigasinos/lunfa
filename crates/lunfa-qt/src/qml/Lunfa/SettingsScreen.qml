@@ -164,6 +164,13 @@ Item {
                     onToggled: (on) => settings.hub.setNotificationSound(on)
                 }
                 SwitchRow {
+                    // Telegram Desktop's "Reactions" switch (notify.rs, Prefs::reactions).
+                    text: qsTr("Reactions to my messages")
+                    enabled: settings.hub.notificationsEnabled
+                    checked: settings.hub.reactionNotifications
+                    onToggled: (on) => settings.hub.setReactionNotifications(on)
+                }
+                SwitchRow {
                     // Independent of notifications: with them off, the taskbar still flashes.
                     text: qsTr("Draw attention to the window")
                     checked: settings.hub.drawAttention
