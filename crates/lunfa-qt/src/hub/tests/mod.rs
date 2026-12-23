@@ -19,6 +19,7 @@ use crate::chats::tests::play;
 use crate::format::tests::CLOCK;
 use crate::models::ModelOp;
 use crate::timeline::MessageRow;
+use crate::voice::tests::FakeSpeaker;
 
 /// A sink that plays every op onto plain vectors, as the Qt models would.
 #[derive(Debug, Clone, Default)]
@@ -62,6 +63,8 @@ struct Rig {
     events: Receiver<Event>,
     /// Every notification change the hub asked for, in order.
     notes: Rc<RefCell<Vec<NotifyOp>>>,
+    /// Where voice notes "play".
+    speaker: Rc<RefCell<FakeSpeaker>>,
 }
 
 /// Records notification changes instead of showing them.
@@ -155,12 +158,15 @@ fn wire(core: Core, events: Receiver<Event>, open_on_start: Option<&str>) -> Rig
     );
     let notes = Rc::new(RefCell::new(Vec::new()));
     hub.set_notifier(Box::new(Recorder(Rc::clone(&notes))));
+    let speaker = Rc::new(RefCell::new(FakeSpeaker::default()));
+    hub.set_speaker(Box::new(Rc::clone(&speaker)));
     Rig {
         hub,
         models,
         core,
         events,
         notes,
+        speaker,
     }
 }
 
@@ -331,3 +337,4 @@ mod messages;
 mod notifications;
 mod shortcuts;
 mod startup;
+mod voice;

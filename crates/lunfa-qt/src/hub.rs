@@ -13,7 +13,8 @@
 //!   the `lastError` property and the `errorOccurred` signal.
 //! - This file holds the QObject surface (properties, signals, slots) and the plumbing.
 //!   The work is in `hub/`, one module per feature: startup, accounts, chats, messages,
-//!   notifications, shortcuts, attachments, and `events` for the core's events.
+//!   notifications, shortcuts, attachments, voice (voice notes), and `events` for the
+//!   core's events.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -80,6 +81,8 @@ enum Pending {
         key: ThumbnailKey,
         variant: AttachmentVariant,
     },
+    /// A voice note's bytes, to play.
+    Voice(ThumbnailKey),
 }
 
 /// Sets a member and emits its notify signal, only if the value changed.
@@ -106,6 +109,7 @@ mod messages;
 mod notifications;
 mod shortcuts;
 mod startup;
+mod voice;
 
 use notifications::NoNotifier;
 
@@ -260,6 +264,21 @@ pub(crate) struct UiHub {
     viewer_height: i32,
     /// The blurhash's colour, for the frame before anything has loaded.
     viewer_color: String,
+
+    /// Where voice notes play (voice.rs): the sound card, or a fake in tests.
+    speaker: Box<dyn crate::voice::Speaker>,
+    /// The voice note loading or playing, and how long it lasts once known.
+    voice: Option<voice::Playing>,
+    /// How long each voice note played so far lasts, so its row keeps saying.
+    voice_durations: HashMap<ThumbnailKey, std::time::Duration>,
+    /// The voice note in `voice`, as `message\nattachment`; "" for none.
+    voice_key: String,
+    /// "", "loading", "playing" or "paused".
+    voice_state: String,
+    /// How far it has played, 0 to 1.
+    voice_progress: f64,
+    /// `0:03` while playing or paused, else "".
+    voice_time: String,
 }
 
 impl std::fmt::Debug for UiHub {
@@ -382,6 +401,13 @@ impl UiHub {
             viewer_width: 0,
             viewer_height: 0,
             viewer_color: String::new(),
+            speaker: Box::new(crate::voice::DeviceSpeaker::default()),
+            voice: None,
+            voice_durations: HashMap::new(),
+            voice_key: String::new(),
+            voice_state: String::new(),
+            voice_progress: 0.0,
+            voice_time: String::new(),
         }
     }
 
@@ -669,6 +695,16 @@ impl UiHub {
         Member = viewer_problem,
         Notify = viewer_changed
     );
+    // The voice note playing or paused (#33): its key (`message\nattachment`), its state
+    // ("", "loading", "playing", "paused"), how far it is (0 to 1) and the time (`0:03`).
+    qproperty!("voiceKey", Member = voice_key, Notify = voice_changed);
+    qproperty!("voiceState", Member = voice_state, Notify = voice_changed);
+    qproperty!(
+        "voiceProgress",
+        Member = voice_progress,
+        Notify = voice_changed
+    );
+    qproperty!("voiceTime", Member = voice_time, Notify = voice_changed);
     qproperty!(
         "viewerWidth",
         Member = viewer_width,
@@ -760,6 +796,8 @@ impl UiHub {
     fn muted_prefs_changed(&mut self);
     #[qsignal]
     fn viewer_changed(&mut self);
+    #[qsignal]
+    fn voice_changed(&mut self);
 
     /// A thumbnail arrived (`url`, a `data:` URL) or could not be loaded (`problem`). QML
     /// handlers must not call back into the hub: it is still busy.
@@ -1122,6 +1160,26 @@ impl UiHub {
     #[qslot]
     fn close_viewer(&mut self) {
         attachments::close_viewer(self);
+    }
+
+    /// Plays a voice note of the open chat, or pauses or resumes it if it is the one
+    /// playing. Its bytes load first; `voiceState` says "loading" meanwhile.
+    #[qslot]
+    fn toggle_voice(&mut self, message: String, attachment: String) {
+        voice::toggle_voice(self, message, attachment);
+    }
+
+    /// How long a voice note lasts (`0:12`), once it has been played; "" before.
+    #[qslot]
+    fn voice_duration(&mut self, message: String, attachment: String) -> String {
+        voice::voice_duration(self, message, attachment)
+    }
+
+    /// QML calls this a few times a second while a voice note plays: moves its progress
+    /// and notices when it ends.
+    #[qslot]
+    fn voice_tick(&mut self) {
+        voice::voice_tick(self);
     }
 
     /// Re-labels times and day headers; QML calls it every minute.
