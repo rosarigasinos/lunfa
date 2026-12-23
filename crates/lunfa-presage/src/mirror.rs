@@ -21,7 +21,9 @@ use lunfa_core::{
 };
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage_store_sqlite::SqliteStore;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+use crate::store_file::StoreFile;
 use tokio::sync::mpsc;
 
 use crate::Handle;
@@ -391,7 +393,7 @@ pub(crate) struct Backfilled {
 /// was copied before stays.
 pub(crate) async fn backfill(
     store: &SqliteStore,
-    store_path: &Path,
+    store_path: &StoreFile,
     me: Aci,
     marks: &Marks,
     db: &AppDb,
@@ -685,9 +687,16 @@ mod tests {
         save_texts(&f.store, 1..=450).await;
         f.marks.raise(&them_chat(), 400).await.unwrap();
 
-        let done = backfill(&f.store, &f.path, aci(ME), &f.marks, &f.db, true)
-            .await
-            .unwrap();
+        let done = backfill(
+            &f.store,
+            &StoreFile::plain(f.path.clone()),
+            aci(ME),
+            &f.marks,
+            &f.db,
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!((done.chats, done.inserted), (1, 450));
         let messages = all(&f.db).await;
         assert_eq!(messages.len(), 450);
@@ -705,15 +714,29 @@ mod tests {
         assert_eq!(chats.first().unwrap().unread_count, 33);
 
         // Nothing new: an incremental run reads one page and stops.
-        let again = backfill(&f.store, &f.path, aci(ME), &f.marks, &f.db, false)
-            .await
-            .unwrap();
+        let again = backfill(
+            &f.store,
+            &StoreFile::plain(f.path.clone()),
+            aci(ME),
+            &f.marks,
+            &f.db,
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(again.inserted, 0);
 
         save_texts(&f.store, 451..=453).await;
-        let newer = backfill(&f.store, &f.path, aci(ME), &f.marks, &f.db, false)
-            .await
-            .unwrap();
+        let newer = backfill(
+            &f.store,
+            &StoreFile::plain(f.path.clone()),
+            aci(ME),
+            &f.marks,
+            &f.db,
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(newer.inserted, 3);
         assert_eq!(all(&f.db).await.len(), 453);
         f.close().await;
@@ -741,9 +764,16 @@ mod tests {
             save_text(&f.db, &f.store, &mut names, text).await.unwrap();
         }
         // No marker yet, so the next run is full and copies the rest.
-        let done = backfill(&f.store, &f.path, aci(ME), &f.marks, &f.db, true)
-            .await
-            .unwrap();
+        let done = backfill(
+            &f.store,
+            &StoreFile::plain(f.path.clone()),
+            aci(ME),
+            &f.marks,
+            &f.db,
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(done.inserted, 250);
         assert_eq!(all(&f.db).await.len(), 450);
         f.close().await;

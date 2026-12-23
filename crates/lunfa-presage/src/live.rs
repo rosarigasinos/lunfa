@@ -1,8 +1,6 @@
 //! Loaded accounts: each one's presage manager and receive loop, and how commands find
 //! them.
 
-use std::path::PathBuf;
-
 use lunfa_core::db::AppDb;
 use lunfa_core::{
     AccountId, AccountSummary, Backend as _, BackendError, CatchUp, ChatId, ConnectionState,
@@ -17,6 +15,7 @@ use tokio::sync::{mpsc, watch};
 use crate::accounts::{own_name, slot_number};
 use crate::convert::{self, Chat, Target};
 use crate::marks::{MARKS_FILE, Marks};
+use crate::store_file::{self, State, StoreFile};
 use crate::{PresageBackend, Registered, history, mirror, receive};
 
 /// A loaded account and its receive loop.
@@ -38,7 +37,7 @@ pub(crate) struct Handle {
     /// What the receive loop hands the mirror beside the updates (#32).
     pub(crate) side: mpsc::Sender<mirror::Side>,
     pub(crate) marks: Marks,
-    pub(crate) store_path: PathBuf,
+    pub(crate) store_path: StoreFile,
     /// The account's app database, once the core attaches it: where mutes are kept.
     pub(crate) app_db: watch::Receiver<Option<AppDb>>,
 }
@@ -81,11 +80,10 @@ impl PresageBackend {
             return Ok(Some(live.handle.clone()));
         }
         let account = account.clone();
-        let path = self.store_path(&account);
-        if !path.exists() {
+        let Some(file) = self.prepare_store(&account).await? else {
             return Ok(None);
-        }
-        let store = Self::open_store(&path).await?;
+        };
+        let store = Self::open_store_file(&file).await?;
         if !store.is_registered().await {
             return Ok(None);
         }
@@ -109,7 +107,7 @@ impl PresageBackend {
             connection,
             side,
             marks,
-            store_path: path,
+            store_path: file,
             app_db: self.app_db_watch(&account).subscribe(),
         };
         let task = tokio::task::spawn_local(receive::run(
@@ -127,6 +125,18 @@ impl PresageBackend {
         let id = account.clone();
         tokio::task::spawn_local(async move {
             let before = own_name(profile.store()).await;
+            // An encrypted store was listed with no name, before its key came: show the
+            // stored one now.
+            if before.is_some() {
+                let _ = updates
+                    .send(Update::AccountUpdated {
+                        account: AccountSummary {
+                            id: id.clone(),
+                            name: before.clone(),
+                        },
+                    })
+                    .await;
+            }
             if let Err(err) = Box::pin(profile.retrieve_profile()).await {
                 tracing::info!(error = %err, "could not fetch our own profile name");
                 return;
@@ -150,6 +160,39 @@ impl PresageBackend {
             },
         );
         Ok(Some(handle))
+    }
+
+    /// The account's store, ready to open: encrypted first if it is still plain and its
+    /// key has come ([`store_file::encrypt`]). `None` if there is no store. Nothing may
+    /// have the store open.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendError`] if the store is encrypted and its key hasn't come, or can't be
+    /// read. A failed encryption is logged and the store stays plain.
+    pub(crate) async fn prepare_store(
+        &self,
+        account: &AccountId,
+    ) -> Result<Option<StoreFile>, BackendError> {
+        let mut file = self.store_file(account);
+        store_file::recover(&file.path)?;
+        match (store_file::state(&file.path)?, &file.key) {
+            (State::Missing, _) => return Ok(None),
+            (State::Encrypted, None) => return Err(store_file::locked()),
+            // Made before stores were encrypted, or linked earlier in this run.
+            (State::Plain, Some(key)) => {
+                if let Err(err) = store_file::encrypt(&file.path, key).await {
+                    tracing::warn!(%account, error = %err, "keeping the account store unencrypted");
+                }
+            }
+            (State::Plain | State::Encrypted, _) => {}
+        }
+        // Still plain (encryption failed, or a store linked this run, whose key isn't
+        // made yet): opened plain, and encrypted at a later start.
+        if store_file::state(&file.path)? == State::Plain {
+            file.key = None;
+        }
+        Ok(Some(file))
     }
 
     /// Checks the account is one of this backend's slots and linked, and returns it.

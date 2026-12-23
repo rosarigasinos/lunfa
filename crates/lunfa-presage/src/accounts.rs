@@ -10,6 +10,7 @@ use presage::model::identity::OnNewIdentity;
 use presage::store::{ContentsStore as _, StateStore};
 use presage_store_sqlite::SqliteStore;
 
+use crate::store_file::{self, State, StoreFile};
 use crate::{PresageBackend, transfer};
 
 /// The first account slot. Each new link takes the next free one: `acc-2`, `acc-3`, …
@@ -26,11 +27,19 @@ impl PresageBackend {
     pub(crate) async fn list_accounts(&self) -> Result<Vec<AccountSummary>, BackendError> {
         let mut accounts = Vec::new();
         for id in self.slots()? {
-            let path = self.store_path(&id);
-            if !path.exists() {
-                continue;
+            let file = self.store_file(&id);
+            store_file::recover(&file.path)?;
+            match store_file::state(&file.path)? {
+                State::Missing => continue,
+                // Linked (only a registered store is ever encrypted); its name comes once
+                // the core hands over the key and the account loads.
+                State::Encrypted if file.key.is_none() => {
+                    accounts.push(AccountSummary { id, name: None });
+                    continue;
+                }
+                State::Plain | State::Encrypted => {}
             }
-            let store = Self::open_store(&path).await?;
+            let store = Self::open_store_file(&file).await?;
             if store.is_registered().await {
                 let name = own_name(&store).await;
                 accounts.push(AccountSummary { id, name });
@@ -51,8 +60,9 @@ impl PresageBackend {
     ) -> Result<AccountSummary, BackendError> {
         if self.server == Server::Production {
             return Err(BackendError::new(
-                "linking to production is not allowed yet: the account store is not \
-                 encrypted until the keyring lands (M1). Use --servers staging.",
+                "linking to production is not allowed yet: the account store stays \
+                 unencrypted for the run it was linked in, and Lunfa is still in testing. \
+                 Use --servers staging.",
             ));
         }
         // presage's link_secondary_device starts by wiping the store's registration, so
@@ -115,11 +125,19 @@ impl PresageBackend {
 
     /// Whether `account`'s store exists and holds a linked account.
     pub(crate) async fn is_linked(&self, account: &AccountId) -> Result<bool, BackendError> {
-        let path = self.store_path(account);
-        if !path.exists() {
-            return Ok(false);
+        let file = self.store_file(account);
+        store_file::recover(&file.path)?;
+        match store_file::state(&file.path)? {
+            State::Missing => return Ok(false),
+            State::Encrypted if file.key.is_none() => return Ok(true),
+            State::Plain | State::Encrypted => {}
         }
-        Ok(Self::open_store(&path).await?.is_registered().await)
+        let store = Self::open_store_file(&file).await?;
+        let linked = store.is_registered().await;
+        if let Err(err) = presage::store::Store::close(&store).await {
+            tracing::warn!(error = %err, "could not close the presage store");
+        }
+        Ok(linked)
     }
 
     /// The first slot with no linked account, for a new link.
@@ -138,6 +156,22 @@ impl PresageBackend {
 
     pub(crate) fn store_path(&self, account: &AccountId) -> PathBuf {
         lunfa_core::storage::account_dir(&self.server_dir, account).join(STORE_FILE)
+    }
+
+    /// The account's store and its key, if the core has handed it over.
+    pub(crate) fn store_file(&self, account: &AccountId) -> StoreFile {
+        StoreFile {
+            path: self.store_path(account),
+            key: self.store_keys.borrow().get(account).cloned(),
+        }
+    }
+
+    /// Opens an existing store, with its key when it is encrypted.
+    pub(crate) async fn open_store_file(file: &StoreFile) -> Result<SqliteStore, BackendError> {
+        let options = file.options()?.foreign_keys(true);
+        SqliteStore::open_with_options(options, OnNewIdentity::Trust)
+            .await
+            .map_err(|err| BackendError::new(format!("could not open the account store: {err}")))
     }
 
     pub(crate) async fn open_store(path: &Path) -> Result<SqliteStore, BackendError> {

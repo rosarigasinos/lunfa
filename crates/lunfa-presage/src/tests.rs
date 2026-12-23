@@ -421,3 +421,42 @@ fn servers_map_one_to_one() {
         SignalServers::Production
     ));
 }
+
+#[test]
+fn a_plain_store_is_encrypted_once_its_key_comes_and_listed_without_it() {
+    use crate::store_file::{State, state};
+    block_on(async {
+        let (root, b) = backend(Server::Staging);
+        let account = slot(1).unwrap();
+        let mut store = fake_link(&b, &account).await;
+        save_own_profile(&mut store, "Ana", None).await;
+        presage::store::Store::close(&store).await.unwrap();
+        let path = b.store_path(&account);
+        assert_eq!(state(&path).unwrap(), State::Plain);
+
+        let key = || lunfa_core::db::DbKey::from_bytes([3; 32]).presage_store_key();
+        b.attach_store_key(&account, key());
+        let file = b.prepare_store(&account).await.unwrap().unwrap();
+        assert_eq!(state(&path).unwrap(), State::Encrypted);
+        assert!(file.key.is_some());
+        let names: Vec<_> = b.accounts().await.unwrap();
+        assert_eq!(names[0].name.as_deref(), Some("Ana"));
+
+        // The next start, before the keyring step: listed, linked, but no name yet, and
+        // loading it waits for the key.
+        let dir = lunfa_core::storage::open_server_dir(root.path(), Server::Staging).unwrap();
+        let next = PresageBackend::new(Server::Staging, dir);
+        let listed = next.accounts().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, account);
+        assert_eq!(listed[0].name, None);
+        assert!(next.is_linked(&account).await.unwrap());
+        assert!(next.prepare_store(&account).await.is_err());
+        // With it, the stored name is back.
+        next.attach_store_key(&account, key());
+        assert_eq!(
+            next.accounts().await.unwrap()[0].name.as_deref(),
+            Some("Ana")
+        );
+    });
+}

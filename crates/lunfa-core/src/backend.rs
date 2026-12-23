@@ -6,7 +6,7 @@
 
 use crate::api::{AccountSummary, ConnectionState, HistoryImport};
 use crate::chat::{AttachmentId, AttachmentVariant, ChatId, ChatSummary, Message, MessageId};
-use crate::db::AppDb;
+use crate::db::{AppDb, DbKey};
 use crate::ids::AccountId;
 use crate::server::Server;
 
@@ -427,6 +427,14 @@ pub trait Backend {
     /// that keeps nothing on disk.
     fn attach_app_db(&self, account: &AccountId, db: AppDb) {
         let _ = (account, db);
+    }
+
+    /// Hands the backend the key for `account`'s own encrypted store (presage's, derived
+    /// from the app database key: [`crate::db::DbKey::presage_store_key`]), just before
+    /// [`Backend::attach_app_db`]. Until then the backend can't open that store. The
+    /// default ignores it: a backend that keeps nothing on disk.
+    fn attach_store_key(&self, account: &AccountId, key: DbKey) {
+        let _ = (account, key);
     }
 
     /// Stops the backend's own tasks and closes its databases, waiting for them. The

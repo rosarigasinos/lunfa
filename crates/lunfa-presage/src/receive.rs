@@ -20,8 +20,8 @@
 
 use std::time::Duration;
 
+use crate::store_file::StoreFile;
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use futures::StreamExt as _;
 use lunfa_core::{AccountId, ChatId, ConnectionState, Update};
@@ -277,7 +277,7 @@ fn read_entries(content: &Content, me: Aci) -> Vec<(Aci, u64)> {
 /// the group threads for one read sync.
 async fn chat_of_message(
     store: &SqliteStore,
-    store_path: &Path,
+    store_path: &StoreFile,
     me: Aci,
     groups: &mut Option<Vec<Thread>>,
     sender: Aci,
@@ -422,7 +422,15 @@ mod tests {
 
                 let mut groups = None;
                 let mut find = async |sender, time| {
-                    chat_of_message(&store, &path, me, &mut groups, sender, time).await
+                    chat_of_message(
+                        &store,
+                        &StoreFile::plain(path.clone()),
+                        me,
+                        &mut groups,
+                        sender,
+                        time,
+                    )
+                    .await
                 };
                 assert_eq!(find(them, 10).await, Some(Chat::Direct(them.into())));
                 assert_eq!(find(them, 20).await, Some(Chat::Group(key)));

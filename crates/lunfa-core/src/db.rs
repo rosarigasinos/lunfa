@@ -46,6 +46,10 @@ pub const APP_DB_FILE: &str = "lunfa.sqlite";
 /// does not decrypt the file.
 const SQLITE_NOTADB: &str = "26";
 
+/// The HKDF info for [`DbKey::presage_store_key`]. Never change it: stores made with it
+/// would no longer open.
+pub const PRESAGE_STORE_KEY_INFO: &[u8] = b"lunfa/presage-store/v1";
+
 /// The length of [`DbKey::pragma_value`]: `"x'`, 64 hex digits, `'"`.
 const PRAGMA_KEY_LEN: usize = 3 + 64 + 2;
 
@@ -84,6 +88,25 @@ impl DbKey {
     /// The key's bytes, to store it.
     pub(crate) fn as_bytes(&self) -> &[u8] {
         self.0.as_slice()
+    }
+
+    /// The key for presage's store of the same account: HKDF-SHA256 of this key, with
+    /// [`PRESAGE_STORE_KEY_INFO`]. One secret in the keyring (or `key.wrapped`) opens
+    /// both databases, and neither key reveals the other.
+    #[must_use]
+    pub fn presage_store_key(&self) -> Self {
+        let mut out = Zeroizing::new([0u8; 32]);
+        hkdf::Hkdf::<sha2::Sha256>::new(None, self.0.as_slice())
+            .expand(PRESAGE_STORE_KEY_INFO, out.as_mut_slice())
+            .unwrap_or_else(|_| unreachable!("32 bytes is a valid HKDF-SHA256 length"));
+        Self(out)
+    }
+
+    /// The value for `PRAGMA key` (SQLCipher's raw-key form, `"x'<64 hex digits>'"`), for
+    /// a database the core doesn't open itself: presage's store.
+    #[must_use]
+    pub fn sqlcipher_pragma(&self) -> Zeroizing<String> {
+        self.pragma_value()
     }
 
     /// The value for `PRAGMA key`: SQLCipher's raw-key form, `"x'<64 hex digits>'"`.

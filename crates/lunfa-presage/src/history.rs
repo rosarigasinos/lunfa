@@ -13,7 +13,6 @@
 
 use std::collections::HashMap;
 use std::ops::Bound;
-use std::path::Path;
 
 use lunfa_core::{
     AttachmentId, AttachmentState, AttachmentSummary, BackendError, ChatSummary, Mention, Message,
@@ -25,7 +24,9 @@ use presage::store::{ContentsStore as _, MessagesQueryParams, Thread};
 use presage_store_sqlite::SqliteStore;
 use sqlx::Connection as _;
 use sqlx::Row as _;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::sqlite::SqliteConnection;
+
+use crate::store_file::StoreFile;
 
 use crate::convert::{self, Chat, RawQuote, Text};
 
@@ -41,12 +42,10 @@ pub(crate) const UNREAD_CAP: usize = 999;
 /// # Errors
 ///
 /// [`BackendError`] if the store cannot be read.
-pub(crate) async fn threads(store_path: &Path) -> Result<Vec<Thread>, BackendError> {
+pub(crate) async fn threads(store_path: &StoreFile) -> Result<Vec<Thread>, BackendError> {
     let failed = |err: sqlx::Error| BackendError::new(format!("could not list chats: {err}"));
     // Not created if missing, and only read; presage owns the file and its writes.
-    let options = SqliteConnectOptions::new()
-        .filename(store_path)
-        .create_if_missing(false);
+    let options = store_path.options()?;
     let mut db = SqliteConnection::connect_with(&options)
         .await
         .map_err(failed)?;
@@ -216,7 +215,7 @@ pub(crate) async fn unread(
 /// [`BackendError`] if the store cannot be read.
 pub(crate) async fn newest_texts(
     store: &SqliteStore,
-    store_path: &Path,
+    store_path: &StoreFile,
     me: Aci,
 ) -> Result<Vec<(Chat, Text)>, BackendError> {
     let mut chats = Vec::new();
@@ -597,11 +596,13 @@ mod tests {
                 .await
                 .unwrap();
 
-            let found = threads(&path).await.unwrap();
+            let found = threads(&StoreFile::plain(path.clone())).await.unwrap();
             assert_eq!(found.len(), 5, "every thread with a stored content");
             assert_eq!(group_keys(&found).collect::<Vec<_>>(), vec![key]);
 
-            let chats = newest_texts(&store, &path, me).await.unwrap();
+            let chats = newest_texts(&store, &StoreFile::plain(path.clone()), me)
+                .await
+                .unwrap();
             let order: Vec<_> = chats.iter().map(|(chat, _)| *chat).collect();
             assert_eq!(
                 order,
@@ -628,7 +629,7 @@ mod tests {
         rt(async {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("presage.sqlite");
-            assert!(threads(&path).await.is_err());
+            assert!(threads(&StoreFile::plain(path.clone())).await.is_err());
             assert!(!path.exists());
         });
     }

@@ -943,7 +943,8 @@ impl<S: SecretStore> Startup<S> {
                 // `open_app_db` watches `cancel` itself, so that a database half-way open
                 // is finished and closed rather than dropped.
                 match opening.await {
-                    Ok(db) => {
+                    Ok((db, store_key)) => {
+                        backend.attach_store_key(&account.id, store_key);
                         backend.attach_app_db(&account.id, db.clone());
                         self.databases.push((account.id, db));
                     }
@@ -1202,7 +1203,8 @@ impl<S: SecretStore> Startup<S> {
             &mut no_steps,
         );
         match opening.await {
-            Ok(db) => {
+            Ok((db, store_key)) => {
+                backend.attach_store_key(account, store_key);
                 backend.attach_app_db(account, db.clone());
                 self.databases.push((account.clone(), db));
             }

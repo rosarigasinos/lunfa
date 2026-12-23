@@ -65,6 +65,8 @@ pub enum OpenError {
 }
 
 /// Opens `account`'s app database, creating it and its key if this is a new account.
+/// Returns it with the key for the account's presage store
+/// ([`DbKey::presage_store_key`]), for [`crate::Backend::attach_store_key`].
 ///
 /// The key comes from the passphrase-protected [`WRAPPED_KEY_FILE`] when the account has
 /// one (then `passphrase` is needed and the keyring is never asked), otherwise from the
@@ -96,7 +98,7 @@ pub async fn open_app_db(
     passphrase: Option<&Passphrase>,
     cancel: &CancellationToken,
     on_step: &mut dyn FnMut(StartupState),
-) -> Result<AppDb, OpenError> {
+) -> Result<(AppDb, DbKey), OpenError> {
     let dir = account_dir(server_dir, account);
     let lock = tokio::select! {
         biased;
@@ -134,7 +136,7 @@ pub async fn open_app_db(
         on_step(StartupState::OpenDatabase);
         let db = AppDb::open(&path, &key).await?;
         drop(lock);
-        return Ok(db);
+        return Ok((db, key.presage_store_key()));
     }
     let name = SecretName::app_db(server, account);
     let key = tokio::select! {
@@ -163,7 +165,7 @@ pub async fn open_app_db(
     let db = AppDb::open(&path, &key).await?;
     // The file exists now: a second process will find it and read the same key.
     drop(lock);
-    Ok(db)
+    Ok((db, key.presage_store_key()))
 }
 
 #[cfg(test)]
@@ -181,7 +183,7 @@ mod tests {
         let store = MemorySecretStore::new();
         let mut steps = Vec::new();
         let mut on_step = |s| steps.push(s);
-        let db = open_app_db(
+        let (db, _) = open_app_db(
             &store,
             Server::Staging,
             root.path(),
@@ -196,7 +198,7 @@ mod tests {
         assert_eq!(steps, [StartupState::Keyring, StartupState::OpenDatabase]);
         assert!(root.path().join("acc-1").join(APP_DB_FILE).exists());
 
-        let again = open_app_db(
+        let (again, store_key) = open_app_db(
             &store,
             Server::Staging,
             root.path(),
@@ -209,12 +211,24 @@ mod tests {
         .unwrap();
         assert!(again.schema_version().await.unwrap() > 0);
         again.close().await;
+        // The presage store's key comes from the same keyring entry, every time.
+        let key = store
+            .get(&SecretName::app_db(Server::Staging, &account()))
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = DbKey::from_slice(&key).unwrap().presage_store_key();
+        assert_eq!(*store_key.sqlcipher_pragma(), *expected.sqlcipher_pragma());
+        assert_ne!(
+            *store_key.sqlcipher_pragma(),
+            *DbKey::from_slice(&key).unwrap().sqlcipher_pragma()
+        );
     }
 
     #[tokio::test]
     async fn an_existing_database_whose_key_is_gone_is_refused() {
         let root = tempfile::tempdir().unwrap();
-        let db = open_app_db(
+        let (db, _) = open_app_db(
             &MemorySecretStore::new(),
             Server::Staging,
             root.path(),
