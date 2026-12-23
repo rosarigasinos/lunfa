@@ -30,6 +30,10 @@ futures-util.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "time"] }
 zbus.workspace = true
 
+[build-dependencies]
+cc.workspace = true
+qtbridge-build-utils.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 
