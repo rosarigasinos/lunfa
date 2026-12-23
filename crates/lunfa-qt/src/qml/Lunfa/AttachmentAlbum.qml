@@ -15,6 +15,10 @@ Item {
     // ConversationPane: thumbnail(), problem(), retry(), openPicture() and the
     // attachmentLoaded signal.
     required property var media
+    // A sticker (attachments.rs, describe_sticker): its emoji, shown until the image
+    // arrives or if it can't.
+    property string fallback: ""
+    readonly property bool sticker: info !== null && info.sticker === true
 
     // Gap between tiles, in pixels.
     readonly property real gap: 2
@@ -64,6 +68,7 @@ Item {
 
             // Placeholder: the blurhash's colour, or a neutral one...
             Rectangle {
+                visible: !album.sticker
                 anchors.fill: parent
                 color: tile.spec && tile.spec.color.length > 0 ? tile.spec.color : Theme.field
             }
@@ -71,18 +76,29 @@ Item {
             // ...and over it the blurhash itself: a tiny bitmap, stretched and smoothed.
             Image {
                 anchors.fill: parent
-                visible: picture.status !== Image.Ready || picture.opacity < 1
+                visible: !album.sticker && (picture.status !== Image.Ready || picture.opacity < 1)
                 source: tile.spec ? tile.spec.blur : ""
                 fillMode: Image.Stretch
                 smooth: true
                 cache: false
             }
 
+            // A sticker's emoji until its image is in, or instead of it.
+            Text {
+                visible: album.sticker && picture.status !== Image.Ready
+                anchors.centerIn: parent
+                text: album.fallback
+                textFormat: Text.PlainText
+                font.pixelSize: 64
+                opacity: tile.failed ? 0.5 : 1
+            }
+
             Image {
                 id: picture
                 anchors.fill: parent
                 source: tile.url
-                fillMode: Image.PreserveAspectCrop
+                // A sticker is drawn whole, on the background; photos fill their tile.
+                fillMode: album.sticker ? Image.PreserveAspectFit : Image.PreserveAspectCrop
                 asynchronous: true
                 // Decode no bigger than the tile is drawn.
                 sourceSize.width: Math.ceil(tile.width * Screen.devicePixelRatio)
@@ -93,7 +109,7 @@ Item {
 
             // While loading: the size, on a dark pill.
             Rectangle {
-                visible: picture.status !== Image.Ready && !tile.failed
+                visible: !album.sticker && picture.status !== Image.Ready && !tile.failed
                 anchors { left: parent.left; top: parent.top; margins: 6 }
                 width: sizeLabel.implicitWidth + 12
                 height: sizeLabel.implicitHeight + 4
@@ -110,8 +126,9 @@ Item {
             }
 
             // Failed: what went wrong, and a retry.
+            // A sticker shows its emoji, faded, and retries on a click.
             Column {
-                visible: tile.failed
+                visible: tile.failed && !album.sticker
                 anchors.centerIn: parent
                 width: parent.width - 12
                 spacing: 4
@@ -145,18 +162,22 @@ Item {
             }
 
             Accessible.role: Accessible.Button
-            Accessible.name: tile.failed ? qsTr("Picture, couldn't load: retry") : qsTr("Open picture")
+            Accessible.name: album.sticker
+                ? (tile.failed ? qsTr("Sticker %1, couldn't load: retry").arg(album.fallback)
+                               : qsTr("Sticker %1").arg(album.fallback))
+                : tile.failed ? qsTr("Picture, couldn't load: retry") : qsTr("Open picture")
             Accessible.onPressAction: tileArea.clicked(null)
 
             MouseArea {
                 id: tileArea
                 anchors.fill: parent
-                cursorShape: tile.failed || tile.url.length > 0 ? Qt.PointingHandCursor : Qt.ArrowCursor
+                cursorShape: tile.failed || (tile.url.length > 0 && !album.sticker)
+                    ? Qt.PointingHandCursor : Qt.ArrowCursor
                 onClicked: {
                     if (tile.failed) {
                         tile.problem = ""
                         album.media.retry(album.messageKey, tile.key)
-                    } else {
+                    } else if (!album.sticker) {
                         album.media.openPicture(album.messageKey, tile.key)
                     }
                 }

@@ -29,6 +29,12 @@ const TILE_ASPECT_MIN: f64 = 0.5;
 const TILE_ASPECT_MAX: f64 = 2.5;
 /// An album is at most this many times as tall as it is wide.
 const ALBUM_RATIO_MAX: f64 = 1.6;
+/// How wide a sticker is drawn, in pixels: Signal Desktop's `STICKER_SIZE`
+/// (`ts/components/conversation/Message.dom.tsx`).
+pub(crate) const STICKER_PX: u32 = 200;
+/// A sticker's height over its width is kept in this range.
+const STICKER_RATIO_MIN: f64 = 0.5;
+const STICKER_RATIO_MAX: f64 = 2.0;
 /// The most bytes of thumbnails kept in memory.
 pub(crate) const THUMBNAIL_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -75,6 +81,9 @@ struct Album {
     /// Its height over its width.
     ratio: f64,
     tiles: Vec<Tile>,
+    /// A sticker's image: drawn on the background, with no placeholder, no size and no
+    /// viewer; its emoji shows until the image arrives, or if it can't.
+    sticker: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -136,6 +145,30 @@ pub(crate) fn describe(attachments: &[AttachmentSummary]) -> String {
     }
 }
 
+/// The JSON a sticker draws: its image (the message's first picture, #172) as a lone,
+/// fixed-size tile, or empty when it has none and only its emoji shows.
+pub(crate) fn describe_sticker(attachments: &[AttachmentSummary]) -> String {
+    let Some(image) = attachments.iter().find(|a| is_picture(a)) else {
+        return String::new();
+    };
+    let media = Media {
+        album: Some(Album {
+            width: STICKER_PX,
+            ratio: (1.0 / aspect(image)).clamp(STICKER_RATIO_MIN, STICKER_RATIO_MAX),
+            tiles: vec![tile(image, 0.0, 0.0, 1.0, 1.0)],
+            sticker: true,
+        }),
+        files: Vec::new(),
+    };
+    match serde_json::to_string(&media) {
+        Ok(json) => json,
+        Err(error) => {
+            tracing::error!(%error, "could not describe a sticker");
+            String::new()
+        }
+    }
+}
+
 /// A picture's width over its height; square when the sender gave no size.
 fn aspect(attachment: &AttachmentSummary) -> f64 {
     match (attachment.width, attachment.height) {
@@ -168,8 +201,9 @@ fn row_sizes(count: usize) -> Vec<usize> {
     }
 }
 
-fn album(pictures: &[&AttachmentSummary]) -> Option<Album> {
-    let tile = |a: &AttachmentSummary, x, y, w, h| Tile {
+/// The tile of picture `a`, at (`x`, `y`) and `w` × `h`, as fractions of the album.
+fn tile(a: &AttachmentSummary, x: f64, y: f64, w: f64, h: f64) -> Tile {
+    Tile {
         key: a.id.as_str().to_owned(),
         state: state_name(a.state),
         color: a
@@ -187,7 +221,10 @@ fn album(pictures: &[&AttachmentSummary]) -> Option<Album> {
         y,
         w,
         h,
-    };
+    }
+}
+
+fn album(pictures: &[&AttachmentSummary]) -> Option<Album> {
     match pictures {
         [] => None,
         [one] => {
@@ -200,6 +237,7 @@ fn album(pictures: &[&AttachmentSummary]) -> Option<Album> {
                 width,
                 ratio,
                 tiles: vec![tile(one, 0.0, 0.0, 1.0, 1.0)],
+                sticker: false,
             })
         }
         _ => {
@@ -239,6 +277,7 @@ fn album(pictures: &[&AttachmentSummary]) -> Option<Album> {
                 width: ALBUM_WIDTH_PX,
                 ratio,
                 tiles,
+                sticker: false,
             })
         }
     }
@@ -477,6 +516,33 @@ pub(crate) mod tests {
 
     fn parse(json: &str) -> serde_json::Value {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_sticker_is_its_first_picture_at_signals_size() {
+        let mut webp = picture("s1", Some(512), Some(512));
+        webp.content_type = String::from("image/webp");
+        let json = parse(&describe_sticker(&[webp.clone()]));
+        assert_eq!(json["album"]["width"], STICKER_PX);
+        assert_eq!(json["album"]["sticker"], true);
+        assert_eq!(ratio(&json), 1.0);
+        assert_eq!(json["album"]["tiles"][0]["key"], "s1");
+        assert_eq!(json["files"], serde_json::json!([]));
+
+        // A very tall one is kept in range; no picture means only the emoji.
+        webp.height = Some(4096);
+        assert_eq!(ratio(&parse(&describe_sticker(&[webp]))), STICKER_RATIO_MAX);
+        assert_eq!(describe_sticker(&[]), "");
+        assert_eq!(
+            describe_sticker(&[other("f", "application/pdf", None, false)]),
+            ""
+        );
+    }
+
+    #[test]
+    fn an_ordinary_album_is_not_a_sticker() {
+        let json = parse(&describe(&[picture("p1", Some(800), Some(600))]));
+        assert_eq!(json["album"]["sticker"], false);
     }
 
     fn ratio(json: &serde_json::Value) -> f64 {

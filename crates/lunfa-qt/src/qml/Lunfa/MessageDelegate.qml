@@ -42,8 +42,10 @@ Item {
     readonly property var parsed: attachments.length > 0 ? JSON.parse(attachments) : null
     readonly property var album: parsed && parsed.album ? parsed.album : null
     readonly property var files: parsed ? parsed.files : []
+    // A sticker with its image draws its emoji only as the image's fallback.
+    readonly property bool stickerImage: isSticker && album !== null
     // A deleted message shows a line saying so instead of its text.
-    readonly property bool hasText: text.length > 0 || isDeleted
+    readonly property bool hasText: (text.length > 0 && !stickerImage) || isDeleted
     // Only pictures: the time sits on the picture.
     readonly property bool mediaOnly: album !== null && !hasText && files.length === 0
         && more.quote === undefined && reactions.length === 0
@@ -215,6 +217,7 @@ Item {
                         info: message.album
                         messageKey: message.key
                         media: message.media
+                        fallback: message.stickerImage ? message.text : ""
 
                         // Time and ticks on the picture when there is nothing under it.
                         Rectangle {

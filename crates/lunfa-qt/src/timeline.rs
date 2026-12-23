@@ -252,7 +252,11 @@ fn decorate(
             String::new()
         },
         grouped: !new_day && author_continues && close,
-        attachments: attachments::describe(&message.attachments),
+        attachments: if message.extras.kind == MessageKind::Sticker && !message.extras.deleted {
+            attachments::describe_sticker(&message.attachments)
+        } else {
+            attachments::describe(&message.attachments)
+        },
         unread: String::new(),
     }
 }
@@ -1238,6 +1242,26 @@ pub(crate) mod tests {
             t.last_editable(NOW).is_none(),
             "a sticker has no text to edit"
         );
+    }
+
+    #[test]
+    fn a_sticker_draws_its_image_as_a_sticker_and_a_photo_does_not() {
+        let mut image = crate::attachments::tests::picture("s1", Some(512), Some(512));
+        image.content_type = String::from("image/webp");
+        let mut sticker = msg("st", Some("Ana"), NOW);
+        sticker.extras.kind = MessageKind::Sticker;
+        sticker.text = String::from("🧉");
+        sticker.attachments = vec![image.clone()];
+        let row = decorate(&CLOCK, false, &sticker, None);
+        let media: serde_json::Value = serde_json::from_str(&row.attachments).unwrap();
+        assert_eq!(media["album"]["sticker"], true);
+        assert_eq!(row.text, "🧉", "the emoji stays, as the fallback");
+
+        let mut photo = msg("ph", Some("Ana"), NOW);
+        photo.attachments = vec![image];
+        let row = decorate(&CLOCK, false, &photo, None);
+        let media: serde_json::Value = serde_json::from_str(&row.attachments).unwrap();
+        assert_eq!(media["album"]["sticker"], false);
     }
 
     fn opened_unread(unread: u32) -> (Timeline, Vec<MessageRow>) {
