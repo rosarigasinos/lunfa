@@ -1,8 +1,10 @@
 // One attachment that is not a picture: a voice note, a file, a video (#33).
 // Reads the row Rust made (attachments.rs, FileRow): {key, kind, name, detail, state}.
 //
-// Nothing here pretends to work: playing needs a command that doesn't exist yet, so the
-// play button is disabled and says so. The ⤓ button asks for Save as… (`saveRequested`).
+// A voice note or audio file plays here: the round button plays and pauses, the bar and
+// the time show how far it is. The hub plays it (hub/voice.rs); this only draws its
+// state, read from the conversation pane (`media`). The ⤓ button asks for Save as…
+// (`saveRequested`).
 import QtQuick
 import QtQuick.Controls
 
@@ -11,11 +13,23 @@ Item {
 
     required property var info
     property bool mine: false
+    // The message's key, and the conversation pane that knows what is playing.
+    property string messageKey: ""
+    property var media: null
 
     // Save as… was clicked; the conversation pane asks where.
     signal saveRequested()
 
     readonly property bool voice: info.kind === "voice" || info.kind === "audio"
+    // This row's sound is the one loading, playing or paused.
+    readonly property bool current: voice && media !== null
+                                    && media.voiceKey === messageKey + "\n" + info.key
+    readonly property string playState: current ? media.voiceState : ""
+    // How long it lasts, once it has been played (the state is read so this updates).
+    readonly property string duration: voice && media !== null
+                                       ? (media.voiceState, media.voiceDuration(messageKey, info.key))
+                                       : ""
+    readonly property bool canPlay: voice && media !== null && info.state !== "failed"
 
     implicitWidth: 240
     implicitHeight: 44
@@ -27,14 +41,26 @@ Item {
         height: 40
         radius: row.voice ? 20 : 8
         color: Theme.accentFill
-        opacity: row.voice ? 0.45 : 1
+        opacity: row.voice && !row.canPlay ? 0.45 : (iconArea.pressed ? 0.8 : 1)
 
         Text {
+            visible: row.playState !== "playing"
             anchors.centerIn: parent
-            anchors.horizontalCenterOffset: row.voice ? 2 : 0
-            text: row.voice ? "▶" : (row.info.kind === "video" ? "▶" : "")
+            anchors.horizontalCenterOffset: row.playState === "loading" ? 0 : (row.voice ? 2 : 0)
+            text: row.playState === "loading" ? "…" : (row.voice || row.info.kind === "video" ? "▶" : "")
             color: Theme.accentText
             font.pixelSize: 16
+        }
+
+        // Pause: two bars, drawn so no font has to have the glyph.
+        Row {
+            visible: row.playState === "playing"
+            anchors.centerIn: parent
+            spacing: 4
+            Repeater {
+                model: 2
+                Rectangle { width: 4; height: 14; radius: 1; color: Theme.accentText }
+            }
         }
 
         // A sheet with a folded corner, for files.
@@ -52,16 +78,16 @@ Item {
         MouseArea {
             id: iconArea
             anchors.fill: parent
-            enabled: row.voice
+            enabled: row.canPlay
             hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: row.media.toggleVoice(row.messageKey, row.info.key)
         }
 
-        ToolTip.visible: iconArea.containsMouse
-        ToolTip.delay: 300
-        ToolTip.text: qsTr("Playback comes later")
         Accessible.role: Accessible.Button
-        Accessible.name: row.voice ? qsTr("Play (comes later)") : row.info.name
+        Accessible.name: row.playState === "playing" ? qsTr("Pause") : qsTr("Play")
         Accessible.ignored: !row.voice
+        Accessible.onPressAction: if (row.canPlay) row.media.toggleVoice(row.messageKey, row.info.key)
     }
 
     Column {
@@ -83,10 +109,33 @@ Item {
             font.weight: Font.DemiBold
         }
 
+        // How far it has played.
+        Rectangle {
+            visible: row.current && row.playState !== "loading"
+            width: parent.width
+            height: 3
+            radius: 1.5
+            color: Theme.secondary
+            opacity: 0.35
+            Rectangle {
+                width: parent.width * (row.current ? row.media.voiceProgress : 0)
+                height: parent.height
+                radius: parent.radius
+                color: Theme.accent
+            }
+        }
+
         Text {
             width: parent.width
-            text: row.info.state === "failed" ? row.info.detail + " · " + qsTr("Couldn't load")
-                                              : row.info.detail
+            text: {
+                if (row.info.state === "failed")
+                    return row.info.detail + " · " + qsTr("Couldn't load")
+                if (row.current && row.playState !== "loading")
+                    return row.duration !== "" ? row.media.voiceTime + " / " + row.duration
+                                               : row.media.voiceTime
+                return row.duration !== "" ? row.duration + " · " + row.info.detail
+                                           : row.info.detail
+            }
             color: row.info.state === "failed" ? Theme.danger : Theme.secondary
             textFormat: Text.PlainText
             elide: Text.ElideRight

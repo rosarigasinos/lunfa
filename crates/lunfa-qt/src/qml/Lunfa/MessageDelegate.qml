@@ -254,6 +254,8 @@ Item {
                                 required property var modelData
                                 info: modelData
                                 mine: message.mine
+                                messageKey: message.key
+                                media: message.media
                                 width: fileColumn.width
                                 onSaveRequested: {
                                     if (message.media !== null)

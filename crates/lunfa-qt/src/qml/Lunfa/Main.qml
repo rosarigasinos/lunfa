@@ -148,6 +148,12 @@ ApplicationWindow {
             onRetryRequested: (message, attachment) => window.hub.retryAttachment(message, attachment)
             onPictureOpened: (message, attachment) => window.hub.openPicture(message, attachment)
             onSaveRequested: (message, attachment) => saveDialog.ask(message, attachment)
+            voiceKey: window.hub.voiceKey
+            voiceState: window.hub.voiceState
+            voiceProgress: window.hub.voiceProgress
+            voiceTime: window.hub.voiceTime
+            voiceDuration: function (message, attachment) { return window.hub.voiceDuration(message, attachment) }
+            onVoiceToggled: (message, attachment) => window.hub.toggleVoice(message, attachment)
             onDraftEdited: (text, cursor) => window.hub.setDraft(text, cursor)
             onScrollAnchorChanged: (key, offset) => window.hub.setScrollAnchor(key, offset)
         }
@@ -293,6 +299,14 @@ ApplicationWindow {
         interval: 400
         running: window.hub.startupBlocking && !elapsed
         onTriggered: elapsed = true
+    }
+
+    // A voice note's progress moves while it plays, and its end is noticed (#33).
+    Timer {
+        interval: 200
+        repeat: true
+        running: window.hub.voiceState === "playing"
+        onTriggered: window.hub.voiceTick()
     }
 
     // The step under way's time counts up while the screen shows.
