@@ -289,6 +289,10 @@ pub(crate) struct UiHub {
     lock_problem: String,
     lock_setting_busy: bool,
     lock_setting_problem: String,
+    /// Locking after a while without use (#44).
+    auto_lock: crate::lock::AutoLock,
+    /// Its minutes for QML; 0 is off.
+    auto_lock_minutes: i32,
 
     /// The voice note in `voice`, as `message\nattachment`; "" for none.
     voice_key: String,
@@ -432,6 +436,8 @@ impl UiHub {
             lock_problem: String::new(),
             lock_setting_busy: false,
             lock_setting_problem: String::new(),
+            auto_lock: crate::lock::AutoLock::default(),
+            auto_lock_minutes: 0,
             voice_key: String::new(),
             voice_state: String::new(),
             voice_progress: 0.0,
@@ -758,6 +764,11 @@ impl UiHub {
         Member = lock_setting_problem,
         Notify = lock_changed
     );
+    qproperty!(
+        "autoLockMinutes",
+        Member = auto_lock_minutes,
+        Notify = lock_changed
+    );
     qproperty!("voiceKey", Member = voice_key, Notify = voice_changed);
     qproperty!("voiceState", Member = voice_state, Notify = voice_changed);
     qproperty!(
@@ -1012,6 +1023,7 @@ impl UiHub {
     /// The composer's text and cursor changed: kept as the open chat's draft.
     #[qslot]
     fn set_draft(&mut self, text: String, cursor: i32) {
+        lock::note_activity(self);
         messages::set_draft(self, text, cursor);
     }
 
@@ -1276,6 +1288,26 @@ impl UiHub {
     #[qslot]
     fn clear_lock_problem(&mut self) {
         lock::clear_lock_problem(self);
+    }
+
+    /// Lock after `minutes` without use (one of the choices; 0 is off), and save it.
+    #[qslot]
+    fn set_auto_lock(&mut self, minutes: i32) {
+        lock::set_auto_lock(self, minutes);
+    }
+
+    /// The window was used (pointer, keys, focus): QML calls this, at most every few
+    /// seconds.
+    #[qslot]
+    fn note_activity(&mut self) {
+        lock::note_activity(self);
+    }
+
+    /// Locks the window if it has gone unused for the auto-lock time; QML calls this
+    /// every few seconds while it could happen.
+    #[qslot]
+    fn check_idle(&mut self) {
+        lock::check_idle(self);
     }
 
     /// QML calls this a few times a second while a voice note plays: moves its progress

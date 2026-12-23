@@ -9,6 +9,7 @@
 // - App lock (#44): turn it on with a passphrase typed twice, after saying plainly that a
 //   forgotten one can't be recovered; change it; turn it off; lock now. The hub checks
 //   the passphrases (lock.rs) and the core moves the keys; fields empty once sent.
+//   Auto-lock after a while without use, off by default.
 //
 // It reads and writes the hub directly: every value and every check lives there. An Item
 // over the window rather than a Popup, so screenshots of the window include it.
@@ -254,6 +255,29 @@ Item {
                         text: qsTr("Turn off…")
                         flat: true
                         onClicked: lockForm.show("disable")
+                    }
+                }
+
+                // Auto-lock (#44): off by default; Telegram Desktop's choices
+                // (lock.rs AUTO_LOCK_CHOICES).
+                Hint {
+                    visible: settings.hub.appLockEnabled && lockForm.mode === ""
+                    topPadding: 6
+                    text: qsTr("Lock by itself when not used for")
+                }
+                Repeater {
+                    model: settings.hub.appLockEnabled && lockForm.mode === "" ? [
+                        { minutes: 0, label: qsTr("Never") },
+                        { minutes: 1, label: qsTr("1 minute") },
+                        { minutes: 5, label: qsTr("5 minutes") },
+                        { minutes: 60, label: qsTr("1 hour") },
+                        { minutes: 300, label: qsTr("5 hours") }
+                    ] : []
+                    delegate: ChoiceRow {
+                        required property var modelData
+                        text: modelData.label
+                        checked: settings.hub.autoLockMinutes === modelData.minutes
+                        onPicked: settings.hub.setAutoLock(modelData.minutes)
                     }
                 }
 

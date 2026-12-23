@@ -4,7 +4,7 @@
 use lunfa_core::passphrase::Passphrase;
 
 use super::*;
-use crate::lock::{Cover, LockView};
+use crate::lock::{AutoLock, Cover, LockView};
 
 /// A change to the app lock, as the settings ask for it. [`UiHub::send_lock`] turns it
 /// into the core's command.
@@ -88,7 +88,42 @@ pub(super) fn clear_lock_problem(hub: &mut UiHub) {
     hub.sync_lock();
 }
 
+pub(super) fn set_auto_lock(hub: &mut UiHub, minutes: i32) {
+    let minutes = u32::try_from(minutes).unwrap_or(0);
+    let now = hub.clock.now_ms();
+    hub.auto_lock = AutoLock::with_minutes(minutes);
+    hub.auto_lock.used(now);
+    (hub.save_settings)(Change::AutoLock(hub.auto_lock.minutes));
+    hub.sync_lock();
+}
+
+pub(super) fn note_activity(hub: &mut UiHub) {
+    let now = hub.clock.now_ms();
+    hub.auto_lock.used(now);
+}
+
+pub(super) fn check_idle(hub: &mut UiHub) {
+    if hub.lock.enabled && !hub.lock.covered() && hub.auto_lock.due(hub.clock.now_ms()) {
+        lock_app(hub);
+    }
+}
+
 impl UiHub {
+    /// The auto-lock minutes saved last time (0 is off).
+    pub(crate) fn set_auto_lock_saved(&mut self, minutes: u32) {
+        self.auto_lock = AutoLock::with_minutes(minutes);
+        self.auto_lock.used(self.clock.now_ms());
+        self.auto_lock_minutes = i32::try_from(self.auto_lock.minutes).unwrap_or(0);
+    }
+
+    /// The cover went: notifications may name people again, and the idle wait starts
+    /// from now.
+    fn uncovered(&mut self) {
+        let ops = self.notifications.set_locked(false);
+        self.notifier.apply(ops);
+        self.auto_lock.used(self.clock.now_ms());
+    }
+
     fn change_lock(&mut self, change: LockChange) {
         if !self.lock.changing() {
             return;
@@ -135,8 +170,7 @@ impl UiHub {
             _ => {
                 if state > StartupState::OpenDatabase && self.lock.cover() == Cover::Startup {
                     self.lock.startup_opened();
-                    let ops = self.notifications.set_locked(false);
-                    self.notifier.apply(ops);
+                    self.uncovered();
                     self.sync_lock();
                 }
                 failure
@@ -160,10 +194,7 @@ impl UiHub {
         }
         match (was_covered, self.lock.covered()) {
             (false, true) => self.covered(),
-            (true, false) => {
-                let ops = self.notifications.set_locked(false);
-                self.notifier.apply(ops);
-            }
+            (true, false) => self.uncovered(),
             _ => {}
         }
         self.sync_lock();
@@ -172,8 +203,7 @@ impl UiHub {
     /// The core refused to lock the window: the cover goes.
     pub(super) fn lock_now_failed(&mut self) {
         self.lock.lock_refused();
-        let ops = self.notifications.set_locked(false);
-        self.notifier.apply(ops);
+        self.uncovered();
         self.sync_lock();
     }
 
@@ -199,10 +229,12 @@ impl UiHub {
             || self.lock_busy != self.lock.busy
             || self.lock_problem != self.lock.problem
             || self.lock_setting_busy != self.lock.setting_busy
-            || self.lock_setting_problem != self.lock.setting_problem;
+            || self.lock_setting_problem != self.lock.setting_problem
+            || i64::from(self.auto_lock_minutes) != i64::from(self.auto_lock.minutes);
         if changed {
             cover.clone_into(&mut self.lock_cover);
             self.app_lock_enabled = self.lock.enabled;
+            self.auto_lock_minutes = i32::try_from(self.auto_lock.minutes).unwrap_or(0);
             self.lock_busy = self.lock.busy;
             self.lock_problem.clone_from(&self.lock.problem);
             self.lock_setting_busy = self.lock.setting_busy;
