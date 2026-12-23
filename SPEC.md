@@ -375,10 +375,11 @@ The aim is to beat Signal Desktop on all four.
 - **D3, public name and app id: name decided 05/12/2026 → Lunfa.**
   - Free on AUR, Flathub, GitHub and crates.io; the EUIPO/USPTO trademark search
     is still to do.
-  - The app id is still open:
-  - Flathub requires a reverse-DNS id for a domain we control. `gilgamezh.me` gives
-    `me.gilgamezh.<App>`; `io.gilgamezh.<App>` needs gilgamezh.io; the fallback is
-    `io.github.gilgamezh.<App>`.
+  - **App id decided 23/12/2026 → `io.github.rosarigasinos.Lunfa`.** Flathub takes
+    `io.github.<owner>.<Name>` for a project hosted at `github.com/<owner>`, so there is
+    no domain to buy or renew. It names the `.desktop` file and icon, the Wayland app id,
+    notifications' `desktop-entry` hint and the Windows AppUserModelID. Changing it after
+    the first release would break pinned launchers and notification settings.
 - **D4, quiet send.** Ship "quiet send" with the `urgent=false` delivery hint and an
   honest label, or drop silent sends until Signal adds a real flag?
 - **D5, where imported history lives.** presage's store, or Lunfa's app database (M1)?
