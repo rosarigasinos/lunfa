@@ -658,3 +658,20 @@ fn drafts_and_places_are_saved_on_a_switch_and_read_back_on_the_next_start() {
     );
     rig.finish();
 }
+
+#[test]
+fn the_down_button_shows_the_open_chats_unread_count_until_it_is_read() {
+    let mut rig = Rig::demo();
+    rig.hub.open_chat("chat-martin".to_owned());
+    rig.settle();
+    assert_eq!(rig.hub.current_chat_badge, "2");
+    assert!(!rig.hub.current_chat_muted);
+    // Scrolled down to the newest: read, and the badge goes.
+    rig.hub.set_viewing(true);
+    rig.settle();
+    assert_eq!(rig.hub.current_chat_badge, "");
+    // No chat open: nothing.
+    rig.hub.close_chat();
+    assert_eq!(rig.hub.current_chat_badge, "");
+    rig.finish();
+}
