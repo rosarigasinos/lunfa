@@ -651,7 +651,7 @@ fn stage_for(location: Option<(u32, String)>, downloaded: bool, archive: &Path) 
 }
 
 /// The push service and ACI for `manager`'s account.
-fn connect(manager: &Registered) -> Result<(PushService, Aci), BackendError> {
+pub(crate) fn connect(manager: &Registered) -> Result<(PushService, Aci), BackendError> {
     let data = manager.registration_data();
     let phonenumber = (&data.phone_number)
         .try_into_e164()

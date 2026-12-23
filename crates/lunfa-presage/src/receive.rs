@@ -13,6 +13,9 @@
 //! Read syncs from our other devices (the phone read a chat) move Lunfa's read marks
 //! forward and push the chat's new row.
 //!
+//! Mutes set on the phone are read from the Storage Service once the queue is drained,
+//! and again whenever the phone says it changed ([`mutes`](crate::mutes)).
+//!
 //! Logs carry counts and ids only, never text or phone numbers.
 
 use std::time::Duration;
@@ -71,10 +74,15 @@ pub(crate) async fn run(
                 }
                 let mut stream = Box::pin(stream);
                 let mut texts = 0_u64;
+                let mut mutes_read = false;
                 while let Some(received) = stream.next().await {
                     match received {
                         Received::QueueEmpty => {
                             tracing::info!(%account, texts, "caught up with queued messages");
+                            if !mutes_read {
+                                mutes_read = true;
+                                read_mutes(&live, &account, &updates);
+                            }
                             drained.send_replace(true);
                             if !report.set(ConnectionState::Connected).await {
                                 return;
@@ -84,6 +92,9 @@ pub(crate) async fn run(
                             tracing::warn!(%account, "a message could not be decrypted");
                         }
                         Received::Content(content) => {
+                            if crate::mutes::storage_changed(&content, me) {
+                                read_mutes(&live, &account, &updates);
+                            }
                             // Before the offer's row is handed over is fine: the mirror
                             // only remembers a ringing call, and its end comes later.
                             if let Some(signal) = convert::call_signal(&content, me) {
@@ -169,6 +180,16 @@ impl Reporter<'_> {
 
 /// Gives the mirror what an update can't carry. Never waits: when the mirror is behind
 /// (or not running, with no app database), the item is dropped and logged.
+/// Reads the Storage Service's mutes beside the loop: it takes a few requests, and
+/// messages keep arriving meanwhile.
+fn read_mutes(live: &Handle, account: &AccountId, updates: &mpsc::Sender<Update>) {
+    tokio::task::spawn_local(crate::mutes::sync(
+        live.clone(),
+        account.clone(),
+        updates.clone(),
+    ));
+}
+
 fn hand_over(live: &Handle, item: mirror::Side) {
     if live.side.try_send(item).is_err() {
         tracing::debug!("the app database mirror is not taking changes; one was dropped");
