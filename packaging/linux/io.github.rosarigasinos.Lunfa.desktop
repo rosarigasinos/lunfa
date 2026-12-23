@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Lunfa
+GenericName=Messenger
+Comment=Unofficial desktop client for Signal
+Exec=lunfa
+Icon=io.github.rosarigasinos.Lunfa
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=signal;chat;messenger;
+StartupWMClass=lunfa
+StartupNotify=true
+SingleMainWindow=true
