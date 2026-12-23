@@ -47,6 +47,9 @@ enum Keyring {
     GnomeNoDefault,
     /// GNOME Keyring with its login keyring made and unlocked, as at a desktop login.
     GnomeUnlocked,
+    /// GNOME Keyring with its login keyring locked again. The unlock prompt can't show
+    /// (no display), so it is dismissed at once, as when the user closes it.
+    GnomeLocked,
 }
 
 /// What a row expects of one diagnose line.
@@ -97,6 +100,16 @@ const ROWS: &[Row] = &[
             ok("default collection", "exposed"),
             ok("keyring", "unlocked"),
             ok("accounts", "none linked yet"),
+        ],
+    },
+    Row {
+        number: "2",
+        setup: "GNOME Keyring locked, its unlock prompt dismissed",
+        keyring: Keyring::GnomeLocked,
+        stale_account: false,
+        expect: &[
+            ok("default collection", "exposed"),
+            fail("keyring", "the keyring is locked"),
         ],
     },
     Row {
@@ -157,6 +170,11 @@ pub(crate) fn matrix(cli: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Shell: lock GNOME Keyring's login collection again, or exit 92.
+const LOCK_LOGIN: &str = "dbus-send --session --print-reply --dest=org.freedesktop.secrets \
+     /org/freedesktop/secrets org.freedesktop.Secret.Service.Lock \
+     array:objpath:/org/freedesktop/secrets/collection/login >/dev/null || exit 92; ";
+
 /// Shell: wait (up to 10 s) until something owns `org.freedesktop.secrets` on the session
 /// bus, or exit 91.
 const WAIT_FOR_SECRETS: &str = "i=0; until dbus-send --session --print-reply \
@@ -190,6 +208,10 @@ fn run_row(cli: &Path, row: &Row, dir: &Path) -> Result<()> {
             "printf test | gnome-keyring-daemon --unlock --components=secrets >/dev/null \
              || exit 90; "
         }
+        Keyring::GnomeLocked => {
+            "printf test | gnome-keyring-daemon --unlock --components=secrets >/dev/null \
+             || exit 90; "
+        }
     };
     // gnome-keyring-daemon can return before it owns org.freedesktop.secrets on the
     // bus; on a slow CI runner the diagnose then finds no Secret Service. Wait up to
@@ -199,7 +221,12 @@ fn run_row(cli: &Path, row: &Row, dir: &Path) -> Result<()> {
     } else {
         WAIT_FOR_SECRETS
     };
-    let script = format!("{start}{wait}exec \"$0\" --servers staging --diagnose");
+    let lock = if matches!(row.keyring, Keyring::GnomeLocked) {
+        LOCK_LOGIN
+    } else {
+        ""
+    };
+    let script = format!("{start}{wait}{lock}exec \"$0\" --servers staging --diagnose");
     let started = Instant::now();
     let output = Command::new("timeout")
         .arg(ROW_LIMIT.as_secs().to_string())
@@ -221,6 +248,7 @@ fn run_row(cli: &Path, row: &Row, dir: &Path) -> Result<()> {
     match output.status.code() {
         Some(90) => bail!("gnome-keyring-daemon did not start"),
         Some(91) => bail!("gnome-keyring-daemon started but never took org.freedesktop.secrets"),
+        Some(92) => bail!("could not lock GNOME Keyring's login collection"),
         Some(124) => bail!("hung: no answer within {} s", ROW_LIMIT.as_secs()),
         _ => {}
     }
