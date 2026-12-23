@@ -1,6 +1,12 @@
 //! Row 8 of #80 on macOS (Keychain) and Windows (Credential Manager): the OS keyring is
-//! there and unlocked, as on CI's runners, so these are rows 1 and 7 on the native store,
-//! plus a key made and read back the way startup does it.
+//! there and unlocked, as on CI's runners, so these are rows 1 and 7 on the native store
+//! through `lunfa-cli --diagnose`, plus a key made and read back the way startup does it.
+//!
+//! The key is made and read back in this process, through the same core code
+//! `--diagnose` uses. The Keychain lets only the program that made an entry read it
+//! without asking, so a key made here and read by `lunfa-cli` waits on a prompt nobody
+//! answers (seen on CI's macOS runner, 23/12/2026). Lunfa itself makes and reads its keys
+//! from one program.
 //!
 //! It writes a real entry (service `lunfa`, `staging/acc-16/app-db`) into the user's
 //! keyring and can't remove it (Lunfa never deletes keys), so it only runs where `CI` is
@@ -12,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use lunfa_core::db::APP_DB_FILE;
+use lunfa_core::diagnose::{Outcome, keyring_checks};
 use lunfa_core::secrets::{OsSecretStore, SecretName, app_db_key};
 use lunfa_core::storage::{account_dir, open_server_dir};
 use lunfa_core::{AccountId, Server};
@@ -29,7 +36,8 @@ struct Step {
     name: &'static str,
     /// The account this step puts on disk, with an empty app database.
     account: &'static str,
-    /// Whether its key is made in the keyring first.
+    /// Whether its key is made in the keyring first, and the checks run in this process
+    /// rather than through `lunfa-cli`.
     make_key: bool,
     expect: &'static [Expect],
 }
@@ -54,7 +62,7 @@ const STEPS: &[Step] = &[
         ],
     },
     Step {
-        name: "row 8: a key made as at startup is read back by --diagnose",
+        name: "row 8: a key made as at startup is read back by the diagnose checks",
         account: KEPT,
         make_key: true,
         expect: &[
@@ -103,6 +111,19 @@ fn run_step(cli: &Path, step: &Step, data: &Path) -> Result<()> {
         std::fs::write(dir.join(APP_DB_FILE), b"")?;
     }
     let started = Instant::now();
+    if step.make_key {
+        let server_dir = open_server_dir(data, Server::Staging)?;
+        let stdout = in_process(&server_dir)?;
+        let failed = stdout.lines().any(|line| line.starts_with("FAIL"));
+        super::check_output(&stdout, !failed, step.expect)?;
+        if started.elapsed() > LIMIT {
+            bail!(
+                "took {} s: a keyring call waited on a prompt",
+                started.elapsed().as_secs()
+            );
+        }
+        return Ok(());
+    }
     let output = Command::new(cli)
         .args(["--servers", "staging", "--diagnose"])
         .env("LUNFA_DATA_DIR", data)
@@ -120,16 +141,32 @@ fn run_step(cli: &Path, step: &Step, data: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Makes (or finds) the account's database key exactly as startup does.
-fn make_key(account: &AccountId) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
-        .context("starting a tokio runtime")?;
+        .context("starting a tokio runtime")
+}
+
+/// Makes (or finds) the account's database key exactly as startup does.
+fn make_key(account: &AccountId) -> Result<()> {
     let store = OsSecretStore::new();
     let name = SecretName::app_db(Server::Staging, account);
-    runtime
+    runtime()?
         .block_on(app_db_key(&store, &name, false))
         .map(drop)
         .with_context(|| format!("making the key {name}"))
+}
+
+/// The keyring checks `--diagnose` runs, run here, printed as it prints them.
+fn in_process(server_dir: &Path) -> Result<String> {
+    let store = OsSecretStore::new();
+    let checks = runtime()?.block_on(keyring_checks(&store, Server::Staging, server_dir));
+    Ok(checks
+        .iter()
+        .map(|check| match &check.outcome {
+            Outcome::Ok(text) => format!("ok    {}: {text}\n", check.name),
+            Outcome::Fail(text) => format!("FAIL  {}: {text}\n", check.name),
+        })
+        .collect())
 }
