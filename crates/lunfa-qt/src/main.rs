@@ -14,6 +14,7 @@ mod format;
 mod history;
 mod hub;
 mod links;
+mod lock;
 mod models;
 mod notify;
 mod save;

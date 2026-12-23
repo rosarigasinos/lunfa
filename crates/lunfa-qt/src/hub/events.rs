@@ -117,11 +117,14 @@ impl UiHub {
                 }
             }
             Event::StartupState {
+                request_id,
                 state,
                 elapsed_ms,
                 failure,
                 ..
             } => {
+                // "Passphrase needed" shows the lock screen, not a startup failure.
+                let failure = self.startup_lock(state, request_id, failure);
                 if state == StartupState::Ready {
                     self.notifications.queue_drained();
                 }
@@ -392,6 +395,15 @@ impl UiHub {
                     },
                     Some(Pending::Voice(key)) => {
                         self.voice_failed(&key, code);
+                        return;
+                    }
+                    // The lock screen or the settings dialog says so, where it happened.
+                    Some(Pending::Unlock) => {
+                        self.lock_failed(false, code, &message);
+                        return;
+                    }
+                    Some(Pending::LockSetting) => {
+                        self.lock_failed(true, code, &message);
                         return;
                     }
                     // The tile or the viewer says so, where it happened: no error bar.
