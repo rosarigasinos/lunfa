@@ -139,7 +139,10 @@ fn unknown_servers_are_refused() {
 fn linking_to_production_is_still_refused() {
     let r = Run::new();
     let err = r.fails(&["link", "--servers", "production", "--timeout", "5"]);
-    assert!(err.contains("linking to production is not allowed yet"), "{err}");
+    assert!(
+        err.contains("linking to production is not allowed yet"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -161,7 +164,10 @@ fn linking_to_production_with_history_is_still_refused() {
         "--timeout",
         "5",
     ]);
-    assert!(err.contains("linking to production is not allowed yet"), "{err}");
+    assert!(
+        err.contains("linking to production is not allowed yet"),
+        "{err}"
+    );
     assert!(!err.contains("history:"), "{err}");
 }
 
