@@ -126,6 +126,9 @@ pub struct PresageBackend {
     /// Each account's presage store key, once the core has read it
     /// ([`Backend::attach_store_key`]); until then an encrypted store can't open.
     store_keys: RefCell<HashMap<AccountId, std::sync::Arc<lunfa_core::db::DbKey>>>,
+    /// Accounts linked in this run. Their stores stay plain until the next start: the
+    /// link's manager and history transfer may still hold them open.
+    linked_this_run: RefCell<HashSet<AccountId>>,
     /// Per account, keeps the app database in step ([`mirror`]) once it and the account
     /// are both open: a task that copies presage's store, then saves each update queued
     /// here. Stopped if the backend goes away first.
@@ -156,6 +159,7 @@ impl PresageBackend {
             history_checked: RefCell::new(HashSet::new()),
             app_dbs: RefCell::new(HashMap::new()),
             store_keys: RefCell::new(HashMap::new()),
+            linked_this_run: RefCell::new(HashSet::new()),
             mirrors: RefCell::new(HashMap::new()),
             sides: RefCell::new(HashMap::new()),
             attachment_cache: RefCell::new(attachments::Cache::default()),

@@ -179,7 +179,10 @@ impl PresageBackend {
         match (store_file::state(&file.path)?, &file.key) {
             (State::Missing, _) => return Ok(None),
             (State::Encrypted, None) => return Err(store_file::locked()),
-            // Made before stores were encrypted, or linked earlier in this run.
+            // Linked in this run: the link's manager or history transfer may still have
+            // it open, so it is encrypted at the next start.
+            (State::Plain, Some(_)) if self.linked_this_run.borrow().contains(account) => {}
+            // Made before stores were encrypted.
             (State::Plain, Some(key)) => {
                 if let Err(err) = store_file::encrypt(&file.path, key).await {
                     tracing::warn!(%account, error = %err, "keeping the account store unencrypted");

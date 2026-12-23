@@ -348,7 +348,11 @@ fn production_linking_is_refused_before_touching_the_network_or_disk() {
     let (_root, b) = backend(Server::Production);
     let mut urls = Vec::new();
     let err = block_on(b.link_device("Lunfa", &mut |url| urls.push(url))).unwrap_err();
-    assert!(err.message.contains("not encrypted"), "{err}");
+    assert!(
+        err.message
+            .contains("linking to production is not allowed yet"),
+        "{err}"
+    );
     assert!(urls.is_empty());
     assert!(!b.store_path(&slot(1).unwrap()).exists());
 }
@@ -361,7 +365,11 @@ fn production_linking_with_history_is_refused_and_reports_nothing() {
     let b = PresageBackend::new(Server::Production, dir).with_history_transfer(report_tx);
     let mut urls = Vec::new();
     let err = block_on(b.link_device("Lunfa", &mut |url| urls.push(url))).unwrap_err();
-    assert!(err.message.contains("not encrypted"), "{err}");
+    assert!(
+        err.message
+            .contains("linking to production is not allowed yet"),
+        "{err}"
+    );
     assert!(urls.is_empty());
     assert!(b.transfers.borrow().is_empty());
     assert!(report_rx.try_recv().is_err());

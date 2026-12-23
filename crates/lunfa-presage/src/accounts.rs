@@ -68,6 +68,7 @@ impl PresageBackend {
         // presage's link_secondary_device starts by wiping the store's registration, so
         // a new link always takes a slot with no linked account.
         let account = self.free_slot().await?;
+        self.linked_this_run.borrow_mut().insert(account.clone());
         let path = self.store_path(&account);
         let store = Self::open_store(&path).await?;
 

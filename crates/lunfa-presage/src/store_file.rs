@@ -124,9 +124,9 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Removes `path` and SQLite's `-wal` and `-shm` files beside it, if any.
+/// Removes `path` and SQLite's `-wal`, `-shm` and `-journal` files beside it, if any.
 fn remove_db(path: &Path) {
-    for suffix in ["", "-wal", "-shm"] {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
         if let Err(err) = std::fs::remove_file(&name)
@@ -279,7 +279,12 @@ async fn open_keyed(path: &Path, key: &DbKey) -> Result<SqliteConnection, Backen
     sqlx::query("SELECT count(*) FROM sqlite_master")
         .execute(&mut db)
         .await
-        .map_err(|err| BackendError::new(format!("could not read the encrypted store: {err}")))?;
+        .map_err(|err| {
+            BackendError::new(format!(
+                "could not read the encrypted account store ({err}). If its key changed (the \
+                 keyring entry or key.wrapped was replaced), the account must be linked again"
+            ))
+        })?;
     Ok(db)
 }
 
