@@ -1,6 +1,7 @@
 // One message: an optional day header, then the bubble.
 // Reads only its roles (timeline.rs, MessageRow).
 import QtQuick
+import QtQuick.Controls.Fusion
 
 Item {
     id: message
@@ -275,8 +276,9 @@ Item {
                     }
 
                     // Message text is plain text: never rich text from strangers. With
-                    // mentions, Rust escapes every character and adds only the mention's
-                    // own markup (timeline.rs, styled_with_mentions).
+                    // mentions or web links, Rust escapes every character and adds only
+                    // the mention's markup and `<a href>` around http(s) links
+                    // (timeline.rs, styled_with_mentions; links.rs).
                     Text {
                         id: body
                         visible: message.hasText
@@ -288,11 +290,24 @@ Item {
                                 : message.text
                         textFormat: message.more.styled !== undefined && !message.isDeleted
                             ? Text.StyledText : Text.PlainText
-                        wrapMode: Text.Wrap
+                        // A long link breaks anywhere rather than running out of the bubble.
+                        wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                         color: message.isDeleted ? Theme.secondary : Theme.text
+                        linkColor: message.mine ? Theme.accentMine : Theme.accent
                         font.italic: message.isDeleted
                         font.pixelSize: message.isSticker ? 48 : Theme.fontBody
                         lineHeight: 1.1
+                        // Opens in the browser. Rust only makes http(s) links; checked again.
+                        onLinkActivated: (link) => {
+                            if (/^https?:\/\//i.test(link))
+                                Qt.openUrlExternally(link)
+                        }
+                        HoverHandler {
+                            cursorShape: body.hoveredLink.length > 0 ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        }
+                        ToolTip.visible: body.hoveredLink.length > 0
+                        ToolTip.delay: 600
+                        ToolTip.text: body.hoveredLink
                     }
 
                     ReactionRow {

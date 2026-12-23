@@ -13,6 +13,7 @@ mod desktop;
 mod format;
 mod history;
 mod hub;
+mod links;
 mod models;
 mod notify;
 mod save;
