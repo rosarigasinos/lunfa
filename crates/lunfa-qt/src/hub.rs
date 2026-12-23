@@ -87,6 +87,8 @@ enum Pending {
     Unlock,
     /// Turning the app lock on or off, or a new passphrase (#44).
     LockSetting,
+    /// Locking the window (#44).
+    LockNow,
 }
 
 /// Sets a member and emits its notify signal, only if the value changed.
@@ -911,6 +913,8 @@ impl UiHub {
         self.submit(Command::ListAccounts {
             request_id: accounts,
         });
+        let lock = self.request_id();
+        self.submit(Command::GetAppLock { request_id: lock });
     }
 
     /// Refreshes the time of the startup step under way; QML calls it while the startup

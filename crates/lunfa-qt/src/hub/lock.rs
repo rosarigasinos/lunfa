@@ -115,10 +115,10 @@ impl UiHub {
         request_id: Option<RequestId>,
         failure: Option<lunfa_core::StartupFailure>,
     ) -> Option<lunfa_core::StartupFailure> {
-        if let Some(id) = request_id {
-            if matches!(self.pending.get(&id), Some(Pending::Unlock)) {
-                self.pending.remove(&id);
-            }
+        if let Some(id) = request_id
+            && matches!(self.pending.get(&id), Some(Pending::Unlock))
+        {
+            self.pending.remove(&id);
         }
         let asks = failure.as_ref().map(|f| f.code);
         match asks {
@@ -169,6 +169,14 @@ impl UiHub {
         self.sync_lock();
     }
 
+    /// The core refused to lock the window: the cover goes.
+    pub(super) fn lock_now_failed(&mut self) {
+        self.lock.lock_refused();
+        let ops = self.notifications.set_locked(false);
+        self.notifier.apply(ops);
+        self.sync_lock();
+    }
+
     /// An unlock or a settings change failed.
     pub(super) fn lock_failed(&mut self, setting: bool, code: ErrorCode, message: &str) {
         if setting {
@@ -204,30 +212,33 @@ impl UiHub {
         }
     }
 
-    // The three calls below are the only ones that need the core's app lock commands
-    // (`enable_app_lock` and the rest, #44). Until they land the settings say so.
-
     fn send_lock(&mut self, request_id: RequestId, change: LockChange) {
-        drop(change);
-        self.pending.remove(&request_id);
-        self.lock_failed(
-            true,
-            ErrorCode::Unsupported,
-            "the app lock needs a newer core",
-        );
+        self.submit(match change {
+            LockChange::Enable(passphrase) => Command::EnableAppLock {
+                request_id,
+                passphrase,
+            },
+            LockChange::Change { old, new } => Command::ChangeAppLock {
+                request_id,
+                old_passphrase: old,
+                new_passphrase: new,
+            },
+            LockChange::Disable(passphrase) => Command::DisableAppLock {
+                request_id,
+                passphrase,
+            },
+        });
     }
 
     fn send_lock_app(&mut self, request_id: RequestId) {
-        let _ = request_id;
+        self.pending.insert(request_id, Pending::LockNow);
+        self.submit(Command::LockApp { request_id });
     }
 
     fn send_unlock(&mut self, request_id: RequestId, passphrase: Passphrase) {
-        drop(passphrase);
-        self.pending.remove(&request_id);
-        self.lock_failed(
-            false,
-            ErrorCode::Unsupported,
-            "the app lock needs a newer core",
-        );
+        self.submit(Command::UnlockApp {
+            request_id,
+            passphrase,
+        });
     }
 }

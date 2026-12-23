@@ -106,8 +106,11 @@ impl UiHub {
             }
             // Only the account count shows yet; the account rail (#112) draws names.
             Event::AccountUpdated { .. } => {}
-            // The app lock screen (#44) is UI work still to come.
-            Event::AppLock { .. } => {}
+            Event::AppLock {
+                request_id,
+                enabled,
+                locked,
+            } => self.app_lock_reported(request_id, enabled, locked),
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}
             // The new unread count arrives as chat_updated: the badge changes only then.
@@ -405,6 +408,10 @@ impl UiHub {
                     Some(Pending::LockSetting) => {
                         self.lock_failed(true, code, &message);
                         return;
+                    }
+                    Some(Pending::LockNow) => {
+                        self.lock_now_failed();
+                        message
                     }
                     // The tile or the viewer says so, where it happened: no error bar.
                     Some(Pending::Attachment { key, variant }) => {

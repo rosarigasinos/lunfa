@@ -116,6 +116,11 @@ impl LockView {
         true
     }
 
+    /// The core refused to lock (the lock went off meanwhile): uncover.
+    pub(crate) fn lock_refused(&mut self) {
+        self.locked = false;
+    }
+
     /// The unlock failed.
     pub(crate) fn unlock_failed(&mut self, code: ErrorCode, message: &str) {
         self.busy = false;
@@ -171,6 +176,12 @@ impl LockView {
             ErrorCode::NotAllowed => {
                 String::from("The app lock changed meanwhile. Nothing was changed.")
             }
+            ErrorCode::Keyring => String::from(
+                "The system keyring didn't answer while moving the keys. Nothing was changed.",
+            ),
+            ErrorCode::InvalidCommand => format!(
+                "That passphrase can't be used: it needs at least {PASSPHRASE_MIN_CHARS} characters."
+            ),
             _ => format!("Nothing was changed: {message}"),
         };
     }
