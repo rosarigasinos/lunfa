@@ -6,8 +6,10 @@
 # - its macOS job ran and passed: nothing to do;
 # - it ran and failed: this run fails, so the break shows as a red run on main;
 # - it is queued or running: wait for the next look;
-# - it never ran (no runner, or no run yet): start CI on main again ("Run workflow"),
-#   which runs every job, macOS included.
+# - it never ran because it got no runner: re-run only that job (and the `CI passed`
+#   gate after it), not Windows' 45 minutes;
+# - CI didn't run it at all (a docs-only push skipped it): start CI on main again
+#   ("Run workflow"), which runs every job.
 name: macOS on main
 
 on:
@@ -27,7 +29,8 @@ jobs:
     name: main tested on macOS
     runs-on: ubuntu-24.04
     permissions:
-      actions: write # to read CI's jobs and start CI on main
+      contents: read # to read main's latest commit
+      actions: write # to read CI's jobs, re-run one, or start CI on main
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
@@ -36,15 +39,16 @@ jobs:
           set -euo pipefail
           sha=$(gh api "repos/$REPO/commits/main" --jq .sha)
           echo "main is at $sha"
-          # Every macOS app job of CI on that commit, as: status, conclusion, steps run.
+          # Every macOS app job of CI on that commit, newest run first, as: status,
+          # conclusion, steps run, job id.
           jobs=$(
             for run in $(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$sha&per_page=100" --jq '.workflow_runs[].id'); do
               gh api "repos/$REPO/actions/runs/$run/jobs?per_page=100" --jq '.jobs[] |
                 select(.name | startswith("app (macos-")) |
-                [.status, (.conclusion // "none"), (.steps | length)] | @tsv'
+                [.status, (.conclusion // "none"), (.steps | length), .id] | @tsv'
             done
           )
-          echo "macOS jobs on $sha (status, conclusion, steps):"
+          echo "macOS jobs on $sha (status, conclusion, steps, job):"
           echo "${jobs:-none}"
           if grep -qP '^completed\tsuccess\t[1-9]' <<<"$jobs"; then
             echo "macOS passed on $sha"; exit 0
@@ -55,5 +59,13 @@ jobs:
           if [ -n "$jobs" ] && grep -qvP '^completed\t' <<<"$jobs"; then
             echo "a macOS job is queued or running on $sha; looking again later"; exit 0
           fi
-          echo "::notice::macOS has not run on $sha yet: starting CI on main again"
+          # Cancelled (no runner) or skipped by the diff. Re-run a cancelled one: GitHub
+          # re-runs the jobs that need it too, so `CI passed` is decided again.
+          cancelled=$(grep -P '^completed\tcancelled\t' <<<"$jobs" | head -n1 | cut -f4 || true)
+          if [ -n "$cancelled" ]; then
+            echo "::notice::macOS got no runner on $sha: re-running that job ($cancelled)"
+            gh api -X POST "repos/$REPO/actions/jobs/$cancelled/rerun"
+            exit 0
+          fi
+          echo "::notice::macOS has not run on $sha: starting CI on main again"
           gh api -X POST "repos/$REPO/actions/workflows/ci.yml/dispatches" -f ref=main
