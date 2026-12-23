@@ -33,6 +33,10 @@ Rectangle {
     signal jumpRequested(string key, string from)
     function jumpTo(key, from) { pane.jumpRequested(key, from || "") }
     property bool canJumpBack: false
+    // The open chat's unread badge ("" for none) and whether it's muted (hub.rs,
+    // currentChatBadge): drawn on the ↓ button, as Telegram and Signal do.
+    property string unreadBadge: ""
+    property bool muted: false
     signal jumpBackRequested()
 
     // Editing (Up in an empty composer): the edited message's text as it was, "" when not
@@ -440,7 +444,9 @@ Rectangle {
         Behavior on opacity { NumberAnimation { duration: 120 } }
 
         Accessible.role: Accessible.Button
-        Accessible.name: pane.canJumpBack ? qsTr("Back to where you were") : qsTr("Go to the newest message")
+        Accessible.name: pane.canJumpBack ? qsTr("Back to where you were")
+            : pane.unreadBadge.length > 0 ? qsTr("Go to the newest message, %1 unread").arg(pane.unreadBadge)
+            : qsTr("Go to the newest message")
         Accessible.onPressAction: jumpArea.clicked(null)
 
         Text {
@@ -449,6 +455,25 @@ Rectangle {
             color: Theme.secondary
             font.pixelSize: 22
             anchors.verticalCenterOffset: -4
+        }
+
+        // Unread messages below, as in the chat's row: grey when muted.
+        Rectangle {
+            visible: pane.unreadBadge.length > 0 && !pane.canJumpBack
+            anchors { horizontalCenter: parent.horizontalCenter; verticalCenter: parent.top }
+            height: 20
+            width: Math.max(height, unreadText.implicitWidth + 12)
+            radius: height / 2
+            color: pane.muted ? Theme.badgeMuted : Theme.accentFill
+
+            Text {
+                id: unreadText
+                anchors.centerIn: parent
+                text: pane.unreadBadge
+                color: Theme.accentText
+                font.pixelSize: Theme.fontSmall
+                font.weight: Font.DemiBold
+            }
         }
 
         MouseArea {

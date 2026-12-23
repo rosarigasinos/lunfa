@@ -223,6 +223,8 @@ pub(crate) struct UiHub {
     current_chat_kind: String,
     current_chat_initials: String,
     current_chat_tint: i32,
+    current_chat_badge: String,
+    current_chat_muted: bool,
     has_older: bool,
     loading_older: bool,
     at_latest: bool,
@@ -356,6 +358,8 @@ impl UiHub {
             current_chat_kind: String::new(),
             current_chat_initials: String::new(),
             current_chat_tint: 0,
+            current_chat_badge: String::new(),
+            current_chat_muted: false,
             has_older: false,
             loading_older: false,
             at_latest: true,
@@ -564,6 +568,18 @@ impl UiHub {
     qproperty!(
         "currentChatTint",
         Member = current_chat_tint,
+        Notify = current_chat_changed
+    );
+    // The open chat's unread badge ("", "4", "999+"), drawn on the ↓ button.
+    qproperty!(
+        "currentChatBadge",
+        Member = current_chat_badge,
+        Notify = current_chat_changed
+    );
+    // The open chat is muted: its badge is grey.
+    qproperty!(
+        "currentChatMuted",
+        Member = current_chat_muted,
         Notify = current_chat_changed
     );
     // Older messages exist above the loaded ones.
@@ -1131,8 +1147,9 @@ impl UiHub {
         self.sink.chats(ops);
         let ops = self.timeline.relabel(&*self.clock);
         self.sink.messages(ops);
-        // A mute that ran out changes what the badges count.
+        // A mute that ran out changes what the badges count, and their colour.
         self.sync_chat_count();
+        self.sync_header();
         self.save_chat_state();
     }
 }
