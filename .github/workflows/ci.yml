@@ -124,6 +124,14 @@ jobs:
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-nextest,protoc
+      # Voice notes play through cpal, which links ALSA on Linux (#33).
+      - name: Install the ALSA headers (with retries)
+        run: |
+          for i in 1 2 3; do
+            sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends libasound2-dev && break
+            echo "retry $i"; sleep 15
+          done
+          pkg-config --exists alsa
       - run: cargo fmt --all --check
       - run: cargo lint
       - run: cargo xtask test

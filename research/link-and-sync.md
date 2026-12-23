@@ -84,7 +84,7 @@ faro is the reference: same backend, same constraints, already working.
 | Ask for history | `link::with_backup_capability` appends `capabilities=backup5` | Same, but merges with an existing `capabilities` value |
 | Credentials | serde round trip of `RegistrationData` | Same |
 | Poll | 65 s per request, no `?timeout`, 5 min in all | `?timeout=55` (under libsignal-service's 65 s read timeout), 30 min in all, like Desktop's long wait |
-| Download | `get_attachment`, whole file in memory | Same, with a 2 GiB cap and a 30 min limit |
+| Download | `get_attachment`, whole file in memory | Streamed to disk, with a 2 GiB cap and a 30 min limit |
 | Keys | HKDF as libsignal, tested against libsignal's key vector | Same, tested against both libsignal key vectors and two encrypted files |
 | Header | Skips `SBACKUP\x01` + metadata if present | Same, with libsignal's 16 KiB bound |
 | Decompress | Whole stream into memory, 512 MiB cap | Streamed frame by frame, 16 GiB cap; only the encrypted file is held in memory |
@@ -187,11 +187,12 @@ input key, which is all the key's origin changes.
   history into Lunfa later (M1) means unlinking and linking again.
 - **Nothing is stored.** The archive is read in memory and dropped. Nothing decrypted
   touches the disk.
-- **Memory.** The download is still held whole (up to 2 GiB) until it is saved as
-  the kept file. From then on (15/12/2026) the archive is read from that file in two
-  streamed passes: the HMAC over the whole file first, then decryption, decompression
-  and frames, so nothing unauthenticated is used and the archive is never in memory
-  whole. Streaming the download itself to the file is still to do.
+- **Memory.** Since 23/12/2026 the download is streamed straight to the kept file
+  (`history-archive.partial`, renamed once complete), reporting progress every MiB.
+  The archive is then read from that file in two streamed passes (15/12/2026): the
+  HMAC over the whole file first, then decryption, decompression and frames, so
+  nothing unauthenticated is used and the archive is never in memory whole. Only when
+  the app database isn't open is the download held in memory (up to 2 GiB).
 - **Receiving runs alongside.** After linking, the core starts receiving while the
   transfer waits. Desktop doesn't connect until the import is done (it even removes the
   device password during the import, so a failed import means relinking). M1 must

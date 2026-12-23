@@ -166,6 +166,17 @@ Rectangle {
     signal saveRequested(string messageKey, string attachmentKey)
     function saveAttachment(messageKey, attachmentKey) { pane.saveRequested(messageKey, attachmentKey) }
 
+    // Voice notes (#33): what plays, from the hub (`message\nattachment`; "", "loading",
+    // "playing" or "paused"; 0 to 1; "0:03"). Rows ask to play or pause through
+    // toggleVoice and read how long a played note lasts through voiceDuration.
+    property string voiceKey: ""
+    property string voiceState: ""
+    property real voiceProgress: 0
+    property string voiceTime: ""
+    property var voiceDuration: function (messageKey, attachmentKey) { return "" }
+    signal voiceToggled(string messageKey, string attachmentKey)
+    function toggleVoice(messageKey, attachmentKey) { pane.voiceToggled(messageKey, attachmentKey) }
+
     // Shows `message` in the error bar above the composer for a few seconds (#60). The bar
     // takes layout space, so it never covers a message: the timeline gets shorter and,
     // when it was at the bottom, stays there.

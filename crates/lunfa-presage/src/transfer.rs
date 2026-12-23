@@ -393,19 +393,47 @@ impl Pending {
         let source = match (cdn, cdn_key) {
             (Some(cdn), Some(cdn_key)) => {
                 tracing::info!(cdn, "downloading the history archive");
-                let encrypted =
-                    tokio::time::timeout(DOWNLOAD_WAIT, download(&mut push, cdn, cdn_key))
-                        .await
-                        .map_err(|_| {
-                            BackendError::new("downloading the history archive took too long")
-                        })??;
-                // Kept on disk, it's read from there, a piece at a time, and the copy in
-                // memory goes now.
-                if keeper.keep_archive(&encrypted).await {
-                    Source::File(keeper.archive_path.clone())
-                } else {
-                    Source::Memory(Arc::new(encrypted))
-                }
+                let fetched = async {
+                    let (total, stream) = open_download(&mut push, cdn, cdn_key).await?;
+                    let report = async |received_bytes: u64| {
+                        let state = HistoryImport::Downloading {
+                            received_bytes,
+                            total_bytes: total,
+                        };
+                        step(&mut *last, state).await;
+                    };
+                    // Straight to disk when it can be kept, so a big archive never sits
+                    // in memory; in memory only when the database isn't open.
+                    match keeper.archive_partial().await {
+                        Some(partial) => {
+                            let copied = async {
+                                let mut file =
+                                    tokio::fs::File::create(&partial).await.map_err(|err| {
+                                        BackendError::new(format!(
+                                            "could not keep the history archive: {err}"
+                                        ))
+                                    })?;
+                                copy_capped(stream, &mut file, total, report).await
+                            };
+                            if let Err(err) = copied.await {
+                                let _ = tokio::fs::remove_file(&partial).await;
+                                return Err(err);
+                            }
+                            keeper.archive_saved(&partial).await?;
+                            Ok(Source::File(keeper.archive_path.clone()))
+                        }
+                        None => {
+                            let mut bytes = Vec::new();
+                            copy_capped(stream, &mut bytes, total, report).await?;
+                            Ok(Source::Memory(Arc::new(bytes)))
+                        }
+                    }
+                };
+                tokio::time::timeout(DOWNLOAD_WAIT, fetched)
+                    .await
+                    .map_err(|_| {
+                        BackendError::new("downloading the history archive took too long")
+                    })??
             }
             _ => {
                 tracing::info!("reading the history archive kept by an earlier run");
@@ -580,26 +608,33 @@ impl Keeper {
         }
     }
 
-    /// Saves the encrypted archive next to the database, then notes it there. Returns
-    /// whether the file is there.
-    async fn keep_archive(&mut self, encrypted: &[u8]) -> bool {
-        let Some(db) = self.db().await else {
-            return false;
-        };
-        let partial = self.archive_path.with_extension("partial");
-        let saved = async {
-            tokio::fs::write(&partial, encrypted).await?;
-            tokio::fs::rename(&partial, &self.archive_path).await
-        };
-        if let Err(err) = saved.await {
-            tracing::warn!(error = %err, "could not keep the history archive");
-            let _ = tokio::fs::remove_file(&partial).await;
-            return false;
+    /// Where to download the encrypted archive, next to the database, if it can be
+    /// kept; `None` when the database isn't open.
+    async fn archive_partial(&mut self) -> Option<PathBuf> {
+        self.db().await?;
+        Some(self.archive_path.with_extension("partial"))
+    }
+
+    /// Puts a fully downloaded archive in place and notes it in the database.
+    ///
+    /// # Errors
+    ///
+    /// If the file can't be moved into place; it is removed, and the transfer tries
+    /// the download again next time.
+    async fn archive_saved(&mut self, partial: &Path) -> Result<(), BackendError> {
+        if let Err(err) = tokio::fs::rename(partial, &self.archive_path).await {
+            let _ = tokio::fs::remove_file(partial).await;
+            return Err(BackendError::new(format!(
+                "could not keep the history archive: {err}"
+            )));
         }
+        let Some(db) = self.db().await else {
+            return Ok(());
+        };
         if let Err(err) = db.set_history_downloaded().await {
             tracing::warn!(error = %err, "could not note the kept history archive");
         }
-        true
+        Ok(())
     }
 
     /// Counts a resumed run; a transfer past [`MAX_ATTEMPTS`] stops for good.
@@ -815,17 +850,28 @@ fn serialise_wiped(value: &impl serde::Serialize) -> serde_json::Result<Zeroizin
     Ok(json)
 }
 
-/// Downloads the archive from the transit CDN, at most [`MAX_ARCHIVE_BYTES`].
-async fn download(push: &mut PushService, cdn: u32, key: String) -> Result<Vec<u8>, BackendError> {
-    let failed = |err: &dyn std::fmt::Display| {
-        BackendError::new(format!("downloading the history archive failed: {err}"))
-    };
-    let too_large = || {
-        BackendError::new(format!(
-            "the history archive is larger than {} MiB",
-            MAX_ARCHIVE_BYTES >> 20
-        ))
-    };
+/// How often, in bytes received, a download reports its progress.
+const PROGRESS_EVERY: u64 = 1 << 20;
+
+/// What a download read or write failed with.
+fn download_failed(err: &dyn std::fmt::Display) -> BackendError {
+    BackendError::new(format!("downloading the history archive failed: {err}"))
+}
+
+fn archive_too_large() -> BackendError {
+    BackendError::new(format!(
+        "the history archive is larger than {} MiB",
+        MAX_ARCHIVE_BYTES >> 20
+    ))
+}
+
+/// Starts downloading the archive from the transit CDN: its size, if the CDN says, and
+/// its bytes as they arrive.
+async fn open_download(
+    push: &mut PushService,
+    cdn: u32,
+    key: String,
+) -> Result<(Option<u64>, impl futures::AsyncRead + Unpin), BackendError> {
     let pointer = AttachmentPointer {
         cdn_number: Some(cdn),
         attachment_identifier: Some(AttachmentIdentifier::CdnKey(key)),
@@ -834,25 +880,54 @@ async fn download(push: &mut PushService, cdn: u32, key: String) -> Result<Vec<u
     let download = push
         .get_attachment(&pointer)
         .await
-        .map_err(|err| failed(&err))?;
-    if download
-        .content_length
-        .is_some_and(|len| len > MAX_ARCHIVE_BYTES)
-    {
-        return Err(too_large());
+        .map_err(|err| download_failed(&err))?;
+    Ok((download.content_length, download.stream))
+}
+
+/// Copies a download into `to` a piece at a time, at most [`MAX_ARCHIVE_BYTES`],
+/// reporting the bytes received every [`PROGRESS_EVERY`] and at the end. Returns how
+/// many it copied.
+async fn copy_capped<W>(
+    mut from: impl futures::AsyncRead + Unpin,
+    to: &mut W,
+    total: Option<u64>,
+    mut progress: impl AsyncFnMut(u64),
+) -> Result<u64, BackendError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt as _;
+    if total.is_some_and(|len| len > MAX_ARCHIVE_BYTES) {
+        return Err(archive_too_large());
     }
-    let expected = download.content_length.unwrap_or(0).min(64 << 20);
-    let mut bytes = Vec::with_capacity(usize::try_from(expected).unwrap_or(0));
-    download
-        .stream
-        .take(MAX_ARCHIVE_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|err| failed(&err))?;
-    if u64::try_from(bytes.len()).map_or(true, |len| len > MAX_ARCHIVE_BYTES) {
-        return Err(too_large());
+    let mut buf = vec![0_u8; 64 << 10];
+    let (mut received, mut reported) = (0_u64, 0_u64);
+    loop {
+        let read = from
+            .read(&mut buf)
+            .await
+            .map_err(|err| download_failed(&err))?;
+        if read == 0 {
+            break;
+        }
+        received = received.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        if received > MAX_ARCHIVE_BYTES {
+            return Err(archive_too_large());
+        }
+        let chunk = buf.get(..read).unwrap_or_default();
+        to.write_all(chunk)
+            .await
+            .map_err(|err| download_failed(&err))?;
+        if received - reported >= PROGRESS_EVERY {
+            reported = received;
+            progress(received).await;
+        }
     }
-    Ok(bytes)
+    to.flush().await.map_err(|err| download_failed(&err))?;
+    if reported != received {
+        progress(received).await;
+    }
+    Ok(received)
 }
 
 #[cfg(test)]
@@ -1118,6 +1193,49 @@ mod tests {
         }
     }
 
+    /// Downloads `bytes` the way [`HistoryTransfer::steps`] does.
+    async fn keep_archive(keeper: &mut Keeper, bytes: &[u8]) {
+        let Some(partial) = keeper.archive_partial().await else {
+            return;
+        };
+        let mut file = tokio::fs::File::create(&partial).await.unwrap();
+        copy_capped(bytes, &mut file, None, async |_| {})
+            .await
+            .unwrap();
+        keeper.archive_saved(&partial).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_download_is_copied_in_pieces_and_reports_its_progress() {
+        let bytes = vec![7_u8; usize::try_from(PROGRESS_EVERY * 2 + 5).unwrap()];
+        let mut to = Vec::new();
+        let mut seen = Vec::new();
+        let copied = copy_capped(&bytes[..], &mut to, Some(9), async |n| seen.push(n))
+            .await
+            .unwrap();
+        assert_eq!(copied, PROGRESS_EVERY * 2 + 5);
+        assert_eq!(to, bytes);
+        assert_eq!(
+            seen,
+            [PROGRESS_EVERY, PROGRESS_EVERY * 2, PROGRESS_EVERY * 2 + 5]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_download_larger_than_the_cap_stops_before_reading() {
+        let mut to = Vec::new();
+        let err = copy_capped(
+            &b"x"[..],
+            &mut to,
+            Some(MAX_ARCHIVE_BYTES + 1),
+            async |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+        assert!(to.is_empty());
+    }
+
     #[tokio::test]
     async fn a_transfer_is_kept_step_by_step_and_forgotten_once_it_ends() {
         let dir = tempfile::tempdir().unwrap();
@@ -1130,7 +1248,7 @@ mod tests {
         assert_eq!(kept.offered_at_ms, 1_000);
         assert_eq!(kept.location, Some((2, "cdn-key".to_owned())));
 
-        keeper.keep_archive(b"encrypted bytes").await;
+        keep_archive(&mut keeper, b"encrypted bytes").await;
         assert!(db.pending_history().await.unwrap().unwrap().downloaded);
         assert_eq!(
             std::fs::read(dir.path().join(ARCHIVE_FILE)).unwrap(),
@@ -1156,7 +1274,7 @@ mod tests {
         let (mut keeper, tx) = keeper_for(&dir, true).await;
         let db = tx.borrow().clone().unwrap();
         keeper.keep_location(2, "cdn-key").await;
-        keeper.keep_archive(b"x").await;
+        keep_archive(&mut keeper, b"x").await;
         keeper.finish(true).await;
         assert!(db.pending_history().await.unwrap().is_some());
         assert!(dir.path().join(ARCHIVE_FILE).exists());
@@ -1185,7 +1303,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut keeper, tx) = keeper_for(&dir, false).await;
         keeper.keep_location(2, "cdn-key").await;
-        keeper.keep_archive(b"encrypted bytes").await;
+        keep_archive(&mut keeper, b"encrypted bytes").await;
         assert!(!dir.path().join(ARCHIVE_FILE).exists());
         assert!(!keeper.kept);
         keeper.finish(false).await;

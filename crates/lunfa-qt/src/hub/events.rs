@@ -54,6 +54,12 @@ impl UiHub {
                         self.write_saved(request_id, &path, &name, &data);
                         return;
                     }
+                    Some(Pending::Voice(key)) => {
+                        if self.account.as_ref() == Some(&account) {
+                            self.voice_arrived(key, &content_type, &data);
+                        }
+                        return;
+                    }
                     _ => return,
                 };
                 if self.account.as_ref() != Some(&account) {
@@ -382,6 +388,10 @@ impl UiHub {
                         ),
                         _ => format!("Couldn't save {name}: {message}"),
                     },
+                    Some(Pending::Voice(key)) => {
+                        self.voice_failed(&key, code);
+                        return;
+                    }
                     // The tile or the viewer says so, where it happened: no error bar.
                     Some(Pending::Attachment { key, variant }) => {
                         tracing::debug!(?code, ?variant, "an attachment could not be loaded");

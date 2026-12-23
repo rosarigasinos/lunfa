@@ -82,8 +82,9 @@ fn kind_name(message: &Message) -> &'static str {
 ///   `tint` colours the quoted sender as their own messages are, `key` is the quoted
 ///   message's id ("" when it isn't on this device).
 /// - `styled`: the text as Qt StyledText with each mention as `@Name` in bold (and
-///   `color="mention"` for QML to set the colour). Every character of the message is
-///   escaped first, so nothing a sender writes can become markup. Only with mentions.
+///   `color="mention"` for QML to set the colour), and each web link as `<a href>`
+///   (links.rs). Every character of the message is escaped first, so nothing a sender
+///   writes can become markup. Only with mentions or links.
 ///
 /// "" when the message has none of these.
 fn extras_json(message: &Message) -> String {
@@ -135,7 +136,8 @@ fn extras_json(message: &Message) -> String {
             }),
         );
     }
-    if !extras.mentions.is_empty() && !extras.deleted {
+    let has_links = !crate::links::find(&message.text).is_empty();
+    if (!extras.mentions.is_empty() || has_links) && !extras.deleted {
         out.insert("styled".into(), styled_with_mentions(message).into());
     }
     if out.is_empty() {
@@ -146,7 +148,7 @@ fn extras_json(message: &Message) -> String {
 }
 
 /// `text` as Qt StyledText, escaped, with each mention's range replaced by `@Name` in
-/// bold. Ranges count UTF-16 code units (`Mention`); one that doesn't fit the text, or
+/// bold and the web links in the text between them as links. Ranges count UTF-16 code units (`Mention`); one that doesn't fit the text, or
 /// overlaps the one before, is left as it is.
 fn styled_with_mentions(message: &Message) -> String {
     let units: Vec<u16> = message.text.encode_utf16().collect();
@@ -167,7 +169,7 @@ fn styled_with_mentions(message: &Message) -> String {
         if start < at || end > units.len() {
             continue;
         }
-        out.push_str(&escape(&String::from_utf16_lossy(
+        out.push_str(&escape_linked(&String::from_utf16_lossy(
             units.get(at..start).unwrap_or_default(),
         )));
         let weight = if mention.is_me { "b" } else { "span" };
@@ -177,9 +179,27 @@ fn styled_with_mentions(message: &Message) -> String {
         ));
         at = end;
     }
-    out.push_str(&escape(&String::from_utf16_lossy(
+    out.push_str(&escape_linked(&String::from_utf16_lossy(
         units.get(at..).unwrap_or_default(),
     )));
+    out
+}
+
+/// [`escape`]s `text`, with each web link in it as `<a href="…">…</a>`. The URL is
+/// escaped too, so it can't close the attribute.
+fn escape_linked(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0usize;
+    for link in crate::links::find(text) {
+        out.push_str(&escape(text.get(at..link.start).unwrap_or_default()));
+        out.push_str(&format!(
+            "<a href=\"{}\">{}</a>",
+            escape(&link.url),
+            escape(text.get(link.start..link.end).unwrap_or_default())
+        ));
+        at = link.end;
+    }
+    out.push_str(&escape(text.get(at..).unwrap_or_default()));
     out
 }
 
@@ -844,6 +864,47 @@ pub(crate) mod tests {
         let mut update = msg("m5", None, NOW);
         update.extras.kind = MessageKind::GroupUpdate;
         assert_eq!(decorate(&CLOCK, true, &update, None).kind, "group_update");
+    }
+
+    #[test]
+    fn web_links_become_links_and_nothing_else_does() {
+        let mut m = msg("m7", Some("Ana"), NOW);
+        m.text = "mirá https://a.example/?q=\"x\"&y=<b> y javascript:alert(1)".into();
+        let row = decorate(&CLOCK, false, &m, None);
+        let extras: serde_json::Value = serde_json::from_str(&row.extras).unwrap();
+        assert_eq!(
+            extras["styled"],
+            "mirá <a href=\"https://a.example/?q=\">https://a.example/?q=</a>&quot;x&quot;&amp;y=&lt;b&gt; \
+             y javascript:alert(1)"
+        );
+        // No link, no mention: plain text, no markup at all.
+        m.text = "hola www. y http://".into();
+        assert_eq!(decorate(&CLOCK, false, &m, None).extras, "");
+        // Deleted: nothing to click.
+        m.text = String::new();
+        m.extras.deleted = true;
+        let row = decorate(&CLOCK, false, &m, None);
+        assert!(!row.extras.contains("styled"));
+    }
+
+    #[test]
+    fn links_and_mentions_together() {
+        use lunfa_core::Mention;
+        let mut m = msg("m8", Some("Lucía"), NOW);
+        m.text = "\u{FFFC} mirá www.example.com".into();
+        m.extras.mentions = vec![Mention {
+            start: 0,
+            length: 1,
+            name: "Ana".into(),
+            is_me: false,
+        }];
+        let row = decorate(&CLOCK, true, &m, None);
+        let extras: serde_json::Value = serde_json::from_str(&row.extras).unwrap();
+        assert_eq!(
+            extras["styled"],
+            "<span><font color=\"mention\">@Ana</font></span> mirá \
+             <a href=\"https://www.example.com\">www.example.com</a>"
+        );
     }
 
     #[test]

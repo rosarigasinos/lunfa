@@ -14,6 +14,7 @@ mod format;
 mod history;
 mod hub;
 mod identity;
+mod links;
 mod models;
 mod notify;
 mod save;
@@ -22,6 +23,7 @@ mod shortcuts;
 mod startup;
 mod timeline;
 mod tray;
+mod voice;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};

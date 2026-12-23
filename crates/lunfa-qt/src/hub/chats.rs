@@ -20,6 +20,7 @@ pub(super) fn open_chat(hub: &mut UiHub, chat_id: String) {
     let group = summary.is_some_and(|c| c.kind == ChatKind::Group);
     let unread = summary.map_or(0, |c| c.unread_count);
     hub.close_viewer();
+    hub.stop_voice();
     let ops = hub.timeline.open(Some(chat.clone()), group, unread);
     hub.jump_returns.clear();
     hub.sync_jump_back();
@@ -52,6 +53,7 @@ pub(super) fn close_chat(hub: &mut UiHub) {
     if hub.timeline.chat().is_none() {
         return;
     }
+    hub.stop_voice();
     let ops = hub.timeline.open(None, false, 0);
     hub.jump_returns.clear();
     hub.sync_jump_back();

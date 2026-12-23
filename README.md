@@ -40,7 +40,9 @@ cargo ci             # what CI checks on Linux
 cargo cli link       # link to a Signal staging account (debug builds)
 ```
 
-Building presage also needs `protoc` and clang (Arch: `protobuf clang`).
+Building presage also needs `protoc` and clang (Arch: `protobuf clang`). On Linux, voice
+notes play through ALSA, so the app also needs its headers (Arch: `alsa-lib`; Debian and
+Ubuntu: `libasound2-dev`).
 
 ## Built on, and learned from
 
