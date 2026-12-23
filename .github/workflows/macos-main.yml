@@ -1,0 +1,59 @@
+# Makes sure main's latest commit is really tested on macOS (#80 follow-up, 23/12/2026).
+#
+# `CI passed` lets a macOS `app` job that GitHub gave no runner through as a warning, in
+# the merge queue and on main (see the bottom of ci.yml), so a macOS break could land
+# unseen. Every 2 hours this looks at main's latest commit:
+# - its macOS job ran and passed: nothing to do;
+# - it ran and failed: this run fails, so the break shows as a red run on main;
+# - it is queued or running: wait for the next look;
+# - it never ran (no runner, or no run yet): start CI on main again ("Run workflow"),
+#   which runs every job, macOS included.
+name: macOS on main
+
+on:
+  schedule:
+    - cron: "41 */2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-main
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: main tested on macOS
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write # to read CI's jobs and start CI on main
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha=$(gh api "repos/$REPO/commits/main" --jq .sha)
+          echo "main is at $sha"
+          # Every macOS app job of CI on that commit, as: status, conclusion, steps run.
+          jobs=$(
+            for run in $(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$sha&per_page=100" --jq '.workflow_runs[].id'); do
+              gh api "repos/$REPO/actions/runs/$run/jobs?per_page=100" --jq '.jobs[] |
+                select(.name | startswith("app (macos-")) |
+                [.status, (.conclusion // "none"), (.steps | length)] | @tsv'
+            done
+          )
+          echo "macOS jobs on $sha (status, conclusion, steps):"
+          echo "${jobs:-none}"
+          if grep -qP '^completed\tsuccess\t[1-9]' <<<"$jobs"; then
+            echo "macOS passed on $sha"; exit 0
+          fi
+          if grep -qP '^completed\tfailure\t' <<<"$jobs"; then
+            echo "::error::the macOS job failed on main ($sha)"; exit 1
+          fi
+          if [ -n "$jobs" ] && grep -qvP '^completed\t' <<<"$jobs"; then
+            echo "a macOS job is queued or running on $sha; looking again later"; exit 0
+          fi
+          echo "::notice::macOS has not run on $sha yet: starting CI on main again"
+          gh api -X POST "repos/$REPO/actions/workflows/ci.yml/dispatches" -f ref=main
