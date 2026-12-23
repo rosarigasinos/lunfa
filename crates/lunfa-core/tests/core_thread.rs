@@ -1003,6 +1003,118 @@ mod startup {
         );
         core.shutdown().unwrap();
     }
+
+    fn pass(text: &str) -> lunfa_core::passphrase::Passphrase {
+        lunfa_core::passphrase::Passphrase::new(text.to_owned())
+    }
+
+    fn lock_state(event: &Event) -> Option<(bool, bool)> {
+        match event {
+            Event::AppLock {
+                enabled, locked, ..
+            } => Some((*enabled, *locked)),
+            _ => None,
+        }
+    }
+
+    fn error_code(event: &Event) -> Option<ErrorCode> {
+        match event {
+            Event::Error { code, .. } => Some(*code),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_app_lock_moves_keys_out_of_the_keyring_and_asks_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, events, mut rx) = start(dir.path(), MemorySecretStore::new());
+        assert_eq!(states(&events).last(), Some(&StartupState::Ready));
+        let mut pushed = Vec::new();
+        let get = |id| Command::GetAppLock {
+            request_id: RequestId(id),
+        };
+        assert_eq!(
+            lock_state(&ask(&core, &mut rx, get(1), &mut pushed)),
+            Some((false, false))
+        );
+        let lock = |id| Command::LockApp {
+            request_id: RequestId(id),
+        };
+        assert_eq!(
+            error_code(&ask(&core, &mut rx, lock(2), &mut pushed)),
+            Some(ErrorCode::NotAllowed)
+        );
+        let short = Command::EnableAppLock {
+            request_id: RequestId(3),
+            passphrase: pass("short"),
+        };
+        assert_eq!(
+            error_code(&ask(&core, &mut rx, short, &mut pushed)),
+            Some(ErrorCode::InvalidCommand)
+        );
+        let enable = Command::EnableAppLock {
+            request_id: RequestId(4),
+            passphrase: pass("correct horse"),
+        };
+        assert_eq!(
+            lock_state(&ask(&core, &mut rx, enable, &mut pushed)),
+            Some((true, false))
+        );
+        assert_eq!(
+            lock_state(&ask(&core, &mut rx, lock(5), &mut pushed)),
+            Some((true, true))
+        );
+        let unlock = |id, text| Command::UnlockApp {
+            request_id: RequestId(id),
+            passphrase: pass(text),
+        };
+        assert_eq!(
+            error_code(&ask(&core, &mut rx, unlock(6, "wrong horse"), &mut pushed)),
+            Some(ErrorCode::WrongPassphrase)
+        );
+        assert_eq!(
+            lock_state(&ask(
+                &core,
+                &mut rx,
+                unlock(7, "correct horse"),
+                &mut pushed
+            )),
+            Some((true, false))
+        );
+        // Each change was pushed to everyone too.
+        let changes: Vec<_> = pushed.iter().filter_map(lock_state).collect();
+        assert_eq!(changes, [(true, false), (true, true), (true, false)]);
+        core.shutdown().unwrap();
+
+        // The keyring is empty now (a new one here), and the passphrase opens everything.
+        let (core, events, mut rx) = start(dir.path(), MemorySecretStore::new());
+        assert_eq!(
+            failure_code(&events),
+            Some(ErrorCode::PassphraseNeeded),
+            "{events:?}"
+        );
+        let _ = ask(
+            &core,
+            &mut rx,
+            use_passphrase(1, "correct horse"),
+            &mut pushed,
+        );
+        let opened = until_ready_or_failed(&mut rx);
+        assert_eq!(
+            states(&opened).last(),
+            Some(&StartupState::Ready),
+            "{opened:?}"
+        );
+        let disable = Command::DisableAppLock {
+            request_id: RequestId(2),
+            passphrase: pass("correct horse"),
+        };
+        assert_eq!(
+            lock_state(&ask(&core, &mut rx, disable, &mut pushed)),
+            Some((false, false))
+        );
+        core.shutdown().unwrap();
+    }
 }
 
 /// Counts `close` calls; everything else is the plain fake's.

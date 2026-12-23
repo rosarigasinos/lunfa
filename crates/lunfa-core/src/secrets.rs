@@ -103,6 +103,16 @@ pub trait SecretStore: Send + Sync + fmt::Debug {
         name: &SecretName,
         secret: &[u8],
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Removes the secret called `name`; nothing to remove is fine. The default can't
+    /// remove anything, so turning the app lock on fails rather than leave a copy of a
+    /// key behind.
+    fn delete(&self, name: &SecretName) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let _ = name;
+        std::future::ready(Err(StoreError::Failed(
+            "this keyring can't remove entries".to_owned(),
+        )))
+    }
 }
 
 /// Failure to get a database key. Never contains the key.
@@ -207,6 +217,55 @@ pub async fn has_app_db_key(store: &impl SecretStore, name: &SecretName) -> Resu
     }
 }
 
+/// The time limit for reading or writing a secret in `store`.
+fn access_limit(store: &impl SecretStore) -> Duration {
+    if store.prompts_on_access() {
+        PROMPT
+    } else {
+        QUICK
+    }
+}
+
+/// Stores `key` as `name` and reads it back, for turning the app lock off.
+///
+/// # Errors
+///
+/// [`KeyError::Timeout`] or [`KeyError::Store`] if the keyring fails, and
+/// [`KeyError::NotKept`] if it doesn't give the key back.
+pub async fn put_app_db_key(
+    store: &impl SecretStore,
+    name: &SecretName,
+    key: &DbKey,
+) -> Result<(), KeyError> {
+    let access = access_limit(store);
+    unlock(store).await?;
+    timed(access, store.set(name, key.as_bytes())).await?;
+    match timed(access, store.get(name)).await? {
+        Some(kept) if kept.as_slice() == key.as_bytes() => Ok(()),
+        _ => Err(KeyError::NotKept(name.clone())),
+    }
+}
+
+/// Removes the key called `name` and checks it is gone, for turning the app lock on.
+///
+/// # Errors
+///
+/// [`KeyError::Timeout`] or [`KeyError::Store`] if the keyring fails or still holds it.
+pub async fn remove_app_db_key(
+    store: &impl SecretStore,
+    name: &SecretName,
+) -> Result<(), KeyError> {
+    let access = access_limit(store);
+    unlock(store).await?;
+    timed(access, store.delete(name)).await?;
+    match timed(access, store.get(name)).await? {
+        None => Ok(()),
+        Some(_) => Err(KeyError::Store(StoreError::Failed(format!(
+            "the keyring still holds {name} after removing it"
+        )))),
+    }
+}
+
 /// The OS keyring for this platform.
 #[derive(Debug, Default)]
 pub struct OsSecretStore {
@@ -247,6 +306,10 @@ impl SecretStore for OsSecretStore {
         secret: &[u8],
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
         self.inner.set(name, secret)
+    }
+
+    fn delete(&self, name: &SecretName) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.inner.delete(name)
     }
 }
 
@@ -383,6 +446,14 @@ mod os {
                 .await
                 .map_err(failed)
         }
+
+        pub(super) async fn delete(&self, name: &SecretName) -> Result<(), StoreError> {
+            self.keyring()
+                .await?
+                .delete(&attributes(name))
+                .await
+                .map_err(failed)
+        }
     }
 }
 
@@ -474,6 +545,15 @@ mod os {
             })
             .await
         }
+
+        pub(super) async fn delete(&self, name: &SecretName) -> Result<(), StoreError> {
+            let name = name.clone();
+            blocking(move || match entry(&name)?.delete_credential() {
+                Ok(()) | Err(Error::NoEntry) => Ok(()),
+                Err(err) => Err(StoreError::Failed(describe(&err))),
+            })
+            .await
+        }
     }
 }
 
@@ -517,6 +597,10 @@ mod os {
         ) -> Result<(), StoreError> {
             Err(none())
         }
+
+        pub(super) async fn delete(&self, _name: &SecretName) -> Result<(), StoreError> {
+            Err(none())
+        }
     }
 }
 
@@ -558,6 +642,11 @@ impl SecretStore for MemorySecretStore {
     async fn set(&self, name: &SecretName, secret: &[u8]) -> Result<(), StoreError> {
         self.secrets()
             .insert(name.clone(), Zeroizing::new(secret.to_vec()));
+        Ok(())
+    }
+
+    async fn delete(&self, name: &SecretName) -> Result<(), StoreError> {
+        self.secrets().remove(name);
         Ok(())
     }
 }

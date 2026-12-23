@@ -7,6 +7,12 @@ get_info             -> info             Ask for the core's version, protocol ve
 get_startup_state    -> startup_state    Ask where startup is (keyring, database, connection, ...).
 retry_startup        -> startup_state    Run the startup step that failed again; progress follows as startup_state.
 use_passphrase       -> startup_state    Open the databases with a passphrase instead of the keyring; progress follows as startup_state.
+get_app_lock         -> app_lock         Ask whether the app lock is on and the window locked.
+enable_app_lock      -> app_lock         Turn the app lock on: keys move from the keyring into passphrase-protected files.
+lock_app             -> app_lock         Lock the window (the core keeps running).
+unlock_app           -> app_lock         Unlock the window with the app lock's passphrase.
+change_app_lock      -> app_lock         Change the app lock's passphrase.
+disable_app_lock     -> app_lock         Turn the app lock off: keys go back into the keyring.
 get_log              -> log              Read this run's newest log lines (no message text, numbers or keys).
 get_connection_state -> connection_state Ask whether an account is offline, connecting, catching up or connected.
 list_accounts        -> accounts         List the Signal accounts Lunfa has linked.

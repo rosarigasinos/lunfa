@@ -19,6 +19,7 @@ use crate::api::{
     API_VERSION, Command, DEVICE_NAME_MAX_CHARS, ErrorCode, Event, LINK_TIMEOUT_MAX_SECS,
     LOAD_MESSAGES_MAX, LOG_LINES_MAX, StartupFailure, StartupState, TEXT_MAX_CHARS,
 };
+use crate::app_lock::{Accounts, LockError, MemoryLock};
 use crate::backend::{Backend, BackendError, BackendErrorKind, CatchUp, Update};
 use crate::chat::ATTACHMENT_DATA_MAX_BYTES;
 use crate::chat::{ChatId, Message, MessageId};
@@ -96,6 +97,19 @@ pub async fn dispatch<B: Backend>(
             progress.caught_up(stage);
             progress.event(Some(request_id))
         }
+        // A running core answers these itself, from its startup (keyring and databases,
+        // or the in-memory lock of the fakes). Alone, dispatch has no lock to change, so
+        // it answers that the lock is off, as for the startup commands above.
+        Command::GetAppLock { request_id }
+        | Command::EnableAppLock { request_id, .. }
+        | Command::ChangeAppLock { request_id, .. }
+        | Command::DisableAppLock { request_id, .. }
+        | Command::LockApp { request_id }
+        | Command::UnlockApp { request_id, .. } => Event::AppLock {
+            request_id: Some(request_id),
+            enabled: false,
+            locked: false,
+        },
         Command::GetLog { request_id, limit } => {
             if limit == 0 || limit > LOG_LINES_MAX {
                 return invalid(request_id, format!("limit must be 1 to {LOG_LINES_MAX}"));
@@ -763,6 +777,10 @@ struct Startup<S> {
     progress: Progress,
     /// The app databases open so far, closed when the core stops.
     databases: Vec<(AccountId, AppDb)>,
+    /// Whether the window is locked ([`Command::LockApp`]).
+    locked: bool,
+    /// The app lock without a plan (the demo and fake backends).
+    memory_lock: MemoryLock,
 }
 
 /// Where startup is: the step, since when, and why it stopped if it did.
@@ -886,6 +904,8 @@ impl<S: SecretStore> Startup<S> {
             passphrase: None,
             progress: Progress::new(),
             databases: Vec::new(),
+            locked: false,
+            memory_lock: MemoryLock::default(),
         }
     }
 
@@ -974,8 +994,14 @@ impl<S: SecretStore> Startup<S> {
                 }
             }
         }
-        // Every database is open: the passphrase is not needed any more.
-        self.passphrase = None;
+        // Every database is open. With the app lock on the passphrase is kept, so an
+        // account linked later gets its key wrapped too; otherwise it isn't needed.
+        if !self
+            .lock_accounts()
+            .is_some_and(|accounts| accounts.enabled())
+        {
+            self.passphrase = None;
+        }
         if self.progress.advance(StartupState::ShowCachedUi) {
             push(self.progress.event(None));
         }
@@ -1086,6 +1112,24 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
                 continue;
             }
+            command @ (Command::GetAppLock { .. }
+            | Command::EnableAppLock { .. }
+            | Command::ChangeAppLock { .. }
+            | Command::DisableAppLock { .. }
+            | Command::LockApp { .. }
+            | Command::UnlockApp { .. }) => {
+                let (answer, pushed) = startup.app_lock(command).await;
+                // The change goes to everyone first, then the answer.
+                if let Some(pushed) = pushed
+                    && !send(events, cancel, pushed).await
+                {
+                    break;
+                }
+                if !send(events, cancel, answer).await {
+                    break;
+                }
+                continue;
+            }
             Command::RetryStartup { request_id } => {
                 let retried = startup.progress.retry();
                 if !send(events, cancel, startup.progress.event(Some(request_id))).await {
@@ -1141,13 +1185,18 @@ async fn answer_while_draining<B: Backend>(
     tracing::debug!(kind = <&str>::from(command.kind()), request_id = %command.request_id(), "command while stopping");
     let event = match command {
         // Nothing starts while stopping: a retry or a passphrase would open databases.
-        Command::RetryStartup { request_id } | Command::UsePassphrase { request_id, .. } => {
-            Event::Error {
-                request_id: Some(request_id),
-                code: ErrorCode::Unavailable,
-                message: "Lunfa is stopping".to_owned(),
-            }
-        }
+        Command::RetryStartup { request_id }
+        | Command::UsePassphrase { request_id, .. }
+        | Command::GetAppLock { request_id }
+        | Command::EnableAppLock { request_id, .. }
+        | Command::ChangeAppLock { request_id, .. }
+        | Command::DisableAppLock { request_id, .. }
+        | Command::LockApp { request_id }
+        | Command::UnlockApp { request_id, .. } => Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::Unavailable,
+            message: "Lunfa is stopping".to_owned(),
+        },
         command => {
             let mut no_progress = |_: Event| {};
             tokio::select! {
@@ -1220,6 +1269,133 @@ impl<S: SecretStore> Startup<S> {
                 }
             }
         }
+    }
+}
+
+impl<S: SecretStore> Startup<S> {
+    /// The open accounts, for the app lock; `None` without a plan (the fakes).
+    fn lock_accounts(&self) -> Option<Accounts<'_, S>> {
+        let plan = self.plan.as_ref()?;
+        Some(Accounts {
+            store: &plan.store,
+            server: plan.server,
+            server_dir: &plan.server_dir,
+            ids: self.databases.iter().map(|(id, _)| id.clone()).collect(),
+        })
+    }
+
+    fn lock_enabled(&self) -> bool {
+        match self.lock_accounts() {
+            Some(accounts) => accounts.enabled(),
+            None => self.memory_lock.enabled(),
+        }
+    }
+
+    fn lock_state(&self, request_id: Option<RequestId>) -> Event {
+        let enabled = self.lock_enabled();
+        Event::AppLock {
+            request_id,
+            enabled,
+            locked: enabled && self.locked,
+        }
+    }
+
+    /// Answers an app lock command (#44). Returns the answer and, when the state
+    /// changed, the same state to push to everyone.
+    async fn app_lock(&mut self, command: Command) -> (Event, Option<Event>) {
+        let request_id = command.request_id();
+        if let Command::GetAppLock { .. } = command {
+            return (self.lock_state(Some(request_id)), None);
+        }
+        let error = |code: ErrorCode, message: String| Event::Error {
+            request_id: Some(request_id),
+            code,
+            message,
+        };
+        if self.progress.state < StartupState::ShowCachedUi {
+            return (
+                error(
+                    ErrorCode::Unavailable,
+                    "the accounts' databases are not open yet".to_owned(),
+                ),
+                None,
+            );
+        }
+        let before = self.lock_state(None);
+        let result = match command {
+            Command::LockApp { .. } => {
+                if self.lock_enabled() {
+                    self.locked = true;
+                    Ok(())
+                } else {
+                    Err(LockError::NotAllowed("the app lock is off"))
+                }
+            }
+            Command::UnlockApp { passphrase, .. } => {
+                let checked = match self.lock_accounts() {
+                    Some(accounts) => accounts.check(&passphrase).await,
+                    None => self.memory_lock.check(&passphrase),
+                };
+                checked.map(|()| self.locked = false)
+            }
+            Command::EnableAppLock { passphrase, .. } => {
+                let enabled = match self.lock_accounts() {
+                    Some(accounts) => accounts.enable(&passphrase).await,
+                    None => self.memory_lock.enable(&passphrase),
+                };
+                if matches!(enabled, Ok(()) | Err(LockError::LeftInKeyring(..))) {
+                    self.passphrase = Some(passphrase);
+                }
+                enabled
+            }
+            Command::ChangeAppLock {
+                old_passphrase,
+                new_passphrase,
+                ..
+            } => {
+                let changed = match self.lock_accounts() {
+                    Some(accounts) => accounts.change(&old_passphrase, &new_passphrase).await,
+                    None => self.memory_lock.change(&old_passphrase, &new_passphrase),
+                };
+                if changed.is_ok() {
+                    self.passphrase = Some(new_passphrase);
+                }
+                changed
+            }
+            Command::DisableAppLock { passphrase, .. } => {
+                let disabled = match self.lock_accounts() {
+                    Some(accounts) => accounts.disable(&passphrase).await,
+                    None => self.memory_lock.disable(&passphrase),
+                };
+                if disabled.is_ok() {
+                    self.passphrase = None;
+                    self.locked = false;
+                }
+                disabled
+            }
+            _ => Err(LockError::NotAllowed("not an app lock command")),
+        };
+        let after = self.lock_state(None);
+        let pushed = (after != before).then(|| after.clone());
+        let answer = match result {
+            Ok(()) => self.lock_state(Some(request_id)),
+            Err(err) => {
+                tracing::warn!(error = %err, "app lock change refused or failed");
+                let code = match &err {
+                    LockError::NotAllowed(_) => ErrorCode::NotAllowed,
+                    LockError::Passphrase(PassphraseError::WrongPassphrase) => {
+                        ErrorCode::WrongPassphrase
+                    }
+                    LockError::Passphrase(PassphraseError::BadPassphrase) => {
+                        ErrorCode::InvalidCommand
+                    }
+                    LockError::Keyring(_) | LockError::LeftInKeyring(..) => ErrorCode::Keyring,
+                    LockError::Passphrase(_) | LockError::Partly(_) => ErrorCode::Backend,
+                };
+                error(code, err.to_string())
+            }
+        };
+        (answer, pushed)
     }
 }
 
