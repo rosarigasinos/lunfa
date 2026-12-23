@@ -28,8 +28,9 @@ struct Cli {
     #[command(flatten)]
     opts: Opts,
     /// Run the startup checks without starting Lunfa: the data directory, the keyring
-    /// (on Linux, Secret Service and its default collection) and each account's database
-    /// key. Changes nothing. Exits non-zero if any check fails.
+    /// (on Linux, Secret Service and its default collection), each account's database
+    /// key, and whether each account's Signal store is encrypted. Changes nothing. Exits
+    /// non-zero if any check fails.
     #[arg(long)]
     diagnose: bool,
     #[command(subcommand)]
@@ -224,6 +225,11 @@ fn diagnose(opts: &Opts, out: &mut impl Write) -> Result<()> {
         checks.extend(runtime.block_on(keyring_checks(&store, opts.servers, dir)));
         // A keyring call stuck on the blocking pool must not keep us from exiting.
         runtime.shutdown_timeout(lunfa_core::engine::RUNTIME_SHUTDOWN_LIMIT);
+        // The backend's own: for presage, whether each account's store is encrypted.
+        if opts.backend == BackendChoice::Presage {
+            use lunfa_core::Backend as _;
+            checks.extend(PresageBackend::new(opts.servers, dir.clone()).diagnose());
+        }
     }
     for check in &checks {
         writeln!(out, "{check}")?;

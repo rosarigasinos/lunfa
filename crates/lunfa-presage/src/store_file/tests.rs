@@ -107,3 +107,33 @@ fn the_key_never_shows_in_debug_output() {
     let text = format!("{file:?}");
     assert!(!text.contains(&*key().sqlcipher_pragma()), "{text}");
 }
+
+#[tokio::test]
+async fn the_diagnose_check_names_each_store_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("presage.sqlite");
+    // No store: no line.
+    assert_eq!(check("store".to_owned(), &path), None);
+
+    let path = plain_store(dir.path()).await;
+    let plain = check("store".to_owned(), &path).unwrap();
+    assert!(!plain.failed(), "{plain}");
+    assert!(plain.to_string().contains("not encrypted yet"), "{plain}");
+
+    failed(&path, "export: disk full");
+    let noted = check("store".to_owned(), &path).unwrap();
+    assert!(noted.failed(), "{noted}");
+    assert!(noted.to_string().contains("export: disk full"), "{noted}");
+
+    assert!(encrypt(&path, &key()).await.unwrap());
+    clear_failed(&path);
+    assert!(!sibling(&path, FAILED).exists());
+    let encrypted = check("store".to_owned(), &path).unwrap();
+    assert_eq!(encrypted, Check::ok("store", "encrypted"));
+
+    // A crash left the original beside it: still fine, and said so.
+    std::fs::write(sibling(&path, PLAIN), b"").unwrap();
+    let leftover = check("store".to_owned(), &path).unwrap();
+    assert!(!leftover.failed(), "{leftover}");
+    assert!(leftover.to_string().contains("interrupted"), "{leftover}");
+}

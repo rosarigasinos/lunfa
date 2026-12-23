@@ -468,3 +468,46 @@ fn a_plain_store_is_encrypted_once_its_key_comes_and_listed_without_it() {
         );
     });
 }
+
+#[test]
+fn diagnose_reports_a_failed_store_encryption_until_it_succeeds() {
+    use crate::store_file::{State, state};
+    block_on(async {
+        let (_root, b) = backend(Server::Staging);
+        let account = slot(1).unwrap();
+        let store = fake_link(&b, &account).await;
+        presage::store::Store::close(&store).await.unwrap();
+        let path = b.store_path(&account);
+        let line = |b: &PresageBackend| {
+            let checks = b.diagnose();
+            assert_eq!(checks.len(), 1, "{checks:?}");
+            checks.into_iter().next().unwrap()
+        };
+        assert!(!line(&b).failed());
+
+        // A directory where the encrypted copy goes makes the export fail.
+        let mut blocker = path.as_os_str().to_owned();
+        blocker.push(".encrypting");
+        std::fs::create_dir(&blocker).unwrap();
+        let key = || lunfa_core::db::DbKey::from_bytes([3; 32]).presage_store_key();
+        b.attach_store_key(&account, key());
+        let file = b.prepare_store(&account).await.unwrap().unwrap();
+        assert_eq!(state(&path).unwrap(), State::Plain);
+        assert!(file.key.is_none());
+        let failed = line(&b);
+        assert!(failed.failed(), "{failed}");
+        assert!(
+            failed.to_string().contains("the last try failed"),
+            "{failed}"
+        );
+
+        // The next try works, and the note goes.
+        std::fs::remove_dir(&blocker).unwrap();
+        b.prepare_store(&account).await.unwrap().unwrap();
+        assert_eq!(state(&path).unwrap(), State::Encrypted);
+        assert_eq!(
+            line(&b),
+            lunfa_core::diagnose::Check::ok("account acc-1 store", "encrypted")
+        );
+    });
+}
