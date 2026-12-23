@@ -22,6 +22,7 @@ mod shortcuts;
 mod startup;
 mod timeline;
 mod tray;
+mod voice;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};

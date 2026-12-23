@@ -39,6 +39,9 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false }
 tokio-util = { version = "0.7.20", default-features = false }
 tracing = "0.1.44"
+# Voice notes (#33), in lunfa-qt: decoded from memory by symphonia (AAC-LC in ADTS or MP4,
+# WAV for the demo) and played through cpal. No other formats, no recording.
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp4", "wav"] }
 # Desktop notifications on Linux (org.freedesktop.Notifications), in lunfa-qt. On tokio,
 # which the workspace already has, instead of zbus's own runtime.
 zbus = { version = "6.6.0", default-features = false, features = ["tokio"] }

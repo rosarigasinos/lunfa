@@ -61,6 +61,7 @@ impl UiHub {
         }
         self.account = account.clone();
         self.close_viewer();
+        self.stop_voice();
         self.account_connection = None;
         self.notifications
             .connection_changed(ConnectionState::Connected);
