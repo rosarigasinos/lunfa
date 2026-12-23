@@ -49,6 +49,7 @@ mod live;
 mod mark_read;
 mod marks;
 mod mirror;
+mod mutes;
 mod receive;
 mod send;
 mod tasks;
