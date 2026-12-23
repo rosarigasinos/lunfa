@@ -20,6 +20,9 @@ directories.workspace = true
 futures-util.workspace = true
 # New app database keys (src/db.rs). The same getrandom oo7 uses.
 getrandom = "0.3.4"
+# The presage store's key, derived from the app database key (src/db.rs). The versions
+# lunfa-presage and libsignal use.
+hkdf = "0.13.0"
 # SQLCipher for the app database (src/db.rs), the same build presage-store-sqlite uses:
 # the workspace patches it to whisperfish's fork. Named here so lunfa-core alone (the MSRV
 # job, `cargo test -p lunfa-core`) still gets SQLCipher, not plain SQLite.
@@ -36,6 +39,8 @@ tokio-util.workspace = true
 tracing.workspace = true
 # Keeps this run's newest log lines in memory, for Show log (src/logging.rs).
 tracing-subscriber.workspace = true
+# With hkdf (src/db.rs).
+sha2 = "0.11.3"
 # Wipes the app database key (src/db.rs).
 zeroize = "1.9.2"
 

@@ -29,9 +29,11 @@
 //!   (`src/marks.rs`) until the app database lands (M1). Marking a chat read tells our
 //!   other devices, and sends read receipts if the account's Signal setting allows them;
 //!   our devices' read syncs move the marks too.
-//! - The account store is **plain SQLite, not encrypted**: the passphrase will come from
-//!   the OS keyring (M1). Until then, [`PresageBackend::link_device`] refuses production
-//!   servers, so no real account's keys are written to disk unencrypted.
+//! - The account store is encrypted with SQLCipher, with a key derived from the
+//!   account's app database key (`src/store_file.rs`, #28). A store is plain for the run
+//!   it was linked in (its key is made right after) and is encrypted at the next start;
+//!   stores made before 23/12/2026 are encrypted the same way. Until Nico says
+//!   otherwise, [`PresageBackend::link_device`] still refuses production servers.
 //! - presage sends its own user agent (`presage-rs-<version>`); Lunfa's own needs a
 //!   patch (`SPEC.md`, D2).
 //! - Link & Sync (`src/transfer.rs`, `src/archive.rs`): with
@@ -52,6 +54,7 @@ mod mirror;
 mod mutes;
 mod receive;
 mod send;
+mod store_file;
 mod tasks;
 mod timeline;
 mod transfer;
@@ -120,6 +123,12 @@ pub struct PresageBackend {
     /// Each account's app database, once the core opens it ([`Backend::attach_app_db`]).
     /// Watches, so a transfer that started first can wait for it.
     app_dbs: RefCell<HashMap<AccountId, watch::Sender<Option<AppDb>>>>,
+    /// Each account's presage store key, once the core has read it
+    /// ([`Backend::attach_store_key`]); until then an encrypted store can't open.
+    store_keys: RefCell<HashMap<AccountId, std::sync::Arc<lunfa_core::db::DbKey>>>,
+    /// Accounts linked in this run. Their stores stay plain until the next start: the
+    /// link's manager and history transfer may still hold them open.
+    linked_this_run: RefCell<HashSet<AccountId>>,
     /// Per account, keeps the app database in step ([`mirror`]) once it and the account
     /// are both open: a task that copies presage's store, then saves each update queued
     /// here. Stopped if the backend goes away first.
@@ -149,6 +158,8 @@ impl PresageBackend {
             transfers: RefCell::new(Vec::new()),
             history_checked: RefCell::new(HashSet::new()),
             app_dbs: RefCell::new(HashMap::new()),
+            store_keys: RefCell::new(HashMap::new()),
+            linked_this_run: RefCell::new(HashSet::new()),
             mirrors: RefCell::new(HashMap::new()),
             sides: RefCell::new(HashMap::new()),
             attachment_cache: RefCell::new(attachments::Cache::default()),
@@ -334,6 +345,14 @@ impl Backend for PresageBackend {
             }
         }
         tracing::debug!("presage backend closed");
+    }
+
+    fn attach_store_key(&self, account: &AccountId, key: lunfa_core::db::DbKey) {
+        if slot_number(account).is_some() {
+            self.store_keys
+                .borrow_mut()
+                .insert(account.clone(), std::sync::Arc::new(key));
+        }
     }
 
     fn attach_app_db(&self, account: &AccountId, db: AppDb) {
