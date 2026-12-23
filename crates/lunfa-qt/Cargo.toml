@@ -19,6 +19,7 @@ jiff.workspace = true
 lunfa-core.workspace = true
 lunfa-presage.workspace = true
 qtbridge.workspace = true
+rodio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["sync"] }
