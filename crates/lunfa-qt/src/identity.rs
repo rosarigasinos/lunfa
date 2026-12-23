@@ -42,11 +42,10 @@ mod tests {
     fn the_desktop_entry_and_icon_are_named_after_the_app_id() {
         let entry = packaging().join(format!("{APP_ID}.desktop"));
         let text = std::fs::read_to_string(&entry).unwrap();
-        assert!(text.contains(&format!("\nIcon={APP_ID}\n")), "{text}");
-        assert!(
-            text.contains("\nExec=lunfa\n") || text.contains("\nExec=lunfa "),
-            "{text}"
-        );
+        // By line: a Windows checkout may turn the file's line ends into CRLF.
+        let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+        assert!(lines.contains(&format!("Icon={APP_ID}").as_str()), "{text}");
+        assert!(lines.contains(&"Exec=lunfa"), "{text}");
         assert!(packaging().join(format!("{APP_ID}.svg")).is_file());
     }
 
