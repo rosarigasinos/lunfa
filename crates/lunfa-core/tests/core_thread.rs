@@ -1024,6 +1024,101 @@ mod startup {
         }
     }
 
+    /// Two accounts whose key files open with different passphrases (a change that
+    /// stopped partway): startup names the account the first one doesn't open, and the
+    /// other passphrase opens it.
+    #[test]
+    fn startup_names_the_account_a_passphrase_does_not_open() {
+        use lunfa_core::passphrase::{WRAPPED_KEY_FILE, read_wrapped_key, write_wrapped_key};
+        let dir = tempfile::tempdir().unwrap();
+        let two = || {
+            ["acc-1", "acc-2"]
+                .into_iter()
+                .map(|id| AccountSummary {
+                    id: AccountId::try_from(id).unwrap(),
+                    name: None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let start_two = || {
+            let plan = StartupPlan {
+                server: Server::Staging,
+                server_dir: dir.path().to_owned(),
+                store: NoKeyring,
+            };
+            let (core, mut events) =
+                Core::spawn_with_startup(SendAllowList::default(), Some(plan), move || {
+                    FakeBackend::with_accounts(two())
+                })
+                .unwrap();
+            let seen = until_ready_or_failed(&mut events);
+            (core, seen, events)
+        };
+        // Both made with one passphrase, then acc-2 rewrapped with another.
+        let (core, _, mut rx) = start_two();
+        let mut pushed = Vec::new();
+        let _ = ask(
+            &core,
+            &mut rx,
+            use_passphrase(1, "correct horse"),
+            &mut pushed,
+        );
+        let opened = until_ready_or_failed(&mut rx);
+        assert_eq!(
+            states(&opened).last(),
+            Some(&StartupState::Ready),
+            "{opened:?}"
+        );
+        core.shutdown().unwrap();
+        let second = dir.path().join("acc-2");
+        assert!(second.join(WRAPPED_KEY_FILE).exists());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let key = read_wrapped_key(&second, pass("correct horse"))
+                .await
+                .unwrap();
+            write_wrapped_key(&second, key, pass("battery staple"))
+                .await
+                .unwrap();
+        });
+
+        let (core, _, mut rx) = start_two();
+        let _ = ask(
+            &core,
+            &mut rx,
+            use_passphrase(2, "correct horse"),
+            &mut pushed,
+        );
+        let stopped = until_ready_or_failed(&mut rx);
+        let Some(Event::StartupState {
+            failure: Some(failure),
+            ..
+        }) = stopped.last()
+        else {
+            panic!("expected a failure: {stopped:?}");
+        };
+        assert_eq!(failure.code, ErrorCode::WrongPassphrase);
+        assert_eq!(
+            failure.account.as_ref().map(AccountId::as_str),
+            Some("acc-2")
+        );
+        let _ = ask(
+            &core,
+            &mut rx,
+            use_passphrase(3, "battery staple"),
+            &mut pushed,
+        );
+        let opened = until_ready_or_failed(&mut rx);
+        assert_eq!(
+            states(&opened).last(),
+            Some(&StartupState::Ready),
+            "{opened:?}"
+        );
+        core.shutdown().unwrap();
+    }
+
     #[test]
     fn the_app_lock_moves_keys_out_of_the_keyring_and_asks_at_the_next_start() {
         let dir = tempfile::tempdir().unwrap();

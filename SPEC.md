@@ -96,7 +96,8 @@ xtask               repo checks: layer rules, generated docs, offscreen smoke ru
 - **App lock** (#44, Nico 23/12/2026): turning it on moves every account's key from the
   keyring into `key.wrapped` and deletes the keyring entry, so Lunfa asks for the
   passphrase at every start. A forgotten passphrase means linking again. While Lunfa
-  runs, locking covers the window only (`lunfa-core/src/app_lock.rs`).
+  runs, locking covers the window only, and the passphrase stays in memory (wiped on
+  exit) so an account linked later is wrapped too (`lunfa-core/src/app_lock.rs`).
 - **Attachments** are encrypted on disk and never written out as plaintext temp files.
 - **Receiving:** save the decrypted message and the new encryption state in one
   transaction, then acknowledge the message to the server. Reactions, edits and deletes
