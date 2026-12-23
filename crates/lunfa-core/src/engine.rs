@@ -27,7 +27,7 @@ use crate::error::CoreError;
 use crate::guard::SendAllowList;
 use crate::ids::{AccountId, RequestId};
 use crate::passphrase::{Passphrase, PassphraseError};
-use crate::secrets::{KeyError, MemorySecretStore, SecretStore};
+use crate::secrets::{KeyError, MemorySecretStore, SecretStore, keyring_locked};
 use crate::startup::{OpenError, StartupPlan, open_app_db};
 
 /// How many commands may wait for the core before senders get [`ErrorCode::Busy`].
@@ -763,6 +763,24 @@ struct Startup<S> {
     progress: Progress,
     /// The app databases open so far, closed when the core stops.
     databases: Vec<(AccountId, AppDb)>,
+    /// Startup stopped at the keyring step because the keyring is locked: the core
+    /// watches it and starts the step again by itself once the user unlocks it (#80).
+    keyring_locked: bool,
+}
+
+/// How often a locked keyring is looked at while startup waits for the user to unlock
+/// it. Each look is one uncached D-Bus property read.
+const UNLOCK_POLL: Duration = Duration::from_secs(1);
+
+/// Waits until `store` says it is unlocked. Pending forever when it can't tell, so the
+/// Retry button stays the only way on. Cancellation safe: it keeps no state.
+async fn keyring_unlocked(store: &impl SecretStore) {
+    loop {
+        tokio::time::sleep(UNLOCK_POLL).await;
+        if keyring_locked(store).await == Some(false) {
+            return;
+        }
+    }
 }
 
 /// Where startup is: the step, since when, and why it stopped if it did.
@@ -886,6 +904,7 @@ impl<S: SecretStore> Startup<S> {
             passphrase: None,
             progress: Progress::new(),
             databases: Vec::new(),
+            keyring_locked: false,
         }
     }
 
@@ -910,6 +929,7 @@ impl<S: SecretStore> Startup<S> {
             let accounts = match backend.accounts().await {
                 Ok(accounts) => accounts,
                 Err(err) => {
+                    self.keyring_locked = false;
                     self.progress.enter(StartupState::Keyring);
                     self.progress.fail(
                         ErrorCode::Backend,
@@ -960,13 +980,23 @@ impl<S: SecretStore> Startup<S> {
                             }
                             _ => ErrorCode::Backend,
                         };
+                        // A locked keyring is waited on: unlocking it starts the step again.
+                        let keyring_failed = matches!(
+                            err,
+                            OpenError::Key(KeyError::Timeout(_) | KeyError::Store(_))
+                        );
+                        self.keyring_locked =
+                            keyring_failed && keyring_locked(&plan.store).await == Some(true);
+                        let mut reason = format!("the app database did not open: {err}");
+                        if self.keyring_locked {
+                            reason.push_str(
+                                ". The keyring is locked: unlock it and Lunfa goes on by \
+                                 itself, or use a passphrase",
+                            );
+                        }
                         // A wrong passphrase must not be tried again by a plain Retry.
                         self.passphrase = None;
-                        self.progress.fail(
-                            code,
-                            Some(account.id),
-                            format!("the app database did not open: {err}"),
-                        );
+                        self.progress.fail(code, Some(account.id), reason);
                         push(self.progress.event(None));
                         return;
                     }
@@ -978,6 +1008,21 @@ impl<S: SecretStore> Startup<S> {
         if self.progress.advance(StartupState::ShowCachedUi) {
             push(self.progress.event(None));
         }
+    }
+}
+
+/// [`keyring_unlocked`] for the plan's keyring; pending forever without a plan.
+async fn unlocked<S: SecretStore>(plan: Option<&StartupPlan<S>>) {
+    match plan {
+        Some(plan) => keyring_unlocked(&plan.store).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Queues `event` without waiting, like startup progress.
+fn push_now(events: &mpsc::Sender<Event>, event: Event) {
+    if events.try_send(event).is_err() {
+        tracing::warn!("dropped a startup event: the event queue is full or closed");
     }
 }
 
@@ -998,6 +1043,9 @@ async fn run_commands<B: Backend, S: SecretStore>(
     loop {
         let waits = startup.progress.waits_on_backend();
         let seen = startup.progress.seen;
+        let watch_unlock = startup.keyring_locked
+            && startup.progress.failure.is_some()
+            && startup.progress.state == StartupState::Keyring;
         // Shutting down: answer what is already queued, nothing new from the backend
         // (`cancel` still ends it at SHUTDOWN_DRAIN_LIMIT).
         if drain.is_cancelled() {
@@ -1030,6 +1078,16 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 Some(command) => command,
                 None => break,
             },
+            () = unlocked(startup.plan.as_ref()), if watch_unlock => {
+                tracing::info!("the keyring was unlocked: starting the keyring step again");
+                startup.keyring_locked = false;
+                if startup.progress.retry() {
+                    push_now(events, startup.progress.event(None));
+                    // Not raced against `cancel`: it watches it itself (see above).
+                    startup.open_databases(backend, events, cancel).await;
+                }
+                continue;
+            }
             Some(event) = loading.next(), if !loading.is_empty() => {
                 if let Some(next) = waiting.pop_front() {
                     loading.push(Box::pin(load_attachment(backend, allow, next)));

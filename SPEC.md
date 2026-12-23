@@ -244,6 +244,11 @@ keyring → open database → show UI from the database → connect → drain qu
 - Each step shows its elapsed time and offers Retry, Use passphrase and Show log.
 - Keyring calls time out after 5 s, or 60 s when the keyring may prompt: an unlock, or
   a per-access confirmation (KeePassXC, Keychain, Credential Manager).
+- **A locked keyring is waited on** (Linux, #80, Nico 23/12/2026): when the keyring step
+  fails and the default collection is still locked, the core reads its `Locked`
+  property every second and starts the step again by itself once the user unlocks it.
+  Retry and Use passphrase stay offered meanwhile. Stores that can't say (macOS,
+  Windows, the Flatpak portal) keep the plain timeout.
 - **Linux pre-flight:** check whether anything provides `org.freedesktop.secrets`, and
   whether it exposes a default collection. KeePassXC with no exposed group is the case
   that made Flare hang; say so in plain words.
