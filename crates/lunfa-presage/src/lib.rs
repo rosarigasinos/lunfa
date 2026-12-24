@@ -146,7 +146,7 @@ pub struct PresageBackend {
     /// link's manager and history transfer may still hold them open.
     linked_this_run: RefCell<HashSet<AccountId>>,
     /// The slot a link is filling now, so a cancelled one can be cleaned up (#213).
-    linking_now: RefCell<Option<AccountId>>,
+    linking_now: RefCell<Option<accounts::Linking>>,
     /// When we last told each chat we were typing ([`typing`]).
     typing_sent: typing::TypingSent,
     /// Per account, keeps the app database in step ([`mirror`]) once it and the account
@@ -233,8 +233,8 @@ impl Backend for PresageBackend {
         Box::pin(self.link(device_name, history, on_url)).await
     }
 
-    async fn link_abandoned(&self) {
-        self.forget_link();
+    async fn link_abandoned(&self) -> Option<AccountSummary> {
+        Box::pin(self.forget_link()).await
     }
 
     async fn chats(&self, account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {

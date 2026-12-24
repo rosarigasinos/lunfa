@@ -179,7 +179,9 @@ pub enum Command {
     },
     /// Stop a running [`Command::LinkDevice`]: it answers `cancelled`, and nothing of it
     /// is kept. The answer is [`Event::LinkCancelled`]; `not_found` if that link is not
-    /// running (it already ended).
+    /// running (it already ended). If the phone had linked the account just as the
+    /// cancel came, it is kept: the link answers [`Event::Linked`] and the cancel
+    /// `not_found`.
     CancelLink {
         /// Echoed back in the answer.
         request_id: RequestId,
