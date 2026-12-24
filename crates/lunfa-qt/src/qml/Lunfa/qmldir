@@ -16,6 +16,8 @@ MessageMeta 1.0 MessageMeta.qml
 PictureViewer 1.0 PictureViewer.qml
 QuoteBlock 1.0 QuoteBlock.qml
 ReactionRow 1.0 ReactionRow.qml
+ScheduleDialog 1.0 ScheduleDialog.qml
+ScheduledPanel 1.0 ScheduledPanel.qml
 ScreenshotRun 1.0 ScreenshotRun.qml
 SettingsScreen 1.0 SettingsScreen.qml
 ShortcutsSheet 1.0 ShortcutsSheet.qml

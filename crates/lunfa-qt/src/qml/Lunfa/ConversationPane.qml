@@ -16,6 +16,16 @@ Rectangle {
     property string kind: ""
     property string initials: ""
     property int tint: 0
+    // Scheduled sends (#39): the open chat's ([{key, text, when, state, problem}], hub.rs
+    // chatScheduled), how many need the person, and calls into the hub.
+    property var scheduled: []
+    property int scheduledAttention: 0
+    property var scheduleOptions: function () { return ({ presets: [], days: [] }) }
+    property var scheduleSend: function (text, date, hour, minute) { return false }
+    property var scheduledFields: function (key) { return ({}) }
+    property var editScheduled: function (key, text, date, hour, minute) { return false }
+    signal sendScheduledNow(string key)
+    signal cancelScheduled(string key)
     property bool hasOlder: false
     property bool loadingOlder: false
     property bool atLatest: true
@@ -243,8 +253,48 @@ Rectangle {
             noteToSelf: pane.kind === "note_to_self"
         }
 
+        // 🕓 N: this chat's scheduled messages; red when one was missed or failed.
+        Rectangle {
+            id: scheduledChip
+            anchors { right: parent.right; rightMargin: 14; verticalCenter: parent.verticalCenter }
+            visible: pane.scheduled.length > 0
+            width: chipLabel.implicitWidth + 18
+            height: 28
+            radius: 14
+            color: pane.scheduledAttention > 0 ? Theme.dangerSoft : Theme.field
+            Accessible.role: Accessible.Button
+            Accessible.name: qsTr("%n scheduled message(s)", "", pane.scheduled.length)
+            Accessible.onPressAction: scheduledPanel.open()
+
+            Text {
+                id: chipLabel
+                anchors.centerIn: parent
+                text: "🕓 " + pane.scheduled.length
+                color: pane.scheduledAttention > 0 ? Theme.danger : Theme.text
+                font.pixelSize: Theme.fontSmall
+            }
+            MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: scheduledPanel.open()
+            }
+
+            ScheduledPanel {
+                id: scheduledPanel
+                x: parent.width - width
+                y: parent.height + 8
+                items: pane.scheduled
+                onSendNowRequested: (key) => { pane.sendScheduledNow(key); scheduledPanel.close() }
+                onDeleteRequested: (key) => pane.cancelScheduled(key)
+                onEditRequested: (key) => {
+                    scheduledPanel.close()
+                    scheduleDialog.openEdit(key, pane.scheduleOptions(), pane.scheduledFields(key))
+                }
+            }
+        }
+
         Column {
-            anchors { left: headerAvatar.right; leftMargin: 10; right: parent.right; rightMargin: 14; verticalCenter: parent.verticalCenter }
+            anchors { left: headerAvatar.right; leftMargin: 10; right: scheduledChip.visible ? scheduledChip.left : parent.right; rightMargin: 14; verticalCenter: parent.verticalCenter }
             spacing: 1
 
             Text {
@@ -595,6 +645,13 @@ Rectangle {
         height: pane.open ? implicitHeight : 0
         onDraftEdited: (text, cursor) => pane.draftEdited(text, cursor)
         editingText: pane.editingText
+        onScheduleRequested: (text) => {
+            if (text.trim().length === 0) {
+                pane.showError(qsTr("Type the message to schedule first."))
+                return
+            }
+            scheduleDialog.openNew(pane.scheduleOptions())
+        }
         editLast: pane.editLast
         onEditCancelled: pane.editCancelled()
         // After a send, show the bottom, where the message appears.
@@ -602,6 +659,18 @@ Rectangle {
             const taken = pane.send(text)
             if (taken)
                 Qt.callLater(timeline.positionViewAtBeginning)
+            return taken
+        }
+    }
+
+    ScheduleDialog {
+        id: scheduleDialog
+        submit: function (text, date, hour, minute) {
+            if (scheduleDialog.editing)
+                return pane.editScheduled(scheduleDialog.key, text, date, hour, minute)
+            const taken = pane.scheduleSend(composer.text, date, hour, minute)
+            if (taken)
+                composer.clear()
             return taken
         }
     }
@@ -615,6 +684,7 @@ Rectangle {
         timeline.pendingRestore = null
         timeline.pendingJump = -1
         pane.flashKey = ""
+        scheduleDialog.close()
         composer.clear()
         if (pane.open)
             composer.focusField()

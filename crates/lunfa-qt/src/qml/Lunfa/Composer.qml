@@ -39,12 +39,17 @@ Rectangle {
     }
 
     function clear() { field.clear() }
+
+    // Right click on the send button: schedule the text instead (#39). The parent opens
+    // the dialog and clears the field when the hub took it.
+    signal scheduleRequested(string text)
     // Shows a chat's saved draft.
     function restore(text, cursor) {
         field.text = text
         field.cursorPosition = Math.max(0, Math.min(cursor, field.length))
     }
     function focusField() { field.forceActiveFocus() }
+    readonly property alias text: field.text
 
     function submit() {
         if (field.text.trim().length === 0)
@@ -207,7 +212,21 @@ Rectangle {
         MouseArea {
             anchors.fill: parent
             cursorShape: Qt.PointingHandCursor
-            onClicked: composer.submit()
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            onClicked: (mouse) => {
+                if (mouse.button === Qt.RightButton && !composer.editing)
+                    sendMenu.popup()
+                else
+                    composer.submit()
+            }
+        }
+
+        Menu {
+            id: sendMenu
+            MenuItem {
+                text: qsTr("Schedule message…")
+                onTriggered: composer.scheduleRequested(field.text)
+            }
         }
     }
 }

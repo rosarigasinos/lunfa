@@ -115,13 +115,36 @@ impl UiHub {
             | Event::MessageDeleted { .. }
             | Event::MessageRemoved { .. }
             | Event::TypingSent { .. }
-            | Event::Typing { .. }
-            // Scheduled sends: the UI for them comes later (#39).
-            | Event::Scheduled { .. }
-            | Event::ScheduledSends { .. }
-            | Event::ScheduleCancelled { .. }
-            | Event::ScheduledSent { .. }
-            | Event::ScheduledUpdated { .. } => {}
+            | Event::Typing { .. } => {}
+            Event::Scheduled {
+                request_id,
+                account,
+                scheduled,
+            } => {
+                self.pending.remove(&request_id);
+                self.schedule_upserted(account, scheduled, false);
+            }
+            Event::ScheduledSends {
+                request_id,
+                account,
+                scheduled,
+            } => {
+                self.pending.remove(&request_id);
+                self.scheduled_listed(account, scheduled);
+            }
+            Event::ScheduleCancelled {
+                request_id,
+                account,
+                id,
+            } => {
+                self.pending.remove(&request_id);
+                self.scheduled_gone(&account, &id);
+            }
+            // The message itself came as message_added.
+            Event::ScheduledSent { account, id, .. } => self.scheduled_gone(&account, &id),
+            Event::ScheduledUpdated { account, scheduled } => {
+                self.schedule_upserted(account, scheduled, true);
+            }
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {
@@ -174,6 +197,8 @@ impl UiHub {
                 if !asked {
                     return;
                 }
+                // Asked once the chats are known, so a missed one can name its chat.
+                self.list_scheduled(account.clone());
                 self.load_chat_state(&account, &chats);
                 if self.account.as_ref() != Some(&account) {
                     if let Some(list) = self.others.get_mut(&account) {
@@ -278,11 +303,14 @@ impl UiHub {
                 account,
                 message,
             } => {
-                if let Some(Pending::Send { local }) = self.pending.remove(&request_id)
-                    && self.account.as_ref() == Some(&account)
-                {
-                    let ops = self.timeline.replace(&*self.clock, &local, message);
-                    self.sink.messages(ops);
+                match self.pending.remove(&request_id) {
+                    Some(Pending::Send { local }) if self.account.as_ref() == Some(&account) => {
+                        let ops = self.timeline.replace(&*self.clock, &local, message);
+                        self.sink.messages(ops);
+                    }
+                    // The message itself is pushed as MessageAdded.
+                    Some(Pending::SendScheduledNow(id)) => self.scheduled_gone(&account, &id),
+                    _ => {}
                 }
             }
             Event::MessageAdded { account, message } => {
@@ -379,6 +407,11 @@ impl UiHub {
                     Some(Pending::LoadAround { .. }) if code == ErrorCode::NotFound => {
                         String::from("That message is no longer in this chat.")
                     }
+                    // A backend with no schedules: nothing to show, nothing to say.
+                    Some(Pending::Schedule) if code == ErrorCode::Unsupported => return,
+                    Some(Pending::Schedule) => format!("Scheduling: {message}"),
+                    // The core keeps it, failed, and pushes that: told there.
+                    Some(Pending::SendScheduledNow(_)) => return,
                     Some(Pending::Edit) if code == ErrorCode::NotAllowed => {
                         format!("Couldn't edit the message: {message}")
                     }

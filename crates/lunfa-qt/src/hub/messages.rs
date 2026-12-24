@@ -417,6 +417,7 @@ impl UiHub {
     }
 
     pub(super) fn sync_window(&mut self) {
+        self.sync_scheduled();
         // An edit belongs to its chat: switching chats ends it.
         if self
             .editing

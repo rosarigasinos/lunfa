@@ -62,6 +62,10 @@ enum Pending {
     },
     /// An edit of one of our messages.
     Edit,
+    /// A scheduled-send command (#39).
+    Schedule,
+    /// A scheduled send sent now: answered as a send, and the schedule is gone then.
+    SendScheduledNow(lunfa_core::ScheduleId),
     /// A send, shown at once as the local echo `local`.
     Send {
         local: MessageId,
@@ -107,6 +111,7 @@ mod chats;
 mod events;
 mod messages;
 mod notifications;
+mod schedule;
 mod shortcuts;
 mod startup;
 mod voice;
@@ -186,6 +191,10 @@ pub(crate) struct UiHub {
     restore_scroll: Option<(MessageId, i32)>,
     /// A page of newer messages is on its way (after a jump).
     loading_newer: bool,
+    /// Each account's scheduled sends, soonest first (#39).
+    scheduled: HashMap<AccountId, Vec<lunfa_core::ScheduledSend>>,
+    /// The missed or failed schedules already said, so each is said once.
+    schedules_told: HashSet<(AccountId, lunfa_core::ScheduleId)>,
     /// The message the composer is editing (Up in an empty composer), in the open chat.
     editing: Option<MessageId>,
     /// The replies we jumped from to their quotes, newest last: the ↓ button walks back
@@ -233,6 +242,9 @@ pub(crate) struct UiHub {
     loading_older: bool,
     at_latest: bool,
     editing_text: String,
+    chat_scheduled: String,
+    chat_scheduled_count: i32,
+    chat_scheduled_attention: i32,
     can_jump_back: bool,
     unread_total: i32,
     tray_icon: String,
@@ -342,6 +354,8 @@ impl UiHub {
             chat_state_loaded: HashSet::new(),
             restore_scroll: None,
             loading_newer: false,
+            scheduled: HashMap::new(),
+            schedules_told: HashSet::new(),
             editing: None,
             jump_returns: Vec::new(),
             chat_filter: String::new(),
@@ -383,6 +397,9 @@ impl UiHub {
             loading_older: false,
             at_latest: true,
             editing_text: String::new(),
+            chat_scheduled: String::from("[]"),
+            chat_scheduled_count: 0,
+            chat_scheduled_attention: 0,
             can_jump_back: false,
             unread_total: 0,
             tray_icon: crate::tray::icon_file(0),
@@ -608,6 +625,24 @@ impl UiHub {
         Member = current_chat_muted,
         Notify = current_chat_changed
     );
+    // The open chat's scheduled sends (#39), soonest first, as JSON: [{key, text, when,
+    // state ("waiting", "missed", "failed"), problem}]; how many; and how many need the
+    // person (missed or failed).
+    qproperty!(
+        "chatScheduled",
+        Member = chat_scheduled,
+        Notify = chat_scheduled_changed
+    );
+    qproperty!(
+        "chatScheduledCount",
+        Member = chat_scheduled_count,
+        Notify = chat_scheduled_changed
+    );
+    qproperty!(
+        "chatScheduledAttention",
+        Member = chat_scheduled_attention,
+        Notify = chat_scheduled_changed
+    );
     // Older messages exist above the loaded ones.
     qproperty!("hasOlder", Member = has_older, Notify = has_older_changed);
     qproperty!(
@@ -780,6 +815,8 @@ impl UiHub {
     fn at_latest_changed(&mut self);
     #[qsignal]
     fn editing_changed(&mut self);
+    #[qsignal]
+    fn chat_scheduled_changed(&mut self);
     #[qsignal]
     fn can_jump_back_changed(&mut self);
     /// Show row `index` (newest is 0) in the middle of the view and flash it: the message
@@ -1027,6 +1064,51 @@ impl UiHub {
     #[qslot]
     fn edit_last(&mut self) -> String {
         messages::edit_last(self)
+    }
+
+    /// What the schedule dialog offers, as JSON: `presets` [{label, date, hour, minute}]
+    /// and `days` [{label, date}] (#39).
+    #[qslot]
+    fn schedule_options(&mut self) -> String {
+        schedule::schedule_options(self)
+    }
+
+    /// Schedules `text` for the open chat at local `date` (YYYY-MM-DD) `hour`:`minute`.
+    /// Returns whether it was taken (the composer then clears); says why not otherwise.
+    #[qslot]
+    fn schedule_send(&mut self, text: String, date: String, hour: i32, minute: i32) -> bool {
+        schedule::schedule_send(self, text, date, hour, minute)
+    }
+
+    /// A schedule of the open chat as the edit dialog starts: `{text, date, hour, minute}`.
+    #[qslot]
+    fn scheduled_fields(&mut self, key: String) -> String {
+        schedule::scheduled_fields(self, &key)
+    }
+
+    /// Changes a schedule's text and time; a missed or failed one waits again.
+    #[qslot]
+    fn edit_scheduled(
+        &mut self,
+        key: String,
+        text: String,
+        date: String,
+        hour: i32,
+        minute: i32,
+    ) -> bool {
+        schedule::edit_scheduled(self, key, text, date, hour, minute)
+    }
+
+    /// Sends a schedule now (a missed or failed one, say).
+    #[qslot]
+    fn send_scheduled_now(&mut self, key: String) {
+        schedule::send_scheduled_now(self, key);
+    }
+
+    /// Drops a schedule.
+    #[qslot]
+    fn cancel_scheduled(&mut self, key: String) {
+        schedule::cancel_scheduled(self, key);
     }
 
     /// Stops editing without changing the message (Esc, or the edit bar's ✕).

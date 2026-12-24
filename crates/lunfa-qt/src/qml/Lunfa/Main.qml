@@ -143,6 +143,14 @@ ApplicationWindow {
             canJumpBack: window.hub.canJumpBack
             onJumpBackRequested: window.hub.jumpBack()
             editingText: window.hub.editingText
+            scheduled: JSON.parse(window.hub.chatScheduled)
+            scheduledAttention: window.hub.chatScheduledAttention
+            scheduleOptions: function () { return JSON.parse(window.hub.scheduleOptions()) }
+            scheduleSend: function (text, date, hour, minute) { return window.hub.scheduleSend(text, date, hour, minute) }
+            scheduledFields: function (key) { return JSON.parse(window.hub.scheduledFields(key)) }
+            editScheduled: function (key, text, date, hour, minute) { return window.hub.editScheduled(key, text, date, hour, minute) }
+            onSendScheduledNow: (key) => window.hub.sendScheduledNow(key)
+            onCancelScheduled: (key) => window.hub.cancelScheduled(key)
             editLast: function () { return window.hub.editLast() }
             onEditCancelled: window.hub.cancelEdit()
             thumbnail: function (message, attachment) { return window.hub.attachmentThumbnail(message, attachment) }

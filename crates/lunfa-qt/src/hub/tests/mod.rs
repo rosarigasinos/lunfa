@@ -335,6 +335,7 @@ mod basics;
 mod chats;
 mod messages;
 mod notifications;
+mod schedule;
 mod shortcuts;
 mod startup;
 mod voice;
