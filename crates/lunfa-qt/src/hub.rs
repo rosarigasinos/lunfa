@@ -137,8 +137,8 @@ mod schedule;
 mod shortcuts;
 mod startup;
 mod timer;
-mod view_once;
 mod typing;
+mod view_once;
 mod voice;
 
 use notifications::NoNotifier;

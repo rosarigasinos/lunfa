@@ -130,7 +130,6 @@ impl UiHub {
             Event::ChatTimerSet { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
-            | Event::ViewOnceOpened { .. } => {}
             Event::Scheduled {
                 request_id,
                 account,
