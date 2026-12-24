@@ -68,6 +68,13 @@ pub use archive::{ArchiveError, ArchiveSummary};
 pub use import::ImportReport;
 pub use marks::MARKS_FILE;
 pub use tasks::BACKFILL_MARKER;
+
+/// When this process first made a backend, in Unix milliseconds: sends from before it
+/// belong to an earlier run.
+pub(crate) fn started_ms() -> u64 {
+    static STARTED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| now_ms().unwrap_or(0))
+}
 pub use transfer::{HistoryReport, HistoryTransfer};
 
 use std::cell::RefCell;
@@ -152,6 +159,7 @@ impl PresageBackend {
     /// a command needs it.
     #[must_use]
     pub fn new(server: Server, server_dir: PathBuf) -> Self {
+        let _ = started_ms();
         let (updates_tx, updates_rx) = mpsc::channel(UPDATE_QUEUE);
         Self {
             server,
