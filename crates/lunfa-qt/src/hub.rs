@@ -47,6 +47,8 @@ enum Pending {
     ListChats,
     /// Changing the open chat's disappearing-message timer (#38).
     ChatTimer,
+    /// Opening a view-once photo (#38).
+    ViewOnce,
     /// Accept, block, unblock or delete the open chat (#208).
     ChatAction(requests::ChatAction),
     /// The shown account's connection state.
@@ -139,6 +141,7 @@ mod shortcuts;
 mod startup;
 mod timer;
 mod typing;
+mod view_once;
 mod voice;
 
 use notifications::NoNotifier;
@@ -325,6 +328,8 @@ pub(crate) struct UiHub {
     viewer_height: i32,
     /// The blurhash's colour, for the frame before anything has loaded.
     viewer_color: String,
+    /// The viewer shows a view-once photo (#38): no Save, and it's gone once closed.
+    viewer_once: bool,
 
     /// Where voice notes play (voice.rs): the sound card, or a fake in tests.
     speaker: Box<dyn crate::voice::Speaker>,
@@ -500,6 +505,7 @@ impl UiHub {
             viewer_width: 0,
             viewer_height: 0,
             viewer_color: String::new(),
+            viewer_once: false,
             speaker: Box::new(crate::voice::DeviceSpeaker::default()),
             voice: None,
             voice_durations: HashMap::new(),
@@ -929,6 +935,8 @@ impl UiHub {
         Member = viewer_color,
         Notify = viewer_changed
     );
+    // The viewer shows a view-once photo: no Save as…, and it's gone once closed (#38).
+    qproperty!("viewerOnce", Member = viewer_once, Notify = viewer_changed);
 
     #[qsignal]
     fn backend_changed(&mut self);
@@ -1109,6 +1117,12 @@ impl UiHub {
         self.pending
             .insert(request_id, Pending::Ping(Instant::now()));
         self.submit(Command::Ping { request_id });
+    }
+
+    /// Opens a view-once photo in the viewer, this once (#38). Closing the viewer forgets it.
+    #[qslot]
+    fn open_view_once(&mut self, message: String) {
+        view_once::open_view_once(self, message);
     }
 
     /// Sets the open chat's disappearing-message timer, in seconds; 0 turns it off (#38).

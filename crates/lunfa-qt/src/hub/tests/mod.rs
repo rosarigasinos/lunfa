@@ -362,4 +362,5 @@ mod shortcuts;
 mod startup;
 mod timer;
 mod typing;
+mod view_once;
 mod voice;
