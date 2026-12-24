@@ -343,6 +343,10 @@ keyring → open database → show UI from the database → connect → drain qu
   - Message requests (#208): a chat from someone we never wrote to takes no reply,
     reaction, receipt or typing until it is accepted; block, unblock and delete, in step
     with the phone.
+  - Read receipts for a few people (#85): with Signal's read-receipt setting off, the
+    people on an account's list still get read receipts for what we read in Lunfa, and
+    only their read ticks show. The phone follows Signal's setting alone. Not yet: the
+    settings screen.
   - Scheduled and quiet sends.
 - **M3, Telegram feel.**
   - The must-haves, first-class search, the account switcher and app lock.

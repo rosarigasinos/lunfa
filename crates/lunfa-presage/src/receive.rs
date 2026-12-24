@@ -279,7 +279,8 @@ async fn typing_changed(
 }
 
 /// What is neither a text nor a change: receipts for our messages (read ones only if
-/// the account's read receipts are on), deletes for us from
+/// the account's read receipts are on, or the sender is on its list, #85), deletes for
+/// us from
 /// our other devices, and read syncs. Returns false only if the core is gone.
 async fn apply_other(
     live: &Handle,
@@ -288,8 +289,12 @@ async fn apply_other(
     content: &Content,
 ) -> bool {
     if let Some((status, from, ids)) = convert::receipt(content, live.me) {
-        // As in Signal: with read receipts off, we don't see anyone else's either.
-        if status != MessageStatus::Read || live.manager.settings().read_receipts {
+        // As in Signal: with read receipts off, we don't see anyone else's either, but
+        // for the people we send them to (#85).
+        if status != MessageStatus::Read
+            || live.manager.settings().read_receipts
+            || crate::receipts::listed(live, content.metadata.sender).await
+        {
             hand_over(live, mirror::Side::Receipt(status, from, ids));
         }
         return true;

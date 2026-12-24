@@ -132,6 +132,18 @@ impl UiHub {
             Event::ChatTimerSet { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
+            Event::ReadReceipts {
+                request_id,
+                account,
+                signal,
+                people,
+            } => self.receipts_listed(request_id, account, signal, people),
+            Event::ReadReceiptsSet {
+                request_id,
+                account,
+                chat,
+                on,
+            } => self.receipts_set(request_id, account, chat, on),
             Event::Scheduled {
                 request_id,
                 account,
@@ -545,6 +557,12 @@ impl UiHub {
                     }
                     Some(Pending::LockSetting) => {
                         self.lock_failed(true, code, &message);
+                        return;
+                    }
+                    Some(Pending::SetReceipts) => super::receipts::failure_text(code, &message),
+                    // No list from this backend: the switch and note stay hidden.
+                    Some(Pending::GetReceipts) => {
+                        tracing::debug!(?code, "get_read_receipts failed");
                         return;
                     }
                     Some(Pending::LockNow) => {
