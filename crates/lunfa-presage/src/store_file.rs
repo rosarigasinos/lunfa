@@ -8,7 +8,8 @@
 //!
 //! Stores made before this (plain SQLite) are encrypted in place the first time the
 //! account loads with its key ([`encrypt`]):
-//! 1. `sqlcipher_export` copies the plain store into `presage.sqlite.encrypting`.
+//! 1. The store is locked, which fails if another program (a second Lunfa) has it
+//!    open, and `sqlcipher_export` copies it into `presage.sqlite.encrypting`.
 //! 2. The copy is opened with the key and every table's row count compared with the
 //!    original. Any difference, error or crash so far leaves the original as it was and
 //!    removes the copy.
@@ -186,6 +187,28 @@ pub(crate) async fn encrypt(path: &Path, key: &DbKey) -> Result<bool, BackendErr
         )
         .await
         .map_err(|err| failed("open", &err))?;
+        // Nobody else may have the store open: another Lunfa (a second window, or
+        // lunfa-cli) would go on writing to the file renamed away below, and lose it.
+        // An exclusive lock, kept until this connection closes, waits for a moment
+        // (sqlx's busy timeout) and fails if one has it open: presage opens it in WAL
+        // mode, where every open connection holds a shared lock.
+        sqlx::query("PRAGMA locking_mode = EXCLUSIVE")
+            .execute(&mut plain)
+            .await
+            .map_err(|err| failed("lock", &err))?;
+        sqlx::query("BEGIN EXCLUSIVE")
+            .execute(&mut plain)
+            .await
+            .map_err(|err| {
+                failed(
+                    "lock",
+                    &format!("{err}; another program, maybe a second Lunfa, has it open"),
+                )
+            })?;
+        sqlx::query("COMMIT")
+            .execute(&mut plain)
+            .await
+            .map_err(|err| failed("lock", &err))?;
         // Everything in the WAL goes into the main file, so the export sees it all.
         sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
             .execute(&mut plain)
@@ -222,11 +245,12 @@ pub(crate) async fn encrypt(path: &Path, key: &DbKey) -> Result<bool, BackendErr
             .await
             .map_err(|err| failed("detach", &err))?;
         let before = counts(&mut plain).await?;
-        plain.close().await.map_err(|err| failed("close", &err))?;
-
         let mut copy = open_keyed(&encrypting, key).await?;
         let after = counts(&mut copy).await?;
         copy.close().await.map_err(|err| failed("close", &err))?;
+        // Closed (and the lock let go) only now, just before the swap: Windows can't
+        // rename a file that is open.
+        plain.close().await.map_err(|err| failed("close", &err))?;
         Ok::<bool, BackendError>(before == after)
     };
     match copied.await {
