@@ -388,6 +388,27 @@ pub trait Backend {
         ))
     }
 
+    /// Sends one photo or video as view-once media (#38), as [`Backend::send_files`] sends
+    /// files: the returned message reads `view_once` and `viewed` (we can't open our own)
+    /// and has no attachments. The core has already checked that it is one photo or
+    /// video. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::send_files`].
+    async fn send_view_once(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        file: OutgoingFile,
+        quote: Option<&MessageId>,
+    ) -> Result<Message, BackendError> {
+        let _ = (account, chat, file, quote);
+        Err(BackendError::unsupported(
+            "this backend can't send view-once media yet",
+        ))
+    }
+
     /// Sets our reaction to a message to `emoji`, replacing any we had, or with `remove`
     /// takes it off, and returns the message as it is now. The backend also pushes the
     /// message as [`Update::MessageUpdated`]. The core has already checked the emoji and
@@ -560,6 +581,32 @@ pub trait Backend {
         )))
     }
 
+    /// Opens someone's view-once media once (#38): its bytes, fetched first if need be.
+    /// On success the backend forgets them and the attachment's pointer, marks the
+    /// message viewed (pushed as [`Update::MessageUpdated`] with no attachments) and tells
+    /// our other devices. A failed fetch, or media over
+    /// [`ATTACHMENT_DATA_MAX_BYTES`](crate::chat::ATTACHMENT_DATA_MAX_BYTES)
+    /// (`too_large`), leaves it unopened: refuse it before marking anything, as the
+    /// core can't give the bytes back. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` for no such message, one already viewed or one of ours;
+    /// `not_allowed` for one that isn't view-once; otherwise as
+    /// [`Backend::load_attachment`].
+    async fn open_view_once(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+    ) -> Result<AttachmentBytes, BackendError> {
+        let _ = (account, chat, message);
+        Err(BackendError::unsupported(format!(
+            "the {} backend cannot open view-once media yet",
+            self.name()
+        )))
+    }
+
     /// Where the backend is in catching up: at once when it differs from `seen` (always
     /// for `None`), otherwise when it next changes. A backend with no account to connect
     /// answers [`CatchUp::Drained`]. The core asks until it gets `Drained`, then never
@@ -611,6 +658,27 @@ pub trait Backend {
     async fn closed_to_sends(&self, account: &AccountId, chat: &ChatId) -> Option<&'static str> {
         let _ = (account, chat);
         None
+    }
+
+    /// Sets `chat`'s disappearing-message timer (#38), `None` for off, and tells the
+    /// chat. Pushes [`crate::Event::MessageAdded`] with the
+    /// [`crate::MessageKind::TimerChange`] notice and [`crate::Event::ChatUpdated`]
+    /// before returning. The core has checked the value and that the chat takes sends.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendError`] `not_found` for an unknown chat; `unsupported` by default, and
+    /// for groups.
+    async fn set_chat_timer(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        seconds: Option<u32>,
+    ) -> Result<(), BackendError> {
+        let _ = (account, chat, seconds);
+        Err(BackendError::unsupported(
+            "chat timers are not built for this backend",
+        ))
     }
 
     /// Answers a chat (#208): accept a message request, block or unblock its person, or

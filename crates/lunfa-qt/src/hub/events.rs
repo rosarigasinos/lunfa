@@ -122,6 +122,8 @@ impl UiHub {
                 self.pending.remove(&request_id);
             }
             Event::ChatRemoved { account, chat } => self.chat_removed(&account, &chat),
+            // Chat timers and view-once (#38): UI work still to come; chat_updated redraws.
+            Event::ChatTimerSet { .. } | Event::ViewOnceOpened { .. } => {}
             Event::Scheduled {
                 request_id,
                 account,

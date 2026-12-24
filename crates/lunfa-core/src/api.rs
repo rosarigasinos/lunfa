@@ -240,6 +240,11 @@ pub enum Command {
         /// The message this one replies to, as for [`Command::SendText`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quote: Option<MessageId>,
+        /// View-once media (#38): the other person can open it once, and we can't open it
+        /// at all. Only for one photo or video with no caption (`invalid_command`
+        /// otherwise). The sent message reads back `view_once` and `viewed`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        view_once: bool,
     },
     /// Edit one of our sent text messages: replace its text with `text`. Signal allows it
     /// for [`EDIT_WINDOW_MS`] after sending; an older message, someone else's, or one not
@@ -356,6 +361,24 @@ pub enum Command {
         chat: ChatId,
         /// Typing now, or stopped.
         typing: bool,
+    },
+    /// Set a chat's disappearing-message timer (#38): `seconds` from 1 to
+    /// [`CHAT_TIMER_MAX_S`], or `None` to turn it off. The answer is
+    /// [`Event::ChatTimerSet`], after [`Event::ChatUpdated`] and the chat's
+    /// [`MessageKind::TimerChange`](crate::MessageKind::TimerChange) notice
+    /// ([`Event::MessageAdded`]) are pushed. Our other devices and the other person get
+    /// it as Signal sends it. Message requests and blocked chats answer `not_allowed`;
+    /// groups answer `unsupported` for now.
+    SetChatTimer {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// The new timer, in seconds; `None` turns it off.
+        #[serde(default)]
+        seconds: Option<u32>,
     },
     /// Schedule a text for later (#39). Lunfa sends it itself at `send_at_ms`, while it
     /// runs: Signal's servers can't hold it. The answer is [`Event::Scheduled`]; when it
@@ -489,6 +512,23 @@ pub enum Command {
         /// A thumbnail (images only) or the whole file.
         variant: AttachmentVariant,
     },
+    /// Open someone's view-once photo or video (#38), once. The answer is
+    /// [`Event::ViewOnceOpened`] with the bytes, fetched first if need be. Then it is gone
+    /// from this device: the message is pushed as [`Event::MessageUpdated`], `viewed`,
+    /// with no attachments, and our other devices are told it was viewed. Opening it
+    /// again, or one of ours, answers `not_found`; one that isn't view-once
+    /// `not_allowed`. A failed fetch (`backend`) or media too large to carry
+    /// (`too_large`) leaves it unopened.
+    OpenViewOnce {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// The view-once message.
+        message: MessageId,
+    },
 }
 
 /// The default for [`Command::LoadMessages`]'s `limit`.
@@ -503,6 +543,11 @@ pub const EDIT_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 /// How long after sending a message [`Command::DeleteMessage`] may still delete it for
 /// everyone: 24 hours, Signal's limit.
 pub const DELETE_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
+/// The longest disappearing-message timer a chat takes, in seconds: four weeks, as
+/// Signal's apps offer.
+pub const CHAT_TIMER_MAX_S: u32 = 4 * 7 * 24 * 60 * 60;
+/// The timer the registry's example sets: one week.
+const CHAT_TIMER_EXAMPLE_S: u32 = 7 * 24 * 60 * 60;
 /// The longest emoji [`Command::React`] accepts, in characters (code points). Any one
 /// emoji fits, the longest family and couple sequences with skin tones included (10 to
 /// 15); a sentence doesn't.
@@ -584,6 +629,7 @@ impl Command {
             | Self::UnblockChat { request_id, .. }
             | Self::DeleteChat { request_id, .. }
             | Self::SetTyping { request_id, .. }
+            | Self::SetChatTimer { request_id, .. }
             | Self::ScheduleSend { request_id, .. }
             | Self::ListScheduled { request_id, .. }
             | Self::EditScheduled { request_id, .. }
@@ -592,7 +638,8 @@ impl Command {
             | Self::MarkRead { request_id, .. }
             | Self::SetDraft { request_id, .. }
             | Self::SetScrollAnchor { request_id, .. }
-            | Self::LoadAttachment { request_id, .. } => *request_id,
+            | Self::LoadAttachment { request_id, .. }
+            | Self::OpenViewOnce { request_id, .. } => *request_id,
         }
     }
 
@@ -830,6 +877,18 @@ pub enum Event {
         /// From the command.
         chat: ChatId,
     },
+    /// Answer to [`Command::SetChatTimer`]: set, and told to the chat.
+    ChatTimerSet {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// The timer now, in seconds; `None` when off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seconds: Option<u32>,
+    },
     /// Answer to [`Command::SetTyping`].
     TypingSent {
         /// From the command.
@@ -927,6 +986,22 @@ pub enum Event {
         /// encoding.
         data: String,
     },
+    /// Answer to [`Command::OpenViewOnce`]: the photo or video, this once. Keep it in
+    /// memory only while it shows.
+    ViewOnceOpened {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// From the command.
+        message: MessageId,
+        /// The MIME type of `data`.
+        content_type: String,
+        /// The bytes, as [`Event::AttachmentData`]'s `data`.
+        data: String,
+    },
     /// Pushed: a message arrived or was sent (from any of our devices).
     MessageAdded {
         /// Whose chat.
@@ -1017,12 +1092,14 @@ impl Event {
             | Self::ChatUnblocked { request_id, .. }
             | Self::ChatDeleted { request_id, .. }
             | Self::TypingSent { request_id, .. }
+            | Self::ChatTimerSet { request_id, .. }
             | Self::Scheduled { request_id, .. }
             | Self::ScheduledSends { request_id, .. }
             | Self::ScheduleCancelled { request_id, .. }
             | Self::MarkedRead { request_id, .. }
             | Self::ChatStateSaved { request_id, .. }
             | Self::AttachmentData { request_id, .. }
+            | Self::ViewOnceOpened { request_id, .. }
             | Self::Log { request_id, .. } => Some(*request_id),
             Self::StartupState { request_id, .. }
             | Self::AppLock { request_id, .. }
@@ -1351,6 +1428,10 @@ impl CommandKind {
                 "Say whether we are typing in a chat (the core throttles it).",
                 EventKind::TypingSent,
             ),
+            Self::SetChatTimer => (
+                "Set or turn off a chat's disappearing-message timer.",
+                EventKind::ChatTimerSet,
+            ),
             Self::ScheduleSend => (
                 "Schedule a text for later; Lunfa sends it while running (scheduled_sent is pushed then).",
                 EventKind::Scheduled,
@@ -1383,6 +1464,10 @@ impl CommandKind {
             Self::LoadAttachment => (
                 "Load an attachment's thumbnail or whole file, in memory (base64).",
                 EventKind::AttachmentData,
+            ),
+            Self::OpenViewOnce => (
+                "Open a view-once photo or video, once (base64); then it is gone.",
+                EventKind::ViewOnceOpened,
             ),
         };
         CommandInfo {
@@ -1465,6 +1550,7 @@ impl CommandKind {
                 files: vec!["/home/ana/Pictures/asado.jpg".to_owned()],
                 text: "el asado del sábado".to_owned(),
                 quote: None,
+                view_once: false,
             },
             Self::EditText => Command::EditText {
                 request_id,
@@ -1513,6 +1599,12 @@ impl CommandKind {
                 account: example_account(),
                 chat: example_chat(),
                 typing: true,
+            },
+            Self::SetChatTimer => Command::SetChatTimer {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                seconds: Some(CHAT_TIMER_EXAMPLE_S),
             },
             Self::ScheduleSend => Command::ScheduleSend {
                 request_id,
@@ -1569,6 +1661,12 @@ impl CommandKind {
                 message: MessageId::new_unchecked(crate::fake::DEMO_ATTACHMENT_MESSAGE),
                 attachment: AttachmentId::new_unchecked(crate::fake::DEMO_ATTACHMENT),
                 variant: AttachmentVariant::Thumbnail,
+            },
+            Self::OpenViewOnce => Command::OpenViewOnce {
+                request_id,
+                account: example_account(),
+                chat: ChatId::new_unchecked(crate::fake::DEMO_ATTACHMENT_CHAT),
+                message: MessageId::new_unchecked(crate::fake::DEMO_VIEW_ONCE_MESSAGE),
             },
         }
     }

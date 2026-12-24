@@ -62,8 +62,10 @@ mod settings_sync;
 mod store_file;
 mod tasks;
 mod timeline;
+mod timers;
 mod transfer;
 mod typing;
+mod view_once;
 
 pub use accounts::{ACCOUNT_SLOT, MAX_ACCOUNTS, STORE_FILE};
 pub use archive::{ArchiveError, ArchiveSummary};
@@ -282,9 +284,37 @@ impl Backend for PresageBackend {
         quote: Option<&MessageId>,
     ) -> Result<Message, BackendError> {
         Box::pin(PresageBackend::send_files(
-            self, account, chat, text, files, quote,
+            self, account, chat, text, files, quote, false,
         ))
         .await
+    }
+
+    async fn send_view_once(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        file: lunfa_core::OutgoingFile,
+        quote: Option<&MessageId>,
+    ) -> Result<Message, BackendError> {
+        Box::pin(PresageBackend::send_files(
+            self,
+            account,
+            chat,
+            "",
+            vec![file],
+            quote,
+            true,
+        ))
+        .await
+    }
+
+    async fn open_view_once(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+    ) -> Result<AttachmentBytes, BackendError> {
+        Box::pin(PresageBackend::open_view_once(self, account, chat, message)).await
     }
 
     async fn react(
@@ -325,6 +355,15 @@ impl Backend for PresageBackend {
         typing: bool,
     ) -> Result<(), BackendError> {
         Box::pin(self.send_typing(account, chat, typing)).await
+    }
+
+    async fn set_chat_timer(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        seconds: Option<u32>,
+    ) -> Result<(), BackendError> {
+        Box::pin(self.send_chat_timer(account, chat, seconds)).await
     }
 
     async fn closed_to_sends(&self, account: &AccountId, chat: &ChatId) -> Option<&'static str> {
