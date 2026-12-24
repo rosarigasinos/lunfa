@@ -93,5 +93,27 @@ fn the_list_is_kept_and_answered_with_the_signal_setting() {
         panic!("expected the list");
     };
     assert!(people.is_empty());
+
+    // Blocking someone takes them off the list.
+    sender
+        .submit_blocking(set(7, fake::DEMO_EXAMPLE_CHAT, true))
+        .unwrap();
+    assert!(matches!(
+        answer(&mut events),
+        Event::ReadReceiptsSet { on: true, .. }
+    ));
+    sender
+        .submit_blocking(Command::BlockChat {
+            request_id: RequestId(8),
+            account: account(),
+            chat: chat(fake::DEMO_EXAMPLE_CHAT),
+        })
+        .unwrap();
+    assert!(matches!(answer(&mut events), Event::ChatBlocked { .. }));
+    sender.submit_blocking(get(9)).unwrap();
+    let Event::ReadReceipts { people, .. } = answer(&mut events) else {
+        panic!("expected the list");
+    };
+    assert!(people.is_empty());
     core.shutdown().unwrap();
 }

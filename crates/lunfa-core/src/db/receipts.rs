@@ -21,16 +21,20 @@ impl AppDb {
             .collect())
     }
 
-    /// Whether `chat`'s person is on the list.
+    /// Whether `chat`'s person is on the list and not blocked (blocking takes them off
+    /// it, and this checks again).
     ///
     /// # Errors
     ///
     /// [`DbError::Sql`] if the database cannot be read.
     pub async fn is_receipt_person(&self, chat: &ChatId) -> Result<bool, DbError> {
-        let row: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM receipt_people WHERE chat = ?")
-            .bind(chat.as_str())
-            .fetch_optional(&self.pool)
-            .await?;
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM receipt_people r WHERE r.chat = ? AND NOT EXISTS \
+             (SELECT 1 FROM chat_consent c WHERE c.chat = r.chat AND c.blocked = 1)",
+        )
+        .bind(chat.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(row.is_some())
     }
 
@@ -82,6 +86,21 @@ mod tests {
         assert!(!db.set_receipt_person(&person(2), false).await.unwrap());
         assert!(!db.is_receipt_person(&person(2)).await.unwrap());
         assert_eq!(db.receipt_people().await.unwrap(), vec![person(1)]);
+
+        // Blocking or deleting someone takes them off the list.
+        let blocked = crate::db::Consent {
+            accepted: true,
+            blocked: true,
+        };
+        db.set_consent(&person(1), blocked).await.unwrap();
+        assert!(db.receipt_people().await.unwrap().is_empty());
+        db.set_receipt_person(&person(3), true).await.unwrap();
+        db.set_block_list(&[person(3)]).await.unwrap();
+        assert!(db.receipt_people().await.unwrap().is_empty());
+        db.set_block_list(&[]).await.unwrap();
+        db.set_receipt_person(&person(4), true).await.unwrap();
+        db.remove_chat(&person(4)).await.unwrap();
+        assert!(db.receipt_people().await.unwrap().is_empty());
         db.close().await;
     }
 }
