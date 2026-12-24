@@ -288,6 +288,38 @@ pub(super) fn start_reply(hub: &mut UiHub, key: String) -> bool {
     true
 }
 
+/// Ctrl+Up / Ctrl+Down (Telegram's way): picks the next older or newer loaded message to
+/// reply to, starting from the newest. Returns its row to show, or -1 when nothing was
+/// picked (Ctrl+Down past the newest stops replying).
+pub(super) fn step_reply(hub: &mut UiHub, older: bool) -> i32 {
+    let rows: Vec<(usize, String)> = hub
+        .timeline
+        .messages()
+        .enumerate()
+        .filter(|(_, m)| can_reply(m))
+        .map(|(row, m)| (row, m.id.as_str().to_owned()))
+        .collect();
+    let at = hub
+        .replying
+        .as_ref()
+        .and_then(|id| rows.iter().position(|(_, key)| key == id.as_str()));
+    let next = match (at, older) {
+        (None, true) => Some(0),
+        (None, false) => None,
+        (Some(i), true) => Some((i + 1).min(rows.len().saturating_sub(1))),
+        (Some(i), false) => i.checked_sub(1),
+    };
+    let Some((row, key)) = next.and_then(|i| rows.get(i)).cloned() else {
+        cancel_reply(hub);
+        return -1;
+    };
+    if start_reply(hub, key) {
+        i32::try_from(row).unwrap_or(-1)
+    } else {
+        -1
+    }
+}
+
 pub(super) fn cancel_reply(hub: &mut UiHub) {
     if hub.replying.take().is_some() {
         hub.replying_name.clear();

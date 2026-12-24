@@ -185,3 +185,27 @@ fn delete_for_me_takes_the_row_out_and_for_everyone_leaves_a_line() {
     assert_eq!(actions(&mut rig, &ours)["reply"], false);
     rig.finish();
 }
+
+#[test]
+fn ctrl_up_and_down_walk_the_message_to_reply_to() {
+    let mut rig = Rig::demo();
+    rig.hub.open_chat(String::from("group-asado"));
+    rig.settle();
+    assert_eq!(
+        rig.hub.step_reply(false),
+        -1,
+        "Ctrl+Down with no reply picks nothing"
+    );
+    let first = rig.hub.step_reply(true);
+    assert!(first >= 0);
+    let first_key = rig.hub.replying.clone().expect("replying");
+    let second = rig.hub.step_reply(true);
+    assert!(second > first, "Ctrl+Up again goes older");
+    assert_ne!(rig.hub.replying.as_ref(), Some(&first_key));
+    assert_eq!(rig.hub.step_reply(false), first, "Ctrl+Down comes back");
+    assert_eq!(rig.hub.replying.as_ref(), Some(&first_key));
+    assert_eq!(rig.hub.step_reply(false), -1);
+    assert!(rig.hub.replying.is_none(), "past the newest: no reply");
+    assert_eq!(rig.hub.replying_name, "");
+    rig.finish();
+}

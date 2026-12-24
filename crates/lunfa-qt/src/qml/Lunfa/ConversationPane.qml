@@ -73,6 +73,15 @@ Rectangle {
     property var messageText: function (key) { return "" }
     property var startEdit: function (key) { return "" }
     property var startReply: function (key) { return false }
+    // function(older) -> the row of the message now replied to, or -1 (hub.rs, stepReply).
+    property var stepReplyTo: function (older) { return -1 }
+    // Ctrl+Up / Ctrl+Down: pick the message to reply to; it lights up in the middle.
+    function stepReply(older) {
+        const row = pane.stepReplyTo(older)
+        if (row >= 0)
+            pane.showMessage(row)
+        composer.focusField()
+    }
     signal reactRequested(string key, string emoji)
     signal deleteRequested(string key, bool forEveryone)
     // Bubbles call these through their `media` property.

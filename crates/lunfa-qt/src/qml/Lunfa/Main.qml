@@ -152,6 +152,7 @@ ApplicationWindow {
             messageText: function (key) { return window.hub.messageText(key) }
             startEdit: function (key) { return window.hub.startEdit(key) }
             startReply: function (key) { return window.hub.startReply(key) }
+            stepReplyTo: function (older) { return window.hub.stepReply(older) }
             onReactRequested: (key, emoji) => window.hub.react(key, emoji)
             onDeleteRequested: (key, forEveryone) => window.hub.deleteMessage(key, forEveryone)
             thumbnail: function (message, attachment) { return window.hub.attachmentThumbnail(message, attachment) }
@@ -264,6 +265,16 @@ ApplicationWindow {
     Shortcut {
         sequences: window.keysFor("previous_chat")
         onActivated: window.hub.openAdjacentChat(-1)
+    }
+    Shortcut {
+        sequences: window.keysFor("reply_older")
+        enabled: window.hub.currentChatId.length > 0
+        onActivated: conversation.stepReply(true)
+    }
+    Shortcut {
+        sequences: window.keysFor("reply_newer")
+        enabled: window.hub.currentChatId.length > 0
+        onActivated: conversation.stepReply(false)
     }
     Shortcut {
         sequences: window.keysFor("search")

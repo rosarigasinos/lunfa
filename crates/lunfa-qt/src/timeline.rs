@@ -702,6 +702,11 @@ impl Timeline {
         self.position(self.unread.at.as_ref()?)
     }
 
+    /// The window's messages, newest first (row 0 first).
+    pub(crate) fn messages(&self) -> impl Iterator<Item = &Message> {
+        self.entries.iter().map(|e| &e.message)
+    }
+
     /// The row of message `id`, if it is in the window.
     pub(crate) fn position(&self, id: &MessageId) -> Option<usize> {
         self.entries.iter().position(|e| &e.message.id == id)

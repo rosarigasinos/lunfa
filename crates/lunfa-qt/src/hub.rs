@@ -1070,6 +1070,13 @@ impl UiHub {
         messages::start_reply(self, key)
     }
 
+    /// Ctrl+Up / Ctrl+Down: picks an older or newer loaded message to reply to. Returns
+    /// its row to show, or -1 when nothing is picked now.
+    #[qslot]
+    fn step_reply(&mut self, older: bool) -> i32 {
+        messages::step_reply(self, older)
+    }
+
     /// Stops replying (Esc, or the reply bar's ✕); the composer keeps its text.
     #[qslot]
     fn cancel_reply(&mut self) {
