@@ -112,7 +112,14 @@ pub(crate) async fn run(
                                         true
                                     }
                                     None => {
-                                        apply_read_sync(&live, &account, &updates, &content).await
+                                        let removed = convert::deleted_for_me(&content, me);
+                                        if removed.is_empty() {
+                                            apply_read_sync(&live, &account, &updates, &content)
+                                                .await
+                                        } else {
+                                            hand_over(&live, mirror::Side::RemovedForMe(removed));
+                                            true
+                                        }
                                     }
                                 },
                             };

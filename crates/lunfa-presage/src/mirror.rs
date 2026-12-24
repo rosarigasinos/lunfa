@@ -50,6 +50,8 @@ pub(crate) enum Side {
     Change(Changed),
     /// A call to us rang or ended.
     Call(CallSignal),
+    /// Another of our devices deleted these messages for us only.
+    RemovedForMe(Vec<lunfa_core::MessageId>),
 }
 
 /// Calls to us that rang and haven't ended, newest last, so the caller's hangup or our
@@ -278,11 +280,51 @@ async fn side(
             Some(row) => push_updated(db, updates, account, &row).await,
             None => Ok(()),
         },
+        Side::RemovedForMe(ids) => {
+            for id in ids {
+                remove_for_me(db, updates, account, &id).await?;
+            }
+            Ok(())
+        }
     }
 }
 
+/// Removes a message another of our devices deleted for us, and tells the UI: the
+/// message is gone, and its chat's row may have changed. One not saved here is ignored.
+async fn remove_for_me(
+    db: &AppDb,
+    updates: &mpsc::Sender<Update>,
+    account: &AccountId,
+    id: &lunfa_core::MessageId,
+) -> Result<(), BackendError> {
+    let Some(message) = db.message(id).await.map_err(db_failed)? else {
+        return Ok(());
+    };
+    if !db.remove_message(id).await.map_err(db_failed)? {
+        return Ok(());
+    }
+    let row = db.chat(&message.chat).await.map_err(db_failed)?;
+    let removed = Update::MessageRemoved {
+        account: account.clone(),
+        chat: message.chat,
+        message: id.clone(),
+    };
+    let row = row.map(|chat| Update::ChatUpdated {
+        account: account.clone(),
+        chat,
+    });
+    // Best effort, as for other changes: the timeline reads the database again when it
+    // reopens.
+    for update in std::iter::once(removed).chain(row) {
+        if updates.try_send(update).is_err() {
+            tracing::warn!("dropped an update: the update queue is full");
+        }
+    }
+    Ok(())
+}
+
 /// Reads `target` back and pushes its new state to the UI.
-async fn push_updated(
+pub(crate) async fn push_updated(
     db: &AppDb,
     updates: &mpsc::Sender<Update>,
     account: &AccountId,
@@ -332,7 +374,7 @@ async fn call_news(
 
 /// Applies a reaction, edit or delete to `target`. Returns whether it changed now (not
 /// when it waits for its message).
-async fn apply_change(
+pub(crate) async fn apply_change(
     db: &AppDb,
     target: &lunfa_core::MessageId,
     change: &Changed,
@@ -641,7 +683,7 @@ async fn save_text(
 }
 
 /// The app database's id for a person: the same text as their chat id.
-fn recipient_id(id: ServiceId) -> Option<RecipientId> {
+pub(crate) fn recipient_id(id: ServiceId) -> Option<RecipientId> {
     let chat = Chat::Direct(id).id()?;
     RecipientId::try_from(chat.as_str()).ok()
 }
@@ -654,7 +696,7 @@ fn now_or(fallback: u64) -> u64 {
         .unwrap_or(fallback)
 }
 
-fn db_failed(err: lunfa_core::db::DbError) -> BackendError {
+pub(crate) fn db_failed(err: lunfa_core::db::DbError) -> BackendError {
     BackendError::new(format!("could not save to the app database: {err}"))
 }
 
@@ -748,6 +790,43 @@ mod tests {
             .await
             .unwrap()
             .messages
+    }
+
+    #[tokio::test]
+    async fn a_delete_for_us_from_our_phone_removes_the_message_and_says_so() {
+        let f = fixture().await;
+        save_texts(&f.store, 1..=3).await;
+        backfill(
+            &f.store,
+            &StoreFile::plain(f.path.clone()),
+            aci(ME),
+            &f.marks,
+            &f.db,
+            true,
+        )
+        .await
+        .unwrap();
+        let account = AccountId::try_from("acc-1").unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let theirs = convert::message_id(2, &aci(THEM).into()).unwrap();
+
+        remove_for_me(&f.db, &tx, &account, &theirs).await.unwrap();
+        assert!(f.db.message(&theirs).await.unwrap().is_none());
+        assert_eq!(all(&f.db).await.len(), 2);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Update::MessageRemoved {
+                account: account.clone(),
+                chat: them_chat(),
+                message: theirs.clone(),
+            }
+        );
+        assert!(matches!(rx.try_recv(), Ok(Update::ChatUpdated { .. })));
+
+        // Again, or for a message never saved here: nothing to say.
+        remove_for_me(&f.db, &tx, &account, &theirs).await.unwrap();
+        assert!(rx.try_recv().is_err());
+        f.close().await;
     }
 
     #[tokio::test]

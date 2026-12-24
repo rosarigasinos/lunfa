@@ -765,3 +765,42 @@ async fn drafts_and_scroll_anchors_are_kept_per_chat_and_cleared() {
     assert_eq!(db.local_state(&nobody).await.unwrap(), empty);
     db.close().await;
 }
+
+#[tokio::test]
+async fn a_message_removed_for_us_is_gone_with_what_hangs_off_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = with_chat(&dir).await;
+    let mut kept = from_ana(100, Some("hola"));
+    kept.attachments = vec![photo()];
+    db.save_message(&kept).await.unwrap();
+    db.save_message(&from_ana(200, Some("chau"))).await.unwrap();
+    let id = msg_id("100:aci:ana");
+    assert!(
+        db.save_reaction(&id, &who("aci:me"), "👍", 150)
+            .await
+            .unwrap()
+    );
+
+    assert!(db.remove_message(&id).await.unwrap());
+    assert!(db.message(&id).await.unwrap().is_none());
+    assert_eq!(scalar_i64(&db, "SELECT count(*) FROM attachments").await, 0);
+    assert_eq!(scalar_i64(&db, "SELECT count(*) FROM reactions").await, 0);
+    assert_eq!(scalar_i64(&db, "SELECT count(*) FROM messages").await, 1);
+    assert!(!db.remove_message(&id).await.unwrap(), "only once");
+
+    // A change waiting for a message that's removed waits no more.
+    let later = msg_id("300:aci:ana");
+    db.save_reaction(&later, &who("aci:me"), "👍", 350)
+        .await
+        .unwrap();
+    assert_eq!(
+        scalar_i64(&db, "SELECT count(*) FROM pending_changes").await,
+        1
+    );
+    assert!(!db.remove_message(&later).await.unwrap());
+    assert_eq!(
+        scalar_i64(&db, "SELECT count(*) FROM pending_changes").await,
+        0
+    );
+    db.close().await;
+}

@@ -44,6 +44,7 @@
 mod accounts;
 mod archive;
 mod attachments;
+mod changes;
 mod convert;
 mod history;
 mod import;
@@ -232,6 +233,47 @@ impl Backend for PresageBackend {
         text: &str,
     ) -> Result<Message, BackendError> {
         Box::pin(self.send(account, chat, text)).await
+    }
+
+    async fn send_reply(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: &MessageId,
+    ) -> Result<Message, BackendError> {
+        Box::pin(PresageBackend::send_reply(self, account, chat, text, quote)).await
+    }
+
+    async fn react(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        emoji: &str,
+        remove: bool,
+    ) -> Result<Message, BackendError> {
+        Box::pin(self.send_reaction(account, chat, message, emoji, remove)).await
+    }
+
+    async fn delete_message(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        for_everyone: bool,
+    ) -> Result<(), BackendError> {
+        Box::pin(self.send_delete(account, chat, message, for_everyone)).await
+    }
+
+    async fn edit_text(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        text: &str,
+    ) -> Result<Message, BackendError> {
+        Box::pin(self.send_edit(account, chat, message, text)).await
     }
 
     async fn set_draft(
