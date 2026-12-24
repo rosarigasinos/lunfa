@@ -84,17 +84,39 @@ pub(crate) async fn listed(live: &Handle, person: ServiceId) -> bool {
 
 /// Which of `senders` get read receipts for what we read ([`takers`]), reading the list
 /// only when it matters.
+/// Blocked people never get one, whatever the chat they wrote in (a group).
 pub(crate) async fn receipt_takers(live: &Handle, senders: &[Aci]) -> Vec<Aci> {
     let setting = signal_setting(live);
+    let mut open = Vec::new();
+    for sender in senders {
+        if !blocked(live, ServiceId::Aci(*sender)).await {
+            open.push(*sender);
+        }
+    }
     let mut on_list = Vec::new();
     if setting == Some(false) {
-        for sender in senders {
+        for sender in &open {
             if listed(live, ServiceId::Aci(*sender)).await {
                 on_list.push(*sender);
             }
         }
     }
-    takers(setting, senders, &on_list)
+    takers(setting, &open, &on_list)
+}
+
+/// Whether `person` is blocked. `true` when Lunfa can't read it: no receipt is the
+/// safe side. With no database yet, nothing is known blocked.
+async fn blocked(live: &Handle, person: ServiceId) -> bool {
+    let (Some(db), Some(chat)) = (attached_db(live), Chat::Direct(person).id()) else {
+        return false;
+    };
+    match db.consent(&chat).await {
+        Ok(consent) => consent.blocked,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not tell whether someone is blocked");
+            true
+        }
+    }
 }
 
 /// Which of `senders` get read receipts: none until the phone's settings are known

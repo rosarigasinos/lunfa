@@ -1610,6 +1610,12 @@ impl Backend for FakeBackend {
             }
         };
         drop(chats);
+        // Blocking or deleting someone takes them off the read-receipt list (#85).
+        if matches!(response, ChatResponse::Block | ChatResponse::Delete)
+            && let Some(people) = self.receipt_people.borrow_mut().get_mut(account)
+        {
+            people.remove(chat);
+        }
         self.schedule(Duration::ZERO, Pending::Ready(Box::new(update)));
         Ok(())
     }

@@ -290,7 +290,9 @@ async fn apply_other(
 ) -> bool {
     if let Some((status, from, ids)) = convert::receipt(content, live.me) {
         // As in Signal: with read receipts off, we don't see anyone else's either, but
-        // for the people we send them to (#85).
+        // for the people we send them to (#85). Unlike sending, this doesn't wait for
+        // the phone's settings (presage's default is on): it never did, and showing a
+        // tick early tells no one anything.
         if status != MessageStatus::Read
             || live.manager.settings().read_receipts
             || crate::receipts::listed(live, content.metadata.sender).await
