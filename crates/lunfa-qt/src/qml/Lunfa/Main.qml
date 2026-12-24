@@ -129,10 +129,11 @@ ApplicationWindow {
             unreadBadge: window.hub.currentChatBadge
             muted: window.hub.currentChatMuted
             gate: window.hub.currentChatGate
-            onAcceptRequested: window.hub.acceptChat()
-            onBlockRequested: window.hub.blockChat()
-            onUnblockRequested: window.hub.unblockChat()
-            onDeleteChatRequested: window.hub.deleteChat()
+            account: window.hub.currentAccount
+            onAcceptRequested: (account, chat) => window.hub.acceptChat(account, chat)
+            onBlockRequested: (account, chat) => window.hub.blockChat(account, chat)
+            onUnblockRequested: (account, chat) => window.hub.unblockChat(account, chat)
+            onDeleteChatRequested: (account, chat) => window.hub.deleteChat(account, chat)
             hasOlder: window.hub.hasOlder
             loadingOlder: window.hub.loadingOlder
             atLatest: window.hub.atLatest

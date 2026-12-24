@@ -40,9 +40,11 @@ pub(crate) fn gate(chat: Option<&ChatSummary>) -> &'static str {
     }
 }
 
-/// Runs `action` on the open chat. The chat changes when the core pushes it.
-pub(super) fn act(hub: &mut UiHub, action: ChatAction) {
-    let (Some(account), Some(chat)) = (hub.account.clone(), hub.timeline.chat().cloned()) else {
+/// Runs `action` on chat `chat` of account `account`, as the bar or its dialog saw them
+/// when the person chose: by then another chat or account may show. The chat changes
+/// when the core pushes it.
+pub(super) fn act(hub: &mut UiHub, action: ChatAction, account: &str, chat: &str) {
+    let (Ok(account), Ok(chat)) = (AccountId::try_from(account), ChatId::try_from(chat)) else {
         return;
     };
     let request_id = hub.request_id();
@@ -74,7 +76,13 @@ pub(super) fn act(hub: &mut UiHub, action: ChatAction) {
 impl UiHub {
     /// Chat `chat` of `account` is gone (deleted here or on another device).
     pub(super) fn chat_removed(&mut self, account: &AccountId, chat: &ChatId) {
+        // Nothing more goes to the core about it: its draft and scroll place go too.
+        let key = (account.clone(), chat.clone());
+        self.unsaved_drafts.remove(&key);
+        self.unsaved_anchors.remove(&key);
         if self.account.as_ref() == Some(account) {
+            self.drafts.remove(chat);
+            self.scroll_anchors.remove(chat);
             if self.timeline.chat() == Some(chat) {
                 chats::close_chat(self);
             }

@@ -8,6 +8,15 @@ fn open_request() -> Rig {
     rig
 }
 
+/// Runs a chat action on the open chat, as the bar does.
+fn act(rig: &mut Rig, action: fn(&mut UiHub, String, String)) {
+    let (account, chat) = (
+        rig.hub.current_account.clone(),
+        rig.hub.current_chat_id.clone(),
+    );
+    action(&mut rig.hub, account, chat);
+}
+
 fn row(rig: &Rig) -> Option<ChatRow> {
     rig.models
         .chats
@@ -29,7 +38,7 @@ fn a_request_shows_its_bar_and_its_row_says_so() {
 #[test]
 fn accepting_brings_the_composer_back() {
     let mut rig = open_request();
-    rig.hub.accept_chat();
+    act(&mut rig, UiHub::accept_chat);
     rig.settle();
     assert_eq!(rig.hub.current_chat_gate, "");
     assert!(row(&rig).is_some_and(|r| !r.request));
@@ -46,11 +55,11 @@ fn accepting_brings_the_composer_back() {
 #[test]
 fn blocking_then_unblocking() {
     let mut rig = open_request();
-    rig.hub.block_chat();
+    act(&mut rig, UiHub::block_chat);
     rig.settle();
     assert_eq!(rig.hub.current_chat_gate, "blocked");
     assert!(row(&rig).is_some_and(|r| r.blocked && !r.request));
-    rig.hub.unblock_chat();
+    act(&mut rig, UiHub::unblock_chat);
     rig.settle();
     assert_eq!(rig.hub.current_chat_gate, "");
     assert_eq!(rig.hub.last_error, "");
@@ -61,7 +70,7 @@ fn blocking_then_unblocking() {
 fn deleting_closes_the_chat_and_drops_its_row() {
     let mut rig = open_request();
     let before = rig.models.chats.borrow().len();
-    rig.hub.delete_chat();
+    act(&mut rig, UiHub::delete_chat);
     rig.settle();
     assert!(row(&rig).is_none());
     assert_eq!(rig.models.chats.borrow().len(), before - 1);
@@ -75,7 +84,7 @@ fn a_failed_action_says_what_failed() {
     let mut rig = Rig::demo();
     rig.hub.open_chat(String::from("group-asado"));
     rig.settle();
-    rig.hub.block_chat();
+    act(&mut rig, UiHub::block_chat);
     rig.settle();
     assert!(
         rig.hub.last_error.starts_with("Couldn't block them"),
@@ -94,7 +103,7 @@ fn a_request_never_rings() {
     // Once accepted, it rings like any other chat.
     rig.hub.open_chat(DEMO_REQUEST_CHAT.to_owned());
     rig.settle();
-    rig.hub.accept_chat();
+    act(&mut rig, UiHub::accept_chat);
     rig.settle();
     rig.hub.close_chat();
     rig.take_notes();
@@ -109,5 +118,37 @@ fn reading_a_request_marks_it_read() {
     rig.hub.set_viewing(true);
     rig.settle();
     assert_eq!(row(&rig).map(|r| r.unread), Some(0));
+    rig.finish();
+}
+
+#[test]
+fn deleting_sends_nothing_more_for_the_chat() {
+    let mut rig = open_request();
+    // A typed draft and a scroll place, not saved yet: they'd go out on close.
+    rig.hub.set_draft("borrador".into(), 8);
+    rig.hub.set_scroll_anchor(String::new(), 0);
+    act(&mut rig, UiHub::delete_chat);
+    rig.settle();
+    rig.hub.set_viewing(false);
+    rig.settle();
+    assert_eq!(rig.hub.last_error, "");
+    assert!(row(&rig).is_none());
+    rig.finish();
+}
+
+#[test]
+fn an_action_names_the_chat_it_was_chosen_for() {
+    let mut rig = open_request();
+    let (account, chat) = (
+        rig.hub.current_account.clone(),
+        rig.hub.current_chat_id.clone(),
+    );
+    // Another chat opens before the person confirms.
+    rig.hub.open_chat(String::from("chat-ana"));
+    rig.settle();
+    rig.hub.block_chat(account, chat);
+    rig.settle();
+    assert!(row(&rig).is_some_and(|r| r.blocked));
+    assert_eq!(rig.hub.current_chat_gate, "", "Ana's chat is untouched");
     rig.finish();
 }

@@ -952,28 +952,32 @@ impl UiHub {
         chats::close_chat(self);
     }
 
-    /// Accepts the open chat's message request: we can reply, and they see receipts.
+    /// Accepts a message request: we can reply, and they see receipts.
+    /// `account` and `chat`: the ids the bar showed (currentAccount, currentChatId).
     #[qslot]
-    fn accept_chat(&mut self) {
-        requests::act(self, requests::ChatAction::Accept);
+    fn accept_chat(&mut self, account: String, chat: String) {
+        requests::act(self, requests::ChatAction::Accept, &account, &chat);
     }
 
-    /// Blocks the open chat's person; the chat stays, with Unblock.
+    /// Blocks the person; the chat stays, with Unblock.
+    /// `account` and `chat`: the ids the bar showed (currentAccount, currentChatId).
     #[qslot]
-    fn block_chat(&mut self) {
-        requests::act(self, requests::ChatAction::Block);
+    fn block_chat(&mut self, account: String, chat: String) {
+        requests::act(self, requests::ChatAction::Block, &account, &chat);
     }
 
-    /// Unblocks the open chat's person.
+    /// Unblocks the person (which accepts the chat too).
+    /// `account` and `chat`: the ids the bar showed (currentAccount, currentChatId).
     #[qslot]
-    fn unblock_chat(&mut self) {
-        requests::act(self, requests::ChatAction::Unblock);
+    fn unblock_chat(&mut self, account: String, chat: String) {
+        requests::act(self, requests::ChatAction::Unblock, &account, &chat);
     }
 
-    /// Deletes the open chat and its messages from this device (a request, from all ours).
+    /// Deletes a chat and its messages from all our devices.
+    /// `account` and `chat`: the ids the bar showed (currentAccount, currentChatId).
     #[qslot]
-    fn delete_chat(&mut self) {
-        requests::act(self, requests::ChatAction::Delete);
+    fn delete_chat(&mut self, account: String, chat: String) {
+        requests::act(self, requests::ChatAction::Delete, &account, &chat);
     }
 
     /// Shows only the chats whose name contains `text` (type-to-search); "" shows all.

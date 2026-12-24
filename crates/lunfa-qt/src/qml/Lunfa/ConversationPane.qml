@@ -42,10 +42,18 @@ Rectangle {
     // A message request ("request") or a blocked chat ("blocked"): a bar with what to do
     // stands in for the composer (hub.rs, currentChatGate; #208).
     property string gate: ""
-    signal acceptRequested()
-    signal blockRequested()
-    signal unblockRequested()
-    signal deleteChatRequested()
+    // The account whose chat this is (hub.rs, currentAccount): the actions name it and the
+    // chat as they were when the person chose, whatever shows by then.
+    property string account: ""
+    signal acceptRequested(string account, string chat)
+    signal blockRequested(string account, string chat)
+    signal unblockRequested(string account, string chat)
+    signal deleteChatRequested(string account, string chat)
+    // Accepted or unblocked: the composer is back, ready to type.
+    onGateChanged: {
+        if (pane.gate === "" && pane.open)
+            Qt.callLater(composer.focusField)
+    }
 
     // Editing (Up in an empty composer): the edited message's text as it was, "" when not
     // editing. function() -> the text to edit, or "" (hub.rs, editLast).
@@ -603,34 +611,50 @@ Rectangle {
         height: visible ? implicitHeight : 0
         gate: pane.gate
         name: pane.title
-        onAcceptRequested: pane.acceptRequested()
-        onBlockRequested: pane.blockRequested()
-        onUnblockRequested: pane.unblockRequested()
-        onDeleteRequested: deleteChatDialog.open()
+        onAcceptRequested: pane.acceptRequested(pane.account, pane.chatId)
+        onBlockRequested: chatActionDialog.ask("block")
+        onUnblockRequested: chatActionDialog.ask("unblock")
+        onDeleteRequested: chatActionDialog.ask("delete")
     }
 
-    // Delete chat: it can't be undone, so ask first (Signal Desktop asks too).
+    // Block, Unblock and Delete ask first: each reaches our other devices, and Delete
+    // can't be undone (Signal Desktop asks for all three).
     Dialog {
-        id: deleteChatDialog
+        id: chatActionDialog
+        property string action: ""
+        property string account: ""
+        property string chat: ""
+        property string name: ""
+        function ask(what) {
+            action = what
+            account = pane.account
+            chat = pane.chatId
+            name = pane.title
+            open()
+        }
         anchors.centerIn: parent
         modal: true
         width: 440
         padding: 20
         topPadding: 8
-        title: qsTr("Delete this chat?")
+        title: action === "block" ? qsTr("Block %1?").arg(name)
+            : action === "unblock" ? qsTr("Unblock %1?").arg(name)
+            : qsTr("Delete this chat?")
         background: Rectangle {
             color: Theme.header
             radius: 8
             border.color: Theme.divider
         }
         Label {
-            width: deleteChatDialog.availableWidth
+            width: chatActionDialog.availableWidth
             wrapMode: Text.Wrap
             color: Theme.text
             font.pixelSize: Theme.fontBody
-            text: pane.gate === "request"
-                ? qsTr("The request and its messages go from all your devices. %1 isn't told.").arg(pane.title)
-                : qsTr("The chat and its messages go from this device.")
+            text: chatActionDialog.action === "block"
+                ? qsTr("They won't be able to message or call you. Your other devices block them too.")
+                : chatActionDialog.action === "unblock"
+                ? qsTr("They can message and call you again, and the chat counts as accepted: they see when you've read their messages.")
+                : qsTr("The chat and its messages go from all your devices. %1 isn't told.").arg(chatActionDialog.name)
         }
         footer: DialogButtonBox {
             Button {
@@ -638,9 +662,18 @@ Rectangle {
                 DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
             }
             Button {
-                text: qsTr("Delete")
+                text: chatActionDialog.action === "block" ? qsTr("Block")
+                    : chatActionDialog.action === "unblock" ? qsTr("Unblock") : qsTr("Delete")
                 DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
-                onClicked: pane.deleteChatRequested()
+                onClicked: {
+                    const d = chatActionDialog
+                    if (d.action === "block")
+                        pane.blockRequested(d.account, d.chat)
+                    else if (d.action === "unblock")
+                        pane.unblockRequested(d.account, d.chat)
+                    else
+                        pane.deleteChatRequested(d.account, d.chat)
+                }
             }
         }
     }
@@ -673,7 +706,7 @@ Rectangle {
         timeline.pendingJump = -1
         pane.flashKey = ""
         composer.clear()
-        deleteChatDialog.close()
+        chatActionDialog.close()
         if (pane.open)
             composer.focusField()
     }
