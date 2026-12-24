@@ -35,6 +35,7 @@ use presage_store_sqlite::SqliteStore;
 use tokio::sync::{mpsc, watch};
 
 use crate::convert::{self, Chat, Text};
+use crate::typing::Typists;
 use crate::{Handle, history, mirror};
 
 /// Backoff between reconnection attempts: doubles from the first to the last.
@@ -54,6 +55,7 @@ pub(crate) async fn run(
 ) {
     let me = live.me;
     let mut backoff = BACKOFF.0;
+    let typists = Typists::default();
     let report = Reporter {
         account: &account,
         updates: &updates,
@@ -100,9 +102,24 @@ pub(crate) async fn run(
                             if let Some(signal) = convert::call_signal(&content, me) {
                                 hand_over(&live, mirror::Side::Call(signal));
                             }
+                            if let Some(typing) = convert::typing(&content, me) {
+                                typing_changed(&live, &account, &updates, &typists, typing).await;
+                                continue;
+                            }
                             let delivered = match convert::text(&content, me) {
                                 Some(text) => {
                                     texts += 1;
+                                    // A message ends its sender's typing.
+                                    if let (Some(chat), Some(person)) =
+                                        (text.chat.id(), Chat::Direct(text.author).id())
+                                    {
+                                        typists.stopped(
+                                            &account,
+                                            &updates,
+                                            chat,
+                                            person.as_str().to_owned(),
+                                        );
+                                    }
                                     hand_over(&live, mirror::Side::Text(text.clone()));
                                     push_text(&live, &account, &updates, text).await
                                 }
@@ -120,6 +137,7 @@ pub(crate) async fn run(
                         }
                     }
                 }
+                typists.all_stopped(&account, &updates);
                 tracing::info!(%account, "disconnected from Signal; reconnecting");
             }
             Err(presage::Error::ServiceError(ServiceError::Unauthorized)) => {
@@ -204,6 +222,32 @@ pub(crate) fn next_backoff(current: Duration) -> Duration {
 /// A read sync names a message by sender and time, not by chat: the message is looked
 /// up in the direct chat with its sender, then in the groups. A message not stored yet
 /// is skipped (Signal Desktop keeps such syncs until the message comes; not yet here).
+/// Someone started or stopped typing: tracked in `typists`, pushed with their name. Only
+/// shown when the account's typing indicators are on, as in Signal.
+async fn typing_changed(
+    live: &Handle,
+    account: &AccountId,
+    updates: &mpsc::Sender<Update>,
+    typists: &Typists,
+    typing: convert::Typing,
+) {
+    if !live.manager.settings().typing_indicators {
+        return;
+    }
+    let Some(person) = Chat::Direct(typing.person).id() else {
+        return;
+    };
+    let person_id = person.as_str().to_owned();
+    if typing.started {
+        let name = history::Names::default()
+            .of(live.store(), &typing.person)
+            .await;
+        typists.started(account, updates, typing.chat, person_id, Some(name));
+    } else {
+        typists.stopped(account, updates, typing.chat, person_id);
+    }
+}
+
 /// What is neither a text nor a change: receipts for our messages (read ones only if
 /// the account's read receipts are on), deletes for us from
 /// our other devices, and read syncs. Returns false only if the core is gone.

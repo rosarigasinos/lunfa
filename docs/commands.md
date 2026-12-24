@@ -27,6 +27,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `edit_text` | `message_edited` | Edit one of our sent text messages (within 24 hours of sending). |
 | `react` | `reacted` | React to a message with an emoji, or take our reaction off. |
 | `delete_message` | `message_deleted` | Delete a message for us, or one of ours for everyone (within 24 hours). |
+| `set_typing` | `typing_sent` | Say whether we are typing in a chat (the core throttles it). |
 | `mark_read` | `marked_read` | Mark a chat read up to a message; the new unread count follows as chat_updated. |
 | `set_draft` | `chat_state_saved` | Keep a chat's unsent draft on this device (empty clears it). |
 | `set_scroll_anchor` | `chat_state_saved` | Keep where a chat's timeline was left on this device (no message clears it). |
@@ -56,6 +57,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"edit_text","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0299","text":"hola de nuevo"}
 {"type":"react","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0000","emoji":"👍"}
 {"type":"delete_message","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0299","for_everyone":true}
+{"type":"set_typing","request_id":1,"account":"demo-1","chat":"chat-ana","typing":true}
 {"type":"mark_read","request_id":1,"account":"demo-1","chat":"chat-ana","up_to":"chat-ana-0000"}
 {"type":"set_draft","request_id":1,"account":"demo-1","chat":"chat-ana","text":"nos vemos el sáb"}
 {"type":"set_scroll_anchor","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0000","offset":-24}

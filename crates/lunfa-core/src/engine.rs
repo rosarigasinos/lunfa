@@ -292,6 +292,29 @@ pub async fn dispatch<B: Backend>(
                 Err(err) => backend_error(request_id, err),
             }
         }
+        Command::SetTyping {
+            request_id,
+            account,
+            chat,
+            typing,
+        } => {
+            // Refused quietly: the UI sends this on every key press.
+            let allowed = backend.server().is_none() || allow.allows(&chat);
+            let sent = if allowed {
+                backend.set_typing(&account, &chat, typing).await
+            } else {
+                tracing::debug!(%account, %chat, "typing not sent: not on the send allow-list");
+                Ok(())
+            };
+            match sent {
+                Ok(()) => Event::TypingSent {
+                    request_id,
+                    account,
+                    chat,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
         Command::MarkRead {
             request_id,
             account,
@@ -577,6 +600,19 @@ fn pushed(update: Update) -> Event {
             account,
             chat,
             message,
+        },
+        Update::Typing {
+            account,
+            chat,
+            person,
+            name,
+            typing,
+        } => Event::Typing {
+            account,
+            chat,
+            person,
+            name,
+            typing,
         },
         Update::ChatUpdated { account, chat } => Event::ChatUpdated { account, chat },
         Update::HistoryImport { account, progress } => Event::HistoryImport { account, progress },

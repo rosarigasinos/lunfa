@@ -197,7 +197,8 @@ pub(crate) async fn run(
                 Update::ConnectionState { .. }
                 | Update::HistoryImport { .. }
                 | Update::AccountUpdated { .. }
-                | Update::MessageRemoved { .. },
+                | Update::MessageRemoved { .. }
+                | Update::Typing { .. },
             ) => Ok(()),
         };
         if let Err(err) = saved {

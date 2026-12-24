@@ -59,6 +59,7 @@ mod store_file;
 mod tasks;
 mod timeline;
 mod transfer;
+mod typing;
 
 pub use accounts::{ACCOUNT_SLOT, MAX_ACCOUNTS, STORE_FILE};
 pub use archive::{ArchiveError, ArchiveSummary};
@@ -130,6 +131,8 @@ pub struct PresageBackend {
     /// Accounts linked in this run. Their stores stay plain until the next start: the
     /// link's manager and history transfer may still hold them open.
     linked_this_run: RefCell<HashSet<AccountId>>,
+    /// When we last told each chat we were typing ([`typing`]).
+    typing_sent: typing::TypingSent,
     /// Per account, keeps the app database in step ([`mirror`]) once it and the account
     /// are both open: a task that copies presage's store, then saves each update queued
     /// here. Stopped if the backend goes away first.
@@ -161,6 +164,7 @@ impl PresageBackend {
             app_dbs: RefCell::new(HashMap::new()),
             store_keys: RefCell::new(HashMap::new()),
             linked_this_run: RefCell::new(HashSet::new()),
+            typing_sent: RefCell::default(),
             mirrors: RefCell::new(HashMap::new()),
             sides: RefCell::new(HashMap::new()),
             attachment_cache: RefCell::new(attachments::Cache::default()),
@@ -276,6 +280,15 @@ impl Backend for PresageBackend {
         Box::pin(self.send_edit(account, chat, message, text)).await
     }
 
+    async fn set_typing(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        typing: bool,
+    ) -> Result<(), BackendError> {
+        Box::pin(self.send_typing(account, chat, typing)).await
+    }
+
     async fn set_draft(
         &self,
         account: &AccountId,
@@ -355,7 +368,8 @@ impl Backend for PresageBackend {
             Update::ConnectionState { .. }
             | Update::HistoryImport { .. }
             | Update::AccountUpdated { .. }
-            | Update::MessageRemoved { .. } => {}
+            | Update::MessageRemoved { .. }
+            | Update::Typing { .. } => {}
         }
         update
     }

@@ -272,6 +272,25 @@ fn deleting_only_for_us_sends_nothing_to_the_chat_so_the_list_does_not_apply() {
 }
 
 #[test]
+fn typing_to_a_chat_off_the_list_is_dropped_quietly() {
+    let backend = Recorder::default();
+    let event = run(
+        &backend,
+        &SendAllowList::default(),
+        Command::SetTyping {
+            request_id: RequestId(1),
+            account: account(),
+            chat: chat("aci:someone-else"),
+            typing: true,
+        },
+    );
+    assert!(
+        matches!(event, Event::TypingSent { .. }),
+        "no error on every key press: {event:?}"
+    );
+}
+
+#[test]
 fn the_refusal_names_the_chat_but_never_the_text() {
     let backend = Recorder::default();
     let command = Command::SendText {

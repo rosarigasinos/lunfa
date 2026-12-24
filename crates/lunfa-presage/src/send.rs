@@ -96,6 +96,7 @@ impl PresageBackend {
         live.deliver(account, recipient.to, message, sent_at_ms)
             .await?;
         tracing::info!(%account, %chat, "sent a message");
+        self.typing_ended(account, chat);
         let message = sent_message(&live, chat, text, sent_at_ms, None)?;
         self.push_chat_row(account, &live, &recipient.chat, chat, text, sent_at_ms)
             .await;
@@ -135,6 +136,7 @@ impl PresageBackend {
         live.deliver(account, recipient.to, message, sent_at_ms)
             .await?;
         tracing::info!(%account, %chat, "sent a reply");
+        self.typing_ended(account, chat);
 
         let shown = Quote {
             message: Some(quoted.id.clone()),
