@@ -765,3 +765,5 @@ async fn drafts_and_scroll_anchors_are_kept_per_chat_and_cleared() {
     assert_eq!(db.local_state(&nobody).await.unwrap(), empty);
     db.close().await;
 }
+
+mod expiry;

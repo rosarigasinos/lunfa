@@ -278,6 +278,13 @@ pub(crate) async fn message(
         kind: text.kind,
         quote,
         mentions,
+        expire_timer_s: text.expire_timer_s,
+        // Ours run from when we sent them; someone else's start once read, which the app
+        // database tracks (`AppDb::mark_read`).
+        expires_at_ms: text
+            .expire_timer_s
+            .filter(|_| text.from_me)
+            .map(|t| text.sent_at_ms.saturating_add(u64::from(t) * 1000)),
         ..MessageExtras::default()
     };
     Some(Message {

@@ -174,6 +174,8 @@ pub(crate) struct Text {
     /// Its attachments, in the sender's order (#166). Empty for view-once media, which
     /// Lunfa doesn't show yet (#38).
     pub(crate) attachments: Vec<RawAttachment>,
+    /// A disappearing message's timer, in seconds (#38).
+    pub(crate) expire_timer_s: Option<u32>,
 }
 
 /// An attachment as a message carries it: what the timeline shows, and where to fetch
@@ -543,6 +545,7 @@ fn call_row(chat: Chat, author: ServiceId, me: ServiceId, sent_at_ms: u64, video
         quote: None,
         mentions: Vec::new(),
         attachments: Vec::new(),
+        expire_timer_s: None,
     }
 }
 
@@ -627,6 +630,7 @@ fn from_data(
         quote,
         mentions,
         attachments,
+        expire_timer_s: data.expire_timer.filter(|t| *t > 0),
     })
 }
 
@@ -897,6 +901,20 @@ pub(crate) mod tests {
         assert_eq!(text.sent_at_ms, 5);
         assert_eq!(text.chat.id().unwrap().as_str(), format!("aci:{THEM}"));
         assert_eq!(text.id().unwrap().as_str(), format!("5:{THEM}"));
+    }
+
+    #[test]
+    fn a_disappearing_text_carries_its_timer() {
+        let mut d = data("se borra", 5);
+        d.expire_timer = Some(3600);
+        let c = content(aci(THEM), ContentBody::DataMessage(d.clone()));
+        assert_eq!(text(&c, aci(ME)).unwrap().expire_timer_s, Some(3600));
+        // Zero means the chat's timer is off.
+        d.expire_timer = Some(0);
+        let c = content(aci(THEM), ContentBody::DataMessage(d));
+        assert_eq!(text(&c, aci(ME)).unwrap().expire_timer_s, None);
+        let plain = content(aci(THEM), ContentBody::DataMessage(data("hola", 6)));
+        assert_eq!(text(&plain, aci(ME)).unwrap().expire_timer_s, None);
     }
 
     pub(crate) fn photo_pointer() -> AttachmentPointer {

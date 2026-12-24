@@ -444,6 +444,14 @@ pub trait Backend {
         Vec::new()
     }
 
+    /// Forgets messages whose disappearing timer ran out (#38): the core has deleted them
+    /// from the app database already, and the backend drops any copy of its own (its
+    /// store, cached attachment bytes). Best effort; failures are logged. The default
+    /// does nothing: a backend that keeps no copies.
+    async fn forget_messages(&self, account: &AccountId, messages: &[(ChatId, MessageId)]) {
+        let _ = (account, messages);
+    }
+
     /// Stops the backend's own tasks and closes its databases, waiting for them. The
     /// core calls it once, when it stops, before it closes the app databases; nothing is
     /// called after it. A pool left to close by itself is closed on sqlx's worker

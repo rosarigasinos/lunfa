@@ -5,6 +5,7 @@ use std::time::Duration;
 use lunfa_core::{AccountId, BackendError, ChatId, ChatSummary, Message, MessageStatus, Update};
 use presage::libsignal_service::protocol::ServiceId;
 use presage::proto::DataMessage;
+use presage::store::ContentsStore as _;
 
 use crate::convert::{self, Chat, Target};
 use crate::{PresageBackend, history, mirror, now_ms};
@@ -58,6 +59,16 @@ impl PresageBackend {
         } else {
             Chat::Direct(recipient)
         };
+        // presage gave the message the chat's disappearing timer: the same one here, so
+        // our copy disappears too (#38).
+        let expire_timer_s = manager
+            .store()
+            .expire_timer(&target.thread(me))
+            .await
+            .ok()
+            .flatten()
+            .map(|(timer, _)| timer)
+            .filter(|t| *t > 0);
         let id = convert::message_id(sent_at_ms, &me.into())
             .ok_or_else(|| BackendError::new("could not build the message id (a bug)"))?;
         let message = Message {
@@ -69,7 +80,12 @@ impl PresageBackend {
             sent_at_ms,
             status: Some(MessageStatus::Sent),
             attachments: Vec::new(),
-            extras: lunfa_core::MessageExtras::default(),
+            extras: lunfa_core::MessageExtras {
+                expire_timer_s,
+                expires_at_ms: expire_timer_s
+                    .map(|t| sent_at_ms.saturating_add(u64::from(t) * 1000)),
+                ..lunfa_core::MessageExtras::default()
+            },
         };
         let mut row = ChatSummary {
             id: chat.clone(),

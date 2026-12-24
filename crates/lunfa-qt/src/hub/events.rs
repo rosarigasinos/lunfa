@@ -302,6 +302,15 @@ impl UiHub {
                     self.sink.messages(ops);
                 }
             }
+            // Deleted for us, or its disappearing timer ran out (#38).
+            Event::MessageRemoved {
+                account, message, ..
+            } => {
+                if self.account.as_ref() == Some(&account) {
+                    let ops = self.timeline.remove(&*self.clock, &message);
+                    self.sink.messages(ops);
+                }
+            }
             Event::MessageUpdated { account, message } => {
                 // A reaction to one of ours, in any account.
                 if self.account.as_ref() == Some(&account) || self.others.contains_key(&account) {

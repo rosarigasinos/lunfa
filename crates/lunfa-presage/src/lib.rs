@@ -45,6 +45,7 @@ mod accounts;
 mod archive;
 mod attachments;
 mod convert;
+mod expire;
 mod history;
 mod import;
 mod live;
@@ -270,6 +271,10 @@ impl Backend for PresageBackend {
         variant: AttachmentVariant,
     ) -> Result<AttachmentBytes, BackendError> {
         Box::pin(self.attachment_bytes(account, chat, message, attachment, variant)).await
+    }
+
+    async fn forget_messages(&self, account: &AccountId, messages: &[(ChatId, MessageId)]) {
+        Box::pin(self.forget_expired(account, messages)).await;
     }
 
     async fn connection_state(&self, account: &AccountId) -> Result<ConnectionState, BackendError> {

@@ -134,6 +134,30 @@ pub(crate) async fn run(
         }
         Err(err) => tracing::warn!(error = %err, "could not copy history into the app database"),
     }
+    // Disappearing messages saved before their timers were kept (#38): once per account.
+    // A full backfill just gave every message it saw its timer.
+    let timers = marker.with_file_name(crate::tasks::TIMERS_MARKER);
+    if marker.exists() && !timers.exists() {
+        let repaired = if full {
+            Ok(0)
+        } else {
+            crate::expire::repair_timers(live.store(), &live.store_path, live.me, &live.marks, &db)
+                .await
+        };
+        match repaired {
+            Ok(timed) => {
+                if timed > 0 {
+                    tracing::info!(timed, "gave older disappearing messages their timers");
+                }
+                if let Err(err) = std::fs::write(&timers, b"") {
+                    tracing::warn!(error = %err, "could not record the timer repair");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not give older disappearing messages their timers")
+            }
+        }
+    }
     // Reactions, edits and deletes that waited too long for their message: once per run.
     match crate::now_ms() {
         Ok(now) => match db.drop_stale_changes(now).await {
@@ -357,6 +381,7 @@ fn new_extras(text: &Text) -> NewExtras {
             has_attachments: quote.has_attachments,
         }),
         mentions: new_mentions(&text.mentions),
+        expire_timer_s: text.expire_timer_s,
     }
 }
 
@@ -540,6 +565,7 @@ async fn save_message(db: &AppDb, me: Aci, message: &Message) -> Result<(), Back
             // message names people, not their ids.
             extras: NewExtras {
                 kind: message.extras.kind,
+                expire_timer_s: message.extras.expire_timer_s,
                 ..NewExtras::default()
             },
         })
@@ -739,6 +765,61 @@ mod tests {
         .unwrap();
         assert_eq!(newer.inserted, 3);
         assert_eq!(all(&f.db).await.len(), 453);
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn messages_saved_before_timers_get_them_from_presages_store() {
+        let f = fixture().await;
+        let them = Thread::Contact(aci(THEM).into());
+        // 1..=9 were saved before Lunfa kept timers: plain in the app database.
+        save_texts(&f.store, 1..=9).await;
+        f.marks.raise(&them_chat(), 4).await.unwrap();
+        let path = StoreFile::plain(f.path.clone());
+        backfill(&f.store, &path, aci(ME), &f.marks, &f.db, true)
+            .await
+            .unwrap();
+        // presage's store has their timers: 3 is ours, 4 theirs and read, 5 unread.
+        let timed = |c: presage::libsignal_service::content::Content| {
+            let mut c = c;
+            if let ContentBody::DataMessage(d) = &mut c.body {
+                d.expire_timer = Some(60);
+            }
+            c
+        };
+        let mut out = data("out", 3);
+        out.expire_timer = Some(60);
+        f.store
+            .save_message(
+                &them,
+                content_to(aci(ME), aci(THEM), ContentBody::DataMessage(out)),
+            )
+            .await
+            .unwrap();
+        for i in [4, 5] {
+            let c = timed(content(aci(THEM), ContentBody::DataMessage(data("in", i))));
+            f.store.save_message(&them, c).await.unwrap();
+        }
+        // Deleted here (or never copied): the repair doesn't bring it back.
+        let c = timed(content(aci(THEM), ContentBody::DataMessage(data("in", 10))));
+        f.store.save_message(&them, c).await.unwrap();
+
+        let timed = crate::expire::repair_timers(&f.store, &path, aci(ME), &f.marks, &f.db)
+            .await
+            .unwrap();
+        assert_eq!(timed, 3);
+        let messages = all(&f.db).await;
+        assert_eq!(messages.len(), 9, "nothing new copied");
+        let at = |t: u64| messages.iter().find(|m| m.sent_at_ms == t).unwrap();
+        assert_eq!(
+            at(3).extras.expires_at_ms,
+            Some(60_003),
+            "ours: from when sent"
+        );
+        assert!(at(4).extras.expires_at_ms.is_some(), "read: started");
+        assert_eq!(at(5).extras.expire_timer_s, Some(60));
+        assert_eq!(at(5).extras.expires_at_ms, None, "unread: waits");
+        assert_eq!(at(6).extras.expire_timer_s, None);
         f.close().await;
     }
 

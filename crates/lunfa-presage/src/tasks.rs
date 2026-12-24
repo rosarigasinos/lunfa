@@ -15,6 +15,9 @@ use crate::{PresageBackend, Registered, mirror};
 /// Written in the account directory once presage's store has been copied into the app
 /// database in full; after that, startup copies only what's new.
 pub const BACKFILL_MARKER: &str = "app-db-backfilled";
+/// In an account directory: the timers of disappearing messages saved before Lunfa kept
+/// them are filled in (#38, [`crate::expire::repair_timers`]).
+pub(crate) const TIMERS_MARKER: &str = "app-db-timers";
 
 /// A history transfer running on the core's `LocalSet`; aborted when dropped.
 #[derive(Debug)]

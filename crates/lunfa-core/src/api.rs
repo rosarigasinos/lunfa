@@ -600,6 +600,18 @@ pub enum Event {
         /// The message as it is now.
         message: Message,
     },
+    /// Pushed: a message is gone from this device: we deleted it for ourselves, here or on
+    /// another of our devices, or its disappearing timer ran out. Drop it from the
+    /// timeline. (A delete for everyone is a [`Event::MessageUpdated`] with
+    /// `extras.deleted` instead.)
+    MessageRemoved {
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// Which message.
+        message: MessageId,
+    },
     /// Pushed: a chat-list row changed (new message, unread count, title).
     ChatUpdated {
         /// Whose chat.
@@ -642,6 +654,7 @@ impl Event {
             Self::LinkUrl { .. }
             | Self::MessageAdded { .. }
             | Self::MessageUpdated { .. }
+            | Self::MessageRemoved { .. }
             | Self::ChatUpdated { .. }
             | Self::AccountUpdated { .. }
             | Self::HistoryImport { .. } => None,
