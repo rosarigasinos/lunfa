@@ -81,6 +81,7 @@ fn the_account_and_its_contacts_are_read_for_matching() {
 
 #[test]
 fn chats_keep_their_kind_and_a_chat_with_no_id_is_left_out() {
+    assert_eq!(full().skipped_chats, 1);
     let kinds: Vec<_> = full()
         .chats
         .iter()

@@ -1659,7 +1659,7 @@ const LIVE_LINES: &[&str] = &[
 const REACTION_EMOJI: &[&str] = &["❤️", "😂", "👍", "🔥"];
 const REPLY_LINES: &[&str] = &["Dale 👍", "jaja sí", "Ahí te contesto", "Buenísimo", "Ok!"];
 
-fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
+pub(crate) fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
     ChatSummary {
         id: ChatId::new_unchecked(id),
         kind,

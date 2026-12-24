@@ -31,6 +31,7 @@ use zeroize::Zeroizing;
 mod history;
 mod read;
 mod schedule;
+mod telegram;
 mod write;
 
 pub use history::PendingHistory;

@@ -13,7 +13,7 @@
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::chat::{AttachmentState, ChatId, MessageId, MessageKind, content_type_for};
@@ -37,6 +37,8 @@ pub struct TelegramExport {
     pub contacts: Vec<TelegramPerson>,
     /// The chats, in the export's order.
     pub chats: Vec<TelegramChat>,
+    /// Chats that could not be read (no id, or not a chat at all).
+    pub skipped_chats: u64,
 }
 
 /// A Telegram user as the export names them.
@@ -51,7 +53,8 @@ pub struct TelegramPerson {
 }
 
 /// What kind of chat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TelegramChatKind {
     /// One to one with a person.
     Personal,
@@ -80,8 +83,8 @@ pub struct TelegramChat {
     pub skipped: u64,
 }
 
-/// One message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One message. Serialised only into the encrypted staging area.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelegramMessage {
     /// Telegram's id, unique within its chat.
     pub telegram_id: i64,
@@ -108,7 +111,7 @@ pub struct TelegramMessage {
 }
 
 /// A photo or file a message carries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelegramFile {
     /// Where it is, relative to the export folder; `None` when the export left it out
     /// ("File not included") or its path leaves the folder.
@@ -243,23 +246,32 @@ pub fn parse_export(json: &[u8]) -> Result<TelegramExport, TelegramError> {
         })
         .unwrap_or_default();
     let me_id = me.as_ref().and_then(|p| p.telegram_id);
-    let chats = if let Some(list) = root
+    let single;
+    let list: &[Value] = if let Some(list) = root
         .get("chats")
         .and_then(|c| c.get("list"))
         .and_then(Value::as_array)
     {
-        list.iter().filter_map(|c| chat(c, me_id)).collect()
+        list
     } else if root.contains_key("messages") {
-        chat(&Value::Object(root.clone()), me_id)
-            .into_iter()
-            .collect()
+        single = [Value::Object(root.clone())];
+        &single
     } else {
         return Err(TelegramError::NotAnExport);
     };
+    let mut chats = Vec::with_capacity(list.len());
+    let mut skipped_chats = 0u64;
+    for value in list {
+        match chat(value, me_id) {
+            Some(read) => chats.push(read),
+            None => skipped_chats = skipped_chats.saturating_add(1),
+        }
+    }
     Ok(TelegramExport {
         me,
         contacts,
         chats,
+        skipped_chats,
     })
 }
 
@@ -569,6 +581,8 @@ fn inside(path: &str) -> Option<PathBuf> {
         .all(|part| matches!(part, Component::Normal(_)))
         .then_some(path)
 }
+
+pub mod stage;
 
 #[cfg(test)]
 mod tests;
