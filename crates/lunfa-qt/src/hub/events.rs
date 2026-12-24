@@ -38,8 +38,11 @@ impl UiHub {
                 let server = server.map(|s| s.as_str().to_owned()).unwrap_or_default();
                 update!(self.server = server, server_changed);
             }
-            // The window cannot link yet (M1); lunfa-cli can.
-            Event::LinkUrl { .. } | Event::Linked { .. } => {}
+            Event::LinkUrl { for_request, url } => self.link_url(for_request, &url),
+            Event::Linked {
+                request_id,
+                account,
+            } => self.linked(request_id, account),
             Event::AttachmentData {
                 request_id,
                 account,
@@ -428,6 +431,11 @@ impl UiHub {
                     }
                     Some(Pending::LockSetting) => {
                         self.lock_failed(true, code, &message);
+                        return;
+                    }
+                    // The link dialog says so, with Try again.
+                    Some(Pending::Link) => {
+                        self.link_failed(code, &message);
                         return;
                     }
                     Some(Pending::LockNow) => {

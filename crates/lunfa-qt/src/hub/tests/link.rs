@@ -1,0 +1,105 @@
+//! Linking an account from the window (#213).
+
+use super::*;
+
+/// The next event from the core, waiting for it.
+fn next_event(rig: &mut Rig) -> Event {
+    for _ in 0..400 {
+        if let Ok(event) = rig.events.try_recv() {
+            return event;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the core sent nothing");
+}
+
+fn no_accounts() -> Rig {
+    let mut rig = rig(FakeBackend::new, None);
+    rig.hub.refresh();
+    rig.settle();
+    rig
+}
+
+#[test]
+fn the_first_link_shows_a_code_then_opens_the_new_account() {
+    let mut rig = no_accounts();
+    assert_eq!(rig.hub.account_list, "[]", "QML shows the welcome screen");
+    rig.hub.start_link(String::new(), true);
+    assert_eq!(rig.hub.link_state, "waiting");
+    let url = next_event(&mut rig);
+    assert!(matches!(url, Event::LinkUrl { .. }), "{url:?}");
+    rig.hub.apply_events(vec![url]);
+    assert_eq!(rig.hub.link_state, "showing");
+    assert!(rig.hub.link_qr.starts_with("data:image/bmp;base64,"));
+    assert_eq!(rig.hub.link_countdown, "5:00");
+
+    rig.settle();
+    assert_eq!(rig.hub.link_state, "", "the dialog closes onto the account");
+    assert!(rig.hub.link_qr.is_empty(), "the code is forgotten");
+    assert_eq!(rig.hub.current_account, "fake-1");
+    let list: Vec<serde_json::Value> = serde_json::from_str(&rig.hub.account_list).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(rig.hub.last_error, "");
+    rig.finish();
+}
+
+#[test]
+fn a_second_account_is_added_and_shown() {
+    let mut rig = Rig::demo();
+    rig.hub.start_link("Lunfa laptop".to_owned(), false);
+    rig.settle();
+    let list: Vec<serde_json::Value> = serde_json::from_str(&rig.hub.account_list).unwrap();
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert_eq!(rig.hub.current_account, list[1]["id"].as_str().unwrap());
+    assert_eq!(rig.hub.link_state, "");
+    rig.finish();
+}
+
+#[test]
+fn a_cancelled_link_closes_and_a_late_scan_still_adds_the_account() {
+    let mut rig = no_accounts();
+    rig.hub.start_link(String::new(), true);
+    rig.hub.cancel_link();
+    assert_eq!(rig.hub.link_state, "");
+    rig.settle();
+    assert_eq!(rig.hub.link_state, "", "the code doesn't come back");
+    assert!(rig.hub.link_qr.is_empty());
+    assert_eq!(
+        rig.hub.current_account, "fake-1",
+        "the phone scanned it anyway: the account isn't lost"
+    );
+    rig.finish();
+}
+
+#[test]
+fn a_failed_link_says_why_and_try_again_starts_over() {
+    let mut rig = rig(|| FakeBackend::failing("no network"), None);
+    rig.hub.start_link(String::new(), true);
+    rig.settle();
+    assert_eq!(rig.hub.link_state, "failed");
+    assert_eq!(rig.hub.link_problem, "Couldn't link: no network.");
+    assert_eq!(
+        rig.hub.last_error, "",
+        "the dialog says it, not the error bar"
+    );
+    rig.hub.start_link(String::new(), true);
+    assert_eq!(rig.hub.link_state, "waiting");
+    assert_eq!(rig.hub.link_problem, "");
+    rig.hub.cancel_link();
+    rig.settle();
+    rig.finish();
+}
+
+#[test]
+fn a_device_name_that_is_too_long_is_refused_before_asking() {
+    let mut rig = no_accounts();
+    rig.hub.start_link("x".repeat(51), true);
+    assert_eq!(rig.hub.link_state, "failed");
+    assert!(
+        rig.hub.link_problem.contains("50 characters"),
+        "{}",
+        rig.hub.link_problem
+    );
+    assert!(rig.hub.pending.is_empty());
+    rig.finish();
+}

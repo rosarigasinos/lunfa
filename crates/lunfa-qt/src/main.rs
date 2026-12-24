@@ -14,6 +14,7 @@ mod format;
 mod history;
 mod hub;
 mod identity;
+mod linking;
 mod links;
 mod lock;
 mod models;
@@ -131,6 +132,10 @@ struct Args {
     /// switcher.
     #[arg(long)]
     demo_two_accounts: bool,
+    /// With the demo backend: no account linked, and a link whose QR code stays up (the
+    /// phone never scans it), to see the first-run screen and the link dialog (#213).
+    #[arg(long, hide = true)]
+    demo_first_run: bool,
 }
 
 /// The history import states `--preview-history` can show. Made up, like the demo's.
@@ -334,9 +339,13 @@ fn run(args: &Args) -> Result<ExitCode> {
         BackendChoice::Demo if args.demo_two_accounts => {
             Core::spawn(FakeBackend::demo_two_accounts)
         }
+        BackendChoice::Demo if args.demo_first_run => Core::spawn(FakeBackend::hanging_link),
         BackendChoice::Demo => Core::spawn(FakeBackend::demo),
         BackendChoice::Presage if args.demo_fail_sends => {
             anyhow::bail!("--demo-fail-sends needs the demo backend (--backend demo)")
+        }
+        BackendChoice::Presage if args.demo_first_run => {
+            anyhow::bail!("--demo-first-run needs the demo backend (--backend demo)")
         }
         BackendChoice::Presage if args.demo_two_accounts => {
             anyhow::bail!("--demo-two-accounts needs the demo backend (--backend demo)")
