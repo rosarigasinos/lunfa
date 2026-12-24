@@ -30,6 +30,10 @@ Rectangle {
     property var pickedFiles: []
     signal attachRequested()
     signal fileRemoved(int index)
+    // View-once (#38): see Composer.qml.
+    property bool pickedOnce: false
+    property bool pickedOnceAllowed: false
+    signal viewOnceToggled(bool on)
     // file: URLs dropped on the chat, one per line.
     signal filesDropped(string urls)
     // "typing…" or "Ana is typing…" under the title; "" for nobody (#37).
@@ -943,6 +947,9 @@ Rectangle {
         pickedFiles: pane.pickedFiles
         onAttachRequested: pane.attachRequested()
         onFileRemoved: (index) => pane.fileRemoved(index)
+        pickedOnce: pane.pickedOnce
+        pickedOnceAllowed: pane.pickedOnceAllowed
+        onViewOnceToggled: (on) => pane.viewOnceToggled(on)
         editLast: pane.editLast
         onEditCancelled: pane.editCancelled()
         replyingName: pane.replyingName

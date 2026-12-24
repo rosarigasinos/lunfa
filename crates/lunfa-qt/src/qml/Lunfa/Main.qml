@@ -178,6 +178,9 @@ ApplicationWindow {
                 onCancelScheduled: (key) => window.hub.cancelScheduled(key)
                 pickedFiles: JSON.parse(window.hub.pickedFiles)
                 onAttachRequested: attachDialog.open()
+                pickedOnce: window.hub.pickedOnce
+                pickedOnceAllowed: window.hub.pickedOnceAllowed
+                onViewOnceToggled: (on) => window.hub.setViewOnce(on)
                 onFileRemoved: (index) => window.hub.removeFile(index)
                 onFilesDropped: (urls) => window.hub.addFiles(urls)
                 editLast: function () { return window.hub.editLast() }
