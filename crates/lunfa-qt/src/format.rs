@@ -125,6 +125,36 @@ pub(crate) fn tint(key: &str) -> i32 {
 /// Unread counts stop here: presage's backend caps them (`lunfa-presage`, `UNREAD_CAP`).
 const UNREAD_CAP: u32 = 999;
 
+/// The disappearing-message timers the menu offers, in seconds, as Signal offers them
+/// (#38): 30 seconds to 4 weeks.
+pub(crate) const TIMER_CHOICES: [u32; 7] = [
+    30,
+    5 * 60,
+    60 * 60,
+    8 * 60 * 60,
+    24 * 60 * 60,
+    7 * 24 * 60 * 60,
+    4 * 7 * 24 * 60 * 60,
+];
+
+/// A disappearing-message timer in words, in its largest whole unit: "1 week", "8 hours",
+/// "90 seconds" (as the core's notices word it).
+pub(crate) fn timer_words(seconds: u32) -> String {
+    const UNITS: [(u32, &str); 5] = [
+        (7 * 24 * 60 * 60, "week"),
+        (24 * 60 * 60, "day"),
+        (60 * 60, "hour"),
+        (60, "minute"),
+        (1, "second"),
+    ];
+    let (size, unit) = UNITS
+        .into_iter()
+        .find(|(size, _)| seconds.is_multiple_of(*size))
+        .unwrap_or((1, "second"));
+    let n = seconds / size;
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
 /// An unread badge: empty for none, the count, or "999+" at the core's cap (the real
 /// count may be higher).
 pub(crate) fn unread_badge(count: u32) -> String {

@@ -45,6 +45,8 @@ use crate::timeline::{LOCAL_ID_PREFIX, Timeline};
 enum Pending {
     Ping(Instant),
     ListChats,
+    /// Changing the open chat's disappearing-message timer (#38).
+    ChatTimer,
     /// The shown account's connection state.
     ConnectionState,
     /// Show log.
@@ -109,6 +111,7 @@ mod messages;
 mod notifications;
 mod shortcuts;
 mod startup;
+mod timer;
 mod voice;
 
 use notifications::NoNotifier;
@@ -229,6 +232,10 @@ pub(crate) struct UiHub {
     current_chat_tint: i32,
     current_chat_badge: String,
     current_chat_muted: bool,
+    /// The open chat's disappearing-message timer in seconds, 0 when off (#38), and in
+    /// words ("1 week", "" when off).
+    current_chat_timer: i32,
+    current_chat_timer_text: String,
     has_older: bool,
     loading_older: bool,
     at_latest: bool,
@@ -383,6 +390,8 @@ impl UiHub {
             current_chat_tint: 0,
             current_chat_badge: String::new(),
             current_chat_muted: false,
+            current_chat_timer: 0,
+            current_chat_timer_text: String::new(),
             has_older: false,
             loading_older: false,
             at_latest: true,
@@ -611,6 +620,17 @@ impl UiHub {
     qproperty!(
         "currentChatMuted",
         Member = current_chat_muted,
+        Notify = current_chat_changed
+    );
+    // The open chat's disappearing-message timer (#38): seconds (0 off), and in words.
+    qproperty!(
+        "currentChatTimer",
+        Member = current_chat_timer,
+        Notify = current_chat_changed
+    );
+    qproperty!(
+        "currentChatTimerText",
+        Member = current_chat_timer_text,
         Notify = current_chat_changed
     );
     // Older messages exist above the loaded ones.
@@ -911,6 +931,18 @@ impl UiHub {
         self.pending
             .insert(request_id, Pending::Ping(Instant::now()));
         self.submit(Command::Ping { request_id });
+    }
+
+    /// Sets the open chat's disappearing-message timer, in seconds; 0 turns it off (#38).
+    #[qslot]
+    fn set_chat_timer(&mut self, seconds: i32) {
+        timer::set_chat_timer(self, seconds);
+    }
+
+    /// The timer's choices for the menu, as JSON: `[{seconds, label}]`, Off first.
+    #[qslot]
+    fn timer_choices(&self) -> String {
+        timer::timer_choices()
     }
 
     /// Opens a chat: shows its header at once and loads its newest messages.

@@ -128,6 +128,10 @@ ApplicationWindow {
             tint: window.hub.currentChatTint
             unreadBadge: window.hub.currentChatBadge
             muted: window.hub.currentChatMuted
+            timer: window.hub.currentChatTimer
+            timerText: window.hub.currentChatTimerText
+            timerChoices: window.hub.timerChoices()
+            onTimerChosen: (seconds) => window.hub.setChatTimer(seconds)
             hasOlder: window.hub.hasOlder
             loadingOlder: window.hub.loadingOlder
             atLatest: window.hub.atLatest

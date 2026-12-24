@@ -127,9 +127,11 @@ impl UiHub {
             | Event::ChatBlocked { .. }
             | Event::ChatUnblocked { .. }
             | Event::ChatDeleted { .. }
-            | Event::ChatRemoved { .. }
-            // Chat timers (#38): the picker is UI work still to come; chat_updated redraws.
-            | Event::ChatTimerSet { .. } => {}
+            | Event::ChatRemoved { .. } => {}
+            // The header follows the chat_updated that came first.
+            Event::ChatTimerSet { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {
@@ -428,6 +430,7 @@ impl UiHub {
                         }
                         message
                     }
+                    Some(Pending::ChatTimer) => timer::timer_failure_text(code, &message),
                     Some(Pending::Save { name, .. }) => match code {
                         ErrorCode::TooLarge => format!(
                             "Can't save {name} yet: Lunfa saves files of up to 16 MB for now."

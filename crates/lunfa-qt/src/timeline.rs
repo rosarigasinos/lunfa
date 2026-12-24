@@ -50,7 +50,7 @@ pub(crate) struct MessageRow {
     /// The attachments as JSON (`attachments::describe`), or empty when there are none.
     pub(crate) attachments: String,
     /// How to draw it (#32): `text`, `sticker`, `story_reply`, `deleted` (in a bubble), or
-    /// `group_update` and `call` (a centred line).
+    /// `group_update`, `timer` and `call` (a centred line).
     pub(crate) kind: String,
     /// What else it carries, as JSON, "" when nothing (see [`extras_json`]). One role for
     /// all of it: an item has at most 15 roles (research/qt-bridges-best-practices.md §4).
@@ -67,8 +67,8 @@ fn kind_name(message: &Message) -> &'static str {
     match message.extras.kind {
         MessageKind::Text => "text",
         MessageKind::Sticker => "sticker",
-        // Drawn as a group change's centred line until the UI has its own (#38).
-        MessageKind::GroupUpdate | MessageKind::TimerChange => "group_update",
+        MessageKind::GroupUpdate => "group_update",
+        MessageKind::TimerChange => "timer",
         MessageKind::Call => "call",
         MessageKind::StoryReply => "story_reply",
     }
@@ -136,6 +136,10 @@ fn extras_json(message: &Message) -> String {
                 "key": quote.message.as_ref().map(|id| id.as_str()).unwrap_or_default(),
             }),
         );
+    }
+    // It disappears (#38): a ⏱ beside its time.
+    if extras.expire_timer_s.is_some() && extras.kind != MessageKind::TimerChange {
+        out.insert("disappears".into(), true.into());
     }
     let has_links = !crate::links::find(&message.text).is_empty();
     if (!extras.mentions.is_empty() || has_links) && !extras.deleted {
@@ -256,7 +260,13 @@ fn decorate(
         show_sender: group && !message.from_me && (new_day || !author_continues),
         tint: format::tint(&sender),
         sender,
-        text: message.text.clone(),
+        text: if message.extras.kind == MessageKind::TimerChange {
+            // Who changed it, by the name we know them by (#38).
+            let who = (!message.from_me).then(|| message.sender_name.as_deref().unwrap_or("They"));
+            lunfa_core::timer_change_text(who, message.extras.expire_timer_s)
+        } else {
+            message.text.clone()
+        },
         time: match message.extras.edited_at_ms {
             // Telegram's "edited 14:05": the time stays when it was sent.
             Some(_) if !message.extras.deleted => {
