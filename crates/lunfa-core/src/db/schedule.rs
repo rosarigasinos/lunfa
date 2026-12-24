@@ -62,7 +62,7 @@ impl AppDb {
 
     /// Records that a scheduled send is going out now. Its row goes once it went, so
     /// one that is still `sending` when read back was cut off: it reads as failed
-    /// ([`STOPPED_WHILE_SENDING`]), never to be sent again by itself.
+    /// (with a note to check the chat), never to be sent again by itself.
     ///
     /// # Errors
     ///
