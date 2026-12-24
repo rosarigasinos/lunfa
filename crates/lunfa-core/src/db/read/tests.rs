@@ -372,6 +372,27 @@ async fn an_unknown_chat_or_anchor_is_not_found() {
 }
 
 #[tokio::test]
+async fn a_chat_counts_as_accepted_once_we_sent_something_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    chat(&db, "aci:ana", ChatKind::Direct, "Ana").await;
+    assert!(!db.has_sent_in(&chat_id("aci:ana")).await.unwrap(), "empty");
+    db.save_message(&text("aci:ana", "aci:ana", 10, "hola, ¿te conozco?"))
+        .await
+        .unwrap();
+    assert!(
+        !db.has_sent_in(&chat_id("aci:ana")).await.unwrap(),
+        "only theirs"
+    );
+    db.save_message(&text("aci:ana", "aci:me", 20, "sí"))
+        .await
+        .unwrap();
+    assert!(db.has_sent_in(&chat_id("aci:ana")).await.unwrap());
+    assert!(!db.has_sent_in(&chat_id("aci:nobody")).await.unwrap());
+    db.close().await;
+}
+
+#[tokio::test]
 async fn what_was_written_survives_a_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir).await;

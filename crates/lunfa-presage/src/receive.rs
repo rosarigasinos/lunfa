@@ -24,7 +24,7 @@ use crate::store_file::StoreFile;
 use std::collections::BTreeMap;
 
 use futures::StreamExt as _;
-use lunfa_core::{AccountId, ChatId, ConnectionState, Update};
+use lunfa_core::{AccountId, ChatId, ConnectionState, MessageStatus, Update};
 use presage::libsignal_service::content::{Content, ContentBody};
 use presage::libsignal_service::prelude::ServiceError;
 use presage::libsignal_service::protocol::{Aci, ServiceId};
@@ -111,16 +111,7 @@ pub(crate) async fn run(
                                         hand_over(&live, mirror::Side::Change(change));
                                         true
                                     }
-                                    None => {
-                                        let removed = convert::deleted_for_me(&content, me);
-                                        if removed.is_empty() {
-                                            apply_read_sync(&live, &account, &updates, &content)
-                                                .await
-                                        } else {
-                                            hand_over(&live, mirror::Side::RemovedForMe(removed));
-                                            true
-                                        }
-                                    }
+                                    None => apply_other(&live, &account, &updates, &content).await,
                                 },
                             };
                             if !delivered {
@@ -215,6 +206,30 @@ fn hand_over(live: &Handle, item: mirror::Side) {
 
 pub(crate) fn next_backoff(current: Duration) -> Duration {
     current.saturating_mul(2).min(BACKOFF.1)
+}
+
+/// What is neither a text nor a change: receipts for our messages (read ones only if
+/// the account's read receipts are on), deletes for us from
+/// our other devices, and read syncs. Returns false only if the core is gone.
+async fn apply_other(
+    live: &Handle,
+    account: &AccountId,
+    updates: &mpsc::Sender<Update>,
+    content: &Content,
+) -> bool {
+    if let Some((status, from, ids)) = convert::receipt(content, live.me) {
+        // As in Signal: with read receipts off, we don't see anyone else's either.
+        if status != MessageStatus::Read || live.manager.settings().read_receipts {
+            hand_over(live, mirror::Side::Receipt(status, from, ids));
+        }
+        return true;
+    }
+    let removed = convert::deleted_for_me(content, live.me);
+    if !removed.is_empty() {
+        hand_over(live, mirror::Side::RemovedForMe(removed));
+        return true;
+    }
+    apply_read_sync(live, account, updates, content).await
 }
 
 /// If `content` is a read sync from one of our devices, moves the read marks of the

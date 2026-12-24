@@ -268,6 +268,24 @@ impl AppDb {
             .collect()
     }
 
+    /// Whether we ever sent anything in `chat` (a message or a call): Lunfa's sign that
+    /// the chat is accepted, so its people may get read receipts and typing. A chat a
+    /// stranger started gets neither until we answer.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read.
+    pub async fn has_sent_in(&self, chat: &ChatId) -> Result<bool, DbError> {
+        let sent: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM messages \
+             WHERE chat = ? AND from_me = 1 AND kind != 'group_update')",
+        )
+        .bind(chat.as_str())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(sent)
+    }
+
     /// One message as the timeline shows it, with its chat; `None` if it is not saved.
     ///
     /// # Errors
