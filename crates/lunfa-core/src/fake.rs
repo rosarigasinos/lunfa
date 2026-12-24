@@ -2,7 +2,7 @@
 //!
 //! - [`FakeBackend::new`]: empty, quiet. Tests start here.
 //! - [`FakeBackend::demo`]: one account with believable chats; new messages arrive every
-//!   few seconds, and sent messages get delivered and read ticks and a reply. The UI team
+//!   few seconds, and sent messages get delivered and read ticks, a reaction and a reply. The UI team
 //!   builds every screen against it (`--backend demo`).
 //! - [`FakeBackend::demo_static`]: the same chats at fixed times, with nothing arriving.
 //!   For tests that need the same output every run.
@@ -26,7 +26,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
 
-use crate::api::{AccountSummary, ConnectionState, EDIT_WINDOW_MS, HistoryImport};
+use crate::api::{
+    AccountSummary, ConnectionState, DELETE_WINDOW_MS, EDIT_WINDOW_MS, HistoryImport,
+};
 use crate::backend::{
     AttachmentBytes, Backend, BackendError, CatchUp, MessagePage, NewerPage, Update,
 };
@@ -79,6 +81,10 @@ const DEMO_INCOMING_EVERY: Duration = Duration::from_secs(15);
 const DELIVERED_AFTER: Duration = Duration::from_millis(700);
 const READ_AFTER: Duration = Duration::from_millis(1_800);
 const REPLY_AFTER: Duration = Duration::from_millis(3_000);
+/// When the demo contact reacts to what we sent: after reading it, before replying.
+const REACT_AFTER: Duration = Duration::from_millis(2_400);
+/// What the chat list shows for a message deleted for everyone.
+const DELETED_PREVIEW: &str = "This message was deleted";
 /// The pause between the demo's history import states after a link.
 const HISTORY_STEP: Duration = Duration::from_secs(1);
 /// How often the live demo drops its connection and reconnects.
@@ -141,6 +147,13 @@ enum Pending {
     },
     /// The live demo drops its connection.
     Drop { account: AccountId },
+    /// Someone reacts to a message.
+    Reaction {
+        chat: ChatId,
+        message: MessageId,
+        sender: &'static str,
+        emoji: &'static str,
+    },
     /// One of our messages moves on.
     Status {
         chat: ChatId,
@@ -615,6 +628,39 @@ impl FakeBackend {
                 self.simulate_drop(&account, DEMO_BACKLOG);
                 Vec::new()
             }
+            Pending::Reaction {
+                chat,
+                message,
+                sender,
+                emoji,
+            } => {
+                let now = self.now_ms();
+                let mut chats = self.chats.borrow_mut();
+                let Some(c) = chats.iter_mut().find(|c| c.summary.id == chat) else {
+                    return Vec::new();
+                };
+                let account = c.account.clone();
+                let Some(m) = c.messages.iter_mut().find(|m| m.id == message) else {
+                    return Vec::new();
+                };
+                if m.extras.deleted {
+                    return Vec::new();
+                }
+                set_reaction(
+                    &mut m.extras.reactions,
+                    Some(sender),
+                    Reaction {
+                        emoji: emoji.to_owned(),
+                        from_me: false,
+                        sender_name: Some(sender.to_owned()),
+                        sent_at_ms: now,
+                    },
+                );
+                vec![Update::MessageUpdated {
+                    account,
+                    message: m.clone(),
+                }]
+            }
             Pending::Status {
                 chat,
                 message,
@@ -639,6 +685,88 @@ impl FakeBackend {
 }
 
 impl FakeBackend {
+    /// Sends `text` to `chat`, quoting `quote`: [`Backend::send_text`] and
+    /// [`Backend::send_reply`].
+    fn send(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<Quote>,
+    ) -> Result<Message, BackendError> {
+        self.check_account(account)?;
+        let message = Message {
+            id: self.new_message_id(),
+            chat: chat.clone(),
+            from_me: true,
+            sender_name: None,
+            text: text.to_owned(),
+            sent_at_ms: self.now_ms(),
+            status: Some(MessageStatus::Sent),
+            attachments: Vec::new(),
+            extras: MessageExtras {
+                quote,
+                ..MessageExtras::default()
+            },
+        };
+        let mut chats = self.chats.borrow_mut();
+        let c = chats
+            .iter_mut()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        c.messages.push(message.clone());
+        touch(&mut c.summary, &message);
+        let row = c.summary.clone();
+        let replier = c.people.first().copied();
+        let kind = c.summary.kind;
+        drop(chats);
+
+        self.schedule(
+            Duration::ZERO,
+            Pending::Ready(Box::new(Update::ChatUpdated {
+                account: account.clone(),
+                chat: row,
+            })),
+        );
+        if self.live && kind != ChatKind::NoteToSelf {
+            for (after, status) in [
+                (DELIVERED_AFTER, MessageStatus::Delivered),
+                (READ_AFTER, MessageStatus::Read),
+            ] {
+                self.schedule(
+                    after,
+                    Pending::Status {
+                        chat: chat.clone(),
+                        message: message.id.clone(),
+                        status,
+                    },
+                );
+            }
+            if let Some(sender) = replier {
+                let n = self.next_counter();
+                self.schedule(
+                    REACT_AFTER,
+                    Pending::Reaction {
+                        chat: chat.clone(),
+                        message: message.id.clone(),
+                        sender,
+                        emoji: pick(REACTION_EMOJI, n).copied().unwrap_or("👍"),
+                    },
+                );
+                let text = pick(REPLY_LINES, n).copied().unwrap_or("dale");
+                self.schedule(
+                    REPLY_AFTER,
+                    Pending::Incoming {
+                        chat: chat.clone(),
+                        sender,
+                        text: text.to_owned(),
+                    },
+                );
+            }
+        }
+        Ok(message)
+    }
+
     /// Adds a message from `sender` to `chat` and returns its updates.
     fn arrive(
         &self,
@@ -676,6 +804,70 @@ impl FakeBackend {
             Update::ChatUpdated { account, chat: row },
         ]
     }
+}
+
+/// The message `message` in `account`'s `chat`, or `not_found`.
+fn find_message<'a>(
+    chats: &'a mut [FakeChat],
+    account: &AccountId,
+    chat: &ChatId,
+    message: &MessageId,
+) -> Result<&'a mut Message, BackendError> {
+    chats
+        .iter_mut()
+        .find(|c| &c.account == account && &c.summary.id == chat)
+        .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?
+        .messages
+        .iter_mut()
+        .find(|m| &m.id == message)
+        .ok_or_else(|| BackendError::not_found(format!("no message {message} in {chat}")))
+}
+
+/// How a reply quotes `message`.
+fn quote_of(message: &Message) -> Quote {
+    Quote {
+        message: Some(message.id.clone()),
+        from_me: message.from_me,
+        sender_name: message.sender_name.clone(),
+        text: message.text.clone(),
+        has_attachments: !message.attachments.is_empty(),
+    }
+}
+
+/// Sets `reaction` as the one from `sender` (`None` for us), replacing theirs: Signal
+/// keeps one per person. The newest goes last.
+fn set_reaction(reactions: &mut Vec<Reaction>, sender: Option<&str>, reaction: Reaction) {
+    reactions.retain(|r| match sender {
+        None => !r.from_me,
+        Some(name) => r.from_me || r.sender_name.as_deref() != Some(name),
+    });
+    reactions.push(reaction);
+}
+
+/// Whether Signal lets us delete `message` for everyone at `now_ms`.
+fn check_deletable(message: &Message, now_ms: u64) -> Result<(), BackendError> {
+    if !message.from_me {
+        return Err(BackendError::not_allowed(
+            "only our own messages can be deleted for everyone",
+        ));
+    }
+    if message.extras.deleted {
+        return Err(BackendError::not_allowed("the message is already deleted"));
+    }
+    if matches!(
+        message.status,
+        Some(MessageStatus::Sending | MessageStatus::Failed)
+    ) {
+        return Err(BackendError::not_allowed(
+            "a message that wasn't sent can't be deleted for everyone",
+        ));
+    }
+    if now_ms.saturating_sub(message.sent_at_ms) > DELETE_WINDOW_MS {
+        return Err(BackendError::not_allowed(
+            "Signal allows deleting for everyone only within 24 hours of sending",
+        ));
+    }
+    Ok(())
 }
 
 fn pick<T>(items: &[T], n: u64) -> Option<&T> {
@@ -848,65 +1040,132 @@ impl Backend for FakeBackend {
         chat: &ChatId,
         text: &str,
     ) -> Result<Message, BackendError> {
+        self.send(account, chat, text, None)
+    }
+
+    async fn send_reply(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: &MessageId,
+    ) -> Result<Message, BackendError> {
         self.check_account(account)?;
-        let message = Message {
-            id: self.new_message_id(),
-            chat: chat.clone(),
-            from_me: true,
-            sender_name: None,
-            text: text.to_owned(),
-            sent_at_ms: self.now_ms(),
-            status: Some(MessageStatus::Sent),
-            attachments: Vec::new(),
-            extras: MessageExtras::default(),
+        let quoted = {
+            let mut chats = self.chats.borrow_mut();
+            quote_of(find_message(&mut chats, account, chat, quote)?)
         };
+        self.send(account, chat, text, Some(quoted))
+    }
+
+    async fn react(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        emoji: &str,
+        remove: bool,
+    ) -> Result<Message, BackendError> {
+        self.check_account(account)?;
+        let now = self.now_ms();
+        let mut chats = self.chats.borrow_mut();
+        let m = find_message(&mut chats, account, chat, message)?;
+        if m.extras.deleted || matches!(m.extras.kind, MessageKind::GroupUpdate | MessageKind::Call)
+        {
+            return Err(BackendError::not_allowed(
+                "a deleted message, group change or call can't take reactions",
+            ));
+        }
+        if remove {
+            m.extras.reactions.retain(|r| !r.from_me);
+        } else {
+            set_reaction(
+                &mut m.extras.reactions,
+                None,
+                Reaction {
+                    emoji: emoji.to_owned(),
+                    from_me: true,
+                    sender_name: None,
+                    sent_at_ms: now,
+                },
+            );
+        }
+        let updated = m.clone();
+        drop(chats);
+        self.schedule(
+            Duration::ZERO,
+            Pending::Ready(Box::new(Update::MessageUpdated {
+                account: account.clone(),
+                message: updated.clone(),
+            })),
+        );
+        Ok(updated)
+    }
+
+    async fn delete_message(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        for_everyone: bool,
+    ) -> Result<(), BackendError> {
+        self.check_account(account)?;
+        let now = self.now_ms();
         let mut chats = self.chats.borrow_mut();
         let c = chats
             .iter_mut()
             .find(|c| &c.account == account && &c.summary.id == chat)
             .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
-        c.messages.push(message.clone());
-        touch(&mut c.summary, &message);
-        let row = c.summary.clone();
-        let replier = c.people.first().copied();
-        let kind = c.summary.kind;
-        drop(chats);
-
-        self.schedule(
-            Duration::ZERO,
-            Pending::Ready(Box::new(Update::ChatUpdated {
+        let index = c
+            .messages
+            .iter()
+            .position(|m| &m.id == message)
+            .ok_or_else(|| BackendError::not_found(format!("no message {message} in {chat}")))?;
+        let newest = index.saturating_add(1) == c.messages.len();
+        let mut updates = Vec::new();
+        if for_everyone {
+            let m = c
+                .messages
+                .get_mut(index)
+                .ok_or_else(|| BackendError::not_found(format!("no message {message}")))?;
+            check_deletable(m, now)?;
+            m.text.clear();
+            m.attachments.clear();
+            m.extras = MessageExtras {
+                kind: m.extras.kind,
+                deleted: true,
+                ..MessageExtras::default()
+            };
+            updates.push(Update::MessageUpdated {
                 account: account.clone(),
-                chat: row,
-            })),
-        );
-        if self.live && kind != ChatKind::NoteToSelf {
-            for (after, status) in [
-                (DELIVERED_AFTER, MessageStatus::Delivered),
-                (READ_AFTER, MessageStatus::Read),
-            ] {
-                self.schedule(
-                    after,
-                    Pending::Status {
-                        chat: chat.clone(),
-                        message: message.id.clone(),
-                        status,
-                    },
-                );
-            }
-            if let Some(sender) = replier {
-                let n = self.next_counter();
-                let text = pick(REPLY_LINES, n).copied().unwrap_or("dale");
-                self.schedule(
-                    REPLY_AFTER,
-                    Pending::Incoming {
-                        chat: chat.clone(),
-                        sender,
-                        text: text.to_owned(),
-                    },
-                );
-            }
+                message: m.clone(),
+            });
+        } else {
+            c.messages.remove(index);
+            updates.push(Update::MessageRemoved {
+                account: account.clone(),
+                chat: chat.clone(),
+                message: message.clone(),
+            });
         }
-        Ok(message)
+        if newest {
+            match c.messages.last().cloned() {
+                Some(last) if last.extras.deleted => {
+                    c.summary.last_message_preview = Some(DELETED_PREVIEW.to_owned());
+                }
+                Some(last) => touch(&mut c.summary, &last),
+                None => c.summary.last_message_preview = None,
+            }
+            updates.push(Update::ChatUpdated {
+                account: account.clone(),
+                chat: c.summary.clone(),
+            });
+        }
+        drop(chats);
+        for update in updates {
+            self.schedule(Duration::ZERO, Pending::Ready(Box::new(update)));
+        }
+        Ok(())
     }
 
     async fn edit_text(
@@ -1196,6 +1455,7 @@ const LIVE_LINES: &[&str] = &[
     "Perfecto, gracias!",
 ];
 
+const REACTION_EMOJI: &[&str] = &["❤️", "😂", "👍", "🔥"];
 const REPLY_LINES: &[&str] = &["Dale 👍", "jaja sí", "Ahí te contesto", "Buenísimo", "Ok!"];
 
 fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
@@ -1792,7 +2052,7 @@ mod tests {
     }
 
     #[test]
-    fn live_demo_ticks_then_replies_then_keeps_talking() {
+    fn live_demo_ticks_reacts_then_replies_then_keeps_talking() {
         let rt = rt();
         let fake = rt.block_on(async { FakeBackend::demo() });
         let martin = chat("chat-martin");
@@ -1800,13 +2060,21 @@ mod tests {
             .block_on(fake.send_text(&account(), &martin, "dale"))
             .unwrap();
         let mut kinds = Vec::new();
-        for _ in 0..7 {
+        for _ in 0..8 {
             let update = rt.block_on(fake.next_update());
             kinds.push(match &update {
                 Update::ChatUpdated { .. } => "chat".to_owned(),
                 Update::MessageUpdated { message, .. } => {
                     assert_eq!(message.id, sent.id);
-                    format!("{:?}", message.status.unwrap())
+                    match message.extras.reactions.as_slice() {
+                        [] => format!("{:?}", message.status.unwrap()),
+                        [reaction] => {
+                            assert!(!reaction.from_me);
+                            assert_eq!(reaction.sender_name.as_deref(), Some("Martín"));
+                            "reaction".to_owned()
+                        }
+                        more => panic!("one reaction expected: {more:?}"),
+                    }
                 }
                 Update::MessageAdded { message, .. } => {
                     assert!(!message.from_me);
@@ -1815,6 +2083,7 @@ mod tests {
                 Update::ConnectionState { .. } => "connection".to_owned(),
                 Update::HistoryImport { .. } => "history".to_owned(),
                 Update::AccountUpdated { .. } => "account".to_owned(),
+                Update::MessageRemoved { .. } => "removed".to_owned(),
             });
         }
         assert_eq!(
@@ -1823,12 +2092,13 @@ mod tests {
                 "chat",
                 "Delivered",
                 "Read",
+                "reaction",
                 "added",
                 "chat",
                 "added",
                 "chat"
             ],
-            "ticks, the reply, then the next live message"
+            "ticks, a reaction, the reply, then the next live message"
         );
     }
 

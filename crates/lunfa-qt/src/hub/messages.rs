@@ -284,6 +284,7 @@ pub(super) fn send_text(hub: &mut UiHub, text: String) -> bool {
         account,
         chat,
         text: text.to_owned(),
+        quote: None,
     });
     true
 }

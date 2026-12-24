@@ -308,10 +308,12 @@ impl Backend for PresageBackend {
                 let account = account.clone();
                 self.queue_mirror(&account, mirror::Job::Update(update.clone()));
             }
-            // Nothing the app database keeps (an import writes it itself).
+            // Nothing the app database keeps (an import writes it itself, and a removed
+            // message is already gone from it).
             Update::ConnectionState { .. }
             | Update::HistoryImport { .. }
-            | Update::AccountUpdated { .. } => {}
+            | Update::AccountUpdated { .. }
+            | Update::MessageRemoved { .. } => {}
         }
         update
     }

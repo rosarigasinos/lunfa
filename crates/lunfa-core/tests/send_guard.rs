@@ -100,6 +100,7 @@ fn send(request_id: u64, to: &str) -> Command {
         account: account(),
         chat: chat(to),
         text: "hola".into(),
+        quote: None,
     }
 }
 
@@ -184,6 +185,92 @@ fn edits_go_through_the_list_too() {
     );
 }
 
+fn error_code(event: &Event) -> Option<ErrorCode> {
+    match event {
+        Event::Error { code, .. } => Some(*code),
+        _ => None,
+    }
+}
+
+#[test]
+fn replies_reactions_and_deletes_for_everyone_go_through_the_list() {
+    let backend = Recorder::default();
+    let allow = SendAllowList::parse("note-to-self").unwrap();
+    let message = MessageId::try_from("m1").unwrap();
+    let commands = |to: &str| {
+        [
+            Command::SendText {
+                request_id: RequestId(1),
+                account: account(),
+                chat: chat(to),
+                text: "hola".into(),
+                quote: Some(message.clone()),
+            },
+            Command::React {
+                request_id: RequestId(2),
+                account: account(),
+                chat: chat(to),
+                message: message.clone(),
+                emoji: "👍".into(),
+                remove: false,
+            },
+            Command::React {
+                request_id: RequestId(3),
+                account: account(),
+                chat: chat(to),
+                message: message.clone(),
+                emoji: "👍".into(),
+                remove: true,
+            },
+            Command::DeleteMessage {
+                request_id: RequestId(4),
+                account: account(),
+                chat: chat(to),
+                message: message.clone(),
+                for_everyone: true,
+            },
+        ]
+    };
+    for command in commands("aci:someone-else") {
+        let event = run(&backend, &allow, command);
+        assert_eq!(error_code(&event), Some(ErrorCode::NotAllowed), "{event:?}");
+    }
+    // A listed chat reaches the backend, whose defaults can't do these yet.
+    for command in commands("note-to-self") {
+        let event = run(&backend, &allow, command);
+        assert_eq!(
+            error_code(&event),
+            Some(ErrorCode::Unsupported),
+            "{event:?}"
+        );
+    }
+    assert!(
+        backend.sends.borrow().is_empty(),
+        "a reply is not a plain send"
+    );
+}
+
+#[test]
+fn deleting_only_for_us_sends_nothing_to_the_chat_so_the_list_does_not_apply() {
+    let backend = Recorder::default();
+    let event = run(
+        &backend,
+        &SendAllowList::default(),
+        Command::DeleteMessage {
+            request_id: RequestId(1),
+            account: account(),
+            chat: chat("aci:someone-else"),
+            message: MessageId::try_from("m1").unwrap(),
+            for_everyone: false,
+        },
+    );
+    assert_eq!(
+        error_code(&event),
+        Some(ErrorCode::Unsupported),
+        "{event:?}"
+    );
+}
+
 #[test]
 fn the_refusal_names_the_chat_but_never_the_text() {
     let backend = Recorder::default();
@@ -192,6 +279,7 @@ fn the_refusal_names_the_chat_but_never_the_text() {
         account: account(),
         chat: chat("aci:x"),
         text: "marker-0d5c".into(),
+        quote: None,
     };
     let Event::Error { message, .. } = run(&backend, &SendAllowList::default(), command) else {
         panic!("expected a refusal");
@@ -213,6 +301,7 @@ fn backends_with_no_server_are_not_guarded() {
         account: AccountId::try_from(lunfa_core::DEMO_ACCOUNT).unwrap(),
         chat: chat(lunfa_core::DEMO_EXAMPLE_CHAT),
         text: "hola".into(),
+        quote: None,
     };
     let event = rt.block_on(dispatch(
         &demo,

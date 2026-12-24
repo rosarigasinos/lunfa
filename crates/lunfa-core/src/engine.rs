@@ -17,7 +17,8 @@ use tokio::time::Instant;
 
 use crate::api::{
     API_VERSION, Command, DEVICE_NAME_MAX_CHARS, ErrorCode, Event, LINK_TIMEOUT_MAX_SECS,
-    LOAD_MESSAGES_MAX, LOG_LINES_MAX, StartupFailure, StartupState, TEXT_MAX_CHARS,
+    LOAD_MESSAGES_MAX, LOG_LINES_MAX, REACTION_MAX_CHARS, StartupFailure, StartupState,
+    TEXT_MAX_CHARS,
 };
 use crate::app_lock::{Accounts, LockError, MemoryLock};
 use crate::backend::{Backend, BackendError, BackendErrorKind, CatchUp, Update};
@@ -192,13 +193,18 @@ pub async fn dispatch<B: Backend>(
             account,
             chat,
             text,
+            quote,
         } => {
             if let Some(refused) =
                 check_outgoing(backend, allow, request_id, &account, &chat, &text)
             {
                 return refused;
             }
-            match backend.send_text(&account, &chat, &text).await {
+            let sent = match &quote {
+                Some(quote) => backend.send_reply(&account, &chat, &text, quote).await,
+                None => backend.send_text(&account, &chat, &text).await,
+            };
+            match sent {
                 Ok(message) => Event::MessageSent {
                     request_id,
                     account,
@@ -224,6 +230,64 @@ pub async fn dispatch<B: Backend>(
                     request_id,
                     account,
                     message,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
+        Command::React {
+            request_id,
+            account,
+            chat,
+            message,
+            emoji,
+            remove,
+        } => {
+            if emoji.is_empty()
+                || emoji.chars().count() > REACTION_MAX_CHARS
+                || emoji.chars().any(char::is_whitespace)
+            {
+                return invalid(
+                    request_id,
+                    format!("emoji must be 1 to {REACTION_MAX_CHARS} characters, no spaces"),
+                );
+            }
+            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat) {
+                return refused;
+            }
+            match backend
+                .react(&account, &chat, &message, &emoji, remove)
+                .await
+            {
+                Ok(message) => Event::Reacted {
+                    request_id,
+                    account,
+                    message,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
+        Command::DeleteMessage {
+            request_id,
+            account,
+            chat,
+            message,
+            for_everyone,
+        } => {
+            if for_everyone
+                && let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat)
+            {
+                return refused;
+            }
+            match backend
+                .delete_message(&account, &chat, &message, for_everyone)
+                .await
+            {
+                Ok(()) => Event::MessageDeleted {
+                    request_id,
+                    account,
+                    chat,
+                    message,
+                    for_everyone,
                 },
                 Err(err) => backend_error(request_id, err),
             }
@@ -459,6 +523,18 @@ fn check_outgoing<B: Backend>(
             format!("text must be 1 to {TEXT_MAX_CHARS} characters, not only spaces"),
         ));
     }
+    check_allowed(backend, allow, request_id, account, chat)
+}
+
+/// Refuses an outgoing change to a chat the send allow-list (the testing guard) doesn't
+/// name. Only real servers are guarded: the fake sends nothing anywhere.
+fn check_allowed<B: Backend>(
+    backend: &B,
+    allow: &SendAllowList,
+    request_id: RequestId,
+    account: &AccountId,
+    chat: &ChatId,
+) -> Option<Event> {
     if backend.server().is_some() && !allow.allows(chat) {
         tracing::warn!(%account, %chat, "send refused by the allow-list");
         return Some(Event::Error {
@@ -493,6 +569,15 @@ fn pushed(update: Update) -> Event {
     match update {
         Update::MessageAdded { account, message } => Event::MessageAdded { account, message },
         Update::MessageUpdated { account, message } => Event::MessageUpdated { account, message },
+        Update::MessageRemoved {
+            account,
+            chat,
+            message,
+        } => Event::MessageRemoved {
+            account,
+            chat,
+            message,
+        },
         Update::ChatUpdated { account, chat } => Event::ChatUpdated { account, chat },
         Update::HistoryImport { account, progress } => Event::HistoryImport { account, progress },
         Update::AccountUpdated { account } => Event::AccountUpdated { account },

@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use lunfa_core::session::{decode_command, encode_event};
 use lunfa_core::{
     AccountId, ChatId, Command, CommandSender, Core, Event, FakeBackend, LINK_TIMEOUT_DEFAULT_SECS,
-    RequestId, SEND_ALLOW_LIST_ENV, SendAllowList, Server, StartupState, registry,
+    MessageId, RequestId, SEND_ALLOW_LIST_ENV, SendAllowList, Server, StartupState, registry,
 };
 use lunfa_presage::{ArchiveSummary, HistoryReport, HistoryTransfer, ImportReport, PresageBackend};
 use tokio::sync::mpsc;
@@ -107,6 +107,9 @@ enum Cmd {
         /// From which account; needed only when several are linked.
         #[arg(long, value_parser = parse_account)]
         account: Option<AccountId>,
+        /// Reply to this message (an id from `session`'s `load_messages`), in the same chat.
+        #[arg(long, value_parser = parse_message)]
+        reply_to: Option<MessageId>,
         /// The text.
         text: String,
     },
@@ -119,6 +122,10 @@ enum Cmd {
 
 fn parse_chat(text: &str) -> Result<ChatId, lunfa_core::InvalidId> {
     ChatId::try_from(text)
+}
+
+fn parse_message(text: &str) -> Result<MessageId, lunfa_core::InvalidId> {
+    MessageId::try_from(text)
 }
 
 fn parse_account(text: &str) -> Result<AccountId, lunfa_core::InvalidAccountId> {
@@ -148,8 +155,9 @@ fn main() -> Result<()> {
         Cmd::Send {
             chat,
             account,
+            reply_to,
             text,
-        } => send(&cli.opts, &mut out, chat, account, text),
+        } => send(&cli.opts, &mut out, chat, account, reply_to, text),
         Cmd::Session => session(&cli.opts, io::stdin().lock(), &mut out),
     }
 }
@@ -543,6 +551,7 @@ fn send(
     out: &mut impl Write,
     chat: ChatId,
     account: Option<AccountId>,
+    quote: Option<MessageId>,
     text: String,
 ) -> Result<()> {
     let mut client = Client::start(opts)?;
@@ -557,6 +566,7 @@ fn send(
             account,
             chat,
             text,
+            quote,
         },
         |_| Ok(()),
     )?;
