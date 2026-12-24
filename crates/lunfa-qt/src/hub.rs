@@ -898,6 +898,7 @@ impl UiHub {
     fn editing_changed(&mut self);
     #[qsignal]
     fn picked_changed(&mut self);
+    #[qsignal]
     fn replying_changed(&mut self);
     #[qsignal]
     fn can_jump_back_changed(&mut self);
