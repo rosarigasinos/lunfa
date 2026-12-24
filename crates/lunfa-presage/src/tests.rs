@@ -352,11 +352,31 @@ fn a_stopped_link_leaves_no_store_or_marker_behind() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, b"half made").unwrap();
     std::fs::write(&marker, b"").unwrap();
-    *b.linking_now.borrow_mut() = Some(account.clone());
-    block_on(b.link_abandoned());
+    *b.linking_now.borrow_mut() = Some(crate::accounts::Linking {
+        account: account.clone(),
+        linked: false,
+    });
+    assert_eq!(block_on(b.link_abandoned()), None);
     assert!(!path.exists() && !marker.exists());
     assert!(block_on(b.accounts()).unwrap().is_empty());
     // Only once: nothing is running any more.
+    assert!(b.linking_now.borrow().is_none());
+}
+
+#[test]
+fn a_link_stopped_after_the_phone_linked_keeps_the_account() {
+    let (_root, b) = backend(Server::Staging);
+    let account = slot(1).unwrap();
+    let path = b.store_path(&account);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"linked").unwrap();
+    *b.linking_now.borrow_mut() = Some(crate::accounts::Linking {
+        account: account.clone(),
+        linked: true,
+    });
+    let kept = block_on(b.link_abandoned()).expect("the account is kept");
+    assert_eq!(kept.id, account);
+    assert!(path.exists(), "a linked account's store must stay");
     assert!(b.linking_now.borrow().is_none());
 }
 

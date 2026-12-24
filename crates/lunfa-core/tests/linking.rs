@@ -122,3 +122,46 @@ fn a_link_with_no_history_links_all_the_same() {
     assert!(matches!(answer(&mut events), Event::Linked { .. }));
     core.shutdown().unwrap();
 }
+
+#[test]
+fn a_cancel_that_comes_after_the_phone_linked_keeps_the_account() {
+    let (core, mut events) = Core::spawn(FakeBackend::linked_as_cancelled).unwrap();
+    until_ready(&mut events);
+    let sender = core.sender();
+    sender.submit_blocking(link(1)).unwrap();
+    assert!(matches!(
+        events.blocking_recv(),
+        Some(Event::LinkUrl { .. })
+    ));
+    sender
+        .submit_blocking(Command::CancelLink {
+            request_id: RequestId(2),
+            link: RequestId(1),
+        })
+        .unwrap();
+    // The link answers linked, and the cancel finds it already finished.
+    let linked = answer(&mut events);
+    assert!(
+        matches!(
+            linked,
+            Event::Linked {
+                request_id: RequestId(1),
+                ..
+            }
+        ),
+        "{linked:?}"
+    );
+    let late = answer(&mut events);
+    assert_eq!(late.request_id(), Some(RequestId(2)));
+    assert_eq!(code(&late), ErrorCode::NotFound);
+    sender
+        .submit_blocking(Command::ListAccounts {
+            request_id: RequestId(3),
+        })
+        .unwrap();
+    let Event::Accounts { accounts, .. } = answer(&mut events) else {
+        panic!("expected accounts");
+    };
+    assert_eq!(accounts.len(), 1);
+    core.shutdown().unwrap();
+}

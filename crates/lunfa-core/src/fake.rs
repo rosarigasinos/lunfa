@@ -125,6 +125,8 @@ enum LinkBehaviour {
     Succeed,
     /// Hand out [`FAKE_LINK_URL`], then wait forever, like a phone that never scans.
     Hang,
+    /// Like `Hang`, but a cancel finds the phone had linked the account just then.
+    LinkedAsCancelled,
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +143,8 @@ struct FakeChat {
 enum Pending {
     /// Ready to hand out as is.
     Ready(Box<Update>),
+    /// A demo history import's chats arrive.
+    Imported { chats: Vec<FakeChat> },
     /// A message arrives from someone.
     Incoming {
         chat: ChatId,
@@ -252,6 +256,16 @@ impl FakeBackend {
     pub fn hanging_link() -> Self {
         Self {
             link: LinkBehaviour::Hang,
+            ..Self::default()
+        }
+    }
+
+    /// A fake whose links never finish on their own, and whose cancel comes too late:
+    /// the phone had just linked the account, so it is kept.
+    #[must_use]
+    pub fn linked_as_cancelled() -> Self {
+        Self {
+            link: LinkBehaviour::LinkedAsCancelled,
             ..Self::default()
         }
     }
@@ -449,6 +463,18 @@ impl FakeBackend {
         }
     }
 
+    /// A new account in the next slot, as a link makes.
+    fn add_linked_account(&self) -> Result<AccountSummary, BackendError> {
+        let mut accounts = self.accounts.borrow_mut();
+        let slot = format!("fake-{}", accounts.len().saturating_add(1));
+        let id = AccountId::try_from(slot)
+            .map_err(|_| BackendError::new("the fake ran out of account slots"))?;
+        let name = Some(format!("Fake account {}", accounts.len().saturating_add(1)));
+        let account = AccountSummary { id, name };
+        accounts.push(account.clone());
+        Ok(account)
+    }
+
     fn check(&self) -> Result<(), BackendError> {
         match &self.fail_with {
             Some(message) => Err(BackendError::new(message.clone())),
@@ -494,6 +520,12 @@ impl FakeBackend {
     /// apart. The numbers are for show; the new account has no chats.
     fn schedule_history_import(&self, account: &AccountId) {
         const MB: u64 = 1024 * 1024;
+        // What the "phone" sends: the second demo account's chats, under ids of this
+        // account's own, so the numbers the banner shows are the chats that appear.
+        let imported = imported_chats(account, self.now_ms());
+        let chats = u64::try_from(imported.len()).unwrap_or(u64::MAX);
+        let messages = imported.iter().map(|c| c.messages.len()).sum::<usize>();
+        let messages = u64::try_from(messages).unwrap_or(u64::MAX);
         let total = Some(3 * MB);
         let steps = [
             HistoryImport::WaitingForPhone,
@@ -510,16 +542,22 @@ impl FakeBackend {
                 total_bytes: total,
             },
             HistoryImport::Importing { messages: 0 },
-            HistoryImport::Importing { messages: 1200 },
+            HistoryImport::Importing {
+                messages: messages / 2,
+            },
             HistoryImport::Done {
-                chats: 12,
-                messages: 2400,
-                skipped: 7,
+                chats,
+                messages,
+                skipped: 0,
             },
         ];
-        for (n, progress) in (0_u64..).zip(steps) {
+        let last = steps.len().saturating_sub(1);
+        let step = |n: usize| HISTORY_STEP * u32::try_from(n).unwrap_or(u32::MAX);
+        // The chats land just before Done, as a real import's do.
+        self.schedule(step(last), Pending::Imported { chats: imported });
+        for (n, progress) in steps.into_iter().enumerate() {
             self.schedule(
-                HISTORY_STEP * u32::try_from(n).unwrap_or(u32::MAX),
+                step(n),
                 Pending::Ready(Box::new(Update::HistoryImport {
                     account: account.clone(),
                     progress,
@@ -611,6 +649,17 @@ impl FakeBackend {
     fn fire(&self, pending: Pending) -> Vec<Update> {
         match pending {
             Pending::Ready(update) => vec![*update],
+            Pending::Imported { chats } => {
+                let updates = chats
+                    .iter()
+                    .map(|c| Update::ChatUpdated {
+                        account: c.account.clone(),
+                        chat: c.summary.clone(),
+                    })
+                    .collect();
+                self.chats.borrow_mut().extend(chats);
+                updates
+            }
             Pending::Incoming { chat, sender, text } => {
                 let connected = self
                     .chats
@@ -1070,7 +1119,7 @@ impl Backend for FakeBackend {
     ) -> Result<AccountSummary, BackendError> {
         self.check()?;
         on_url(FAKE_LINK_URL.to_owned());
-        if self.link == LinkBehaviour::Hang {
+        if self.link != LinkBehaviour::Succeed {
             std::future::pending::<()>().await;
         }
         if self.live {
@@ -1078,18 +1127,19 @@ impl Backend for FakeBackend {
             // its Cancel button can be seen.
             tokio::time::sleep(DEMO_LINK_DELAY).await;
         }
-        let mut accounts = self.accounts.borrow_mut();
-        let slot = format!("fake-{}", accounts.len().saturating_add(1));
-        let id = AccountId::try_from(slot)
-            .map_err(|_| BackendError::new("the fake ran out of account slots"))?;
-        let name = Some(format!("Fake account {}", accounts.len().saturating_add(1)));
-        let account = AccountSummary { id, name };
-        accounts.push(account.clone());
-        drop(accounts);
+        let account = self.add_linked_account()?;
         if self.live && history {
             self.schedule_history_import(&account.id);
         }
         Ok(account)
+    }
+
+    async fn link_abandoned(&self) -> Option<AccountSummary> {
+        if self.link == LinkBehaviour::LinkedAsCancelled {
+            self.add_linked_account().ok()
+        } else {
+            None
+        }
     }
 
     async fn chats(&self, account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {
@@ -1775,6 +1825,22 @@ fn reaction(emoji: &str, from: Option<&str>, at_ms: u64) -> Reaction {
 
 /// The second demo account's chats. Their ids differ from the first account's, so the
 /// demo can find a chat by id alone.
+/// The chats a demo history import brings to a newly linked `account`: the second demo
+/// account's, under ids of its own.
+fn imported_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
+    let mut chats = second_account_chats(account, now);
+    for c in &mut chats {
+        c.summary.id = ChatId::new_unchecked(&format!("{account}-{}", c.summary.id));
+        for m in &mut c.messages {
+            m.chat = c.summary.id.clone();
+            m.id = MessageId::new_unchecked(&format!("{account}-{}", m.id));
+        }
+        // Quiet: an import brings no new messages to answer.
+        c.people.clear();
+    }
+    chats
+}
+
 fn second_account_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
     let ago = |minutes: u64| now.saturating_sub(minutes.saturating_mul(MINUTE_MS));
     let notes = ChatBuilder::new(

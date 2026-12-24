@@ -550,7 +550,13 @@ async fn link_device<B: Backend>(
         },
         Ok(Err(err)) => backend_error(request_id, err),
         Err(_) => {
-            backend.link_abandoned().await;
+            // Timed out just as the phone linked: the account stays.
+            if let Some(account) = backend.link_abandoned().await {
+                return Event::Linked {
+                    request_id,
+                    account,
+                };
+            }
             Event::Error {
                 request_id: Some(request_id),
                 code: ErrorCode::Timeout,
@@ -1636,27 +1642,51 @@ async fn run_commands<B: Backend, S: SecretStore>(
             continue;
         }
         if let Command::CancelLink { request_id, link } = command {
-            let answer = match &linking {
+            let not_running = |message: String| Event::Error {
+                request_id: Some(request_id),
+                code: ErrorCode::NotFound,
+                message,
+            };
+            let answer = match linking.take() {
                 Some(running) if running.request_id == link => {
                     // Dropping the future stops the link; then what it began goes.
-                    linking = None;
-                    backend.link_abandoned().await;
-                    tracing::info!("the link was cancelled");
-                    let stopped = Event::Error {
-                        request_id: Some(link),
-                        code: ErrorCode::Cancelled,
-                        message: "the link was cancelled".to_owned(),
-                    };
-                    if !send(events, cancel, stopped).await {
-                        break;
+                    let Linking {
+                        tried_first, run, ..
+                    } = running;
+                    drop(run);
+                    if let Some(account) = backend.link_abandoned().await {
+                        // Too late: the phone had linked it. It stays, as any link.
+                        tracing::info!("a cancel came after the phone linked: kept");
+                        let linked = Event::Linked {
+                            request_id: link,
+                            account: account.clone(),
+                        };
+                        if !send(events, cancel, linked).await {
+                            break;
+                        }
+                        if tried_first.as_ref() != Some(&account.id) {
+                            startup
+                                .open_linked(backend, &account.id, events, cancel)
+                                .await;
+                        }
+                        not_running(format!("link {link} had already finished"))
+                    } else {
+                        tracing::info!("the link was cancelled");
+                        let stopped = Event::Error {
+                            request_id: Some(link),
+                            code: ErrorCode::Cancelled,
+                            message: "the link was cancelled".to_owned(),
+                        };
+                        if !send(events, cancel, stopped).await {
+                            break;
+                        }
+                        Event::LinkCancelled { request_id }
                     }
-                    Event::LinkCancelled { request_id }
                 }
-                _ => Event::Error {
-                    request_id: Some(request_id),
-                    code: ErrorCode::NotFound,
-                    message: format!("no link {link} is running"),
-                },
+                other => {
+                    linking = other;
+                    not_running(format!("no link {link} is running"))
+                }
             };
             if !send(events, cancel, answer).await {
                 break;
