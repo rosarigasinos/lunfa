@@ -28,7 +28,8 @@ hkdf = "0.13.0"
 # job, `cargo test -p lunfa-core`) still gets SQLCipher, not plain SQLite.
 libsqlite3-sys = { version = "0.36.0", features = ["bundled-sqlcipher"] }
 serde.workspace = true
-serde_json.workspace = true
+# raw_value: a Telegram export is read one chat and message at a time (src/telegram.rs).
+serde_json = { workspace = true, features = ["raw_value"] }
 # The app database (src/db.rs). The same sqlx presage-store-sqlite uses; migrate and macros
 # for the embedded migrations.
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "migrate", "macros"] }
