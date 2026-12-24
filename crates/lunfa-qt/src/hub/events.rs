@@ -116,7 +116,6 @@ impl UiHub {
             // The UI doesn't react or delete yet (composer work, M2).
             Event::Reacted { .. }
             | Event::MessageDeleted { .. }
-            | Event::MessageRemoved { .. }
             | Event::TypingSent { .. }
             | Event::Typing { .. }
             // Scheduled sends: the UI for them comes later (#39).
@@ -323,6 +322,15 @@ impl UiHub {
                 self.pending.remove(&request_id);
                 if self.account.as_ref() == Some(&account) {
                     let ops = self.timeline.update(&*self.clock, message);
+                    self.sink.messages(ops);
+                }
+            }
+            // Deleted for us, or its disappearing timer ran out (#38).
+            Event::MessageRemoved {
+                account, message, ..
+            } => {
+                if self.account.as_ref() == Some(&account) {
+                    let ops = self.timeline.remove(&*self.clock, &message);
                     self.sink.messages(ops);
                 }
             }

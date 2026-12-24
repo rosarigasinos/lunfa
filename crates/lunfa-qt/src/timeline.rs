@@ -669,6 +669,20 @@ impl Timeline {
         self.redecorate(clock, index)
     }
 
+    /// Drops a message that is gone from this device (deleted for us, or disappeared).
+    pub(crate) fn remove(&mut self, clock: &dyn Clock, id: &MessageId) -> Vec<ModelOp<MessageRow>> {
+        let Some(index) = self.position(id) else {
+            return Vec::new();
+        };
+        self.entries.remove(index);
+        let mut ops = vec![ModelOp::Remove(index)];
+        // The row above (newer) was decorated against this one.
+        if let Some(newer) = index.checked_sub(1) {
+            ops.extend(self.redecorate(clock, newer));
+        }
+        ops
+    }
+
     /// Marks a local echo as failed.
     pub(crate) fn fail(
         &mut self,
@@ -1141,6 +1155,25 @@ pub(crate) mod tests {
         };
         play(&mut model, t.relabel(&tomorrow));
         assert_eq!(model[0].day, "Yesterday");
+    }
+
+    #[test]
+    fn a_removed_message_leaves_the_timeline() {
+        let (mut t, mut model) = opened(false);
+        play(&mut model, t.show_latest(&CLOCK, history(3), false));
+        let before = model.len();
+        play(
+            &mut model,
+            t.remove(&CLOCK, &MessageId::try_from("m1").unwrap()),
+        );
+        assert_eq!(model.len(), before - 1);
+        assert!(!ids(&model).contains(&"m1"));
+        assert!(t.find(&MessageId::try_from("m1").unwrap()).is_none());
+        // Gone already: nothing to do.
+        assert!(
+            t.remove(&CLOCK, &MessageId::try_from("m1").unwrap())
+                .is_empty()
+        );
     }
 
     #[test]

@@ -1476,6 +1476,21 @@ async fn run_commands<B: Backend, S: SecretStore>(
             }
             break;
         }
+        // Disappearing messages whose time came go first, wherever the core is: at
+        // startup that is right after each database opens, before the UI reads it (#38).
+        let (next_expiry, gone) = sweep_expired(backend, &startup.databases).await;
+        let mut stopped = false;
+        for event in gone {
+            if !send(events, cancel, event).await {
+                stopped = true;
+                break;
+            }
+        }
+        if stopped {
+            break;
+        }
+        let expiry_wait = next_expiry
+            .map(|at| Duration::from_millis(at.saturating_sub(wall_clock_ms())).min(EXPIRY_TICK));
         // Scheduled sends go out once startup is done. The sleep is at most a tick, so a
         // clock change or a suspend is seen; `due_now` says whether it ends at the send's
         // time.
@@ -1526,6 +1541,7 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
                 continue;
             }
+            () = tokio::time::sleep(expiry_wait.unwrap_or(EXPIRY_TICK)), if expiry_wait.is_some() => continue,
             () = tokio::time::sleep(wait), if due.is_some() => {
                 if due_now && let Some((account, due)) = due {
                     let store = store_for(startup.plan.is_some(), &startup.databases, &account);
@@ -1670,6 +1686,86 @@ async fn run_commands<B: Backend, S: SecretStore>(
             startup.open_linked(backend, &account, events, cancel).await;
         }
     }
+}
+
+/// The longest the core sleeps before looking at the wall clock again for disappearing
+/// messages, so a clock change or a suspend is seen.
+const EXPIRY_TICK: Duration = Duration::from_secs(60);
+
+fn wall_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// Deletes the disappearing messages whose time came, in every open database, and tells
+/// the backend (#38). Returns when the next one goes, if any is running, and the events
+/// for the UI.
+async fn sweep_expired<B: Backend>(
+    backend: &B,
+    databases: &[(AccountId, AppDb)],
+) -> (Option<u64>, Vec<Event>) {
+    let mut next: Option<u64> = None;
+    let mut events = Vec::new();
+    for (account, db) in databases {
+        let due = match db.next_expiry().await {
+            Ok(due) => due,
+            Err(err) => {
+                tracing::warn!(%account, error = %err, "could not read disappearing timers");
+                continue;
+            }
+        };
+        let Some(due) = due else { continue };
+        let now = wall_clock_ms();
+        if due > now {
+            next = Some(next.map_or(due, |n| n.min(due)));
+            continue;
+        }
+        let crate::db::Expired { removed, requoted } = match db.remove_expired(now).await {
+            Ok(expired) => expired,
+            Err(err) => {
+                tracing::warn!(%account, error = %err, "could not delete disappearing messages");
+                continue;
+            }
+        };
+        tracing::info!(%account, messages = removed.len(), "disappearing messages expired");
+        backend.forget_messages(account, &removed).await;
+        let mut chats: Vec<&ChatId> = Vec::new();
+        for (chat, message) in &removed {
+            events.push(Event::MessageRemoved {
+                account: account.clone(),
+                chat: chat.clone(),
+                message: message.clone(),
+            });
+            if !chats.contains(&chat) {
+                chats.push(chat);
+            }
+        }
+        // Replies that quoted them show again, without the quoted text.
+        for id in &requoted {
+            if let Ok(Some(message)) = db.message(id).await {
+                events.push(Event::MessageUpdated {
+                    account: account.clone(),
+                    message,
+                });
+            }
+        }
+        // Their rows' previews may have shown them.
+        for chat in chats {
+            if let Ok(Some(row)) = db.chat(chat).await {
+                events.push(Event::ChatUpdated {
+                    account: account.clone(),
+                    chat: row,
+                });
+            }
+        }
+        if let Ok(Some(due)) = db.next_expiry().await {
+            next = Some(next.map_or(due, |n| n.min(due)));
+        }
+    }
+    (next, events)
 }
 
 /// Where `account`'s schedules are kept: its database once open; memory for backends

@@ -176,6 +176,8 @@ pub(crate) struct Text {
     /// Its attachments, in the sender's order (#166). Empty for view-once media, which
     /// Lunfa doesn't show yet (#38).
     pub(crate) attachments: Vec<RawAttachment>,
+    /// A disappearing message's timer, in seconds (#38).
+    pub(crate) expire_timer_s: Option<u32>,
 }
 
 /// An attachment as a message carries it: what the timeline shows, and where to fetch
@@ -545,6 +547,7 @@ fn call_row(chat: Chat, author: ServiceId, me: ServiceId, sent_at_ms: u64, video
         quote: None,
         mentions: Vec::new(),
         attachments: Vec::new(),
+        expire_timer_s: None,
     }
 }
 
@@ -629,6 +632,10 @@ fn from_data(
         quote,
         mentions,
         attachments,
+        // Group-change notices carry the group's timer too, but Signal keeps them.
+        expire_timer_s: data
+            .expire_timer
+            .filter(|t| *t > 0 && kind != MessageKind::GroupUpdate && kind != MessageKind::Call),
     })
 }
 
@@ -985,6 +992,36 @@ pub(crate) mod tests {
         assert_eq!(text.sent_at_ms, 5);
         assert_eq!(text.chat.id().unwrap().as_str(), format!("aci:{THEM}"));
         assert_eq!(text.id().unwrap().as_str(), format!("5:{THEM}"));
+    }
+
+    #[test]
+    fn a_disappearing_text_carries_its_timer() {
+        let mut d = data("se borra", 5);
+        d.expire_timer = Some(3600);
+        let c = content(aci(THEM), ContentBody::DataMessage(d.clone()));
+        assert_eq!(text(&c, aci(ME)).unwrap().expire_timer_s, Some(3600));
+        // Zero means the chat's timer is off.
+        d.expire_timer = Some(0);
+        let c = content(aci(THEM), ContentBody::DataMessage(d));
+        assert_eq!(text(&c, aci(ME)).unwrap().expire_timer_s, None);
+        let plain = content(aci(THEM), ContentBody::DataMessage(data("hola", 6)));
+        assert_eq!(text(&plain, aci(ME)).unwrap().expire_timer_s, None);
+        // A group change carries the group's timer, but its notice stays, as in Signal.
+        let mut change = data("", 7);
+        change.body = None;
+        change.expire_timer = Some(3600);
+        change.group_v2 = Some(GroupContextV2 {
+            master_key: Some(vec![7; 32]),
+            revision: Some(2),
+            group_change: Some(vec![1, 2, 3]),
+        });
+        let notice = text(
+            &content(aci(THEM), ContentBody::DataMessage(change)),
+            aci(ME),
+        )
+        .unwrap();
+        assert_eq!(notice.kind, MessageKind::GroupUpdate);
+        assert_eq!(notice.expire_timer_s, None);
     }
 
     pub(crate) fn photo_pointer() -> AttachmentPointer {
