@@ -413,7 +413,17 @@ impl Pending {
                                             "could not keep the history archive: {err}"
                                         ))
                                     })?;
-                                copy_capped(stream, &mut file, total, report).await
+                                let copied = copy_capped(stream, &mut file, total, report).await?;
+                                // On disk before the database notes it as downloaded:
+                                // after a power cut, a kept archive that lost its bytes
+                                // would fail to decrypt, and the transfer would be
+                                // given up for good instead of downloaded again.
+                                file.sync_all().await.map_err(|err| {
+                                    BackendError::new(format!(
+                                        "could not keep the history archive: {err}"
+                                    ))
+                                })?;
+                                Ok::<u64, BackendError>(copied)
                             };
                             if let Err(err) = copied.await {
                                 let _ = tokio::fs::remove_file(&partial).await;
