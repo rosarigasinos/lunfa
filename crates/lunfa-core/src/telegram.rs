@@ -15,6 +15,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::chat::{AttachmentState, ChatId, MessageId, MessageKind, content_type_for};
 use crate::db::{NewAttachment, NewExtras, NewMessage, RecipientId};
@@ -37,6 +38,8 @@ pub struct TelegramExport {
     pub contacts: Vec<TelegramPerson>,
     /// The chats, in the export's order.
     pub chats: Vec<TelegramChat>,
+    /// Chats that could not be read (no id, or not a chat at all).
+    pub skipped_chats: u64,
 }
 
 /// A Telegram user as the export names them.
@@ -219,48 +222,75 @@ pub fn read_export(dir: &Path) -> Result<TelegramExport, TelegramError> {
 }
 
 /// Reads an export's `result.json` from memory: a full account export (`chats.list`)
-/// or a single chat's (`messages` at the top).
+/// or a single chat's (`messages` at the top). Chats and messages are kept as borrowed
+/// raw JSON until each is read on its own, so memory stays near the input's size and a
+/// bad message costs only itself.
 ///
 /// # Errors
 ///
 /// [`TelegramError::NotAnExport`] if it is not JSON or has neither shape.
 pub fn parse_export(json: &[u8]) -> Result<TelegramExport, TelegramError> {
-    let root: Value = serde_json::from_slice(json).map_err(|_| TelegramError::NotAnExport)?;
-    let root = root.as_object().ok_or(TelegramError::NotAnExport)?;
+    let root: RawExport<'_> =
+        serde_json::from_slice(json).map_err(|_| TelegramError::NotAnExport)?;
     let me = root
-        .get("personal_information")
-        .and_then(|p| serde_json::from_value::<RawPerson>(p.clone()).ok())
+        .personal_information
+        .and_then(|p| serde_json::from_str::<RawPerson>(p.get()).ok())
         .map(RawPerson::into_person);
     let contacts = root
-        .get("contacts")
-        .and_then(|c| c.get("list"))
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(|c| serde_json::from_value::<RawPerson>(c.clone()).ok())
+        .contacts
+        .and_then(|c| serde_json::from_str::<RawList<'_>>(c.get()).ok())
+        .map(|c| {
+            c.list
+                .iter()
+                .filter_map(|c| serde_json::from_str::<RawPerson>(c.get()).ok())
                 .map(RawPerson::into_person)
                 .collect()
         })
         .unwrap_or_default();
     let me_id = me.as_ref().and_then(|p| p.telegram_id);
-    let chats = if let Some(list) = root
-        .get("chats")
-        .and_then(|c| c.get("list"))
-        .and_then(Value::as_array)
-    {
-        list.iter().filter_map(|c| chat(c, me_id)).collect()
-    } else if root.contains_key("messages") {
-        chat(&Value::Object(root.clone()), me_id)
-            .into_iter()
-            .collect()
+    let list: Vec<&RawValue> = if let Some(chats) = root.chats {
+        serde_json::from_str::<RawList<'_>>(chats.get())
+            .map_err(|_| TelegramError::NotAnExport)?
+            .list
+    } else if root.messages.is_some() {
+        vec![serde_json::from_slice::<&RawValue>(json).map_err(|_| TelegramError::NotAnExport)?]
     } else {
         return Err(TelegramError::NotAnExport);
     };
+    let mut chats = Vec::with_capacity(list.len());
+    let mut skipped_chats = 0u64;
+    for value in list {
+        match chat(value, me_id) {
+            Some(read) => chats.push(read),
+            None => skipped_chats = skipped_chats.saturating_add(1),
+        }
+    }
     Ok(TelegramExport {
         me,
         contacts,
         chats,
+        skipped_chats,
     })
+}
+
+/// The top of an export, with everything big left unread.
+#[derive(Deserialize)]
+struct RawExport<'a> {
+    #[serde(default, borrow)]
+    personal_information: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    contacts: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    chats: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    messages: Option<&'a RawValue>,
+}
+
+/// `{"list": [...]}`, each item unread.
+#[derive(Deserialize)]
+struct RawList<'a> {
+    #[serde(default, borrow)]
+    list: Vec<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -303,18 +333,18 @@ fn phone(text: &str) -> Option<String> {
 }
 
 #[derive(Deserialize)]
-struct RawChat {
+struct RawChat<'a> {
     id: i64,
     #[serde(default, rename = "type")]
     kind: String,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
-    messages: Vec<Value>,
+    #[serde(default, borrow)]
+    messages: Vec<&'a RawValue>,
 }
 
-fn chat(value: &Value, me: Option<i64>) -> Option<TelegramChat> {
-    let raw: RawChat = serde_json::from_value(value.clone()).ok()?;
+fn chat(value: &RawValue, me: Option<i64>) -> Option<TelegramChat> {
+    let raw: RawChat<'_> = serde_json::from_str(value.get()).ok()?;
     let kind = match raw.kind.as_str() {
         "personal_chat" => TelegramChatKind::Personal,
         "bot_chat" => TelegramChatKind::Bot,
@@ -390,8 +420,8 @@ struct RawMessage {
     height: Option<u32>,
 }
 
-fn message(value: Value, chat: TelegramChatKind, me: Option<i64>) -> Option<TelegramMessage> {
-    let raw: RawMessage = serde_json::from_value(value).ok()?;
+fn message(value: &RawValue, chat: TelegramChatKind, me: Option<i64>) -> Option<TelegramMessage> {
+    let raw: RawMessage = serde_json::from_str(value.get()).ok()?;
     let sent_at_ms = time(raw.date_unixtime.as_deref(), raw.date.as_deref())?;
     let service = raw.kind == "service";
     let file = attachment(&raw);
