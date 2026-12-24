@@ -227,7 +227,12 @@ ApplicationWindow {
                 id: attachDialog
                 title: qsTr("Send files")
                 fileMode: FileDialog.OpenFiles
-                onAccepted: window.hub.addFiles(attachDialog.selectedFiles.map(u => u.toString()).join("\n"))
+                onAccepted: {
+                    window.hub.addFiles(attachDialog.selectedFiles.map(u => u.toString()).join("\n"))
+                    conversation.focusComposer()
+                }
+                // The caption is typed next: give the field the keys back.
+                onRejected: conversation.focusComposer()
             }
 
             // Save as… (#33): asks where, starting in Downloads with the attachment's own

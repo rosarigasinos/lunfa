@@ -81,6 +81,7 @@ Rectangle {
     }
     function focusField() { field.forceActiveFocus() }
     readonly property alias text: field.text
+    readonly property bool fieldFocused: field.activeFocus
 
     function submit() {
         if (field.text.trim().length === 0 && (!composer.hasFiles || composer.editing))
