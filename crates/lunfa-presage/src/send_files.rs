@@ -45,6 +45,7 @@ impl PresageBackend {
             None => None,
         };
         let sent_at_ms = now_ms()?;
+        let timer = live.chat_timer(&recipient).await;
         let mut message = sent_message(
             &live,
             chat,
@@ -53,6 +54,7 @@ impl PresageBackend {
             quoted
                 .as_ref()
                 .map(|(raw, quoted)| shown_quote(raw, quoted)),
+            timer,
         )?;
         let uploads = tokio::task::spawn_blocking(move || prepare(files))
             .await
@@ -68,7 +70,23 @@ impl PresageBackend {
         }
         message.status = Some(MessageStatus::Sending);
         message.attachments = uploads.iter().map(|u| u.summary.clone()).collect();
-        let preview = history::preview(&text_of(&live, &recipient, text, sent_at_ms, &uploads));
+        let sending = text_of(&live, &recipient, text, sent_at_ms, &uploads);
+        let preview = history::preview(&sending);
+        if live.app_db.borrow().is_some() {
+            let sending = Text {
+                quote: quoted.as_ref().map(|(raw, _)| raw.clone()),
+                expire_timer_s: timer,
+                ..sending
+            };
+            if live
+                .side
+                .send(mirror::Side::SendingFiles(sending))
+                .await
+                .is_err()
+            {
+                tracing::warn!(%account, "could not save the files being sent");
+            }
+        }
         self.push_chat_row(account, &live, &recipient.chat, chat, preview, sent_at_ms)
             .await;
         tracing::info!(%account, %chat, files = uploads.len(), "sending files");
@@ -126,8 +144,11 @@ impl Background {
                 message.status = Some(MessageStatus::Sent);
                 // With an app database, the mirror saves it with its pointers (so it
                 // loads after a restart too), then pushes it.
-                if live.app_db.borrow().is_some() {
-                    match live.side.try_send(mirror::Side::SentFiles(saved)) {
+                // This task can wait for room in the queue: a full one must not lose
+                // the saved copy.
+                let has_db = live.app_db.borrow().is_some();
+                if has_db {
+                    match live.side.send(mirror::Side::SentFiles(saved)).await {
                         Ok(()) => return,
                         Err(_) => tracing::warn!(
                             %account,
@@ -139,6 +160,16 @@ impl Background {
             Err(err) => {
                 tracing::warn!(%account, error = %err, "could not send files");
                 message.status = Some(MessageStatus::Failed);
+                let has_db = live.app_db.borrow().is_some();
+                if has_db
+                    && live
+                        .side
+                        .send(mirror::Side::FilesFailed(message.id.clone()))
+                        .await
+                        .is_err()
+                {
+                    tracing::warn!(%account, "could not mark the failed files send");
+                }
             }
         }
         if updates
@@ -199,6 +230,7 @@ async fn send(
         quote: quote.map(|(raw, _)| raw.clone()),
         mentions: Vec::new(),
         attachments: raw,
+        expire_timer_s: message.extras.expire_timer_s,
     })
 }
 
@@ -232,6 +264,7 @@ fn text_of(
                 pointer: Vec::new(),
             })
             .collect(),
+        expire_timer_s: None,
     }
 }
 

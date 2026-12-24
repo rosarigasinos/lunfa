@@ -36,9 +36,10 @@ use crate::backend::{
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant, ChatId, ChatKind,
     ChatSummary, Mention, Message, MessageExtras, MessageId, MessageKind, MessageStatus, Quote,
-    Reaction,
+    Reaction, ScheduleId,
 };
 use crate::ids::AccountId;
+use crate::schedule::{ScheduleState, ScheduledSend};
 use crate::server::Server;
 
 /// The URL the fake hands out. It is not a real link: nothing can scan it.
@@ -58,6 +59,10 @@ pub const DEMO_EXAMPLE_MESSAGE: &str = "chat-ana-0000";
 /// One of our own messages in [`DEMO_EXAMPLE_CHAT`], sent 10 minutes before the demo
 /// starts: recent enough to edit.
 pub const DEMO_EDITABLE_MESSAGE: &str = "chat-ana-0299";
+/// A scheduled send the demo starts with, to Ana, a day ahead.
+pub const DEMO_SCHEDULED: &str = "demo-scheduled-1";
+/// A second one, two days ahead.
+pub const DEMO_SCHEDULED_SECOND: &str = "demo-scheduled-2";
 /// The demo chat with attachments.
 pub const DEMO_ATTACHMENT_CHAT: &str = "chat-sofia";
 /// A demo message with a picture: the first of Sofía's.
@@ -197,6 +202,9 @@ pub struct FakeBackend {
     sent_files: RefCell<BTreeMap<AttachmentId, AttachmentBytes>>,
     /// How many file sends there were, to fail every [`DEMO_UPLOAD_FAILS_EVERY`]th.
     uploads: Cell<u64>,
+    /// The demo account's starting scheduled sends, in place of the demo's two
+    /// ([`FakeBackend::with_scheduled`]).
+    scheduled: Option<Vec<ScheduledSend>>,
 }
 
 /// How a [`FakeBackend`] catches up at startup.
@@ -381,6 +389,14 @@ impl FakeBackend {
             .get(account)
             .copied()
             .unwrap_or(ConnectionState::Connected)
+    }
+
+    /// This backend, with `sends` as the demo account's scheduled sends instead of the
+    /// demo's two (for tests: they may be due already, or soon).
+    #[must_use]
+    pub fn with_scheduled(mut self, sends: Vec<ScheduledSend>) -> Self {
+        self.scheduled = Some(sends);
+        self
     }
 
     /// The demo chats at fixed times ([`DEMO_STATIC_NOW_MS`]), with nothing arriving and
@@ -729,8 +745,8 @@ impl FakeBackend {
             let summary = AttachmentSummary {
                 id: attachment.clone(),
                 size_bytes: u64::try_from(file.data.len()).unwrap_or(u64::MAX),
-                width: None,
-                height: None,
+                width: picture_size(&file.data).map(|(w, _)| w),
+                height: picture_size(&file.data).map(|(_, h)| h),
                 blurhash: None,
                 // As Signal: never for pictures, videos or voice notes.
                 file_name: (!file.content_type.starts_with("image/")
@@ -1157,6 +1173,35 @@ impl Backend for FakeBackend {
             quote_of(find_message(&mut chats, account, chat, quote)?)
         };
         self.send(account, chat, text, Some(quoted))
+    }
+
+    fn demo_scheduled(&self) -> Vec<(AccountId, ScheduledSend)> {
+        let account = AccountId::new_unchecked(DEMO_ACCOUNT);
+        if !self.accounts.borrow().iter().any(|a| a.id == account) {
+            return Vec::new();
+        }
+        if let Some(sends) = &self.scheduled {
+            return sends.iter().map(|s| (account.clone(), s.clone())).collect();
+        }
+        const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+        let now = crate::schedule::now_ms();
+        [
+            (DEMO_SCHEDULED, "Feliz cumple, Ana 🎂", 1),
+            (DEMO_SCHEDULED_SECOND, "¿Asado el domingo?", 2),
+        ]
+        .into_iter()
+        .map(|(id, text, days)| {
+            let send = ScheduledSend {
+                id: ScheduleId::new_unchecked(id),
+                chat: ChatId::new_unchecked(DEMO_EXAMPLE_CHAT),
+                text: text.to_owned(),
+                quote: None,
+                send_at_ms: now.saturating_add(days * DAY_MS),
+                state: ScheduleState::Waiting,
+            };
+            (account.clone(), send)
+        })
+        .collect()
     }
 
     async fn send_files(
@@ -2008,8 +2053,62 @@ impl Media {
     }
 }
 
+/// A PNG's, GIF's or JPEG's size in pixels, read from its header, so pictures sent in
+/// the demo keep their shape (the real backend decodes them). `None` for anything else.
+fn picture_size(data: &[u8]) -> Option<(u32, u32)> {
+    let be16 = |at: usize| {
+        Some(u32::from(u16::from_be_bytes([
+            *data.get(at)?,
+            *data.get(at + 1)?,
+        ])))
+    };
+    let be32 = |at: usize| Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some((be32(16)?, be32(20)?));
+    }
+    if data.starts_with(b"GIF8") {
+        let le16 = |at: usize| {
+            Some(u32::from(u16::from_le_bytes([
+                *data.get(at)?,
+                *data.get(at + 1)?,
+            ])))
+        };
+        return Some((le16(6)?, le16(8)?));
+    }
+    if !data.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    // JPEG: walk the segments to the first start-of-frame.
+    let mut at = 2;
+    while *data.get(at)? == 0xff {
+        let marker = *data.get(at + 1)?;
+        let len = usize::try_from(be16(at + 2)?).ok()?;
+        if matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            return Some((be16(at + 7)?, be16(at + 5)?));
+        }
+        at = at.checked_add(2)?.checked_add(len)?;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_picture_s_size_is_read_from_its_header() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&320_u32.to_be_bytes());
+        png.extend_from_slice(&200_u32.to_be_bytes());
+        assert_eq!(super::picture_size(&png), Some((320, 200)));
+        let gif = b"GIF89a\x40\x01\xc8\x00";
+        assert_eq!(super::picture_size(gif), Some((320, 200)));
+        // SOI, an APP0 of 2 bytes, then SOF0: precision, height 200, width 320.
+        let jpeg = [
+            0xff, 0xd8, 0xff, 0xe0, 0, 2, 0xff, 0xc0, 0, 17, 8, 0, 200, 1, 64, 3,
+        ];
+        assert_eq!(super::picture_size(&jpeg), Some((320, 200)));
+        assert_eq!(super::picture_size(b"hola"), None);
+    }
+
     use super::*;
 
     fn rt() -> tokio::runtime::Runtime {

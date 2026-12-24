@@ -337,6 +337,12 @@ pub trait Backend {
         ))
     }
 
+    /// Scheduled sends to start with, for a backend without app databases, where the core
+    /// would otherwise read them (#39): the demo's. The default has none.
+    fn demo_scheduled(&self) -> Vec<(AccountId, crate::schedule::ScheduledSend)> {
+        Vec::new()
+    }
+
     /// Sends `files` as one message with `text` as its caption (maybe empty), replying to
     /// `quote` if given. Answers at once with the message as stored, status `sending`;
     /// the upload runs after, and [`Update::MessageUpdated`] brings `sent` or `failed`.
@@ -598,6 +604,14 @@ pub trait Backend {
     /// key is needed. The default has none: a backend that keeps nothing on disk.
     fn diagnose(&self) -> Vec<crate::diagnose::Check> {
         Vec::new()
+    }
+
+    /// Forgets messages whose disappearing timer ran out (#38): the core has deleted them
+    /// from the app database already, and the backend drops any copy of its own (its
+    /// store, cached attachment bytes). Best effort; failures are logged. The default
+    /// does nothing: a backend that keeps no copies.
+    async fn forget_messages(&self, account: &AccountId, messages: &[(ChatId, MessageId)]) {
+        let _ = (account, messages);
     }
 
     /// Stops the backend's own tasks and closes its databases, waiting for them. The

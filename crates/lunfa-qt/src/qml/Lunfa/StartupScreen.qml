@@ -232,7 +232,7 @@ Rectangle {
                     }
                 }
                 Button {
-                    visible: screen.failed
+                    visible: screen.failed || (screen.done && screen.errors.length > 0)
                     text: qsTr("Retry")
                     highlighted: true
                     onClicked: screen.retryRequested()
