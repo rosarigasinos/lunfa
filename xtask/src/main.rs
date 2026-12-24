@@ -573,6 +573,8 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("accounts", DEMO_SECOND_ACCOUNT_CHAT, "1500", &["--demo-two-accounts"]),
     // Pictures, a file and a voice note (#33). The demo answers one load at a time, 400 ms each the first time.
     ("attachments", DEMO_ATTACHMENT_CHAT, "3000", &[]),
+    // The message menu opens; a reply and a reaction show (#36).
+    ("compose", DEMO_KINDS_CHAT, "1500", &["--screenshot-compose"]),
     // Click a reply's quote: its message lights up; Up edits our last message (#41).
     ("edit-jump", DEMO_KINDS_CHAT, "1500", &["--screenshot-edit-jump"]),
     // A send that fails: the error shows and covers no message, at the smallest and a large window size (#60).

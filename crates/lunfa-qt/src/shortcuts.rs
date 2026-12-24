@@ -50,6 +50,16 @@ pub(crate) const ACTIONS: &[Action] = &[
         keys: &["Ctrl+Shift+Tab", "Ctrl+Backtab"],
     },
     Action {
+        id: "reply_older",
+        label: "Reply to a message: pick it, going up (again for older ones)",
+        keys: &["Ctrl+Up"],
+    },
+    Action {
+        id: "reply_newer",
+        label: "Pick a newer message to reply to (past the newest: no reply)",
+        keys: &["Ctrl+Down"],
+    },
+    Action {
         id: "search",
         label: "Search chats (or just start typing)",
         keys: &["Ctrl+F", "Ctrl+K"],
@@ -68,6 +78,11 @@ pub(crate) const ACTIONS: &[Action] = &[
         id: "settings",
         label: "Open the settings",
         keys: &["Ctrl+,"],
+    },
+    Action {
+        id: "lock",
+        label: "Lock Lunfa (when the app lock is on)",
+        keys: &["Ctrl+L"],
     },
 ];
 

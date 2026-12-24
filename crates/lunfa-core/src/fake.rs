@@ -1064,6 +1064,11 @@ impl Backend for FakeBackend {
         Ok(self.connection_of(account))
     }
 
+    async fn link_slot(&self) -> Option<AccountId> {
+        let next = self.accounts.borrow().len().saturating_add(1);
+        AccountId::try_from(format!("fake-{next}")).ok()
+    }
+
     async fn link_device(
         &self,
         _device_name: &str,
