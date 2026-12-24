@@ -371,9 +371,10 @@ pub const EDIT_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 /// How long after sending a message [`Command::DeleteMessage`] may still delete it for
 /// everyone: 24 hours, Signal's limit.
 pub const DELETE_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
-/// The longest emoji [`Command::React`] accepts, in characters. One emoji with skin tone
-/// and joiners fits; a sentence doesn't.
-pub const REACTION_MAX_CHARS: usize = 8;
+/// The longest emoji [`Command::React`] accepts, in characters (code points). Any one
+/// emoji fits, the longest family and couple sequences with skin tones included (10 to
+/// 15); a sentence doesn't.
+pub const REACTION_MAX_CHARS: usize = 32;
 /// How often [`Command::SetTyping`] repeats Signal's "started" while we keep typing.
 pub const TYPING_REFRESH_MS: u64 = 10_000;
 /// How long an [`Event::Typing`] with `typing: true` lasts without a refresh; then the

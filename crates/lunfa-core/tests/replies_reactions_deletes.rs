@@ -214,12 +214,13 @@ fn an_emoji_must_be_short_and_without_spaces() {
         let event = run(&backend, react(&any.id, emoji, false));
         assert_eq!(code(&event), Some(ErrorCode::InvalidCommand), "{emoji:?}");
     }
-    // A flag of skin tone and joiners fits.
-    let family = "👩🏽‍💻";
-    assert!(matches!(
-        run(&backend, react(&any.id, family, false)),
-        Event::Reacted { .. }
-    ));
+    // Any one emoji fits, however many code points: skin tones and joiners included.
+    let kiss = "👩🏽\u{200d}❤\u{fe0f}\u{200d}💋\u{200d}👨🏻";
+    assert!(kiss.chars().count() >= 10, "{}", kiss.chars().count());
+    for emoji in ["👍", "👩🏽\u{200d}💻", kiss] {
+        let event = run(&backend, react(&any.id, emoji, false));
+        assert!(matches!(event, Event::Reacted { .. }), "{emoji}: {event:?}");
+    }
 }
 
 #[test]
