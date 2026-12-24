@@ -913,6 +913,10 @@ struct Startup<S> {
     /// Startup stopped at the keyring step because the keyring is locked: the core
     /// watches it and starts the step again by itself once the user unlocks it (#80).
     keyring_locked: bool,
+    /// Accounts whose database did not open for a reason of their own (a key gone, a
+    /// file the key doesn't open): Lunfa goes on without them, and Retry tries them
+    /// again. Nothing of theirs is made anew or written over meanwhile.
+    broken: Vec<AccountId>,
 }
 
 /// How often a locked keyring is looked at while startup waits for the user to unlock
@@ -1132,6 +1136,7 @@ impl<S: SecretStore> Startup<S> {
             locked: false,
             memory_lock: MemoryLock::default(),
             keyring_locked: false,
+            broken: Vec::new(),
         }
     }
 
@@ -1196,6 +1201,13 @@ impl<S: SecretStore> Startup<S> {
                         self.databases.push((account.id, db));
                     }
                     Err(OpenError::Cancelled) => return,
+                    // This account only: the others go on (Nico's project lead, 24/12).
+                    Err(err) if only_this_account(&err) => {
+                        if !self.broken.contains(&account.id) {
+                            push(broken_account(&account.id, &err));
+                            self.broken.push(account.id);
+                        }
+                    }
                     Err(err) => {
                         let code = match err {
                             OpenError::Key(KeyError::Timeout(_)) => ErrorCode::Timeout,
@@ -1403,6 +1415,9 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 if retried && startup.progress.state < StartupState::ShowCachedUi {
                     // Not raced against `cancel`: it watches it itself (see above).
                     startup.open_databases(backend, events, cancel).await;
+                } else if !retried && startup.progress.state >= StartupState::ShowCachedUi {
+                    // Startup is past the databases: only the accounts left behind.
+                    startup.retry_broken(backend, events, cancel).await;
                 }
                 continue;
             }
@@ -1497,11 +1512,55 @@ impl<S: SecretStore> Startup<S> {
         events: &mpsc::Sender<Event>,
         cancel: &CancellationToken,
     ) {
+        match self.open_later(backend, account, cancel).await {
+            Ok(()) | Err(OpenError::Cancelled) => {}
+            Err(err) => {
+                tracing::warn!(%account, error = %err, "the new account's app database did not open");
+                let event = startup_error(
+                    ErrorCode::Backend,
+                    format!("account {account}: the app database did not open: {err}"),
+                );
+                if events.try_send(event).is_err() {
+                    tracing::warn!("dropped an error event: the event queue is full or closed");
+                }
+            }
+        }
+    }
+
+    /// Tries again the accounts startup went on without ([`Startup::broken`]). Each one
+    /// that still doesn't open is pushed again as an error with no request id. Its data is
+    /// never made anew: [`open_app_db`] refuses a new key over an existing database.
+    async fn retry_broken<B: Backend>(
+        &mut self,
+        backend: &B,
+        events: &mpsc::Sender<Event>,
+        cancel: &CancellationToken,
+    ) {
+        for account in std::mem::take(&mut self.broken) {
+            match self.open_later(backend, &account, cancel).await {
+                Ok(()) => tracing::info!(%account, "the account's app database opened on retry"),
+                Err(OpenError::Cancelled) => self.broken.push(account),
+                Err(err) => {
+                    push_now(events, broken_account(&account, &err));
+                    self.broken.push(account);
+                }
+            }
+        }
+    }
+
+    /// Opens `account`'s app database outside startup's steps and hands it to the
+    /// backend. `Ok` if it is open already, or there is no plan.
+    async fn open_later<B: Backend>(
+        &mut self,
+        backend: &B,
+        account: &AccountId,
+        cancel: &CancellationToken,
+    ) -> Result<(), OpenError> {
         let Some(plan) = &self.plan else {
-            return;
+            return Ok(());
         };
         if self.databases.iter().any(|(open, _)| open == account) {
-            return;
+            return Ok(());
         }
         // Startup steps were reported at startup; this is not a startup.
         let mut no_steps = |_| {};
@@ -1516,25 +1575,46 @@ impl<S: SecretStore> Startup<S> {
             cancel,
             &mut no_steps,
         );
-        match opening.await {
-            Ok((db, store_key)) => {
-                backend.attach_store_key(account, store_key);
-                backend.attach_app_db(account, db.clone());
-                self.databases.push((account.clone(), db));
-            }
-            Err(OpenError::Cancelled) => {}
-            Err(err) => {
-                tracing::warn!(%account, error = %err, "the new account's app database did not open");
-                let event = startup_error(
-                    ErrorCode::Backend,
-                    format!("account {account}: the app database did not open: {err}"),
-                );
-                if events.try_send(event).is_err() {
-                    tracing::warn!("dropped an error event: the event queue is full or closed");
-                }
-            }
-        }
+        let (db, store_key) = opening.await?;
+        backend.attach_store_key(account, store_key);
+        backend.attach_app_db(account, db.clone());
+        self.databases.push((account.clone(), db));
+        Ok(())
     }
+}
+
+/// Whether `err` is about one account's own data, so startup can go on without it. A
+/// keyring that fails or doesn't answer, a passphrase to ask for, or a new key the
+/// keyring didn't keep concern every account, and stop startup as before.
+fn only_this_account(err: &OpenError) -> bool {
+    match err {
+        OpenError::Key(KeyError::Missing(_) | KeyError::NotAKey(_))
+        | OpenError::Db(_)
+        | OpenError::Storage(_) => true,
+        OpenError::Passphrase(err) => !matches!(
+            err,
+            PassphraseError::WrongPassphrase
+                | PassphraseError::BadPassphrase
+                | PassphraseError::Interrupted
+                | PassphraseError::Random(_)
+        ),
+        OpenError::Key(_)
+        | OpenError::NeedsPassphrase
+        | OpenError::KeyringOnly
+        | OpenError::Cancelled => false,
+    }
+}
+
+/// The error pushed (no request id) for an account startup went on without.
+fn broken_account(account: &AccountId, err: &OpenError) -> Event {
+    tracing::warn!(%account, error = %err, "going on without an account whose database did not open");
+    startup_error(
+        ErrorCode::Backend,
+        format!(
+            "account {account} did not open, so Lunfa goes on without it: {err}. Its data \
+             stays as it is; Retry tries it again"
+        ),
+    )
 }
 
 impl<S: SecretStore> Startup<S> {

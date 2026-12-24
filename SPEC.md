@@ -268,6 +268,13 @@ keyring → open database → show UI from the database → connect → drain qu
   `already_running`, refuses every other command, and goes on by itself once the first
   quits. The OS drops the lock when a process ends, so a crash never leaves it held.
   `lunfa-cli --diagnose` is read-only and doesn't take it.
+- **One broken account doesn't stop the others** (coordinator's call, 24/12/2026): when
+  an account's database fails for a reason of its own (its key is gone from the
+  keyring, or the key doesn't open the file), startup goes on with the other accounts
+  and reports that one as an error with no request id; the startup screen lists it with
+  Retry and "Continue without it". Nothing of it is made anew or written over, and
+  Retry (`retry_startup`) tries it again. A keyring that fails or doesn't answer, and
+  the passphrase (app lock), still stop startup for every account.
 - Notifications wait until the queue is drained, because the phone may already have
   read those messages.
 - `lunfa-cli --diagnose` runs the same checks without a UI.

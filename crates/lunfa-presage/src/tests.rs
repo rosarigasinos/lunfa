@@ -489,6 +489,35 @@ fn a_plain_store_is_encrypted_once_its_key_comes_and_listed_without_it() {
 }
 
 #[test]
+fn an_account_whose_key_never_came_is_left_behind_not_fatal() {
+    use crate::store_file::{State, state};
+    block_on(async {
+        let (root, b) = backend(Server::Staging);
+        let account = slot(1).unwrap();
+        let store = fake_link(&b, &account).await;
+        presage::store::Store::close(&store).await.unwrap();
+        b.attach_store_key(
+            &account,
+            lunfa_core::db::DbKey::from_bytes([3; 32]).presage_store_key(),
+        );
+        b.prepare_store(&account).await.unwrap();
+        assert_eq!(state(&b.store_path(&account)).unwrap(), State::Encrypted);
+
+        // The next start: this account's app database didn't open, so no key comes.
+        // Receiving still starts (for the others), and it waits for its key.
+        let dir = lunfa_core::storage::open_server_dir(root.path(), Server::Staging).unwrap();
+        let next = PresageBackend::new(Server::Staging, dir);
+        next.start_all().await.unwrap();
+        assert!(next.live.borrow().is_empty());
+        assert!(next.not_started.borrow().contains(&account));
+        // Called again (each update does): still fine, and not tried without a key.
+        next.start_all().await.unwrap();
+        assert!(next.not_started.borrow().contains(&account));
+        next.close().await;
+    });
+}
+
+#[test]
 fn diagnose_reports_a_failed_store_encryption_until_it_succeeds() {
     use crate::store_file::{State, state};
     block_on(async {
