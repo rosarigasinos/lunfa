@@ -798,26 +798,154 @@ mod startup {
         core.shutdown().unwrap();
     }
 
+    /// One keyring shared by several cores and the test.
+    #[derive(Debug, Clone, Default)]
+    struct SharedStore(std::sync::Arc<MemorySecretStore>);
+
+    impl SecretStore for SharedStore {
+        fn prompts_on_access(&self) -> bool {
+            false
+        }
+        async fn unlock(&self) -> Result<(), StoreError> {
+            Ok(())
+        }
+        async fn get(&self, name: &SecretName) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+            self.0.get(name).await
+        }
+        async fn set(&self, name: &SecretName, secret: &[u8]) -> Result<(), StoreError> {
+            self.0.set(name, secret).await
+        }
+        async fn delete(&self, name: &SecretName) -> Result<(), StoreError> {
+            self.0.delete(name).await
+        }
+    }
+
+    fn two_accounts() -> Vec<AccountSummary> {
+        ["acc-1", "acc-2"]
+            .into_iter()
+            .map(|id| AccountSummary {
+                id: AccountId::try_from(id).unwrap(),
+                name: None,
+            })
+            .collect()
+    }
+
+    fn start_two_with(dir: &std::path::Path, store: SharedStore) -> (Core, Vec<Event>, Events) {
+        let plan = StartupPlan {
+            server: Server::Staging,
+            server_dir: dir.to_owned(),
+            store,
+        };
+        let (core, mut events) =
+            Core::spawn_with_startup(SendAllowList::default(), Some(plan), || {
+                FakeBackend::with_accounts(two_accounts())
+            })
+            .unwrap();
+        let seen = until_ready_or_failed(&mut events);
+        (core, seen, events)
+    }
+
     #[test]
-    fn a_database_whose_key_is_gone_stops_startup_with_the_reason() {
+    fn an_account_whose_key_is_gone_is_left_behind_and_the_others_open() {
         let dir = tempfile::tempdir().unwrap();
-        let (core, _, _rx) = start(dir.path(), MemorySecretStore::new());
+        let store = SharedStore::default();
+        let (core, _, _rx) = start_two_with(dir.path(), store.clone());
         core.shutdown().unwrap();
-        // Same files, empty keyring: the key is gone.
-        let (core, events, _rx) = start(dir.path(), MemorySecretStore::new());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let first = SecretName::app_db(Server::Staging, &two_accounts()[0].id);
+        let db_file = dir.path().join("acc-1").join(APP_DB_FILE);
+        let before = std::fs::read(&db_file).unwrap();
+        // acc-1's key is gone from the keyring; acc-2's is there.
+        let key = rt.block_on(store.get(&first)).unwrap().unwrap();
+        rt.block_on(store.delete(&first)).unwrap();
+
+        let (core, events, mut rx) = start_two_with(dir.path(), store.clone());
+        assert_eq!(
+            states(&events).last(),
+            Some(&StartupState::Ready),
+            "the others carry on: {events:?}"
+        );
+        let left: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Error {
+                    request_id: None,
+                    message,
+                    ..
+                } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(left.len(), 1, "{events:?}");
+        assert!(left[0].contains("acc-1"), "{}", left[0]);
+        assert!(left[0].contains("has no key"), "{}", left[0]);
+        // Nothing of acc-1's was made anew or written over.
+        assert!(
+            rt.block_on(store.get(&first)).unwrap().is_none(),
+            "no new key"
+        );
+        assert_eq!(std::fs::read(&db_file).unwrap(), before);
+
+        // Retry with the key still gone: the same error again, nothing else.
+        let mut pushed = Vec::new();
+        let answer = ask(&core, &mut rx, retry(1), &mut pushed);
+        assert!(
+            matches!(
+                answer,
+                Event::StartupState {
+                    state: StartupState::Ready,
+                    failure: None,
+                    ..
+                }
+            ),
+            "{answer:?}"
+        );
+        let again = rx.blocking_recv().unwrap();
+        assert!(
+            matches!(&again, Event::Error { request_id: None, message, .. } if message.contains("acc-1")),
+            "{again:?}"
+        );
+        assert!(
+            rt.block_on(store.get(&first)).unwrap().is_none(),
+            "no new key"
+        );
+
+        // The key is back: Retry opens it, with no error.
+        rt.block_on(store.set(&first, &key)).unwrap();
+        let answer = ask(&core, &mut rx, retry(2), &mut pushed);
+        assert!(matches!(answer, Event::StartupState { .. }), "{answer:?}");
+        let answer = ask(&core, &mut rx, startup_state(3), &mut pushed);
+        assert!(matches!(answer, Event::StartupState { .. }), "{answer:?}");
+        assert!(
+            !pushed.iter().any(|e| matches!(e, Event::Error { .. })),
+            "{pushed:?}"
+        );
+        core.shutdown().unwrap();
+        // A third start opens both without a word.
+        let (core, events, _rx) = start_two_with(dir.path(), store);
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Error { .. })),
+            "{events:?}"
+        );
+        assert_eq!(states(&events).last(), Some(&StartupState::Ready));
+        core.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_keyring_that_fails_still_stops_startup_for_every_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, events, _rx) = start(dir.path(), FailsOnce::default());
         let Some(Event::StartupState {
-            state,
-            failure: Some(failure),
+            state: StartupState::Keyring,
+            failure: Some(_),
             ..
         }) = events.last()
         else {
             panic!("{events:?}");
         };
-        assert_eq!(*state, StartupState::Keyring);
-        assert_eq!(failure.code, ErrorCode::Backend);
-        assert_eq!(failure.account, Some(accounts()[0].id.clone()));
-        assert!(failure.reason.contains("has no key"), "{}", failure.reason);
-        assert!(!states(&events).contains(&StartupState::Ready));
+        assert!(!states(&events).contains(&StartupState::ShowCachedUi));
         core.shutdown().unwrap();
     }
 

@@ -83,6 +83,9 @@ pub(crate) struct StartupView {
     error_step: i32,
     /// The person chose to carry on without what failed.
     dismissed: bool,
+    /// The person asked to try the accounts left behind again: their errors, if they
+    /// still don't open, come back as startup's.
+    retrying: bool,
     /// Ignore the core's startup states: a screenshot is showing a fixed one.
     frozen: bool,
 }
@@ -97,6 +100,7 @@ impl Default for StartupView {
             failed: false,
             error_step: -1,
             dismissed: false,
+            retrying: false,
             frozen: false,
         }
     }
@@ -227,6 +231,7 @@ impl StartupView {
         }
         let changed = !self.dismissed && !self.errors.is_empty();
         self.dismissed = true;
+        self.retrying = false;
         changed
     }
 
@@ -245,7 +250,21 @@ impl StartupView {
 
     /// Whether errors with no request id still belong to startup.
     pub(crate) fn in_progress(&self) -> bool {
-        self.step < READY || (self.has_errors() && !self.dismissed)
+        self.step < READY || self.retrying || (self.has_errors() && !self.dismissed)
+    }
+
+    /// Retry once startup is over but accounts were left behind: their errors go, and
+    /// the ones that still don't open come back. Returns whether there was anything to
+    /// try again (a failed step retries through [`StartupView::failed`] instead).
+    pub(crate) fn retry_left_behind(&mut self) -> bool {
+        if self.failed || !self.ready() || !self.has_errors() {
+            return false;
+        }
+        self.errors.clear();
+        self.error_step = -1;
+        self.dismissed = false;
+        self.retrying = true;
+        true
     }
 
     pub(crate) fn step(&self) -> i32 {
@@ -326,6 +345,25 @@ mod tests {
         assert_eq!(view.step_ms(), [1500, 40, 60, 1000, 300]);
         assert_eq!(view.connection(), connection::NONE);
         assert!(!view.tick(at(t, 9000)), "nothing counts once ready");
+        assert!(!view.in_progress());
+    }
+
+    #[test]
+    fn retry_tries_the_accounts_left_behind_and_shows_those_that_still_fail() {
+        let t = Instant::now();
+        let mut view = StartupView::default();
+        view.enter(StartupState::Keyring, 0, None, t);
+        view.enter(StartupState::Ready, 0, None, at(t, 10));
+        view.fail(String::from("account acc-2 did not open"));
+        assert!(view.blocking());
+        assert!(view.retry_left_behind());
+        assert!(view.errors().is_empty());
+        assert!(!view.blocking(), "chats show while it tries");
+        // Still broken: back on screen.
+        assert!(view.in_progress(), "its error is startup's again");
+        view.fail(String::from("account acc-2 did not open"));
+        assert!(view.blocking());
+        assert!(view.dismiss());
         assert!(!view.in_progress());
     }
 
