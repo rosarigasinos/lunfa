@@ -29,6 +29,11 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `react` | `reacted` | React to a message with an emoji, or take our reaction off. |
 | `delete_message` | `message_deleted` | Delete a message for us, or one of ours for everyone (within 24 hours). |
 | `set_typing` | `typing_sent` | Say whether we are typing in a chat (the core throttles it). |
+| `schedule_send` | `scheduled` | Schedule a text for later; Lunfa sends it while running (scheduled_sent is pushed then). |
+| `list_scheduled` | `scheduled_sends` | List an account's scheduled sends, soonest first. |
+| `edit_scheduled` | `scheduled` | Change a scheduled send's text and time; a missed or failed one waits again. |
+| `send_scheduled_now` | `message_sent` | Send a scheduled message now (a missed or failed one, say). |
+| `cancel_scheduled` | `schedule_cancelled` | Drop a scheduled send. |
 | `mark_read` | `marked_read` | Mark a chat read up to a message; the new unread count follows as chat_updated. |
 | `set_draft` | `chat_state_saved` | Keep a chat's unsent draft on this device (empty clears it). |
 | `set_scroll_anchor` | `chat_state_saved` | Keep where a chat's timeline was left on this device (no message clears it). |
@@ -60,6 +65,11 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"react","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0000","emoji":"👍"}
 {"type":"delete_message","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0299","for_everyone":true}
 {"type":"set_typing","request_id":1,"account":"demo-1","chat":"chat-ana","typing":true}
+{"type":"schedule_send","request_id":1,"account":"demo-1","chat":"chat-ana","text":"feliz cumple 🎂","send_at_ms":4102444800000}
+{"type":"list_scheduled","request_id":1,"account":"demo-1"}
+{"type":"edit_scheduled","request_id":1,"account":"demo-1","id":"demo-scheduled-1","text":"¡feliz cumple! 🎂","send_at_ms":4102444800000}
+{"type":"send_scheduled_now","request_id":1,"account":"demo-1","id":"demo-scheduled-2"}
+{"type":"cancel_scheduled","request_id":1,"account":"demo-1","id":"demo-scheduled-1"}
 {"type":"mark_read","request_id":1,"account":"demo-1","chat":"chat-ana","up_to":"chat-ana-0000"}
 {"type":"set_draft","request_id":1,"account":"demo-1","chat":"chat-ana","text":"nos vemos el sáb"}
 {"type":"set_scroll_anchor","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0000","offset":-24}

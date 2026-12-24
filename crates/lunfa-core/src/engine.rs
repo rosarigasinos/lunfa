@@ -29,6 +29,7 @@ use crate::error::CoreError;
 use crate::guard::SendAllowList;
 use crate::ids::{AccountId, RequestId};
 use crate::passphrase::{Passphrase, PassphraseError};
+use crate::schedule::{self, SCHEDULE_TICK, Scheduler};
 use crate::secrets::{KeyError, MemorySecretStore, SecretStore, keyring_locked};
 use crate::startup::{OpenError, StartupPlan, open_app_db};
 use crate::storage::InstanceLock;
@@ -111,6 +112,17 @@ pub async fn dispatch<B: Backend>(
             request_id: Some(request_id),
             enabled: false,
             locked: false,
+        },
+        // A running core keeps the schedules (with the accounts' databases); alone,
+        // dispatch has none.
+        Command::ScheduleSend { request_id, .. }
+        | Command::ListScheduled { request_id, .. }
+        | Command::EditScheduled { request_id, .. }
+        | Command::SendScheduledNow { request_id, .. }
+        | Command::CancelScheduled { request_id, .. } => Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::Unavailable,
+            message: "scheduled sends are kept by the running core".to_owned(),
         },
         Command::GetLog { request_id, limit } => {
             if limit == 0 || limit > LOG_LINES_MAX {
@@ -610,7 +622,7 @@ fn check_outgoing<B: Backend>(
 
 /// Refuses an outgoing change to a chat the send allow-list (the testing guard) doesn't
 /// name. Only real servers are guarded: the fake sends nothing anywhere.
-fn check_allowed<B: Backend>(
+pub(crate) fn check_allowed<B: Backend>(
     backend: &B,
     allow: &SendAllowList,
     request_id: RequestId,
@@ -1039,6 +1051,10 @@ struct Startup<S> {
     /// Startup stopped at the keyring step because the keyring is locked: the core
     /// watches it and starts the step again by itself once the user unlocks it (#80).
     keyring_locked: bool,
+    /// Scheduled sends (#39), read from each account's database once it opens.
+    schedules: Scheduler,
+    /// Whether a backend without databases gave its starting schedules.
+    schedules_seeded: bool,
     /// Accounts whose database did not open for a reason of their own (a key gone, a
     /// file the key doesn't open): Lunfa goes on without them, and Retry tries them
     /// again. Nothing of theirs is made anew or written over meanwhile.
@@ -1262,7 +1278,28 @@ impl<S: SecretStore> Startup<S> {
             locked: false,
             memory_lock: MemoryLock::default(),
             keyring_locked: false,
+            schedules: Scheduler::default(),
+            schedules_seeded: false,
             broken: Vec::new(),
+        }
+    }
+
+    /// Reads the schedules of accounts whose databases opened since last time; without
+    /// databases, takes the backend's starting ones, once.
+    async fn load_schedules<B: Backend>(&mut self, backend: &B) {
+        if self.plan.is_none() {
+            if !self.schedules_seeded {
+                self.schedules_seeded = true;
+                for (account, send) in backend.demo_scheduled() {
+                    self.schedules.put(&account, send);
+                }
+            }
+            return;
+        }
+        for (account, db) in &self.databases {
+            if let Err(err) = self.schedules.load(account, db).await {
+                tracing::warn!(%account, error = %err, "could not read the scheduled sends");
+            }
         }
     }
 
@@ -1439,9 +1476,29 @@ async fn run_commands<B: Backend, S: SecretStore>(
             }
             break;
         }
+        // Scheduled sends go out once startup is done. The sleep is at most a tick, so a
+        // clock change or a suspend is seen; `due_now` says whether it ends at the send's
+        // time.
+        startup.load_schedules(backend).await;
+        let due = (startup.progress.state == StartupState::Ready)
+            .then(|| startup.schedules.next_due())
+            .flatten();
+        let (wait, due_now) = match &due {
+            Some((_, send)) => {
+                let left =
+                    Duration::from_millis(send.send_at_ms.saturating_sub(schedule::now_ms()));
+                if left <= SCHEDULE_TICK {
+                    (left, true)
+                } else {
+                    (SCHEDULE_TICK, false)
+                }
+            }
+            None => (SCHEDULE_TICK, false),
+        };
         // `recv`, `cancelled`, `next_update` and `catch_up` are all cancellation safe
-        // (the last two by the Backend contract), and so is polling `loading`. Commands
-        // come first, then updates, so the backlog is pushed before `ready`.
+        // (the last two by the Backend contract), and so is polling `loading` and the
+        // schedule's sleep. Commands come first, then updates, so the backlog is pushed
+        // before `ready`.
         let command = tokio::select! {
             biased;
             () = cancel.cancelled() => break,
@@ -1466,6 +1523,20 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
                 if !send(events, cancel, event).await {
                     break;
+                }
+                continue;
+            }
+            () = tokio::time::sleep(wait), if due.is_some() => {
+                if due_now && let Some((account, due)) = due {
+                    let store = store_for(startup.plan.is_some(), &startup.databases, &account);
+                    let fired =
+                        schedule::fire(backend, allow, &mut startup.schedules, store, &account, due)
+                            .await;
+                    for event in fired {
+                        if !send(events, cancel, event).await {
+                            break;
+                        }
+                    }
                 }
                 continue;
             }
@@ -1547,6 +1618,28 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
                 continue;
             }
+            command @ (Command::ScheduleSend { .. }
+            | Command::ListScheduled { .. }
+            | Command::EditScheduled { .. }
+            | Command::SendScheduledNow { .. }
+            | Command::CancelScheduled { .. }) => {
+                let Some(account) = schedule::account_of(&command).cloned() else {
+                    continue;
+                };
+                let store = store_for(startup.plan.is_some(), &startup.databases, &account);
+                let mut also = Vec::new();
+                let answer = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    answer = schedule::handle(backend, allow, &mut startup.schedules, store, command, &mut also) => answer,
+                };
+                for event in also {
+                    if !send(events, cancel, event).await {
+                        break;
+                    }
+                }
+                answer
+            }
             command => {
                 // Progress must not wait on a slow reader inside the command, so it is
                 // queued without waiting; the queue holds EVENT_QUEUE events and progress
@@ -1577,6 +1670,22 @@ async fn run_commands<B: Backend, S: SecretStore>(
             startup.open_linked(backend, &account, events, cancel).await;
         }
     }
+}
+
+/// Where `account`'s schedules are kept: its database once open; memory for backends
+/// without databases (no startup plan).
+fn store_for<'a>(
+    has_plan: bool,
+    databases: &'a [(AccountId, AppDb)],
+    account: &AccountId,
+) -> schedule::Store<'a> {
+    if !has_plan {
+        return schedule::Store::Memory;
+    }
+    databases
+        .iter()
+        .find(|(id, _)| id == account)
+        .map_or(schedule::Store::NotOpen, |(_, db)| schedule::Store::Db(db))
 }
 
 /// Answers one command queued before shutdown, startup's own commands included as plain
