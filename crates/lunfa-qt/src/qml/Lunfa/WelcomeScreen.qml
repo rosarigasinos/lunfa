@@ -66,7 +66,26 @@ Rectangle {
             anchors.horizontalCenter: parent.horizontalCenter
             text: qsTr("Link your phone")
             highlighted: true
+            // The one thing to do here: filled, and bigger than a dialog button.
+            leftPadding: 28
+            rightPadding: 28
+            topPadding: 10
+            bottomPadding: 10
+            font.pixelSize: Theme.fontBody
             onClicked: welcome.linkRequested()
+            contentItem: Text {
+                text: linkButton.text
+                font: linkButton.font
+                color: "white"
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+            }
+            background: Rectangle {
+                radius: 8
+                color: linkButton.down ? Qt.darker(Theme.accentFill, 1.15) : Theme.accentFill
+                border.width: linkButton.visualFocus ? 2 : 0
+                border.color: Theme.text
+            }
         }
     }
 }
