@@ -13,7 +13,11 @@ pub(super) fn tick_startup(hub: &mut UiHub) {
 
 pub(super) fn retry_startup(hub: &mut UiHub) {
     if !hub.startup.failed() {
-        return;
+        // Over, with accounts left behind: the core tries those again.
+        if !hub.startup.retry_left_behind() {
+            return;
+        }
+        hub.sync_startup();
     }
     let request_id = hub.request_id();
     hub.submit(Command::RetryStartup { request_id });

@@ -340,6 +340,10 @@ pub(crate) struct UiHub {
     voice_progress: f64,
     /// `0:03` while playing or paused, else "".
     voice_time: String,
+
+    /// The core refused commands because another Lunfa had this data: ask again for
+    /// everything the window shows once it goes on (`ErrorCode::AlreadyRunning`).
+    refused_while_waiting: bool,
 }
 
 impl std::fmt::Debug for UiHub {
@@ -494,6 +498,7 @@ impl UiHub {
             voice_state: String::new(),
             voice_progress: 0.0,
             voice_time: String::new(),
+            refused_while_waiting: false,
         }
     }
 

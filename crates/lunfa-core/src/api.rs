@@ -861,8 +861,9 @@ pub enum Event {
         message: Message,
     },
     /// Pushed: a message is gone from this device: we deleted it for ourselves, here or on
-    /// another of our devices. Drop it from the timeline. (A delete for everyone is a
-    /// [`Event::MessageUpdated`] with `extras.deleted` instead.)
+    /// another of our devices, or its disappearing timer ran out. Drop it from the
+    /// timeline. (A delete for everyone is a [`Event::MessageUpdated`] with
+    /// `extras.deleted` instead.)
     MessageRemoved {
         /// Whose chat.
         account: AccountId,
@@ -1126,6 +1127,9 @@ pub enum ErrorCode {
     WrongPassphrase,
     /// The keyring failed while a key was moved into or out of it.
     Keyring,
+    /// Another Lunfa is running on the same data: startup waits, and goes on by itself
+    /// once that one quits.
+    AlreadyRunning,
 }
 
 /// What the registry says about one command.

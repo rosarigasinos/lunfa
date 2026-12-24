@@ -66,14 +66,36 @@ impl PresageBackend {
     /// Loads every linked account and starts its receive loop, the first time it's
     /// called. Cancellation safe: an account is kept only once loaded, and a later call
     /// loads the rest.
+    ///
+    /// An account that doesn't load (its store is encrypted and the core has no key for
+    /// it, because its app database didn't open) is left behind, so the others still
+    /// receive; it is tried again once its key comes (a Retry that opened it).
     pub(crate) async fn start_all(&self) -> Result<(), BackendError> {
-        if self.all_started.get() {
-            return Ok(());
+        if !self.all_started.get() {
+            for account in self.accounts().await? {
+                if let Err(err) = self.live(&account.id).await {
+                    tracing::warn!(account = %account.id, error = %err, "not receiving for this account");
+                    self.not_started.borrow_mut().insert(account.id);
+                }
+            }
+            self.all_started.set(true);
         }
-        for account in self.accounts().await? {
-            self.live(&account.id).await?;
+        let keyed: Vec<AccountId> = {
+            let keys = self.store_keys.borrow();
+            self.not_started
+                .borrow()
+                .iter()
+                .filter(|id| keys.contains_key(*id))
+                .cloned()
+                .collect()
+        };
+        for account in keyed {
+            // Tried once per key: a store that still won't load waits for a command.
+            self.not_started.borrow_mut().remove(&account);
+            if let Err(err) = self.live(&account).await {
+                tracing::warn!(%account, error = %err, "still not receiving for this account");
+            }
         }
-        self.all_started.set(true);
         Ok(())
     }
 

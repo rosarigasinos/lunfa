@@ -10,6 +10,7 @@ use lunfa_core::{
 use presage::libsignal_service::content::ContentBody;
 use presage::libsignal_service::protocol::ServiceId;
 use presage::proto::{DataMessage, data_message};
+use presage::store::ContentsStore as _;
 
 use crate::convert::{self, Chat, RawQuote, Target, Text};
 use crate::live::Handle;
@@ -29,6 +30,18 @@ pub(crate) struct Recipient {
 }
 
 impl Handle {
+    /// The chat's disappearing timer, if on. presage gives every message we send the
+    /// same one, so our own copy disappears with it (#38).
+    pub(crate) async fn chat_timer(&self, recipient: &Recipient) -> Option<u32> {
+        self.store()
+            .expire_timer(&recipient.chat.thread(self.me))
+            .await
+            .ok()
+            .flatten()
+            .map(|(timer, _)| timer)
+            .filter(|t| *t > 0)
+    }
+
     /// Who `chat` sends to. Groups are refused: sending to groups is not built yet.
     pub(crate) fn recipient(&self, chat: &ChatId) -> Result<Recipient, BackendError> {
         match convert::parse_chat(chat) {
@@ -97,7 +110,8 @@ impl PresageBackend {
             .await?;
         tracing::info!(%account, %chat, "sent a message");
         self.typing_ended(account, chat);
-        let message = sent_message(&live, chat, text, sent_at_ms, None)?;
+        let timer = live.chat_timer(&recipient).await;
+        let message = sent_message(&live, chat, text, sent_at_ms, None, timer)?;
         self.push_chat_row(
             account,
             &live,
@@ -137,7 +151,8 @@ impl PresageBackend {
         self.typing_ended(account, chat);
 
         let shown = shown_quote(&raw, &quoted);
-        let message = sent_message(&live, chat, text, sent_at_ms, Some(shown))?;
+        let timer = live.chat_timer(&recipient).await;
+        let message = sent_message(&live, chat, text, sent_at_ms, Some(shown), timer)?;
         self.push_chat_row(
             account,
             &live,
@@ -158,8 +173,10 @@ impl PresageBackend {
             quote: Some(raw),
             mentions: Vec::new(),
             attachments: Vec::new(),
+            expire_timer_s: timer,
         };
-        if live.side.try_send(mirror::Side::Text(saved)).is_err() {
+        // Waits for room: a full queue (during the startup backfill) must not lose it.
+        if live.side.send(mirror::Side::Text(saved)).await.is_err() {
             tracing::warn!(%account, "could not hand a sent reply to the app database");
         }
         Ok(message)
@@ -241,6 +258,7 @@ pub(crate) fn sent_message(
     text: &str,
     sent_at_ms: u64,
     quote: Option<Quote>,
+    expire_timer_s: Option<u32>,
 ) -> Result<Message, BackendError> {
     let id = convert::message_id(sent_at_ms, &live.me.into())
         .ok_or_else(|| BackendError::new("could not build the message id (a bug)"))?;
@@ -255,6 +273,9 @@ pub(crate) fn sent_message(
         attachments: Vec::new(),
         extras: MessageExtras {
             quote,
+            expire_timer_s,
+            // Ours count from when we sent them.
+            expires_at_ms: expire_timer_s.map(|t| sent_at_ms.saturating_add(u64::from(t) * 1000)),
             ..MessageExtras::default()
         },
     })

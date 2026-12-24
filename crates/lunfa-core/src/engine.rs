@@ -32,6 +32,7 @@ use crate::passphrase::{Passphrase, PassphraseError};
 use crate::schedule::{self, SCHEDULE_TICK, Scheduler};
 use crate::secrets::{KeyError, MemorySecretStore, SecretStore, keyring_locked};
 use crate::startup::{OpenError, StartupPlan, open_app_db};
+use crate::storage::InstanceLock;
 
 /// How many commands may wait for the core before senders get [`ErrorCode::Busy`].
 pub const COMMAND_QUEUE: usize = 64;
@@ -666,19 +667,37 @@ fn read_files(paths: &[String]) -> Result<Vec<OutgoingFile>, (ErrorCode, String)
         if !meta.is_file() {
             return Err((ErrorCode::InvalidCommand, format!("file {n} is not a file")));
         }
-        let size = meta.len();
-        total = total.saturating_add(size);
-        if size > SEND_FILE_MAX_BYTES || total > SEND_FILES_TOTAL_MAX_BYTES {
-            return Err((
+        let too_large = || {
+            (
                 ErrorCode::TooLarge,
                 format!(
                     "file {n} is too large: at most {} MiB each and {} MiB in all",
                     SEND_FILE_MAX_BYTES / (1024 * 1024),
                     SEND_FILES_TOTAL_MAX_BYTES / (1024 * 1024)
                 ),
-            ));
+            )
+        };
+        if meta.len() > SEND_FILE_MAX_BYTES
+            || total.saturating_add(meta.len()) > SEND_FILES_TOTAL_MAX_BYTES
+        {
+            return Err(too_large());
         }
-        let data = std::fs::read(path).map_err(not_read)?;
+        // Read at most one byte past the cap: a file that grew since the check still
+        // can't get past it.
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(
+                std::fs::File::open(path).map_err(not_read)?,
+                SEND_FILE_MAX_BYTES.saturating_add(1),
+            ),
+            &mut data,
+        )
+        .map_err(not_read)?;
+        let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        total = total.saturating_add(size);
+        if size > SEND_FILE_MAX_BYTES || total > SEND_FILES_TOTAL_MAX_BYTES {
+            return Err(too_large());
+        }
         let file_name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -988,8 +1007,14 @@ async fn run<B, F, S>(
         "core started"
     );
     let mut startup = Startup::new(plan);
-    startup.open_databases(&backend, &events, &cancel).await;
-    if !cancel.is_cancelled() {
+    // Held until the core stops, after the databases are closed.
+    let instance = startup
+        .hold_instance(&mut commands, &events, &cancel, &drain)
+        .await;
+    if instance.is_some() {
+        startup.open_databases(&backend, &events, &cancel).await;
+    }
+    if instance.is_some() && !cancel.is_cancelled() {
         run_commands(
             &backend,
             &allow,
@@ -1007,6 +1032,7 @@ async fn run<B, F, S>(
     for (_, db) in startup.databases {
         db.close().await;
     }
+    drop(instance);
     tracing::info!("core stopped");
 }
 
@@ -1029,6 +1055,10 @@ struct Startup<S> {
     schedules: Scheduler,
     /// Whether a backend without databases gave its starting schedules.
     schedules_seeded: bool,
+    /// Accounts whose database did not open for a reason of their own (a key gone, a
+    /// file the key doesn't open): Lunfa goes on without them, and Retry tries them
+    /// again. Nothing of theirs is made anew or written over meanwhile.
+    broken: Vec<AccountId>,
 }
 
 /// How often a locked keyring is looked at while startup waits for the user to unlock
@@ -1160,7 +1190,85 @@ impl Progress {
     }
 }
 
+/// How often startup looks again whether the other Lunfa has quit.
+const INSTANCE_POLL: Duration = Duration::from_secs(1);
+
 impl<S: SecretStore> Startup<S> {
+    /// Takes the plan's server directory for this process ([`InstanceLock`]) before
+    /// anything reads it. While another Lunfa holds it, startup stops at `starting` with
+    /// [`ErrorCode::AlreadyRunning`] and nothing reaches the backend: every command but
+    /// the startup ones is refused. It goes on by itself once the other one quits, or at
+    /// Retry. `None` if the core stopped meanwhile; `Some(None)` without a plan (the
+    /// fakes) or on a file system without locks, where it goes on unguarded.
+    async fn hold_instance(
+        &mut self,
+        commands: &mut mpsc::Receiver<Command>,
+        events: &mpsc::Sender<Event>,
+        cancel: &CancellationToken,
+        drain: &CancellationToken,
+    ) -> Option<Option<InstanceLock>> {
+        let Some(plan) = &self.plan else {
+            return Some(None);
+        };
+        let dir = plan.server_dir.clone();
+        loop {
+            match InstanceLock::try_acquire(&dir) {
+                Ok(Some(lock)) => {
+                    if self.progress.retry() {
+                        push_now(events, self.progress.event(None));
+                    }
+                    return Some(Some(lock));
+                }
+                Ok(None) if self.progress.failure.is_none() => {
+                    self.progress.fail(
+                        ErrorCode::AlreadyRunning,
+                        None,
+                        format!(
+                            "Lunfa is already running with this data ({}). Quit the other \
+                             one (a window, or lunfa-cli) and this one goes on by itself",
+                            dir.display()
+                        ),
+                    );
+                    push_now(events, self.progress.event(None));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not check for another Lunfa: going on");
+                    return Some(None);
+                }
+            }
+            let command = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return None,
+                () = drain.cancelled() => return None,
+                command = commands.recv() => match command {
+                    Some(command) => command,
+                    None => return None,
+                },
+                () = tokio::time::sleep(INSTANCE_POLL) => continue,
+            };
+            let request_id = command.request_id();
+            let answer = match command {
+                Command::GetStartupState { .. } => self.progress.event(Some(request_id)),
+                Command::RetryStartup { .. } => {
+                    // Looked at again right away; a new failure is pushed if still held.
+                    self.progress.retry();
+                    self.progress.event(Some(request_id))
+                }
+                _ => Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::AlreadyRunning,
+                    message: "Lunfa is already running with this data; quit the other one \
+                              first"
+                        .to_owned(),
+                },
+            };
+            if !send(events, cancel, answer).await {
+                return None;
+            }
+        }
+    }
+
     fn new(plan: Option<StartupPlan<S>>) -> Self {
         Self {
             plan,
@@ -1172,6 +1280,7 @@ impl<S: SecretStore> Startup<S> {
             keyring_locked: false,
             schedules: Scheduler::default(),
             schedules_seeded: false,
+            broken: Vec::new(),
         }
     }
 
@@ -1255,6 +1364,13 @@ impl<S: SecretStore> Startup<S> {
                         self.databases.push((account.id, db));
                     }
                     Err(OpenError::Cancelled) => return,
+                    // This account only: the others go on (Nico's project lead, 24/12).
+                    Err(err) if only_this_account(&err) => {
+                        if !self.broken.contains(&account.id) {
+                            push(broken_account(&account.id, &err));
+                            self.broken.push(account.id);
+                        }
+                    }
                     Err(err) => {
                         let code = match err {
                             OpenError::Key(KeyError::Timeout(_)) => ErrorCode::Timeout,
@@ -1360,6 +1476,21 @@ async fn run_commands<B: Backend, S: SecretStore>(
             }
             break;
         }
+        // Disappearing messages whose time came go first, wherever the core is: at
+        // startup that is right after each database opens, before the UI reads it (#38).
+        let (next_expiry, gone) = sweep_expired(backend, &startup.databases).await;
+        let mut stopped = false;
+        for event in gone {
+            if !send(events, cancel, event).await {
+                stopped = true;
+                break;
+            }
+        }
+        if stopped {
+            break;
+        }
+        let expiry_wait = next_expiry
+            .map(|at| Duration::from_millis(at.saturating_sub(wall_clock_ms())).min(EXPIRY_TICK));
         // Scheduled sends go out once startup is done. The sleep is at most a tick, so a
         // clock change or a suspend is seen; `due_now` says whether it ends at the send's
         // time.
@@ -1410,6 +1541,7 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
                 continue;
             }
+            () = tokio::time::sleep(expiry_wait.unwrap_or(EXPIRY_TICK)), if expiry_wait.is_some() => continue,
             () = tokio::time::sleep(wait), if due.is_some() => {
                 if due_now && let Some((account, due)) = due {
                     let store = store_for(startup.plan.is_some(), &startup.databases, &account);
@@ -1496,6 +1628,9 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 if retried && startup.progress.state < StartupState::ShowCachedUi {
                     // Not raced against `cancel`: it watches it itself (see above).
                     startup.open_databases(backend, events, cancel).await;
+                } else if !retried && startup.progress.state >= StartupState::ShowCachedUi {
+                    // Startup is past the databases: only the accounts left behind.
+                    startup.retry_broken(backend, events, cancel).await;
                 }
                 continue;
             }
@@ -1551,6 +1686,86 @@ async fn run_commands<B: Backend, S: SecretStore>(
             startup.open_linked(backend, &account, events, cancel).await;
         }
     }
+}
+
+/// The longest the core sleeps before looking at the wall clock again for disappearing
+/// messages, so a clock change or a suspend is seen.
+const EXPIRY_TICK: Duration = Duration::from_secs(60);
+
+fn wall_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// Deletes the disappearing messages whose time came, in every open database, and tells
+/// the backend (#38). Returns when the next one goes, if any is running, and the events
+/// for the UI.
+async fn sweep_expired<B: Backend>(
+    backend: &B,
+    databases: &[(AccountId, AppDb)],
+) -> (Option<u64>, Vec<Event>) {
+    let mut next: Option<u64> = None;
+    let mut events = Vec::new();
+    for (account, db) in databases {
+        let due = match db.next_expiry().await {
+            Ok(due) => due,
+            Err(err) => {
+                tracing::warn!(%account, error = %err, "could not read disappearing timers");
+                continue;
+            }
+        };
+        let Some(due) = due else { continue };
+        let now = wall_clock_ms();
+        if due > now {
+            next = Some(next.map_or(due, |n| n.min(due)));
+            continue;
+        }
+        let crate::db::Expired { removed, requoted } = match db.remove_expired(now).await {
+            Ok(expired) => expired,
+            Err(err) => {
+                tracing::warn!(%account, error = %err, "could not delete disappearing messages");
+                continue;
+            }
+        };
+        tracing::info!(%account, messages = removed.len(), "disappearing messages expired");
+        backend.forget_messages(account, &removed).await;
+        let mut chats: Vec<&ChatId> = Vec::new();
+        for (chat, message) in &removed {
+            events.push(Event::MessageRemoved {
+                account: account.clone(),
+                chat: chat.clone(),
+                message: message.clone(),
+            });
+            if !chats.contains(&chat) {
+                chats.push(chat);
+            }
+        }
+        // Replies that quoted them show again, without the quoted text.
+        for id in &requoted {
+            if let Ok(Some(message)) = db.message(id).await {
+                events.push(Event::MessageUpdated {
+                    account: account.clone(),
+                    message,
+                });
+            }
+        }
+        // Their rows' previews may have shown them.
+        for chat in chats {
+            if let Ok(Some(row)) = db.chat(chat).await {
+                events.push(Event::ChatUpdated {
+                    account: account.clone(),
+                    chat: row,
+                });
+            }
+        }
+        if let Ok(Some(due)) = db.next_expiry().await {
+            next = Some(next.map_or(due, |n| n.min(due)));
+        }
+    }
+    (next, events)
 }
 
 /// Where `account`'s schedules are kept: its database once open; memory for backends
@@ -1628,11 +1843,55 @@ impl<S: SecretStore> Startup<S> {
         events: &mpsc::Sender<Event>,
         cancel: &CancellationToken,
     ) {
+        match self.open_later(backend, account, cancel).await {
+            Ok(()) | Err(OpenError::Cancelled) => {}
+            Err(err) => {
+                tracing::warn!(%account, error = %err, "the new account's app database did not open");
+                let event = startup_error(
+                    ErrorCode::Backend,
+                    format!("account {account}: the app database did not open: {err}"),
+                );
+                if events.try_send(event).is_err() {
+                    tracing::warn!("dropped an error event: the event queue is full or closed");
+                }
+            }
+        }
+    }
+
+    /// Tries again the accounts startup went on without ([`Startup::broken`]). Each one
+    /// that still doesn't open is pushed again as an error with no request id. Its data is
+    /// never made anew: [`open_app_db`] refuses a new key over an existing database.
+    async fn retry_broken<B: Backend>(
+        &mut self,
+        backend: &B,
+        events: &mpsc::Sender<Event>,
+        cancel: &CancellationToken,
+    ) {
+        for account in std::mem::take(&mut self.broken) {
+            match self.open_later(backend, &account, cancel).await {
+                Ok(()) => tracing::info!(%account, "the account's app database opened on retry"),
+                Err(OpenError::Cancelled) => self.broken.push(account),
+                Err(err) => {
+                    push_now(events, broken_account(&account, &err));
+                    self.broken.push(account);
+                }
+            }
+        }
+    }
+
+    /// Opens `account`'s app database outside startup's steps and hands it to the
+    /// backend. `Ok` if it is open already, or there is no plan.
+    async fn open_later<B: Backend>(
+        &mut self,
+        backend: &B,
+        account: &AccountId,
+        cancel: &CancellationToken,
+    ) -> Result<(), OpenError> {
         let Some(plan) = &self.plan else {
-            return;
+            return Ok(());
         };
         if self.databases.iter().any(|(open, _)| open == account) {
-            return;
+            return Ok(());
         }
         // Startup steps were reported at startup; this is not a startup.
         let mut no_steps = |_| {};
@@ -1647,25 +1906,46 @@ impl<S: SecretStore> Startup<S> {
             cancel,
             &mut no_steps,
         );
-        match opening.await {
-            Ok((db, store_key)) => {
-                backend.attach_store_key(account, store_key);
-                backend.attach_app_db(account, db.clone());
-                self.databases.push((account.clone(), db));
-            }
-            Err(OpenError::Cancelled) => {}
-            Err(err) => {
-                tracing::warn!(%account, error = %err, "the new account's app database did not open");
-                let event = startup_error(
-                    ErrorCode::Backend,
-                    format!("account {account}: the app database did not open: {err}"),
-                );
-                if events.try_send(event).is_err() {
-                    tracing::warn!("dropped an error event: the event queue is full or closed");
-                }
-            }
-        }
+        let (db, store_key) = opening.await?;
+        backend.attach_store_key(account, store_key);
+        backend.attach_app_db(account, db.clone());
+        self.databases.push((account.clone(), db));
+        Ok(())
     }
+}
+
+/// Whether `err` is about one account's own data, so startup can go on without it. A
+/// keyring that fails or doesn't answer, a passphrase to ask for, or a new key the
+/// keyring didn't keep concern every account, and stop startup as before.
+fn only_this_account(err: &OpenError) -> bool {
+    match err {
+        OpenError::Key(KeyError::Missing(_) | KeyError::NotAKey(_))
+        | OpenError::Db(_)
+        | OpenError::Storage(_) => true,
+        OpenError::Passphrase(err) => !matches!(
+            err,
+            PassphraseError::WrongPassphrase
+                | PassphraseError::BadPassphrase
+                | PassphraseError::Interrupted
+                | PassphraseError::Random(_)
+        ),
+        OpenError::Key(_)
+        | OpenError::NeedsPassphrase
+        | OpenError::KeyringOnly
+        | OpenError::Cancelled => false,
+    }
+}
+
+/// The error pushed (no request id) for an account startup went on without.
+fn broken_account(account: &AccountId, err: &OpenError) -> Event {
+    tracing::warn!(%account, error = %err, "going on without an account whose database did not open");
+    startup_error(
+        ErrorCode::Backend,
+        format!(
+            "account {account} did not open, so Lunfa goes on without it: {err}. Its data \
+             stays as it is; Retry tries it again"
+        ),
+    )
 }
 
 impl<S: SecretStore> Startup<S> {
