@@ -814,3 +814,4 @@ async fn a_message_removed_for_us_is_gone_with_what_hangs_off_it() {
 }
 
 mod expiry;
+mod view_once;

@@ -222,9 +222,8 @@ pub struct Message {
     pub sent_at_ms: u64,
     /// For our own messages: how far it got. `None` for messages from others.
     pub status: Option<MessageStatus>,
-    /// Its attachments, in the sender's order. Left out of the JSON when empty. Never
-    /// holds view-once media (never cached; its own design later) or stickers (their own
-    /// type later).
+    /// Its attachments, in the sender's order. Left out of the JSON when empty. For
+    /// view-once media see [`MessageExtras::view_once`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentSummary>,
     /// Everything beyond text and attachments (#32): what kind of message it is,
@@ -273,6 +272,16 @@ pub struct MessageExtras {
     /// [`Event::MessageRemoved`](crate::Event::MessageRemoved).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
+    /// View-once media (#38): its one photo or video is in `attachments` (for its kind and
+    /// size), but only [`Command::OpenViewOnce`](crate::Command::OpenViewOnce) shows it,
+    /// once; [`Command::LoadAttachment`](crate::Command::LoadAttachment) answers
+    /// `not_allowed`, thumbnails too. Draw it as a "View photo" button.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub view_once: bool,
+    /// View-once media that was opened, here or on another of our devices, or that we
+    /// sent: `attachments` is empty and its bytes are gone. Draw "Viewed".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub viewed: bool,
 }
 
 /// What kind of message a [`Message`] is, so the timeline knows how to draw it.
@@ -462,6 +471,17 @@ pub enum AttachmentVariant {
     Thumbnail,
     /// The whole file as sent, up to [`ATTACHMENT_DATA_MAX_BYTES`].
     Full,
+}
+
+/// The chat-list preview of view-once media (#38), by its attachment's type; plain
+/// "View-once media" once viewed (the attachment is gone).
+#[must_use]
+pub fn view_once_preview(content_type: Option<&str>) -> &'static str {
+    match content_type {
+        Some(kind) if kind.starts_with("image/") => "View-once photo",
+        Some(kind) if kind.starts_with("video/") => "View-once video",
+        _ => "View-once media",
+    }
 }
 
 /// The MIME type to send a file under, from its name's extension; unknown ones are

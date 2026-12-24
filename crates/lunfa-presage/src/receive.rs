@@ -294,6 +294,10 @@ async fn apply_other(
         }
         return true;
     }
+    if let Some(opened) = crate::view_once::opened_elsewhere(content, live.me) {
+        hand_over(live, mirror::Side::ViewedElsewhere(opened));
+        return true;
+    }
     let removed = convert::deleted_for_me(content, live.me);
     if !removed.is_empty() {
         hand_over(live, mirror::Side::RemovedForMe(removed));
