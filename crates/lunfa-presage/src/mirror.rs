@@ -108,7 +108,9 @@ impl Ringing {
 }
 
 /// How many side items wait for the mirror before the receive loop drops them (the next
-/// backfill still copies texts; a dropped change is lost, and logged).
+/// backfill still copies texts; a dropped change is lost, and logged). The mirror keeps
+/// taking them while its startup copy runs ([`buffering`]), so only a mirror that has
+/// stalled drops any.
 pub(crate) const SIDE_QUEUE: usize = 1024;
 
 /// The mirror task: copies presage's store (all of it until `marker` exists, then only
@@ -136,16 +138,25 @@ pub(crate) async fn run(
         Err(err) => tracing::warn!(error = %err, "could not mark sends cut off last time"),
     }
     let full = !marker.exists();
-    match backfill(
-        live.store(),
-        &live.store_path,
-        live.me,
-        &live.marks,
-        &db,
-        full,
+    // The receive loop keeps handing over while the copy runs (a first full copy of a
+    // big store takes a while, and the messages queued while Lunfa was closed arrive
+    // meanwhile): held here, in order, rather than left to fill the queue, where the
+    // receive loop would drop them and a dropped change is lost.
+    let mut early = std::collections::VecDeque::new();
+    let backfilled = buffering(
+        backfill(
+            live.store(),
+            &live.store_path,
+            live.me,
+            &live.marks,
+            &db,
+            full,
+        ),
+        &mut side,
+        &mut early,
     )
-    .await
-    {
+    .await;
+    match backfilled {
         Ok(done) => {
             tracing::info!(
                 chats = done.chats,
@@ -173,6 +184,24 @@ pub(crate) async fn run(
     let mut waiting: Vec<Message> = Vec::new();
     let mut names = history::Names::default();
     let mut ringing = Ringing::default();
+    if !early.is_empty() {
+        tracing::debug!(items = early.len(), "saving what arrived during the copy");
+    }
+    for item in early {
+        if let Err(err) = self::side(
+            &db,
+            &live,
+            &mut names,
+            &mut ringing,
+            &updates,
+            &account,
+            item,
+        )
+        .await
+        {
+            tracing::warn!(error = %err, "could not save a change to the app database");
+        }
+    }
     loop {
         let job = tokio::select! {
             job = jobs.recv() => match job {
@@ -231,6 +260,23 @@ pub(crate) async fn run(
         };
         if let Err(err) = saved {
             tracing::warn!(error = %err, "could not save an update to the app database");
+        }
+    }
+}
+
+/// Runs `work` while moving everything `side` receives meanwhile into `early`, so the
+/// queue never fills while `work` runs.
+async fn buffering<T, I>(
+    work: impl std::future::Future<Output = T>,
+    side: &mut mpsc::Receiver<I>,
+    early: &mut std::collections::VecDeque<I>,
+) -> T {
+    let mut work = std::pin::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut work => return done,
+            Some(item) = side.recv() => early.push_back(item),
         }
     }
 }
@@ -773,6 +819,27 @@ pub(crate) fn db_failed(err: lunfa_core::db::DbError) -> BackendError {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn what_arrives_during_the_startup_copy_is_kept_in_order() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut early = std::collections::VecDeque::new();
+        // Ten items while the "copy" runs, through a queue that holds two: none dropped.
+        let work = async {
+            for n in 0..10 {
+                tx.send(n).await.unwrap();
+            }
+            "copied"
+        };
+        assert_eq!(buffering(work, &mut rx, &mut early).await, "copied");
+        // The last ones may still wait in the queue: the loop after the copy takes them,
+        // after the held ones.
+        drop(tx);
+        while let Some(n) = rx.recv().await {
+            early.push_back(n);
+        }
+        assert_eq!(early, (0..10).collect::<Vec<_>>());
+    }
+
     use lunfa_core::db::{APP_DB_FILE, DbKey};
     use lunfa_core::{ChatId, MessageExtras, MessageId};
     use presage::libsignal_service::content::ContentBody;

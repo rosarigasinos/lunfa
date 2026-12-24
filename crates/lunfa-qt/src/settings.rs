@@ -44,6 +44,10 @@ struct UiSettings {
     notify_muted_mentions: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notify_muted_replies: Option<bool>,
+    /// Minutes without use before the window locks itself (with the app lock on); 0 or
+    /// none is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_lock_minutes: Option<u32>,
     /// Shortcut overrides: action id → keys ("" turns one off).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     shortcuts: BTreeMap<String, String>,
@@ -57,6 +61,15 @@ pub(crate) fn load_shortcuts(path: &Path) -> BTreeMap<String, String> {
         .and_then(|text| serde_json::from_str::<UiSettings>(&text).ok())
         .map(|settings| settings.shortcuts)
         .unwrap_or_default()
+}
+
+/// The auto-lock minutes saved in `path`; 0 (off) when missing or invalid.
+pub(crate) fn load_auto_lock(path: &Path) -> u32 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<UiSettings>(&text).ok())
+        .and_then(|settings| settings.auto_lock_minutes)
+        .unwrap_or(0)
 }
 
 /// The notification settings saved in `path`; what's missing takes its default. A file
@@ -122,6 +135,8 @@ pub(crate) enum Change {
     Prefs(Prefs),
     /// All the shortcut overrides (`Shortcuts::overrides`).
     Shortcuts(BTreeMap<String, String>),
+    /// The auto-lock minutes (0 is off).
+    AutoLock(u32),
 }
 
 /// The newest of each kind of change in a burst: only those need writing.
@@ -129,6 +144,7 @@ pub(crate) enum Change {
 struct Pending {
     prefs: Option<Prefs>,
     shortcuts: Option<BTreeMap<String, String>>,
+    auto_lock: Option<u32>,
 }
 
 impl Pending {
@@ -136,6 +152,7 @@ impl Pending {
         match change {
             Change::Prefs(prefs) => self.prefs = Some(prefs),
             Change::Shortcuts(shortcuts) => self.shortcuts = Some(shortcuts),
+            Change::AutoLock(minutes) => self.auto_lock = Some(minutes),
         }
     }
 }
@@ -161,6 +178,9 @@ fn save(path: &Path, pending: Pending) -> Result<()> {
     }
     if let Some(shortcuts) = pending.shortcuts {
         settings.shortcuts = shortcuts;
+    }
+    if let Some(minutes) = pending.auto_lock {
+        settings.auto_lock_minutes = Some(minutes);
     }
     let text = serde_json::to_string_pretty(&settings).context("encoding the settings")?;
     if let Some(dir) = path.parent() {
@@ -222,6 +242,7 @@ mod tests {
         Pending {
             prefs: Some(prefs),
             shortcuts: None,
+            auto_lock: None,
         }
     }
 
@@ -321,6 +342,20 @@ mod tests {
         // A bad file is replaced by the next save.
         save(&path, prefs(NAME_ONLY)).unwrap();
         assert_eq!(load(&path), NAME_ONLY);
+    }
+
+    #[test]
+    fn auto_lock_is_off_until_saved_and_keeps_the_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        assert_eq!(load_auto_lock(&path), 0, "no file: off");
+        save(&path, prefs(NAME_ONLY)).unwrap();
+        assert_eq!(load_auto_lock(&path), 0, "not saved yet: off");
+        let mut pending = Pending::default();
+        pending.add(Change::AutoLock(5));
+        save(&path, pending).unwrap();
+        assert_eq!(load_auto_lock(&path), 5);
+        assert_eq!(load(&path), NAME_ONLY, "the notification settings stay");
     }
 
     #[test]

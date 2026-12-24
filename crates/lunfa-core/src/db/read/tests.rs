@@ -718,6 +718,14 @@ async fn messages_read_between_two_marks_are_others_newest_first_capped() {
 
     let row = db.chat(&group).await.unwrap().unwrap();
     assert_eq!(row.title, "Asado");
+    // The same row the chat list has, read on its own.
+    let listed = db
+        .chats()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == group);
+    assert_eq!(Some(&row), listed.as_ref());
     assert!(db.chat(&chat_id("aci:nadie")).await.unwrap().is_none());
     db.close().await;
 }
