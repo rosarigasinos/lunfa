@@ -113,12 +113,6 @@ impl UiHub {
             } => self.app_lock_reported(request_id, enabled, locked),
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}
-            // The UI doesn't react or delete yet (composer work, M2).
-            Event::Reacted { .. }
-            | Event::MessageDeleted { .. }
-            | Event::MessageRemoved { .. }
-            | Event::TypingSent { .. }
-            | Event::Typing { .. } => {}
             Event::Scheduled {
                 request_id,
                 account,
@@ -148,6 +142,16 @@ impl UiHub {
             Event::ScheduledUpdated { account, scheduled } => {
                 self.schedule_upserted(account, scheduled, true);
             }
+            Event::TypingSent { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
+            Event::Typing {
+                account,
+                chat,
+                person,
+                name,
+                typing,
+            } => self.someone_typing(account, chat, person, name, typing),
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {
@@ -308,17 +312,19 @@ impl UiHub {
                 request_id,
                 account,
                 message,
-            } => {
-                match self.pending.remove(&request_id) {
-                    Some(Pending::Send { local }) if self.account.as_ref() == Some(&account) => {
-                        let ops = self.timeline.replace(&*self.clock, &local, message);
-                        self.sink.messages(ops);
-                    }
-                    // The message itself is pushed as MessageAdded.
-                    Some(Pending::SendScheduledNow(id)) => self.scheduled_gone(&account, &id),
-                    _ => {}
+            } => match self.pending.remove(&request_id) {
+                Some(Pending::Send { local }) if self.account.as_ref() == Some(&account) => {
+                    let ops = self.timeline.replace(&*self.clock, &local, message);
+                    self.sink.messages(ops);
                 }
-            }
+                Some(Pending::SendFiles) if self.account.as_ref() == Some(&account) => {
+                    let ops = self.timeline.add_newest(&*self.clock, message);
+                    self.sink.messages(ops);
+                }
+                // The message itself is pushed as MessageAdded.
+                Some(Pending::SendScheduledNow(id)) => self.scheduled_gone(&account, &id),
+                _ => {}
+            },
             Event::MessageAdded { account, message } => {
                 if self.account.as_ref() != Some(&account) {
                     // Another account: a notification, if it's someone else's message.
@@ -345,6 +351,39 @@ impl UiHub {
                 self.pending.remove(&request_id);
                 if self.account.as_ref() == Some(&account) {
                     let ops = self.timeline.update(&*self.clock, message);
+                    self.sink.messages(ops);
+                }
+            }
+            // Our reaction: the pushed MessageUpdated draws it too, from any device.
+            Event::Reacted {
+                request_id,
+                account,
+                message,
+            } => {
+                self.pending.remove(&request_id);
+                if self.account.as_ref() == Some(&account) {
+                    let ops = self.timeline.update(&*self.clock, message);
+                    self.sink.messages(ops);
+                }
+            }
+            // Drawn from the push that follows: MessageUpdated (deleted for everyone) or
+            // MessageRemoved (only for us).
+            Event::MessageDeleted { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
+            Event::MessageRemoved {
+                account,
+                chat,
+                message,
+            } => {
+                if self.account.as_ref() == Some(&account) && self.timeline.chat() == Some(&chat) {
+                    if self.editing.as_ref() == Some(&message) {
+                        self.cancel_edit();
+                    }
+                    if self.replying.as_ref() == Some(&message) {
+                        self.cancel_reply();
+                    }
+                    let ops = self.timeline.remove(&*self.clock, &message);
                     self.sink.messages(ops);
                 }
             }
@@ -418,8 +457,25 @@ impl UiHub {
                     Some(Pending::Schedule) => format!("Scheduling: {message}"),
                     // The core keeps it, failed, and pushes that: told there.
                     Some(Pending::SendScheduledNow(_)) => return,
+                    // Typing is a courtesy: never an error bar for it.
+                    Some(Pending::Typing) => {
+                        tracing::debug!(?code, "set_typing failed");
+                        return;
+                    }
                     Some(Pending::Edit) if code == ErrorCode::NotAllowed => {
                         format!("Couldn't edit the message: {message}")
+                    }
+                    Some(Pending::SendFiles) => send_failure_text(code, message),
+                    Some(Pending::React) => format!("Couldn't react: {message}"),
+                    Some(Pending::Delete { for_everyone: true })
+                        if code == ErrorCode::NotAllowed =>
+                    {
+                        String::from(
+                            "Couldn't delete it for everyone: Signal only allows that for a day after sending.",
+                        )
+                    }
+                    Some(Pending::Delete { .. }) => {
+                        format!("Couldn't delete the message: {message}")
                     }
                     Some(Pending::Send { local }) => {
                         let ops = self.timeline.fail(&*self.clock, &local);
