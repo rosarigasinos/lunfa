@@ -69,6 +69,8 @@ pub const DEMO_ATTACHMENT_CHAT: &str = "chat-sofia";
 pub const DEMO_ATTACHMENT_MESSAGE: &str = "chat-sofia-0000";
 /// The picture in [`DEMO_ATTACHMENT_MESSAGE`].
 pub const DEMO_ATTACHMENT: &str = "sofia-sunset";
+/// How long the live demo's phone takes to scan the link code (#213).
+pub const DEMO_LINK_DELAY: Duration = Duration::from_secs(4);
 /// How long the demo takes to "download" an attachment the first time.
 pub const DEMO_FETCH_DELAY: Duration = Duration::from_millis(400);
 /// How long the demo takes to load an attachment already "downloaded".
@@ -1063,12 +1065,18 @@ impl Backend for FakeBackend {
     async fn link_device(
         &self,
         _device_name: &str,
+        history: bool,
         on_url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError> {
         self.check()?;
         on_url(FAKE_LINK_URL.to_owned());
         if self.link == LinkBehaviour::Hang {
             std::future::pending::<()>().await;
+        }
+        if self.live {
+            // As long as a person takes to scan the code, so the UI's waiting screen and
+            // its Cancel button can be seen.
+            tokio::time::sleep(DEMO_LINK_DELAY).await;
         }
         let mut accounts = self.accounts.borrow_mut();
         let slot = format!("fake-{}", accounts.len().saturating_add(1));
@@ -1078,7 +1086,7 @@ impl Backend for FakeBackend {
         let account = AccountSummary { id, name };
         accounts.push(account.clone());
         drop(accounts);
-        if self.live {
+        if self.live && history {
             self.schedule_history_import(&account.id);
         }
         Ok(account)

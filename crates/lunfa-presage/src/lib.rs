@@ -145,6 +145,8 @@ pub struct PresageBackend {
     /// Accounts linked in this run. Their stores stay plain until the next start: the
     /// link's manager and history transfer may still hold them open.
     linked_this_run: RefCell<HashSet<AccountId>>,
+    /// The slot a link is filling now, so a cancelled one can be cleaned up (#213).
+    linking_now: RefCell<Option<AccountId>>,
     /// When we last told each chat we were typing ([`typing`]).
     typing_sent: typing::TypingSent,
     /// Per account, keeps the app database in step ([`mirror`]) once it and the account
@@ -180,6 +182,7 @@ impl PresageBackend {
             app_dbs: RefCell::new(HashMap::new()),
             store_keys: RefCell::new(HashMap::new()),
             linked_this_run: RefCell::new(HashSet::new()),
+            linking_now: RefCell::new(None),
             typing_sent: RefCell::default(),
             mirrors: RefCell::new(HashMap::new()),
             sides: RefCell::new(HashMap::new()),
@@ -224,9 +227,14 @@ impl Backend for PresageBackend {
     async fn link_device(
         &self,
         device_name: &str,
+        history: bool,
         on_url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError> {
-        Box::pin(self.link(device_name, on_url)).await
+        Box::pin(self.link(device_name, history, on_url)).await
+    }
+
+    async fn link_abandoned(&self) {
+        self.forget_link();
     }
 
     async fn chats(&self, account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {

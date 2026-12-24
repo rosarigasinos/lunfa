@@ -442,7 +442,23 @@ pub async fn dispatch<B: Backend>(
             request_id,
             device_name,
             timeout_secs,
-        } => link_device(backend, request_id, &device_name, timeout_secs, progress).await,
+            history,
+        } => {
+            let link = LinkRequest {
+                request_id,
+                device_name: &device_name,
+                timeout_secs,
+                history,
+            };
+            link_device(backend, link, progress).await
+        }
+        // Links run beside the loop in `run`, which answers this while one runs; here
+        // none does.
+        Command::CancelLink { request_id, link } => Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::NotFound,
+            message: format!("no link {link} is running"),
+        },
         Command::LoadAttachment {
             request_id,
             account,
@@ -480,13 +496,25 @@ pub async fn dispatch<B: Backend>(
     }
 }
 
+/// A [`Command::LinkDevice`]'s fields.
+struct LinkRequest<'a> {
+    request_id: RequestId,
+    device_name: &'a str,
+    timeout_secs: u32,
+    history: bool,
+}
+
 async fn link_device<B: Backend>(
     backend: &B,
-    request_id: RequestId,
-    device_name: &str,
-    timeout_secs: u32,
+    link: LinkRequest<'_>,
     progress: &mut dyn FnMut(Event),
 ) -> Event {
+    let LinkRequest {
+        request_id,
+        device_name,
+        timeout_secs,
+        history,
+    } = link;
     let name_chars = device_name.chars().count();
     if device_name.trim().is_empty()
         || name_chars > DEVICE_NAME_MAX_CHARS
@@ -510,17 +538,25 @@ async fn link_device<B: Backend>(
         });
     };
     let limit = Duration::from_secs(u64::from(timeout_secs));
-    match tokio::time::timeout(limit, backend.link_device(device_name, &mut on_url)).await {
+    let linked = tokio::time::timeout(
+        limit,
+        backend.link_device(device_name, history, &mut on_url),
+    )
+    .await;
+    match linked {
         Ok(Ok(account)) => Event::Linked {
             request_id,
             account,
         },
         Ok(Err(err)) => backend_error(request_id, err),
-        Err(_) => Event::Error {
-            request_id: Some(request_id),
-            code: ErrorCode::Timeout,
-            message: format!("no phone scanned the code within {timeout_secs} s"),
-        },
+        Err(_) => {
+            backend.link_abandoned().await;
+            Event::Error {
+                request_id: Some(request_id),
+                code: ErrorCode::Timeout,
+                message: format!("no phone scanned the code within {timeout_secs} s"),
+            }
+        }
     }
 }
 
@@ -1449,6 +1485,8 @@ async fn run_commands<B: Backend, S: SecretStore>(
     // in the demo, a CDN round trip on Signal) must not hold up opening a chat.
     let mut loading = FuturesUnordered::new();
     let mut waiting: VecDeque<Command> = VecDeque::new();
+    // A link runs beside the other commands too (#213): it waits minutes for a phone.
+    let mut linking: Option<Linking<'_>> = None;
     loop {
         let waits = startup.progress.waits_on_backend();
         let seen = startup.progress.seen;
@@ -1532,6 +1570,23 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
                 continue;
             }
+            event = poll_link(&mut linking), if linking.is_some() => {
+                let tried_first = linking.take().and_then(|link| link.tried_first);
+                let linked = match &event {
+                    Event::Linked { account, .. } => Some(account.id.clone()),
+                    _ => None,
+                };
+                if !send(events, cancel, event).await {
+                    break;
+                }
+                // Not again if it was tried before the link and failed: that was said once.
+                if let Some(account) = linked
+                    && tried_first.as_ref() != Some(&account)
+                {
+                    startup.open_linked(backend, &account, events, cancel).await;
+                }
+                continue;
+            }
             Some(event) = loading.next(), if !loading.is_empty() => {
                 if let Some(next) = waiting.pop_front() {
                     loading.push(Box::pin(load_attachment(backend, allow, next)));
@@ -1580,8 +1635,72 @@ async fn run_commands<B: Backend, S: SecretStore>(
             }
             continue;
         }
-        // A new account whose database was opened before its link (#28).
-        let mut tried_first: Option<AccountId> = None;
+        if let Command::CancelLink { request_id, link } = command {
+            let answer = match &linking {
+                Some(running) if running.request_id == link => {
+                    // Dropping the future stops the link; then what it began goes.
+                    linking = None;
+                    backend.link_abandoned().await;
+                    tracing::info!("the link was cancelled");
+                    let stopped = Event::Error {
+                        request_id: Some(link),
+                        code: ErrorCode::Cancelled,
+                        message: "the link was cancelled".to_owned(),
+                    };
+                    if !send(events, cancel, stopped).await {
+                        break;
+                    }
+                    Event::LinkCancelled { request_id }
+                }
+                _ => Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::NotFound,
+                    message: format!("no link {link} is running"),
+                },
+            };
+            if !send(events, cancel, answer).await {
+                break;
+            }
+            continue;
+        }
+        if let Command::LinkDevice { request_id, .. } = &command {
+            let request_id = *request_id;
+            if linking.is_some() {
+                let busy = Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::Busy,
+                    message: "a link is already running: cancel it first".to_owned(),
+                };
+                if !send(events, cancel, busy).await {
+                    break;
+                }
+                continue;
+            }
+            // A new account's database (and so its key) comes before the link, so the
+            // backend's own store is encrypted from its first write (#28).
+            let mut tried_first = None;
+            if let Some(account) = backend.link_slot().await {
+                startup.open_linked(backend, &account, events, cancel).await;
+                tried_first = Some(account);
+            }
+            linking = Some(Linking {
+                request_id,
+                tried_first,
+                run: Box::pin(async move {
+                    // Progress (the QR code's URL) must not wait on a slow reader, so it
+                    // is queued without waiting; the queue holds EVENT_QUEUE events.
+                    let mut progress = |event: Event| {
+                        if events.try_send(event).is_err() {
+                            tracing::warn!(
+                                "dropped a progress event: the event queue is full or closed"
+                            );
+                        }
+                    };
+                    dispatch(backend, allow, command, &mut progress).await
+                }),
+            });
+            continue;
+        }
         let event = match command {
             Command::GetStartupState { request_id } => startup.progress.event(Some(request_id)),
             Command::UsePassphrase {
@@ -1659,45 +1778,34 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 answer
             }
             command => {
-                // A new account's database (and so its key) comes before the link, so the
-                // backend's own store is encrypted from its first write (#28).
-                if matches!(command, Command::LinkDevice { .. })
-                    && let Some(account) = backend.link_slot().await
-                {
-                    startup.open_linked(backend, &account, events, cancel).await;
-                    tried_first = Some(account);
-                }
-                // Progress must not wait on a slow reader inside the command, so it is
-                // queued without waiting; the queue holds EVENT_QUEUE events and progress
-                // is rare.
-                let mut progress = |event: Event| {
-                    if events.try_send(event).is_err() {
-                        tracing::warn!(
-                            "dropped a progress event: the event queue is full or closed"
-                        );
-                    }
-                };
-                // A long command (link_device) still stops on shutdown.
+                // Commands send no progress: only links do, and they run above.
+                let mut no_progress = |_: Event| {};
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
-                    event = dispatch(backend, allow, command, &mut progress) => event,
+                    event = dispatch(backend, allow, command, &mut no_progress) => event,
                 }
             }
-        };
-        let linked = match &event {
-            Event::Linked { account, .. } => Some(account.id.clone()),
-            _ => None,
         };
         if !send(events, cancel, event).await {
             break;
         }
-        // Not again if it was tried before the link and failed: that was said once.
-        if let Some(account) = linked
-            && tried_first.as_ref() != Some(&account)
-        {
-            startup.open_linked(backend, &account, events, cancel).await;
-        }
+    }
+}
+
+/// A [`Command::LinkDevice`] running beside the other commands.
+struct Linking<'a> {
+    request_id: RequestId,
+    /// The new account whose database was opened before the link (#28).
+    tried_first: Option<AccountId>,
+    run: std::pin::Pin<Box<dyn std::future::Future<Output = Event> + 'a>>,
+}
+
+/// The running link's answer; pending while there is none.
+async fn poll_link(linking: &mut Option<Linking<'_>>) -> Event {
+    match linking {
+        Some(link) => link.run.as_mut().await,
+        None => std::future::pending().await,
     }
 }
 

@@ -37,6 +37,7 @@ impl Backend for Recorder {
     async fn link_device(
         &self,
         _device_name: &str,
+        _history: bool,
         _on_url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError> {
         Err(BackendError::unsupported("not here"))

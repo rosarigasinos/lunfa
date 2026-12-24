@@ -252,6 +252,19 @@ Not possible on Signal, because they depend on the server or the protocol: bigge
 uploads, custom or animated emoji, message effects, emoji status, stories features,
 gifts, badges, last-seen options, and enforced no-forwarding.
 
+## Linking (#213)
+
+- **From the app:** a first-run screen shows the QR code, which the UI draws from the
+  `sgnl://linkdevice` URL. The URL is never logged.
+- **History is a choice:** `link_device{history}` asks the phone for Link & Sync, and
+  the phone still asks the person. Its progress shows as `history_import`.
+- **The app stays usable while it waits:** the link runs beside the other commands, one
+  at a time (a second answers `busy`).
+- **Cancel leaves nothing behind:** `cancel_link` stops it, the link answers
+  `cancelled`, and the half-made store and its marker are removed. The new account's
+  app database stays, empty, for the next link.
+- **Production linking stays refused** until Nico decides otherwise.
+
 ## Startup
 
 A visible state machine:

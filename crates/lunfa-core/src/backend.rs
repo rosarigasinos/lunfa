@@ -247,17 +247,26 @@ pub trait Backend {
     async fn accounts(&self) -> Result<Vec<AccountSummary>, BackendError>;
 
     /// Links a new account as a secondary device. Calls `on_url` once with the
-    /// `sgnl://linkdevice` URL to show as a QR code, then waits for the phone. The core
-    /// applies the timeout; implementations just wait.
+    /// `sgnl://linkdevice` URL to show as a QR code, then waits for the phone. With
+    /// `history`, the URL asks the phone for its message history (Link & Sync), whose
+    /// progress the backend pushes as [`Update::HistoryImport`]. The core applies the
+    /// timeout and may drop the future to cancel it (then calls
+    /// [`Backend::link_abandoned`]); implementations just wait.
     ///
     /// # Errors
     ///
-    /// Returns [`BackendError`] if linking is refused or fails.
+    /// Returns [`BackendError`] if linking is refused (`not_allowed`) or fails.
     async fn link_device(
         &self,
         device_name: &str,
+        history: bool,
         on_url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError>;
+
+    /// A [`Backend::link_device`] was cancelled or timed out and its future dropped:
+    /// remove whatever it began (a half-made store), so no account is left behind. The
+    /// default does nothing.
+    async fn link_abandoned(&self) {}
 
     /// An account's chats, most recent activity first.
     ///

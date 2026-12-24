@@ -322,6 +322,7 @@ fn link(
         request_id: RequestId(1),
         device_name,
         timeout_secs,
+        history,
     };
     let answer = client.request(command, |event| {
         if let Event::LinkUrl { url, .. } = event {

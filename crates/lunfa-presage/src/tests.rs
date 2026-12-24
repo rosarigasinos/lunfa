@@ -344,10 +344,28 @@ fn an_unregistered_store_opens_and_lists_no_accounts() {
 }
 
 #[test]
+fn a_stopped_link_leaves_no_store_or_marker_behind() {
+    let (_root, b) = backend(Server::Staging);
+    let account = slot(1).unwrap();
+    let path = b.store_path(&account);
+    let marker = b.linking_marker(&account);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"half made").unwrap();
+    std::fs::write(&marker, b"").unwrap();
+    *b.linking_now.borrow_mut() = Some(account.clone());
+    block_on(b.link_abandoned());
+    assert!(!path.exists() && !marker.exists());
+    assert!(block_on(b.accounts()).unwrap().is_empty());
+    // Only once: nothing is running any more.
+    assert!(b.linking_now.borrow().is_none());
+}
+
+#[test]
 fn production_linking_is_refused_before_touching_the_network_or_disk() {
     let (_root, b) = backend(Server::Production);
     let mut urls = Vec::new();
-    let err = block_on(b.link_device("Lunfa", &mut |url| urls.push(url))).unwrap_err();
+    let err = block_on(b.link_device("Lunfa", true, &mut |url| urls.push(url))).unwrap_err();
+    assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
     assert!(
         err.message
             .contains("linking to production is not allowed yet"),
@@ -364,7 +382,7 @@ fn production_linking_with_history_is_refused_and_reports_nothing() {
     let (report_tx, report_rx) = std::sync::mpsc::channel();
     let b = PresageBackend::new(Server::Production, dir).with_history_transfer(report_tx);
     let mut urls = Vec::new();
-    let err = block_on(b.link_device("Lunfa", &mut |url| urls.push(url))).unwrap_err();
+    let err = block_on(b.link_device("Lunfa", true, &mut |url| urls.push(url))).unwrap_err();
     assert!(
         err.message
             .contains("linking to production is not allowed yet"),
