@@ -47,6 +47,8 @@ enum Pending {
     ListChats,
     /// Changing the open chat's disappearing-message timer (#38).
     ChatTimer,
+    /// Accept, block, unblock or delete the open chat (#208).
+    ChatAction(requests::ChatAction),
     /// The shown account's connection state.
     ConnectionState,
     /// Show log.
@@ -131,6 +133,7 @@ mod files;
 mod lock;
 mod messages;
 mod notifications;
+mod requests;
 mod schedule;
 mod shortcuts;
 mod startup;
@@ -274,6 +277,8 @@ pub(crate) struct UiHub {
     /// words ("1 week", "" when off).
     current_chat_timer: i32,
     current_chat_timer_text: String,
+    /// What stands in for the composer in the open chat: "request", "blocked" or "".
+    current_chat_gate: String,
     current_chat_typing: String,
     has_older: bool,
     loading_older: bool,
@@ -458,6 +463,7 @@ impl UiHub {
             current_chat_muted: false,
             current_chat_timer: 0,
             current_chat_timer_text: String::new(),
+            current_chat_gate: String::new(),
             current_chat_typing: String::new(),
             has_older: false,
             loading_older: false,
@@ -713,6 +719,13 @@ impl UiHub {
     qproperty!(
         "currentChatTimerText",
         Member = current_chat_timer_text,
+        Notify = current_chat_changed
+    );
+    // A message request ("request") or a blocked chat ("blocked"): a bar with what to do
+    // stands in for the composer (#208). "" otherwise.
+    qproperty!(
+        "currentChatGate",
+        Member = current_chat_gate,
         Notify = current_chat_changed
     );
     // The open chat's scheduled sends (#39), soonest first, as JSON: [{key, text, when,
@@ -1131,6 +1144,34 @@ impl UiHub {
     #[qslot]
     fn close_chat(&mut self) {
         chats::close_chat(self);
+    }
+
+    /// Accepts a message request: we can reply, and they see receipts.
+    /// `account` and `chat`: the ids the bar showed (currentAccount, currentChatId).
+    #[qslot]
+    fn accept_chat(&mut self, account: String, chat: String) {
+        requests::act(self, requests::ChatAction::Accept, &account, &chat);
+    }
+
+    /// Blocks the person; the chat stays, with Unblock.
+    /// `account` and `chat`: the ids the bar showed (currentAccount, currentChatId).
+    #[qslot]
+    fn block_chat(&mut self, account: String, chat: String) {
+        requests::act(self, requests::ChatAction::Block, &account, &chat);
+    }
+
+    /// Unblocks the person (which accepts the chat too).
+    /// `account` and `chat`: the ids the bar showed (currentAccount, currentChatId).
+    #[qslot]
+    fn unblock_chat(&mut self, account: String, chat: String) {
+        requests::act(self, requests::ChatAction::Unblock, &account, &chat);
+    }
+
+    /// Deletes a chat and its messages from all our devices.
+    /// `account` and `chat`: the ids the bar showed (currentAccount, currentChatId).
+    #[qslot]
+    fn delete_chat(&mut self, account: String, chat: String) {
+        requests::act(self, requests::ChatAction::Delete, &account, &chat);
     }
 
     /// Shows only the chats whose name contains `text` (type-to-search); "" shows all.

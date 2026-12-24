@@ -235,6 +235,7 @@ pub async fn dispatch<B: Backend>(
             files,
             text,
             quote,
+            view_once,
         } => {
             if files.is_empty() || files.len() > SEND_FILES_MAX {
                 return invalid(
@@ -252,6 +253,12 @@ pub async fn dispatch<B: Backend>(
                 return invalid(
                     request_id,
                     format!("a caption has at most {TEXT_MAX_CHARS} characters"),
+                );
+            }
+            if view_once && !is_view_once_media(&files, &text) {
+                return invalid(
+                    request_id,
+                    "view-once is for one photo or video, with no caption".to_owned(),
                 );
             }
             if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat).await
@@ -275,10 +282,20 @@ pub async fn dispatch<B: Backend>(
                     };
                 }
             };
-            match backend
-                .send_files(&account, &chat, &text, read, quote.as_ref())
-                .await
-            {
+            let sent = if view_once {
+                // One file: checked above.
+                let Some(file) = read.into_iter().next() else {
+                    return invalid(request_id, "no file to send".to_owned());
+                };
+                backend
+                    .send_view_once(&account, &chat, file, quote.as_ref())
+                    .await
+            } else {
+                backend
+                    .send_files(&account, &chat, &text, read, quote.as_ref())
+                    .await
+            };
+            match sent {
                 Ok(message) => Event::MessageSent {
                     request_id,
                     account,
@@ -534,6 +551,24 @@ pub async fn dispatch<B: Backend>(
                     data: crate::base64::encode(&bytes.data),
                 }
             }
+            Err(err) => backend_error(request_id, err),
+        },
+        Command::OpenViewOnce {
+            request_id,
+            account,
+            chat,
+            message,
+        } => match backend.open_view_once(&account, &chat, &message).await {
+            // No size check here: by now the backend has forgotten the media, so it must
+            // refuse what is too large itself, before marking it viewed.
+            Ok(bytes) => Event::ViewOnceOpened {
+                request_id,
+                account,
+                chat,
+                message,
+                content_type: bytes.content_type,
+                data: crate::base64::encode(&bytes.data),
+            },
             Err(err) => backend_error(request_id, err),
         },
     }
@@ -811,6 +846,16 @@ fn read_files(paths: &[String]) -> Result<Vec<OutgoingFile>, (ErrorCode, String)
         });
     }
     Ok(read)
+}
+
+/// Whether a [`Command::SendFiles`] may go as view-once media: one photo or video, by its
+/// name, and no caption.
+fn is_view_once_media(files: &[String], text: &str) -> bool {
+    let [file] = files else {
+        return false;
+    };
+    let kind = crate::content_type_for(file);
+    text.is_empty() && (kind.starts_with("image/") || kind.starts_with("video/"))
 }
 
 fn backend_error(request_id: RequestId, err: BackendError) -> Event {

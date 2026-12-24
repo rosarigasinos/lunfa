@@ -465,6 +465,9 @@ impl Importer<'_> {
                     mentions: mentions.clone(),
                     // Disappearing messages are left out of imports (as Signal does).
                     expire_timer_s: None,
+                    // And view-once media (`ViewOnceMessage` items are skipped).
+                    view_once: false,
+                    viewed: false,
                 },
             })
             .await?;

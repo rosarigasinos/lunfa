@@ -63,6 +63,21 @@ Rectangle {
     property string timerText: ""
     property string timerChoices: "[]"
     signal timerChosen(int seconds)
+    // A message request ("request") or a blocked chat ("blocked"): a bar with what to do
+    // stands in for the composer (hub.rs, currentChatGate; #208).
+    property string gate: ""
+    // The account whose chat this is (hub.rs, currentAccount): the actions name it and the
+    // chat as they were when the person chose, whatever shows by then.
+    property string account: ""
+    signal acceptRequested(string account, string chat)
+    signal blockRequested(string account, string chat)
+    signal unblockRequested(string account, string chat)
+    signal deleteChatRequested(string account, string chat)
+    // Accepted or unblocked: the composer is back, ready to type.
+    onGateChanged: {
+        if (pane.gate === "" && pane.open)
+            Qt.callLater(composer.focusField)
+    }
 
     // Editing (Up in an empty composer): the edited message's text as it was, "" when not
     // editing. function() -> the text to edit, or "" (hub.rs, editLast).
@@ -727,7 +742,7 @@ Rectangle {
         // A notice (something worked) rather than an error.
         property bool notice: false
         readonly property bool shown: message.length > 0
-        anchors { left: parent.left; right: parent.right; bottom: composer.top }
+        anchors { left: parent.left; right: parent.right; bottom: requestBar.visible ? requestBar.top : composer.top }
         height: shown ? errorRow.implicitHeight + 16 : 0
         clip: true
         visible: height > 0
@@ -803,11 +818,85 @@ Rectangle {
         }
     }
 
+    RequestBar {
+        id: requestBar
+        visible: pane.open && pane.gate !== ""
+        anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+        height: visible ? implicitHeight : 0
+        gate: pane.gate
+        name: pane.title
+        onAcceptRequested: pane.acceptRequested(pane.account, pane.chatId)
+        onBlockRequested: chatActionDialog.ask("block")
+        onUnblockRequested: chatActionDialog.ask("unblock")
+        onDeleteRequested: chatActionDialog.ask("delete")
+    }
+
+    // Block, Unblock and Delete ask first: each reaches our other devices, and Delete
+    // can't be undone (Signal Desktop asks for all three).
+    Dialog {
+        id: chatActionDialog
+        property string action: ""
+        property string account: ""
+        property string chat: ""
+        property string name: ""
+        function ask(what) {
+            action = what
+            account = pane.account
+            chat = pane.chatId
+            name = pane.title
+            open()
+        }
+        anchors.centerIn: parent
+        modal: true
+        width: 440
+        padding: 20
+        topPadding: 8
+        title: action === "block" ? qsTr("Block %1?").arg(name)
+            : action === "unblock" ? qsTr("Unblock %1?").arg(name)
+            : qsTr("Delete this chat?")
+        background: Rectangle {
+            color: Theme.header
+            radius: 8
+            border.color: Theme.divider
+        }
+        Label {
+            width: chatActionDialog.availableWidth
+            wrapMode: Text.Wrap
+            color: Theme.text
+            font.pixelSize: Theme.fontBody
+            text: chatActionDialog.action === "block"
+                ? qsTr("They won't be able to message or call you. Your other devices block them too.")
+                : chatActionDialog.action === "unblock"
+                ? qsTr("They can message and call you again, and the chat counts as accepted: they see when you've read their messages.")
+                : qsTr("The chat and its messages go from all your devices. %1 isn't told.").arg(chatActionDialog.name)
+        }
+        footer: DialogButtonBox {
+            Button {
+                text: qsTr("Cancel")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            Button {
+                text: chatActionDialog.action === "block" ? qsTr("Block")
+                    : chatActionDialog.action === "unblock" ? qsTr("Unblock") : qsTr("Delete")
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                onClicked: {
+                    const d = chatActionDialog
+                    if (d.action === "block")
+                        pane.blockRequested(d.account, d.chat)
+                    else if (d.action === "unblock")
+                        pane.unblockRequested(d.account, d.chat)
+                    else
+                        pane.deleteChatRequested(d.account, d.chat)
+                }
+            }
+        }
+    }
+
     Composer {
         id: composer
-        visible: pane.open
+        visible: pane.open && pane.gate === ""
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
-        height: pane.open ? implicitHeight : 0
+        height: visible ? implicitHeight : 0
         onDraftEdited: (text, cursor) => pane.draftEdited(text, cursor)
         editingText: pane.editingText
         onScheduleRequested: (text) => {
@@ -959,6 +1048,7 @@ Rectangle {
         messageMenu.close()
         deleteDialog.close()
         composer.clear()
+        chatActionDialog.close()
         // Later: when the first chat opens, `open` and the composer's `visible` still read
         // false here, and a hidden field can't take the focus (#187 QA: the keys went to
         // the chat search after a click on a chat).
