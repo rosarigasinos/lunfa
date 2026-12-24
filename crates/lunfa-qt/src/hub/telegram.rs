@@ -51,6 +51,8 @@ struct ChatJson<'a> {
 struct TargetJson<'a> {
     chat: &'a str,
     title: &'a str,
+    /// "direct", "group" or "note": a person's chat goes to a direct chat or notes.
+    kind: &'static str,
 }
 
 /// Opens the screen: the staged import if there is one, else the folder picker asks.
@@ -305,6 +307,11 @@ impl UiHub {
             .map(|c| TargetJson {
                 chat: c.id.as_str(),
                 title: &c.title,
+                kind: match c.kind {
+                    lunfa_core::ChatKind::Direct => "direct",
+                    lunfa_core::ChatKind::Group => "group",
+                    lunfa_core::ChatKind::NoteToSelf => "note",
+                },
             })
             .collect();
         targets.sort_by_key(|t| crate::chats::fold(t.title));

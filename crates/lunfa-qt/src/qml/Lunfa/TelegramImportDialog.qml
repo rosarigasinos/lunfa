@@ -18,7 +18,7 @@ Dialog {
     //   suggestion, suggestion_name, suggested_by}]
     property var chats: []
     property string summary: ""
-    // The Signal chats a Telegram chat can go to: [{chat, title}].
+    // The Signal chats a Telegram chat can go to: [{chat, title, kind}].
     property var targets: []
 
     signal folderRequested()
@@ -55,6 +55,28 @@ Dialog {
         color: Theme.header
         radius: 8
         border.color: Theme.divider
+    }
+    header: Label {
+        text: dialog.title
+        color: Theme.text
+        font.pixelSize: Theme.fontTitle + 2
+        font.bold: true
+        padding: 20
+        bottomPadding: 8
+    }
+    footer: DialogButtonBox {
+        background: Item {}
+        padding: 12
+        Button {
+            text: qsTr("Discard import")
+            visible: dialog.state_ === "ready"
+            DialogButtonBox.buttonRole: DialogButtonBox.ResetRole
+            onClicked: dialog.discardRequested()
+        }
+        Button {
+            text: qsTr("Close")
+            DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+        }
     }
 
     // Pick a folder: what to export from Telegram Desktop, and the button.
@@ -243,8 +265,12 @@ Dialog {
     Popup {
         id: picker
         property string key: ""
+        // A person's or bot's chat goes to a direct chat or your notes, not a group.
+        property bool oneToOne: false
         function openFor(key, anchor) {
             picker.key = key
+            const row = dialog.chats.find(c => c.key === key)
+            picker.oneToOne = row !== undefined && (row.kind === "Person" || row.kind === "Bot")
             filter.text = ""
             const at = anchor.mapToItem(dialog.contentItem, 0, anchor.height)
             picker.x = Math.min(at.x, dialog.contentItem.width - picker.width)
@@ -282,8 +308,8 @@ Dialog {
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                 model: {
                     const q = filter.text.trim().toLowerCase()
-                    return q.length === 0 ? dialog.targets
-                        : dialog.targets.filter(t => t.title.toLowerCase().includes(q))
+                    return dialog.targets.filter(t => (!picker.oneToOne || t.kind !== "group")
+                        && (q.length === 0 || t.title.toLowerCase().includes(q)))
                 }
                 delegate: ItemDelegate {
                     required property var modelData
@@ -296,19 +322,6 @@ Dialog {
                     onClicked: choose()
                 }
             }
-        }
-    }
-
-    footer: DialogButtonBox {
-        Button {
-            text: qsTr("Discard import")
-            visible: dialog.state_ === "ready"
-            DialogButtonBox.buttonRole: DialogButtonBox.ResetRole
-            onClicked: dialog.discardRequested()
-        }
-        Button {
-            text: qsTr("Close")
-            DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
         }
     }
 }
