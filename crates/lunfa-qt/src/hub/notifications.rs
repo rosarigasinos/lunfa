@@ -160,7 +160,12 @@ impl UiHub {
         } else {
             self.others.get(account)
         };
-        let info = match list.and_then(|l| l.get(&message.chat)) {
+        let chat = list.and_then(|l| l.get(&message.chat));
+        // A message request or a blocked chat never rings (#208).
+        if chat.is_some_and(|c| c.request || c.blocked) {
+            return;
+        }
+        let info = match chat {
             Some(chat) => ChatInfo {
                 title: &chat.title,
                 kind: chat.kind,

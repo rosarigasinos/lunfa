@@ -5,9 +5,9 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lunfa_core::{
-    AccountId, ChatId, Command, Core, DEMO_ACCOUNT, DEMO_EXAMPLE_CHAT, DEMO_SCHEDULED, ErrorCode,
-    Event, FakeBackend, RequestId, SCHEDULE_MIN_AHEAD_MS, SCHEDULE_MISSED_AFTER_MS, ScheduleId,
-    ScheduleState, ScheduledSend, StartupState, dispatch,
+    AccountId, ChatId, Command, Core, DEMO_ACCOUNT, DEMO_EXAMPLE_CHAT, DEMO_REQUEST_CHAT,
+    DEMO_SCHEDULED, ErrorCode, Event, FakeBackend, RequestId, SCHEDULE_MIN_AHEAD_MS,
+    SCHEDULE_MISSED_AFTER_MS, ScheduleId, ScheduleState, ScheduledSend, StartupState, dispatch,
 };
 
 type Events = tokio::sync::mpsc::Receiver<Event>;
@@ -209,6 +209,18 @@ fn bad_schedules_are_refused() {
             },
             ErrorCode::NotFound,
         ),
+        // A message request takes nothing until accepted (#208).
+        (
+            Command::ScheduleSend {
+                request_id: RequestId(1),
+                account: account(),
+                chat: ChatId::try_from(DEMO_REQUEST_CHAT).unwrap(),
+                text: "hola".into(),
+                quote: None,
+                send_at_ms: later,
+            },
+            ErrorCode::NotAllowed,
+        ),
         (
             Command::EditScheduled {
                 request_id: RequestId(1),
@@ -354,6 +366,7 @@ fn with_databases_schedules_are_kept_in_the_account_s_database() {
     let accounts = vec![AccountSummary {
         id: acc.clone(),
         name: None,
+        problem: None,
     }];
     let plan = StartupPlan {
         server: Server::Staging,
@@ -400,5 +413,34 @@ fn with_databases_schedules_are_kept_in_the_account_s_database() {
         panic!("{event:?}");
     };
     assert_eq!(scheduled.len(), 1, "no demo schedules with databases");
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn a_deleted_chat_takes_its_schedules_with_it() {
+    let (core, mut events) = start(FakeBackend::demo_static);
+    let mut pushed = Vec::new();
+    let before = list(&core, &mut events);
+    let in_chat = before.iter().filter(|s| s.chat == chat()).count();
+    assert!(in_chat > 0, "the demo schedules something in {}", chat());
+    let answer = ask(
+        &core,
+        &mut events,
+        Command::DeleteChat {
+            request_id: RequestId(7),
+            account: account(),
+            chat: chat(),
+        },
+        &mut pushed,
+    );
+    assert!(matches!(answer, Event::ChatDeleted { .. }), "{answer:?}");
+    wait_for(
+        &mut events,
+        &mut pushed,
+        |e| matches!(e, Event::ChatRemoved { chat: c, .. } if *c == chat()),
+    );
+    let after = list(&core, &mut events);
+    assert_eq!(after.len(), before.len() - in_chat);
+    assert!(after.iter().all(|s| s.chat != chat()));
     core.shutdown().unwrap();
 }

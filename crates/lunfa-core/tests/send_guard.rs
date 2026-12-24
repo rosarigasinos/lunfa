@@ -31,6 +31,7 @@ impl Backend for Recorder {
         Ok(vec![AccountSummary {
             id: account(),
             name: None,
+            problem: None,
         }])
     }
 
@@ -210,6 +211,7 @@ fn files_replies_reactions_and_deletes_for_everyone_go_through_the_list() {
                 files: vec![photo.display().to_string()],
                 text: String::new(),
                 quote: None,
+                view_once: false,
             },
             Command::SendText {
                 request_id: RequestId(1),

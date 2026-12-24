@@ -457,6 +457,7 @@ fn replies_reactions_deletes_and_edits_without_a_linked_account_are_not_found() 
                 data: b"png".to_vec(),
             }],
             None,
+            false,
         ))
         .map(|_| ()),
     ];

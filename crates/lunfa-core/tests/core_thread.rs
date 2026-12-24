@@ -176,6 +176,12 @@ fn startup_state(id: u64) -> Command {
     }
 }
 
+fn list_accounts(id: u64) -> Command {
+    Command::ListAccounts {
+        request_id: RequestId(id),
+    }
+}
+
 fn retry(id: u64) -> Command {
     Command::RetryStartup {
         request_id: RequestId(id),
@@ -513,6 +519,7 @@ fn accounts_come_back_in_order() {
         .map(|id| AccountSummary {
             id: AccountId::try_from(id).unwrap(),
             name: None,
+            problem: None,
         })
         .collect();
     let expected = accounts.clone();
@@ -644,6 +651,7 @@ mod startup {
         vec![AccountSummary {
             id: AccountId::try_from("acc-1").unwrap(),
             name: None,
+            problem: None,
         }]
     }
 
@@ -842,6 +850,7 @@ mod startup {
             .map(|id| AccountSummary {
                 id: AccountId::try_from(id).unwrap(),
                 name: None,
+                problem: None,
             })
             .collect()
     }
@@ -897,6 +906,22 @@ mod startup {
         assert_eq!(left.len(), 1, "{events:?}");
         assert!(left[0].contains("acc-1"), "{}", left[0]);
         assert!(left[0].contains("has no key"), "{}", left[0]);
+        // The account list says which account and why, for the rail.
+        let missing = Some("its key is missing from the keyring".to_owned());
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::AccountUpdated { account }
+                if account.id.as_str() == "acc-1" && account.problem == missing)),
+            "{events:?}"
+        );
+        let mut pushed = Vec::new();
+        let listed = ask(&core, &mut rx, list_accounts(10), &mut pushed);
+        let Event::Accounts { accounts, .. } = listed else {
+            panic!("{listed:?}");
+        };
+        assert_eq!(accounts[0].problem, missing);
+        assert_eq!(accounts[1].problem, None);
         // Nothing of acc-1's was made anew or written over.
         assert!(
             rt.block_on(store.get(&first)).unwrap().is_none(),
@@ -905,7 +930,6 @@ mod startup {
         assert_eq!(std::fs::read(&db_file).unwrap(), before);
 
         // Retry with the key still gone: the same error again, nothing else.
-        let mut pushed = Vec::new();
         let answer = ask(&core, &mut rx, retry(1), &mut pushed);
         assert!(
             matches!(
@@ -938,6 +962,19 @@ mod startup {
             !pushed.iter().any(|e| matches!(e, Event::Error { .. })),
             "{pushed:?}"
         );
+        // It opened: the rail's mark goes, and the list agrees.
+        assert!(
+            pushed
+                .iter()
+                .any(|e| matches!(e, Event::AccountUpdated { account }
+                if account.id.as_str() == "acc-1" && account.problem.is_none())),
+            "{pushed:?}"
+        );
+        let listed = ask(&core, &mut rx, list_accounts(11), &mut pushed);
+        let Event::Accounts { accounts, .. } = listed else {
+            panic!("{listed:?}");
+        };
+        assert!(accounts.iter().all(|a| a.problem.is_none()), "{accounts:?}");
         core.shutdown().unwrap();
         // A third start opens both without a word.
         let (core, events, _rx) = start_two_with(dir.path(), store);
@@ -1355,6 +1392,7 @@ mod startup {
                 .map(|id| AccountSummary {
                     id: AccountId::try_from(id).unwrap(),
                     name: None,
+                    problem: None,
                 })
                 .collect::<Vec<_>>()
         };

@@ -115,6 +115,10 @@ enum Cmd {
         /// empty. Waits until the upload is done or failed.
         #[arg(long = "file", value_name = "PATH")]
         files: Vec<std::path::PathBuf>,
+        /// Send the one photo or video as view-once media: they can open it once. Give an
+        /// empty text ("").
+        #[arg(long, requires = "files")]
+        view_once: bool,
         /// The text.
         text: String,
     },
@@ -162,8 +166,20 @@ fn main() -> Result<()> {
             account,
             reply_to,
             files,
+            view_once,
             text,
-        } => send(&cli.opts, &mut out, chat, account, reply_to, &files, text),
+        } => send(
+            &cli.opts,
+            &mut out,
+            chat,
+            account,
+            reply_to,
+            Files {
+                paths: &files,
+                view_once,
+            },
+            text,
+        ),
         Cmd::Session => session(&cli.opts, io::stdin().lock(), &mut out),
     }
 }
@@ -553,15 +569,25 @@ fn receive(opts: &Opts, out: &mut impl Write, seconds: Option<u64>) -> Result<()
     client.finish()
 }
 
+/// What `send` attaches.
+struct Files<'a> {
+    paths: &'a [std::path::PathBuf],
+    view_once: bool,
+}
+
 fn send(
     opts: &Opts,
     out: &mut impl Write,
     chat: ChatId,
     account: Option<AccountId>,
     quote: Option<MessageId>,
-    files: &[std::path::PathBuf],
+    attach: Files<'_>,
     text: String,
 ) -> Result<()> {
+    let Files {
+        paths: files,
+        view_once,
+    } = attach;
     let mut client = Client::start(opts)?;
     client.drain_startup(|_| Ok(()))?;
     let account = match account {
@@ -593,6 +619,7 @@ fn send(
             files,
             text,
             quote,
+            view_once,
         }
     };
     let answer = client.request(command, |_| Ok(()))?;

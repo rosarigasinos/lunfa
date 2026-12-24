@@ -16,12 +16,15 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::api::{
-    API_VERSION, Command, DEVICE_NAME_MAX_CHARS, ErrorCode, Event, LINK_TIMEOUT_MAX_SECS,
-    LOAD_MESSAGES_MAX, LOG_LINES_MAX, REACTION_MAX_CHARS, SEND_FILE_MAX_BYTES, SEND_FILES_MAX,
-    SEND_FILES_TOTAL_MAX_BYTES, StartupFailure, StartupState, TEXT_MAX_CHARS,
+    API_VERSION, AccountSummary, Command, DEVICE_NAME_MAX_CHARS, ErrorCode, Event,
+    LINK_TIMEOUT_MAX_SECS, LOAD_MESSAGES_MAX, LOG_LINES_MAX, REACTION_MAX_CHARS,
+    SEND_FILE_MAX_BYTES, SEND_FILES_MAX, SEND_FILES_TOTAL_MAX_BYTES, StartupFailure, StartupState,
+    TEXT_MAX_CHARS,
 };
 use crate::app_lock::{Accounts, LockError, MemoryLock};
-use crate::backend::{Backend, BackendError, BackendErrorKind, CatchUp, OutgoingFile, Update};
+use crate::backend::{
+    Backend, BackendError, BackendErrorKind, CatchUp, ChatResponse, OutgoingFile, Update,
+};
 use crate::chat::ATTACHMENT_DATA_MAX_BYTES;
 use crate::chat::{ChatId, Message, MessageId, content_type_for};
 use crate::db::AppDb;
@@ -209,7 +212,7 @@ pub async fn dispatch<B: Backend>(
             quote,
         } => {
             if let Some(refused) =
-                check_outgoing(backend, allow, request_id, &account, &chat, &text)
+                check_outgoing(backend, allow, request_id, &account, &chat, &text).await
             {
                 return refused;
             }
@@ -233,6 +236,7 @@ pub async fn dispatch<B: Backend>(
             files,
             text,
             quote,
+            view_once,
         } => {
             if files.is_empty() || files.len() > SEND_FILES_MAX {
                 return invalid(
@@ -252,7 +256,14 @@ pub async fn dispatch<B: Backend>(
                     format!("a caption has at most {TEXT_MAX_CHARS} characters"),
                 );
             }
-            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat) {
+            if view_once && !is_view_once_media(&files, &text) {
+                return invalid(
+                    request_id,
+                    "view-once is for one photo or video, with no caption".to_owned(),
+                );
+            }
+            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat).await
+            {
                 return refused;
             }
             let read = match tokio::task::spawn_blocking(move || read_files(&files)).await {
@@ -272,10 +283,20 @@ pub async fn dispatch<B: Backend>(
                     };
                 }
             };
-            match backend
-                .send_files(&account, &chat, &text, read, quote.as_ref())
-                .await
-            {
+            let sent = if view_once {
+                // One file: checked above.
+                let Some(file) = read.into_iter().next() else {
+                    return invalid(request_id, "no file to send".to_owned());
+                };
+                backend
+                    .send_view_once(&account, &chat, file, quote.as_ref())
+                    .await
+            } else {
+                backend
+                    .send_files(&account, &chat, &text, read, quote.as_ref())
+                    .await
+            };
+            match sent {
                 Ok(message) => Event::MessageSent {
                     request_id,
                     account,
@@ -292,7 +313,7 @@ pub async fn dispatch<B: Backend>(
             text,
         } => {
             if let Some(refused) =
-                check_outgoing(backend, allow, request_id, &account, &chat, &text)
+                check_outgoing(backend, allow, request_id, &account, &chat, &text).await
             {
                 return refused;
             }
@@ -322,7 +343,8 @@ pub async fn dispatch<B: Backend>(
                     format!("emoji must be 1 to {REACTION_MAX_CHARS} characters, no spaces"),
                 );
             }
-            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat) {
+            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat).await
+            {
                 return refused;
             }
             match backend
@@ -345,7 +367,8 @@ pub async fn dispatch<B: Backend>(
             for_everyone,
         } => {
             if for_everyone
-                && let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat)
+                && let Some(refused) =
+                    check_allowed(backend, allow, request_id, &account, &chat).await
             {
                 return refused;
             }
@@ -363,6 +386,82 @@ pub async fn dispatch<B: Backend>(
                 Err(err) => backend_error(request_id, err),
             }
         }
+        Command::SetChatTimer {
+            request_id,
+            account,
+            chat,
+            seconds,
+        } => {
+            if seconds.is_some_and(|s| s == 0 || s > crate::CHAT_TIMER_MAX_S) {
+                return Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::InvalidCommand,
+                    message: format!(
+                        "a timer is 1 to {} seconds, or none to turn it off",
+                        crate::CHAT_TIMER_MAX_S
+                    ),
+                };
+            }
+            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat).await
+            {
+                return refused;
+            }
+            match backend.set_chat_timer(&account, &chat, seconds).await {
+                Ok(()) => Event::ChatTimerSet {
+                    request_id,
+                    account,
+                    chat,
+                    seconds,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
+        Command::GetReadReceipts {
+            request_id,
+            account,
+        } => match backend.read_receipts(&account).await {
+            Ok(list) => Event::ReadReceipts {
+                request_id,
+                account,
+                signal: list.signal,
+                people: list.people,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
+        Command::SetReadReceipts {
+            request_id,
+            account,
+            chat,
+            on,
+        } => match backend.set_read_receipts(&account, &chat, on).await {
+            Ok(()) => Event::ReadReceiptsSet {
+                request_id,
+                account,
+                chat,
+                on,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
+        Command::AcceptChat {
+            request_id,
+            account,
+            chat,
+        } => respond(backend, request_id, account, chat, ChatResponse::Accept).await,
+        Command::BlockChat {
+            request_id,
+            account,
+            chat,
+        } => respond(backend, request_id, account, chat, ChatResponse::Block).await,
+        Command::UnblockChat {
+            request_id,
+            account,
+            chat,
+        } => respond(backend, request_id, account, chat, ChatResponse::Unblock).await,
+        Command::DeleteChat {
+            request_id,
+            account,
+            chat,
+        } => respond(backend, request_id, account, chat, ChatResponse::Delete).await,
         Command::SetTyping {
             request_id,
             account,
@@ -371,11 +470,15 @@ pub async fn dispatch<B: Backend>(
         } => {
             // Refused quietly: the UI sends this on every key press.
             let allowed = backend.server().is_none() || allow.allows(&chat);
-            let sent = if allowed {
-                backend.set_typing(&account, &chat, typing).await
-            } else {
+            let sent = if !allowed {
                 tracing::debug!(%account, %chat, "typing not sent: not on the send allow-list");
                 Ok(())
+            } else if let Some(why) = backend.closed_to_sends(&account, &chat).await {
+                // A message request or a blocked chat (#208).
+                tracing::debug!(%account, %chat, why, "typing not sent");
+                Ok(())
+            } else {
+                backend.set_typing(&account, &chat, typing).await
             };
             match sent {
                 Ok(()) => Event::TypingSent {
@@ -491,6 +594,24 @@ pub async fn dispatch<B: Backend>(
                     data: crate::base64::encode(&bytes.data),
                 }
             }
+            Err(err) => backend_error(request_id, err),
+        },
+        Command::OpenViewOnce {
+            request_id,
+            account,
+            chat,
+            message,
+        } => match backend.open_view_once(&account, &chat, &message).await {
+            // No size check here: by now the backend has forgotten the media, so it must
+            // refuse what is too large itself, before marking it viewed.
+            Ok(bytes) => Event::ViewOnceOpened {
+                request_id,
+                account,
+                chat,
+                message,
+                content_type: bytes.content_type,
+                data: crate::base64::encode(&bytes.data),
+            },
             Err(err) => backend_error(request_id, err),
         },
     }
@@ -643,9 +764,44 @@ async fn load_window<B: Backend>(
     }
 }
 
+/// Answers a chat (#208) and names the answer after the response.
+async fn respond<B: Backend>(
+    backend: &B,
+    request_id: RequestId,
+    account: AccountId,
+    chat: ChatId,
+    response: ChatResponse,
+) -> Event {
+    if let Err(err) = backend.respond_to_chat(&account, &chat, response).await {
+        return backend_error(request_id, err);
+    }
+    match response {
+        ChatResponse::Accept => Event::ChatAccepted {
+            request_id,
+            account,
+            chat,
+        },
+        ChatResponse::Block => Event::ChatBlocked {
+            request_id,
+            account,
+            chat,
+        },
+        ChatResponse::Unblock => Event::ChatUnblocked {
+            request_id,
+            account,
+            chat,
+        },
+        ChatResponse::Delete => Event::ChatDeleted {
+            request_id,
+            account,
+            chat,
+        },
+    }
+}
+
 /// The checks every outgoing text passes before the backend sees it: the text rules, and
 /// the send allow-list for a backend that talks to a server. `Some` is the refusal.
-fn check_outgoing<B: Backend>(
+async fn check_outgoing<B: Backend>(
     backend: &B,
     allow: &SendAllowList,
     request_id: RequestId,
@@ -659,18 +815,26 @@ fn check_outgoing<B: Backend>(
             format!("text must be 1 to {TEXT_MAX_CHARS} characters, not only spaces"),
         ));
     }
-    check_allowed(backend, allow, request_id, account, chat)
+    check_allowed(backend, allow, request_id, account, chat).await
 }
 
 /// Refuses an outgoing change to a chat the send allow-list (the testing guard) doesn't
 /// name. Only real servers are guarded: the fake sends nothing anywhere.
-pub(crate) fn check_allowed<B: Backend>(
+pub(crate) async fn check_allowed<B: Backend>(
     backend: &B,
     allow: &SendAllowList,
     request_id: RequestId,
     account: &AccountId,
     chat: &ChatId,
 ) -> Option<Event> {
+    // A message request or a blocked chat takes nothing from us (#208).
+    if let Some(why) = backend.closed_to_sends(account, chat).await {
+        return Some(Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::NotAllowed,
+            message: why.to_owned(),
+        });
+    }
     if backend.server().is_some() && !allow.allows(chat) {
         tracing::warn!(%account, %chat, "send refused by the allow-list");
         return Some(Event::Error {
@@ -753,6 +917,16 @@ fn read_files(paths: &[String]) -> Result<Vec<OutgoingFile>, (ErrorCode, String)
     Ok(read)
 }
 
+/// Whether a [`Command::SendFiles`] may go as view-once media: one photo or video, by its
+/// name, and no caption.
+fn is_view_once_media(files: &[String], text: &str) -> bool {
+    let [file] = files else {
+        return false;
+    };
+    let kind = crate::content_type_for(file);
+    text.is_empty() && (kind.starts_with("image/") || kind.starts_with("video/"))
+}
+
 fn backend_error(request_id: RequestId, err: BackendError) -> Event {
     let code = match err.kind {
         BackendErrorKind::Failed => ErrorCode::Backend,
@@ -782,6 +956,7 @@ fn pushed(update: Update) -> Event {
             chat,
             message,
         },
+        Update::ChatRemoved { account, chat } => Event::ChatRemoved { account, chat },
         Update::Typing {
             account,
             chat,
@@ -1099,8 +1274,9 @@ struct Startup<S> {
     schedules_seeded: bool,
     /// Accounts whose database did not open for a reason of their own (a key gone, a
     /// file the key doesn't open): Lunfa goes on without them, and Retry tries them
-    /// again. Nothing of theirs is made anew or written over meanwhile.
-    broken: Vec<AccountId>,
+    /// again. Nothing of theirs is made anew or written over meanwhile. Each keeps its
+    /// [`AccountSummary::problem`], for the account list.
+    broken: Vec<AccountSummary>,
 }
 
 /// How often a locked keyring is looked at while startup waits for the user to unlock
@@ -1408,9 +1584,16 @@ impl<S: SecretStore> Startup<S> {
                     Err(OpenError::Cancelled) => return,
                     // This account only: the others go on (Nico's project lead, 24/12).
                     Err(err) if only_this_account(&err) => {
-                        if !self.broken.contains(&account.id) {
+                        if !self.broken.iter().any(|b| b.id == account.id) {
                             push(broken_account(&account.id, &err));
-                            self.broken.push(account.id);
+                            let account = AccountSummary {
+                                problem: Some(problem(&err)),
+                                ..account
+                            };
+                            push(Event::AccountUpdated {
+                                account: account.clone(),
+                            });
+                            self.broken.push(account);
                         }
                     }
                     Err(err) => {
@@ -1618,6 +1801,10 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 continue;
             }
             update = backend.next_update() => {
+                if let Update::ChatRemoved { account, chat } = &update {
+                    let store = store_for(startup.plan.is_some(), &startup.databases, account);
+                    schedule::drop_chat(&mut startup.schedules, &store, account, chat).await;
+                }
                 if !send(events, cancel, pushed(update)).await {
                     break;
                 }
@@ -1817,6 +2004,17 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
             }
         };
+        let mut event = event;
+        // The backend lists every linked account; the core knows which didn't open.
+        if let Event::Accounts { accounts, .. } = &mut event {
+            for account in accounts {
+                account.problem = startup
+                    .broken
+                    .iter()
+                    .find(|b| b.id == account.id)
+                    .and_then(|b| b.problem.clone());
+            }
+        }
         if !send(events, cancel, event).await {
             break;
         }
@@ -2021,11 +2219,32 @@ impl<S: SecretStore> Startup<S> {
         cancel: &CancellationToken,
     ) {
         for account in std::mem::take(&mut self.broken) {
-            match self.open_later(backend, &account, cancel).await {
-                Ok(()) => tracing::info!(%account, "the account's app database opened on retry"),
+            match self.open_later(backend, &account.id, cancel).await {
+                Ok(()) => {
+                    tracing::info!(account = %account.id, "the account's app database opened on retry");
+                    push_now(
+                        events,
+                        Event::AccountUpdated {
+                            account: AccountSummary {
+                                problem: None,
+                                ..account
+                            },
+                        },
+                    );
+                }
                 Err(OpenError::Cancelled) => self.broken.push(account),
                 Err(err) => {
-                    push_now(events, broken_account(&account, &err));
+                    push_now(events, broken_account(&account.id, &err));
+                    let account = AccountSummary {
+                        problem: Some(problem(&err)),
+                        ..account
+                    };
+                    push_now(
+                        events,
+                        Event::AccountUpdated {
+                            account: account.clone(),
+                        },
+                    );
                     self.broken.push(account);
                 }
             }
@@ -2087,6 +2306,23 @@ fn only_this_account(err: &OpenError) -> bool {
         | OpenError::KeyringOnly
         | OpenError::Cancelled => false,
     }
+}
+
+/// Why an account startup went on without didn't open ([`AccountSummary::problem`]):
+/// short, for people, with no key or path in it.
+fn problem(err: &OpenError) -> String {
+    match err {
+        OpenError::Key(KeyError::Missing(_)) => "its key is missing from the keyring",
+        OpenError::Key(KeyError::NotAKey(_)) => "its key in the keyring is damaged",
+        OpenError::Db(_) => "its database didn't open with its key",
+        OpenError::Storage(_) => "its folder couldn't be read",
+        OpenError::Passphrase(_) => "its passphrase-protected key file is damaged",
+        OpenError::Key(_)
+        | OpenError::NeedsPassphrase
+        | OpenError::KeyringOnly
+        | OpenError::Cancelled => "it didn't open",
+    }
+    .to_owned()
 }
 
 /// The error pushed (no request id) for an account startup went on without.

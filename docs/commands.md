@@ -29,7 +29,14 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `edit_text` | `message_edited` | Edit one of our sent text messages (within 24 hours of sending). |
 | `react` | `reacted` | React to a message with an emoji, or take our reaction off. |
 | `delete_message` | `message_deleted` | Delete a message for us, or one of ours for everyone (within 24 hours). |
+| `accept_chat` | `chat_accepted` | Accept a message request: they get receipts, typing and our profile from now on. |
+| `block_chat` | `chat_blocked` | Block the person in a direct chat; the chat stays, marked blocked. |
+| `unblock_chat` | `chat_unblocked` | Unblock the person in a direct chat. |
+| `delete_chat` | `chat_deleted` | Delete a chat and its messages from this device (chat_removed is pushed). |
 | `set_typing` | `typing_sent` | Say whether we are typing in a chat (the core throttles it). |
+| `set_chat_timer` | `chat_timer_set` | Set or turn off a chat's disappearing-message timer. |
+| `get_read_receipts` | `read_receipts` | Ask an account's read-receipt list and its Signal read-receipt setting. |
+| `set_read_receipts` | `read_receipts_set` | Put a person on the read-receipt list (they get receipts with Signal's setting off), or take them off. |
 | `schedule_send` | `scheduled` | Schedule a text for later; Lunfa sends it while running (scheduled_sent is pushed then). |
 | `list_scheduled` | `scheduled_sends` | List an account's scheduled sends, soonest first. |
 | `edit_scheduled` | `scheduled` | Change a scheduled send's text and time; a missed or failed one waits again. |
@@ -39,6 +46,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `set_draft` | `chat_state_saved` | Keep a chat's unsent draft on this device (empty clears it). |
 | `set_scroll_anchor` | `chat_state_saved` | Keep where a chat's timeline was left on this device (no message clears it). |
 | `load_attachment` | `attachment_data` | Load an attachment's thumbnail or whole file, in memory (base64). |
+| `open_view_once` | `view_once_opened` | Open a view-once photo or video, once (base64); then it is gone. |
 
 ## Examples
 
@@ -66,7 +74,14 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"edit_text","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0299","text":"hola de nuevo"}
 {"type":"react","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0000","emoji":"👍"}
 {"type":"delete_message","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0299","for_everyone":true}
+{"type":"accept_chat","request_id":1,"account":"demo-1","chat":"chat-request-diego"}
+{"type":"block_chat","request_id":1,"account":"demo-1","chat":"chat-request-diego"}
+{"type":"unblock_chat","request_id":1,"account":"demo-1","chat":"chat-request-diego"}
+{"type":"delete_chat","request_id":1,"account":"demo-1","chat":"chat-request-diego"}
 {"type":"set_typing","request_id":1,"account":"demo-1","chat":"chat-ana","typing":true}
+{"type":"set_chat_timer","request_id":1,"account":"demo-1","chat":"chat-ana","seconds":604800}
+{"type":"get_read_receipts","request_id":1,"account":"demo-1"}
+{"type":"set_read_receipts","request_id":1,"account":"demo-1","chat":"chat-ana","on":true}
 {"type":"schedule_send","request_id":1,"account":"demo-1","chat":"chat-ana","text":"feliz cumple 🎂","send_at_ms":4102444800000}
 {"type":"list_scheduled","request_id":1,"account":"demo-1"}
 {"type":"edit_scheduled","request_id":1,"account":"demo-1","id":"demo-scheduled-1","text":"¡feliz cumple! 🎂","send_at_ms":4102444800000}
@@ -76,6 +91,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"set_draft","request_id":1,"account":"demo-1","chat":"chat-ana","text":"nos vemos el sáb"}
 {"type":"set_scroll_anchor","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0000","offset":-24}
 {"type":"load_attachment","request_id":1,"account":"demo-1","chat":"chat-sofia","message":"chat-sofia-0000","attachment":"sofia-sunset","variant":"thumbnail"}
+{"type":"open_view_once","request_id":1,"account":"demo-1","chat":"chat-sofia","message":"chat-sofia-0005"}
 ```
 
 Try them: `echo '<line>' | lunfa-cli session`.

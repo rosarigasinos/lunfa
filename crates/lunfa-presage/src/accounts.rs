@@ -53,7 +53,11 @@ impl PresageBackend {
                 // the marker); its name comes once the core hands over the key and the
                 // account loads.
                 State::Encrypted if file.key.is_none() => {
-                    accounts.push(AccountSummary { id, name: None });
+                    accounts.push(AccountSummary {
+                        id,
+                        name: None,
+                        problem: None,
+                    });
                     continue;
                 }
                 State::Plain | State::Encrypted => {}
@@ -61,7 +65,11 @@ impl PresageBackend {
             let store = Self::open_store_file(&file).await?;
             if store.is_registered().await {
                 let name = own_name(&store).await;
-                accounts.push(AccountSummary { id, name });
+                accounts.push(AccountSummary {
+                    id,
+                    name,
+                    problem: None,
+                });
             }
             // Closed here, not left to sqlx's worker threads (see `Backend::close`).
             if let Err(err) = presage::store::Store::close(&store).await {
@@ -161,6 +169,7 @@ impl PresageBackend {
                 Ok(AccountSummary {
                     id: account,
                     name: None,
+                    problem: None,
                 })
             }
             Err(err) => Err(BackendError::new(format!("linking failed: {err}"))),
@@ -185,10 +194,14 @@ impl PresageBackend {
         let account = now.account;
         let file = self.store_file(&account);
         if now.linked || self.registered(&file).await == Some(true) {
+            // `live()` may have been dropped part way: receiving for it starts at the
+            // first command for the account (`linked()` starts it lazily), and the UI
+            // loads its chats right after Linked.
             tracing::info!(%account, "a stopped link had already linked: kept");
             return Some(AccountSummary {
                 id: account,
                 name: None,
+                problem: None,
             });
         }
         self.linked_this_run.borrow_mut().remove(&account);

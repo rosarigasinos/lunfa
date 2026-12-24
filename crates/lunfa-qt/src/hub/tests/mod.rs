@@ -213,6 +213,24 @@ impl Rig {
         self.settle();
     }
 
+    /// Feeds events until `done` holds after one of them, for at most `limit`: whether it
+    /// did. For the live demo, whose timers a slow runner stretches (#199's typing test
+    /// failed on macOS with fixed waits).
+    fn pump_until(&mut self, limit: Duration, done: impl Fn(&UiHub) -> bool) -> bool {
+        let end = Instant::now() + limit;
+        while Instant::now() < end {
+            if done(&self.hub) {
+                return true;
+            }
+            match self.events.try_recv() {
+                Ok(event) => self.hub.apply_events(vec![event]),
+                Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(5)),
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        done(&self.hub)
+    }
+
     /// The chat-list row of `chat`.
     fn row(&self, chat: &str) -> ChatRow {
         self.models
@@ -340,8 +358,12 @@ mod link;
 mod lock;
 mod messages;
 mod notifications;
+mod receipts;
+mod requests;
 mod schedule;
 mod shortcuts;
 mod startup;
+mod timer;
 mod typing;
+mod view_once;
 mod voice;

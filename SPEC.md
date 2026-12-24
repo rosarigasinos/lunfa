@@ -345,6 +345,21 @@ keyring → open database → show UI from the database → connect → drain qu
 - **M2, write.**
   - Send text and attachments, replies, reactions, edits and deletes.
   - Read receipts, typing indicators, disappearing messages and view-once.
+  - A one-to-one chat's timer is set and followed with Signal's timer versions. Link &
+    Sync brings each chat's timer and version, and presage's store takes them before
+    our first send, so those sends disappear on the other side too. Not yet: group and
+    Note to Self timers.
+  - View-once media opens once, then its bytes, pointer and presage's copy are gone, on
+    every one of our devices. Not yet: view-once from Link & Sync (skipped, as Signal
+    skips it), and videos over 16 MiB (`too_large`, left unopened). An "opened" sync that
+    comes before its message is kept, and the message arrives opened.
+  - Message requests (#208): a chat from someone we never wrote to takes no reply,
+    reaction, receipt or typing until it is accepted; block, unblock and delete, in step
+    with the phone (a chat deleted there goes here, up to the newest message it saw).
+  - Read receipts for a few people (#85): with Signal's read-receipt setting off, the
+    people on an account's list still get read receipts for what we read in Lunfa, and
+    only their read ticks show. The phone follows Signal's setting alone. Not yet: the
+    settings screen.
   - Scheduled and quiet sends.
 - **M3, Telegram feel.**
   - The must-haves, first-class search, the account switcher and app lock.

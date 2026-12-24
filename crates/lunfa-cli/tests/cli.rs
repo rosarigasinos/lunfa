@@ -286,7 +286,7 @@ fn demo_lists_chats_and_pages_messages() {
         .count();
     let events: Vec<&serde_json::Value> =
         all.iter().filter(|e| !e["request_id"].is_null()).collect();
-    assert_eq!(events[0]["chats"].as_array().unwrap().len(), 5);
+    assert_eq!(events[0]["chats"].as_array().unwrap().len(), 6);
     assert_eq!(
         events[1]["messages"].as_array().unwrap().len(),
         300 + backlog
