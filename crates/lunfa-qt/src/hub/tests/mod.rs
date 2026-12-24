@@ -359,5 +359,6 @@ mod notifications;
 mod schedule;
 mod shortcuts;
 mod startup;
+mod telegram;
 mod typing;
 mod voice;

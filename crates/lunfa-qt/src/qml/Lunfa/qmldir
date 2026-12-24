@@ -24,4 +24,5 @@ ScreenshotRun 1.0 ScreenshotRun.qml
 SettingsScreen 1.0 SettingsScreen.qml
 ShortcutsSheet 1.0 ShortcutsSheet.qml
 StartupScreen 1.0 StartupScreen.qml
+TelegramImportDialog 1.0 TelegramImportDialog.qml
 singleton Theme 1.0 Theme.qml

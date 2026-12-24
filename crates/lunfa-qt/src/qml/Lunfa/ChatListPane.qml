@@ -72,6 +72,7 @@ Rectangle {
     signal listHovered(bool hovered)
     // ⋮ → Settings.
     signal settingsRequested()
+    signal telegramImportRequested()
 
     color: Theme.sidebar
 
@@ -172,6 +173,10 @@ Rectangle {
                 x: menuButton.width - width
                 y: menuButton.height
 
+                MenuItem {
+                    text: qsTr("Import from Telegram…")
+                    onTriggered: pane.telegramImportRequested()
+                }
                 MenuItem {
                     text: qsTr("Settings")
                     onTriggered: pane.settingsRequested()

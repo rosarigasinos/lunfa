@@ -145,13 +145,41 @@ impl UiHub {
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
-            // The Telegram import screen (#87) is the UI thread's; until then nothing asks.
-            Event::TelegramStaged { request_id, .. }
-            | Event::TelegramMatchSet { request_id, .. }
-            | Event::TelegramImportDiscarded { request_id, .. } => {
+            // The Telegram import screen (#87).
+            Event::TelegramStaged {
+                request_id,
+                account,
+                batch,
+                chats,
+                skipped_messages,
+                skipped_chats,
+            } => {
+                self.pending.remove(&request_id);
+                self.telegram_staged(
+                    request_id,
+                    account,
+                    batch,
+                    chats,
+                    (skipped_messages, skipped_chats),
+                );
+            }
+            Event::TelegramMatchSet {
+                request_id,
+                account,
+                batch,
+                chat,
+            } => {
+                self.pending.remove(&request_id);
+                self.telegram_match_set(&account, &batch, chat);
+            }
+            Event::TelegramImportDiscarded { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
-            Event::TelegramStaging { .. } => {}
+            Event::TelegramStaging {
+                account,
+                done_bytes,
+                total_bytes,
+            } => self.telegram_reading(&account, done_bytes, total_bytes),
             Event::Typing {
                 account,
                 chat,
@@ -535,6 +563,15 @@ impl UiHub {
                     Some(Pending::LockNow) => {
                         self.lock_now_failed();
                         message
+                    }
+                    Some(
+                        pending @ (Pending::TelegramStage
+                        | Pending::TelegramGet
+                        | Pending::TelegramMatch
+                        | Pending::TelegramDiscard),
+                    ) => {
+                        self.telegram_failed(&pending, code, &message);
+                        return;
                     }
                     // The tile or the viewer says so, where it happened: no error bar.
                     Some(Pending::Attachment { key, variant }) => {

@@ -83,6 +83,10 @@ struct Args {
     /// With --screenshot: open the keyboard cheat sheet for the picture (`cargo smoke`).
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_shortcuts: bool,
+    /// With --screenshot: open Import from Telegram on the demo's made-up export, and
+    /// fail unless its chats show (`cargo smoke`, #87).
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_telegram: bool,
     /// With --screenshot: open the settings screen, waiting for new keys for search
     /// (`cargo smoke`). Changes nothing.
     #[arg(long, requires = "screenshot", hide = true)]
@@ -492,6 +496,7 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
         .or_else(|| flag(args.screenshot_shortcuts, "shortcuts"))
         .or_else(|| text(&args.screenshot_failed_send, "failed-send"))
         .or_else(|| text(&args.screenshot_open_picture, "open-picture"))
+        .or_else(|| flag(args.screenshot_telegram, "telegram"))
         .unwrap_or(("", ""))
 }
 
@@ -582,6 +587,7 @@ mod tests {
         assert_eq!(mode(&["--screenshot-edit-jump"]), m("edit-jump", ""));
         assert_eq!(mode(&["--screenshot-compose"]), m("compose", ""));
         assert_eq!(mode(&["--screenshot-shortcuts"]), m("shortcuts", ""));
+        assert_eq!(mode(&["--screenshot-telegram"]), m("telegram", ""));
         assert_eq!(
             mode(&["--demo-fail-sends", "--screenshot-failed-send", "hi"]),
             m("failed-send", "hi")

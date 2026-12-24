@@ -127,6 +127,7 @@ ApplicationWindow {
                 onListHovered: (hovered) => window.hub.setChatListHovered(hovered)
                 onFilterAccepted: window.hub.openFirstMatch()
                 onSettingsRequested: settingsScreen.open()
+                onTelegramImportRequested: window.openTelegramImport()
             }
 
             ConversationPane {
@@ -257,6 +258,32 @@ ApplicationWindow {
 
                 onAccepted: window.hub.saveAttachment(saveDialog.messageKey, saveDialog.attachmentKey,
                                                       saveDialog.selectedFile.toString())
+            }
+
+            // Import from Telegram (#87): the export's folder, then where each chat goes.
+            FolderDialog {
+                id: telegramFolder
+                title: qsTr("Telegram export folder")
+                onAccepted: window.hub.stageTelegram(telegramFolder.selectedFolder.toString())
+            }
+            TelegramImportDialog {
+                id: telegramDialog
+                state_: window.hub.telegramState
+                progress: window.hub.telegramProgress
+                problem: window.hub.telegramProblem
+                chats: JSON.parse(window.hub.telegramChats)
+                summary: window.hub.telegramSummary
+                targets: JSON.parse(window.hub.telegramTargets)
+                // The demo has no export on disk: it reads its own made-up one.
+                onFolderRequested: {
+                    if (window.hub.backend.startsWith("demo"))
+                        window.hub.stageTelegram("demo:telegram")
+                    else
+                        telegramFolder.open()
+                }
+                onMatchChosen: (key, to, chat) => window.hub.setTelegramMatch(key, to, chat)
+                onDiscardRequested: window.hub.discardTelegram()
+                onClosed: window.hub.closeTelegram()
             }
 
             SettingsScreen {
@@ -552,6 +579,12 @@ ApplicationWindow {
     }
 
     // Screenshot runs (`cargo smoke`): the mode's steps, then the picture.
+    // Import from Telegram (#87): the staged import, or the folder step.
+    function openTelegramImport() {
+        window.hub.openTelegram()
+        telegramDialog.open()
+    }
+
     ScreenshotRun {
         appWindow: window
         page: frame

@@ -103,6 +103,14 @@ enum Pending {
     LockSetting,
     /// Locking the window (#44).
     LockNow,
+    /// Reading a Telegram export into staging (#87).
+    TelegramStage,
+    /// The staged Telegram import, to show it again.
+    TelegramGet,
+    /// Where one staged Telegram chat goes.
+    TelegramMatch,
+    /// Dropping the staged Telegram import.
+    TelegramDiscard,
 }
 
 /// Sets a member and emits its notify signal, only if the value changed.
@@ -132,6 +140,7 @@ mod notifications;
 mod schedule;
 mod shortcuts;
 mod startup;
+mod telegram;
 mod typing;
 mod voice;
 
@@ -273,6 +282,13 @@ pub(crate) struct UiHub {
     at_latest: bool,
     editing_text: String,
     chat_scheduled: String,
+    telegram: telegram::Telegram,
+    telegram_state: String,
+    telegram_progress: f64,
+    telegram_problem: String,
+    telegram_chats: String,
+    telegram_summary: String,
+    telegram_targets: String,
     chat_scheduled_count: i32,
     chat_scheduled_attention: i32,
     picked_files: String,
@@ -455,6 +471,13 @@ impl UiHub {
             at_latest: true,
             editing_text: String::new(),
             chat_scheduled: String::from("[]"),
+            telegram: telegram::Telegram::default(),
+            telegram_state: String::new(),
+            telegram_progress: -1.0,
+            telegram_problem: String::new(),
+            telegram_chats: String::from("[]"),
+            telegram_summary: String::new(),
+            telegram_targets: String::from("[]"),
             chat_scheduled_count: 0,
             chat_scheduled_attention: 0,
             picked_files: String::from("[]"),
@@ -698,6 +721,39 @@ impl UiHub {
     // The open chat's scheduled sends (#39), soonest first, as JSON: [{key, text, when,
     // state ("waiting", "missed", "failed"), problem}]; how many; and how many need the
     // person (missed or failed).
+    // The Telegram import screen (#87): state "" (pick a folder), "opening", "reading"
+    // (progress 0..1, or -1 unknown) or "ready"; chats as JSON (hub/telegram.rs);
+    // targets = the Signal chats it can go to, [{chat, title}].
+    qproperty!(
+        "telegramState",
+        Member = telegram_state,
+        Notify = telegram_changed
+    );
+    qproperty!(
+        "telegramProgress",
+        Member = telegram_progress,
+        Notify = telegram_changed
+    );
+    qproperty!(
+        "telegramProblem",
+        Member = telegram_problem,
+        Notify = telegram_changed
+    );
+    qproperty!(
+        "telegramChats",
+        Member = telegram_chats,
+        Notify = telegram_changed
+    );
+    qproperty!(
+        "telegramSummary",
+        Member = telegram_summary,
+        Notify = telegram_changed
+    );
+    qproperty!(
+        "telegramTargets",
+        Member = telegram_targets,
+        Notify = telegram_changed
+    );
     qproperty!(
         "chatScheduled",
         Member = chat_scheduled,
@@ -939,6 +995,8 @@ impl UiHub {
     fn editing_changed(&mut self);
     #[qsignal]
     fn chat_scheduled_changed(&mut self);
+    #[qsignal]
+    fn telegram_changed(&mut self);
     #[qsignal]
     fn picked_changed(&mut self);
     #[qsignal]
@@ -1202,6 +1260,36 @@ impl UiHub {
     #[qslot]
     fn schedule_options(&mut self) -> String {
         schedule::schedule_options(self)
+    }
+
+    /// Opens the Telegram import screen: the staged import, or a folder to pick.
+    #[qslot]
+    fn open_telegram(&mut self) {
+        telegram::open_telegram(self);
+    }
+
+    /// Reads the Telegram export in `folder` (a `file:` URL or a path).
+    #[qslot]
+    fn stage_telegram(&mut self, folder: String) {
+        telegram::stage_telegram(self, folder);
+    }
+
+    /// Where the staged Telegram chat `key` goes: "signal" (into `chat`), "local", "skip".
+    #[qslot]
+    fn set_telegram_match(&mut self, key: String, to: String, chat: String) {
+        telegram::set_telegram_match(self, key, to, chat);
+    }
+
+    /// Drops the staged Telegram import.
+    #[qslot]
+    fn discard_telegram(&mut self) {
+        telegram::discard_telegram(self);
+    }
+
+    /// The Telegram import screen closed; the staged import stays for next time.
+    #[qslot]
+    fn close_telegram(&mut self) {
+        telegram::close_telegram(self);
     }
 
     /// Schedules `text` for the open chat at local `date` (YYYY-MM-DD) `hour`:`minute`.
