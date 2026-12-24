@@ -19,6 +19,7 @@ mod lock;
 mod models;
 mod notify;
 mod save;
+mod searching;
 mod settings;
 mod shortcuts;
 mod startup;
