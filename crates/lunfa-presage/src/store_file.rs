@@ -135,7 +135,7 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Removes `path` and SQLite's `-wal`, `-shm` and `-journal` files beside it, if any.
-fn remove_db(path: &Path) {
+pub(crate) fn remove_db(path: &Path) {
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);

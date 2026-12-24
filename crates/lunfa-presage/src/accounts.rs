@@ -23,6 +23,10 @@ const SLOT_PREFIX: &str = "acc-";
 pub const MAX_ACCOUNTS: u32 = 16;
 /// The account store's file inside an account directory.
 pub const STORE_FILE: &str = "presage.sqlite";
+/// In an account directory while a link into it is under way: its store, created
+/// before the phone answered, isn't an account until the link finishes. A store found
+/// with it is left over from a link that never finished, and goes at the next link.
+const LINKING_MARKER: &str = "linking";
 
 impl PresageBackend {
     /// Every linked account, in slot order ([`lunfa_core::Backend::accounts`]).
@@ -30,11 +34,15 @@ impl PresageBackend {
         let mut accounts = Vec::new();
         for id in self.slots()? {
             let file = self.store_file(&id);
+            if self.linking(&id) {
+                continue;
+            }
             store_file::recover(&file.path)?;
             match store_file::state(&file.path)? {
                 State::Missing => continue,
-                // Linked (only a registered store is ever encrypted); its name comes once
-                // the core hands over the key and the account loads.
+                // Linked (a store is encrypted unregistered only during a link, under
+                // the marker); its name comes once the core hands over the key and the
+                // account loads.
                 State::Encrypted if file.key.is_none() => {
                     accounts.push(AccountSummary { id, name: None });
                     continue;
@@ -73,6 +81,19 @@ impl PresageBackend {
         // With the key handed over first (Backend::link_slot), the store is encrypted
         // from its first write. Without it, it stays plain until the next start.
         let file = self.store_file(&account);
+        let marker = self.linking_marker(&account);
+        if marker.exists() {
+            // A link that never finished: its store holds no account.
+            store_file::remove_db(&file.path);
+        }
+        if let Some(dir) = marker.parent() {
+            std::fs::create_dir_all(dir).map_err(|err| {
+                BackendError::new(format!("could not create the account directory: {err}"))
+            })?;
+        }
+        std::fs::write(&marker, b"").map_err(|err| {
+            BackendError::new(format!("could not mark the account as linking: {err}"))
+        })?;
         let store = match &file.key {
             Some(key) => Self::open_new_store(&file.path, key).await?,
             None => {
@@ -103,6 +124,10 @@ impl PresageBackend {
         let (linked, ()) = futures::join!(link, show_url);
         match linked {
             Ok(manager) => {
+                // An account now; first, so nothing below can leave it looking unfinished.
+                if let Err(err) = std::fs::remove_file(&marker) {
+                    tracing::warn!(%account, error = %err, "could not clear the linking marker");
+                }
                 tracing::info!(%account, server = %self.server, "linked");
                 if let Some(report) = &self.history {
                     self.start_transfer(&account, &manager, report.clone());
@@ -136,6 +161,9 @@ impl PresageBackend {
     /// Whether `account`'s store exists and holds a linked account.
     pub(crate) async fn is_linked(&self, account: &AccountId) -> Result<bool, BackendError> {
         let file = self.store_file(account);
+        if self.linking(account) {
+            return Ok(false);
+        }
         store_file::recover(&file.path)?;
         match store_file::state(&file.path)? {
             State::Missing => return Ok(false),
@@ -162,6 +190,15 @@ impl PresageBackend {
             "{} already holds {MAX_ACCOUNTS} accounts, the most Lunfa links per server",
             self.server
         )))
+    }
+
+    fn linking_marker(&self, account: &AccountId) -> PathBuf {
+        lunfa_core::storage::account_dir(&self.server_dir, account).join(LINKING_MARKER)
+    }
+
+    /// Whether a link into `account`'s slot is under way or never finished.
+    fn linking(&self, account: &AccountId) -> bool {
+        self.linking_marker(account).try_exists().unwrap_or(false)
     }
 
     pub(crate) fn store_path(&self, account: &AccountId) -> PathBuf {

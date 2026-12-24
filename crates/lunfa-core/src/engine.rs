@@ -1148,6 +1148,8 @@ async fn run_commands<B: Backend, S: SecretStore>(
             }
             continue;
         }
+        // A new account whose database was opened before its link (#28).
+        let mut tried_first: Option<AccountId> = None;
         let event = match command {
             Command::GetStartupState { request_id } => startup.progress.event(Some(request_id)),
             Command::UsePassphrase {
@@ -1206,6 +1208,7 @@ async fn run_commands<B: Backend, S: SecretStore>(
                     && let Some(account) = backend.link_slot().await
                 {
                     startup.open_linked(backend, &account, events, cancel).await;
+                    tried_first = Some(account);
                 }
                 // Progress must not wait on a slow reader inside the command, so it is
                 // queued without waiting; the queue holds EVENT_QUEUE events and progress
@@ -1232,7 +1235,10 @@ async fn run_commands<B: Backend, S: SecretStore>(
         if !send(events, cancel, event).await {
             break;
         }
-        if let Some(account) = linked {
+        // Not again if it was tried before the link and failed: that was said once.
+        if let Some(account) = linked
+            && tried_first.as_ref() != Some(&account)
+        {
             startup.open_linked(backend, &account, events, cancel).await;
         }
     }
