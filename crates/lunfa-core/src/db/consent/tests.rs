@@ -130,3 +130,49 @@ async fn a_removed_chat_goes_but_its_person_s_answer_stays() {
     assert_eq!(row(&db, "aci:ana").await, (false, true));
     db.close().await;
 }
+
+#[tokio::test]
+async fn rows_built_elsewhere_get_request_and_blocked_filled() {
+    // A stranger's first message is pushed from presage's store before its row is
+    // saved here: filling that row must still mark it a request.
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let mut row = crate::ChatSummary {
+        id: id("aci:ana"),
+        kind: ChatKind::Direct,
+        title: "Ana".into(),
+        last_message_preview: None,
+        last_activity_ms: 0,
+        unread_count: 0,
+        muted_until_ms: None,
+        draft: None,
+        scroll_anchor: None,
+        request: false,
+        blocked: false,
+    };
+    db.local_state(&id("aci:ana")).await.unwrap().fill(&mut row);
+    assert!(row.request && !row.blocked);
+    db.set_consent(
+        &id("aci:ana"),
+        Consent {
+            accepted: false,
+            blocked: true,
+        },
+    )
+    .await
+    .unwrap();
+    db.local_state(&id("aci:ana")).await.unwrap().fill(&mut row);
+    assert!(!row.request && row.blocked);
+    // Groups take neither.
+    let mut group = crate::ChatSummary {
+        id: id("group:asado"),
+        kind: ChatKind::Group,
+        ..row
+    };
+    db.local_state(&id("group:asado"))
+        .await
+        .unwrap()
+        .fill(&mut group);
+    assert!(!group.request && !group.blocked);
+    db.close().await;
+}

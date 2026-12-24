@@ -29,6 +29,11 @@ pub struct ChatLocalState {
     pub draft: Option<String>,
     /// As [`ChatSummary::scroll_anchor`].
     pub scroll_anchor: Option<(MessageId, i32)>,
+    /// As [`ChatSummary::request`], if the chat is a direct one (#208): nobody accepted
+    /// it and we sent nothing there.
+    pub request: bool,
+    /// As [`ChatSummary::blocked`], if the chat is a direct one.
+    pub blocked: bool,
 }
 
 impl ChatLocalState {
@@ -37,6 +42,9 @@ impl ChatLocalState {
         row.muted_until_ms = self.muted_until_ms;
         row.draft = self.draft;
         row.scroll_anchor = self.scroll_anchor;
+        let direct = row.kind == ChatKind::Direct;
+        row.blocked = direct && self.blocked;
+        row.request = direct && self.request && !self.blocked;
     }
 }
 
@@ -202,8 +210,16 @@ impl AppDb {
         .bind(chat.as_str())
         .fetch_optional(&self.pool)
         .await?;
+        // Kept per person, so known before the chat's row is saved (a stranger's first
+        // message is pushed before the mirror saves it).
+        let consent = self.consent(chat).await?;
+        let request = !consent.accepted && !self.has_sent_in(chat).await?;
         let Some(row) = row else {
-            return Ok(ChatLocalState::default());
+            return Ok(ChatLocalState {
+                request,
+                blocked: consent.blocked,
+                ..ChatLocalState::default()
+            });
         };
         Ok(ChatLocalState {
             muted_until_ms: row
@@ -212,6 +228,8 @@ impl AppDb {
                 .transpose()?,
             draft: row.try_get("draft")?,
             scroll_anchor: scroll_anchor(&row)?,
+            request,
+            blocked: consent.blocked,
         })
     }
 
