@@ -357,6 +357,7 @@ mod lock;
 mod messages;
 mod notifications;
 mod schedule;
+mod search;
 mod shortcuts;
 mod startup;
 mod typing;

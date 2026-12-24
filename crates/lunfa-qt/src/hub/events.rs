@@ -146,9 +146,12 @@ impl UiHub {
                 self.pending.remove(&request_id);
             }
             // The search panel (#42) is the UI thread's; until then nothing asks.
-            Event::SearchResults { request_id, .. } => {
-                self.pending.remove(&request_id);
-            }
+            Event::SearchResults {
+                request_id,
+                messages,
+                next,
+                ..
+            } => self.search_results(request_id, messages, next),
             Event::Typing {
                 account,
                 chat,
@@ -275,10 +278,13 @@ impl UiHub {
                         .timeline
                         .unread_row()
                         .and_then(|row| i32::try_from(row).ok());
-                    match (place, unread) {
-                        (Some((row, offset)), _) => self.scroll_restore(row, offset),
-                        (None, Some(row)) => self.scroll_to_unread(row),
-                        (None, None) => self.maybe_mark_read(),
+                    // Opened from a search hit (#42): at that message, wherever it is.
+                    let at = self.open_at.take().filter(|(c, _)| c == &chat);
+                    match (at, place, unread) {
+                        (Some((_, at)), _, _) => self.jump_to_message(at.as_str().to_owned()),
+                        (None, Some((row, offset)), _) => self.scroll_restore(row, offset),
+                        (None, None, Some(row)) => self.scroll_to_unread(row),
+                        (None, None, None) => self.maybe_mark_read(),
                     }
                 }
                 Some(Pending::LoadOlder(chat)) => {
@@ -527,6 +533,12 @@ impl UiHub {
                     }
                     Some(Pending::LockSetting) => {
                         self.lock_failed(true, code, &message);
+                        return;
+                    }
+                    // The list says "no messages found"; a bad query isn't worth a bar.
+                    Some(Pending::Search) => {
+                        tracing::debug!(?code, "search failed");
+                        self.search_failed(request_id);
                         return;
                     }
                     Some(Pending::LockNow) => {

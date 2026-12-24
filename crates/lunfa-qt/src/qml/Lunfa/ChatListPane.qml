@@ -49,6 +49,23 @@ Rectangle {
     // Enter in the search field: open the first match.
     signal filterAccepted()
 
+    // Message search (#42): the hits under the chats (SearchResults.qml). The pane asks
+    // `searchRequested` a moment after the typing stops, and for the next page at the end.
+    property var searchHits: []
+    property string searchState: ""
+    property bool searchMore: false
+    property string searchKind: ""
+    signal searchRequested(string text, string kind)
+    signal searchMoreRequested()
+    signal searchHitOpened(int index)
+    onFilterTextChanged: searchDelay.restart()
+    Timer {
+        id: searchDelay
+        interval: 200
+        onTriggered: pane.searchRequested(pane.filterText, pane.searchKind)
+    }
+    onSearchKindChanged: pane.searchRequested(pane.filterText, pane.searchKind)
+
     // Type-to-search: focus the field and put the first key typed in it.
     function startSearch(text) {
         search.forceActiveFocus()
@@ -63,6 +80,7 @@ Rectangle {
             return false
         search.clear()
         search.focus = false
+        pane.searchKind = ""
         pane.filterEdited("")
         return true
     }
@@ -263,12 +281,25 @@ Rectangle {
             selected: key === pane.currentChatId
             onActivated: pane.chatActivated(key)
         }
+
+        footer: SearchResults {
+            width: list.width
+            hits: pane.searchHits
+            state_: pane.searchState
+            more: pane.searchMore
+            kind: pane.searchKind
+            onKindPicked: (kind) => pane.searchKind = kind
+            onHitOpened: (index) => pane.searchHitOpened(index)
+        }
+        // The end of the hits: the next page.
+        onAtYEndChanged: if (atYEnd && pane.searchMore) pane.searchMoreRequested()
     }
 
     Text {
         anchors.centerIn: list
         width: list.width - 48
-        visible: list.count === 0 && (pane.emptyText.length > 0 || pane.filterText.length > 0)
+        visible: list.count === 0 && pane.searchState === ""
+            && (pane.emptyText.length > 0 || pane.filterText.length > 0)
         text: pane.filterText.length > 0 ? qsTr("No chat called “%1”").arg(pane.filterText) : pane.emptyText
         color: Theme.secondary
         horizontalAlignment: Text.AlignHCenter

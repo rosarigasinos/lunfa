@@ -21,6 +21,7 @@ ReactionRow 1.0 ReactionRow.qml
 ScheduleDialog 1.0 ScheduleDialog.qml
 ScheduledPanel 1.0 ScheduledPanel.qml
 ScreenshotRun 1.0 ScreenshotRun.qml
+SearchResults 1.0 SearchResults.qml
 SettingsScreen 1.0 SettingsScreen.qml
 ShortcutsSheet 1.0 ShortcutsSheet.qml
 StartupScreen 1.0 StartupScreen.qml

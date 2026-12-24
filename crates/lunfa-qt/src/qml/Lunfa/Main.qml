@@ -126,6 +126,12 @@ ApplicationWindow {
                 onFilterEdited: (text) => window.hub.setChatFilter(text)
                 onListHovered: (hovered) => window.hub.setChatListHovered(hovered)
                 onFilterAccepted: window.hub.openFirstMatch()
+                searchHits: JSON.parse(window.hub.searchHits)
+                searchState: window.hub.searchState
+                searchMore: window.hub.searchMore
+                onSearchRequested: (text, kind) => window.hub.searchMessages(text, kind)
+                onSearchMoreRequested: window.hub.searchMoreHits()
+                onSearchHitOpened: (index) => window.hub.openSearchHit(index)
                 onSettingsRequested: settingsScreen.open()
             }
 

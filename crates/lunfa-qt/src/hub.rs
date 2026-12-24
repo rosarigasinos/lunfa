@@ -44,6 +44,8 @@ use crate::timeline::{LOCAL_ID_PREFIX, Timeline};
 #[derive(Debug)]
 enum Pending {
     Ping(Instant),
+    /// A message search (#42); only the latest one's answer counts.
+    Search,
     ListChats,
     /// The shown account's connection state.
     ConnectionState,
@@ -130,6 +132,7 @@ mod lock;
 mod messages;
 mod notifications;
 mod schedule;
+mod search;
 mod shortcuts;
 mod startup;
 mod typing;
@@ -218,6 +221,15 @@ pub(crate) struct UiHub {
     picked: Vec<files::Picked>,
     /// The chat the picked files are for.
     picked_chat: Option<ChatId>,
+    /// Message search (#42).
+    search: search::Search,
+    /// The hits as QML draws them (JSON), the list's state ("", "searching", "none",
+    /// "found"), and whether more pages wait.
+    search_hits: String,
+    search_state: String,
+    search_more: bool,
+    /// A search hit was opened in another chat: jump to it once the chat has loaded.
+    open_at: Option<(ChatId, MessageId)>,
     /// The chat we told we are typing in (#37), if any.
     typing_to: Option<typing::TypingTo>,
     /// Who is typing to us, per chat.
@@ -409,6 +421,11 @@ impl UiHub {
             schedules_told: HashSet::new(),
             picked: Vec::new(),
             picked_chat: None,
+            search: search::Search::default(),
+            search_hits: String::from("[]"),
+            search_state: String::new(),
+            search_more: false,
+            open_at: None,
             typing_to: None,
             typists: HashMap::new(),
             editing: None,
@@ -714,6 +731,16 @@ impl UiHub {
         Notify = chat_scheduled_changed
     );
 
+    // Message search (#42): the hits as JSON ([{chat, who, when, snippet}], snippet as
+    // StyledText), the state ("", "searching", "none", "found") and whether more wait.
+    qproperty!("searchHits", Member = search_hits, Notify = search_changed);
+    qproperty!(
+        "searchState",
+        Member = search_state,
+        Notify = search_changed
+    );
+    qproperty!("searchMore", Member = search_more, Notify = search_changed);
+
     // The files picked for the next send, as JSON: [{name, size}] (#35).
     qproperty!(
         "pickedFiles",
@@ -941,6 +968,8 @@ impl UiHub {
     fn chat_scheduled_changed(&mut self);
     #[qsignal]
     fn picked_changed(&mut self);
+    #[qsignal]
+    fn search_changed(&mut self);
     #[qsignal]
     fn replying_changed(&mut self);
     #[qsignal]
@@ -1253,6 +1282,25 @@ impl UiHub {
     #[qslot]
     fn remove_file(&mut self, index: i32) {
         files::remove_file(self, index);
+    }
+
+    /// Searches messages for `query` (debounced in QML), of `kind` ("" for any, media,
+    /// files, links, voice), from the first page (#42).
+    #[qslot]
+    fn search_messages(&mut self, query: String, kind: String) {
+        search::search_messages(self, query, kind);
+    }
+
+    /// The next page of hits, when the list reaches its end.
+    #[qslot]
+    fn search_more_hits(&mut self) {
+        search::search_more(self);
+    }
+
+    /// Opens hit `index` in its chat, at the message.
+    #[qslot]
+    fn open_search_hit(&mut self, index: i32) {
+        search::open_search_hit(self, index);
     }
 
     /// The message menu's Edit: starts editing message `key` of the open chat, if Signal
