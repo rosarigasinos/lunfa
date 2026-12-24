@@ -613,6 +613,27 @@ pub trait Backend {
         None
     }
 
+    /// Sets `chat`'s disappearing-message timer (#38), `None` for off, and tells the
+    /// chat. Pushes [`crate::Event::MessageAdded`] with the
+    /// [`crate::MessageKind::TimerChange`] notice and [`crate::Event::ChatUpdated`]
+    /// before returning. The core has checked the value and that the chat takes sends.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendError`] `not_found` for an unknown chat; `unsupported` by default, and
+    /// for groups.
+    async fn set_chat_timer(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        seconds: Option<u32>,
+    ) -> Result<(), BackendError> {
+        let _ = (account, chat, seconds);
+        Err(BackendError::unsupported(
+            "chat timers are not built for this backend",
+        ))
+    }
+
     /// Answers a chat (#208): accept a message request, block or unblock its person, or
     /// delete it from this device. Pushes what changed ([`crate::Event::ChatUpdated`],
     /// or [`crate::Event::ChatRemoved`] for a delete) before returning.

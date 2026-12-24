@@ -119,7 +119,9 @@ impl UiHub {
             | Event::ChatBlocked { .. }
             | Event::ChatUnblocked { .. }
             | Event::ChatDeleted { .. }
-            | Event::ChatRemoved { .. } => {}
+            | Event::ChatRemoved { .. }
+            // Chat timers (#38): the picker is UI work still to come; chat_updated redraws.
+            | Event::ChatTimerSet { .. } => {}
             Event::Scheduled {
                 request_id,
                 account,

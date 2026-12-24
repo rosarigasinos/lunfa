@@ -374,6 +374,7 @@ pub(crate) mod tests {
             scroll_anchor: None,
             request: false,
             blocked: false,
+            expire_timer_s: None,
         }
     }
 

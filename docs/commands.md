@@ -33,6 +33,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `unblock_chat` | `chat_unblocked` | Unblock the person in a direct chat. |
 | `delete_chat` | `chat_deleted` | Delete a chat and its messages from this device (chat_removed is pushed). |
 | `set_typing` | `typing_sent` | Say whether we are typing in a chat (the core throttles it). |
+| `set_chat_timer` | `chat_timer_set` | Set or turn off a chat's disappearing-message timer. |
 | `schedule_send` | `scheduled` | Schedule a text for later; Lunfa sends it while running (scheduled_sent is pushed then). |
 | `list_scheduled` | `scheduled_sends` | List an account's scheduled sends, soonest first. |
 | `edit_scheduled` | `scheduled` | Change a scheduled send's text and time; a missed or failed one waits again. |
@@ -73,6 +74,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"unblock_chat","request_id":1,"account":"demo-1","chat":"chat-request-diego"}
 {"type":"delete_chat","request_id":1,"account":"demo-1","chat":"chat-request-diego"}
 {"type":"set_typing","request_id":1,"account":"demo-1","chat":"chat-ana","typing":true}
+{"type":"set_chat_timer","request_id":1,"account":"demo-1","chat":"chat-ana","seconds":604800}
 {"type":"schedule_send","request_id":1,"account":"demo-1","chat":"chat-ana","text":"feliz cumple 🎂","send_at_ms":4102444800000}
 {"type":"list_scheduled","request_id":1,"account":"demo-1"}
 {"type":"edit_scheduled","request_id":1,"account":"demo-1","id":"demo-scheduled-1","text":"¡feliz cumple! 🎂","send_at_ms":4102444800000}

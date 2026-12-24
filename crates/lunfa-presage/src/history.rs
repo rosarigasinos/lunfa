@@ -16,7 +16,7 @@ use std::ops::Bound;
 
 use lunfa_core::{
     AttachmentId, AttachmentState, AttachmentSummary, BackendError, ChatSummary, Mention, Message,
-    MessageExtras, MessageStatus, Quote,
+    MessageExtras, MessageKind, MessageStatus, Quote,
 };
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
@@ -274,6 +274,25 @@ pub(crate) async fn message(
             is_me: mention.is_me,
         });
     }
+    if text.kind == MessageKind::TimerChange {
+        // Its timer is the chat's new one, not its own (#38).
+        let body = lunfa_core::chat::timer_change_text(sender_name.as_deref(), text.expire_timer_s);
+        return Some(Message {
+            id,
+            chat,
+            from_me: text.from_me,
+            sender_name,
+            text: body,
+            sent_at_ms: text.sent_at_ms,
+            status: text.from_me.then_some(MessageStatus::Sent),
+            attachments: Vec::new(),
+            extras: MessageExtras {
+                kind: MessageKind::TimerChange,
+                expire_timer_s: text.expire_timer_s,
+                ..MessageExtras::default()
+            },
+        });
+    }
     let extras = MessageExtras {
         kind: text.kind,
         quote,
@@ -397,6 +416,7 @@ pub(crate) async fn chat_row(
         scroll_anchor: None,
         request: false,
         blocked: false,
+        expire_timer_s: None,
     })
 }
 

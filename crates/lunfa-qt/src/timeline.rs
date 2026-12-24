@@ -67,7 +67,8 @@ fn kind_name(message: &Message) -> &'static str {
     match message.extras.kind {
         MessageKind::Text => "text",
         MessageKind::Sticker => "sticker",
-        MessageKind::GroupUpdate => "group_update",
+        // Drawn as a group change's centred line until the UI has its own (#38).
+        MessageKind::GroupUpdate | MessageKind::TimerChange => "group_update",
         MessageKind::Call => "call",
         MessageKind::StoryReply => "story_reply",
     }

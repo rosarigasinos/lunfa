@@ -743,6 +743,7 @@ async fn drafts_and_scroll_anchors_are_kept_per_chat_and_cleared() {
             // Ana wrote first and nobody answered: a request (#208).
             request: true,
             blocked: false,
+            expire_timer_s: None,
         }
     );
     // Filling a row built elsewhere copies all three.

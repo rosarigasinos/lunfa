@@ -82,6 +82,13 @@ impl Handle {
         {
             tracing::warn!(%account, "sending before catching up with queued messages");
         }
+        // The chat's timer, at its version, as Link & Sync brought it (#38).
+        let db = self.app_db.borrow().clone();
+        if to != ServiceId::from(self.me)
+            && let Some(db) = db
+        {
+            crate::timers::reconcile(self.store(), &db, to).await;
+        }
         let mut sender = self.manager.clone();
         Box::pin(sender.send_message(to, body, sent_at_ms))
             .await
@@ -227,6 +234,7 @@ impl PresageBackend {
             scroll_anchor: None,
             request: false,
             blocked: false,
+            expire_timer_s: None,
         };
         live.fill_local(&mut row).await;
         // We just wrote there: not a request, even before the mirror saves our message

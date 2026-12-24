@@ -727,12 +727,18 @@ async fn read_mark(db: &AppDb, marks: &Marks, row: &ChatSummary) -> Result<(), B
 async fn save_chat(db: &AppDb, store: &SqliteStore, chat: &Chat) -> Result<(), BackendError> {
     let Some(id) = chat.id() else { return Ok(()) };
     db.save_chat(&NewChat {
-        id,
+        id: id.clone(),
         kind: chat.kind(),
         title: history::chat_title(store, chat).await,
     })
     .await
-    .map_err(db_failed)
+    .map_err(db_failed)?;
+    // The chat's timer (#38), the newer of presage's and ours (Link & Sync's).
+    // Only 1:1 chats' timers are kept yet.
+    if let Chat::Direct(person) = chat {
+        crate::timers::reconcile(store, db, *person).await;
+    }
+    Ok(())
 }
 
 /// Whether a message's chat is in the database already.
