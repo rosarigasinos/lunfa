@@ -422,6 +422,52 @@ impl AppDb {
         Ok(done.rows_affected())
     }
 
+    /// The backend's read mark for `chat` (the newest message read in it); 0 if none.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read.
+    pub async fn read_mark(&self, chat: &ChatId) -> Result<u64, DbError> {
+        let mark: Option<i64> =
+            sqlx::query_scalar("SELECT read_up_to_ms FROM read_marks WHERE chat = ?")
+                .bind(chat.as_str())
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(mark.and_then(|m| u64::try_from(m).ok()).unwrap_or(0))
+    }
+
+    /// Moves the backend's read marks forward, never back: one `(chat, time)` each.
+    /// Returns each mark from before, in the same order.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Invalid`] if a time does not fit; [`DbError::Sql`] if the database
+    /// cannot be written. Nothing is written then.
+    pub async fn raise_read_marks(&self, marks: &[(ChatId, u64)]) -> Result<Vec<u64>, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let mut before = Vec::with_capacity(marks.len());
+        for (chat, time) in marks {
+            let time = to_i64(*time, "read_up_to_ms")?;
+            let old: Option<i64> =
+                sqlx::query_scalar("SELECT read_up_to_ms FROM read_marks WHERE chat = ?")
+                    .bind(chat.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            sqlx::query(
+                "INSERT INTO read_marks (chat, read_up_to_ms) VALUES (?, ?) \
+                 ON CONFLICT (chat) DO UPDATE \
+                 SET read_up_to_ms = max(read_up_to_ms, excluded.read_up_to_ms)",
+            )
+            .bind(chat.as_str())
+            .bind(time)
+            .execute(&mut *tx)
+            .await?;
+            before.push(old.and_then(|m| u64::try_from(m).ok()).unwrap_or(0));
+        }
+        tx.commit().await?;
+        Ok(before)
+    }
+
     /// Marks a chat read up to `up_to_ms` (a message's sent time). Never moves back.
     /// Returns whether the mark moved.
     ///
