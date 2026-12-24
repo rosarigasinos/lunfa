@@ -10,6 +10,7 @@ use lunfa_core::{
 use presage::libsignal_service::content::ContentBody;
 use presage::libsignal_service::protocol::ServiceId;
 use presage::proto::{DataMessage, data_message};
+use presage::store::ContentsStore as _;
 
 use crate::convert::{self, Chat, RawQuote, Target, Text};
 use crate::live::Handle;
@@ -29,6 +30,18 @@ pub(crate) struct Recipient {
 }
 
 impl Handle {
+    /// The chat's disappearing timer, if on. presage gives every message we send the
+    /// same one, so our own copy disappears with it (#38).
+    pub(crate) async fn chat_timer(&self, recipient: &Recipient) -> Option<u32> {
+        self.store()
+            .expire_timer(&recipient.chat.thread(self.me))
+            .await
+            .ok()
+            .flatten()
+            .map(|(timer, _)| timer)
+            .filter(|t| *t > 0)
+    }
+
     /// Who `chat` sends to. Groups are refused: sending to groups is not built yet.
     pub(crate) fn recipient(&self, chat: &ChatId) -> Result<Recipient, BackendError> {
         match convert::parse_chat(chat) {
@@ -97,9 +110,17 @@ impl PresageBackend {
             .await?;
         tracing::info!(%account, %chat, "sent a message");
         self.typing_ended(account, chat);
-        let message = sent_message(&live, chat, text, sent_at_ms, None)?;
-        self.push_chat_row(account, &live, &recipient.chat, chat, text, sent_at_ms)
-            .await;
+        let timer = live.chat_timer(&recipient).await;
+        let message = sent_message(&live, chat, text, sent_at_ms, None, timer)?;
+        self.push_chat_row(
+            account,
+            &live,
+            &recipient.chat,
+            chat,
+            convert::preview(text),
+            sent_at_ms,
+        )
+        .await;
         self.queue_mirror(account, mirror::Job::Sent(message.clone()));
         Ok(message)
     }
@@ -115,16 +136,7 @@ impl PresageBackend {
     ) -> Result<Message, BackendError> {
         let live = self.linked(account).await?;
         let recipient = live.recipient(chat)?;
-        let db = self.readable_db(account).ok_or_else(|| {
-            BackendError::unsupported("replies need the app database, which is still filling")
-        })?;
-        let quoted = db
-            .message(quote)
-            .await
-            .map_err(crate::timeline::read_failed)?
-            .filter(|m| &m.chat == chat)
-            .ok_or_else(|| BackendError::not_found(format!("no message {quote} in {chat}")))?;
-        let raw = raw_quote(&live, &quoted)?;
+        let (raw, quoted) = self.quoted(account, &live, chat, quote).await?;
 
         let sent_at_ms = now_ms()?;
         let message = DataMessage {
@@ -138,16 +150,18 @@ impl PresageBackend {
         tracing::info!(%account, %chat, "sent a reply");
         self.typing_ended(account, chat);
 
-        let shown = Quote {
-            message: Some(quoted.id.clone()),
-            from_me: quoted.from_me,
-            sender_name: quoted.sender_name.clone(),
-            text: raw.text.clone(),
-            has_attachments: raw.has_attachments,
-        };
-        let message = sent_message(&live, chat, text, sent_at_ms, Some(shown))?;
-        self.push_chat_row(account, &live, &recipient.chat, chat, text, sent_at_ms)
-            .await;
+        let shown = shown_quote(&raw, &quoted);
+        let timer = live.chat_timer(&recipient).await;
+        let message = sent_message(&live, chat, text, sent_at_ms, Some(shown), timer)?;
+        self.push_chat_row(
+            account,
+            &live,
+            &recipient.chat,
+            chat,
+            convert::preview(text),
+            sent_at_ms,
+        )
+        .await;
         // The mirror saves it with its quote by person, as a reply synced from our phone.
         let saved = Text {
             chat: recipient.chat,
@@ -159,29 +173,53 @@ impl PresageBackend {
             quote: Some(raw),
             mentions: Vec::new(),
             attachments: Vec::new(),
+            expire_timer_s: timer,
         };
-        if live.side.try_send(mirror::Side::Text(saved)).is_err() {
+        // Waits for room: a full queue (during the startup backfill) must not lose it.
+        if live.side.send(mirror::Side::Text(saved)).await.is_err() {
             tracing::warn!(%account, "could not hand a sent reply to the app database");
         }
         Ok(message)
     }
 
+    /// The message a reply quotes, from the app database (so replies need it), and how
+    /// the reply names it.
+    pub(crate) async fn quoted(
+        &self,
+        account: &AccountId,
+        live: &Handle,
+        chat: &ChatId,
+        quote: &MessageId,
+    ) -> Result<(RawQuote, Message), BackendError> {
+        let db = self.readable_db(account).ok_or_else(|| {
+            BackendError::unsupported("replies need the app database, which is still filling")
+        })?;
+        let quoted = db
+            .message(quote)
+            .await
+            .map_err(crate::timeline::read_failed)?
+            .filter(|m| &m.chat == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no message {quote} in {chat}")))?;
+        let raw = raw_quote(live, &quoted)?;
+        Ok((raw, quoted))
+    }
+
     /// Pushes `chat`'s row after a send: the chat list follows. Never waits here, the
     /// core is the one reading.
-    async fn push_chat_row(
+    pub(crate) async fn push_chat_row(
         &self,
         account: &AccountId,
         live: &Handle,
         target: &Chat,
         chat: &ChatId,
-        text: &str,
+        preview: String,
         sent_at_ms: u64,
     ) {
         let mut row = ChatSummary {
             id: chat.clone(),
             kind: target.kind(),
             title: history::chat_title(live.manager.store(), target).await,
-            last_message_preview: Some(convert::preview(text)),
+            last_message_preview: Some(preview),
             last_activity_ms: sent_at_ms,
             unread_count: live.unread(target).await.unwrap_or(0),
             muted_until_ms: None,
@@ -202,13 +240,25 @@ impl PresageBackend {
     }
 }
 
+/// A reply's quote as the UI shows it.
+pub(crate) fn shown_quote(raw: &RawQuote, quoted: &Message) -> Quote {
+    Quote {
+        message: Some(quoted.id.clone()),
+        from_me: quoted.from_me,
+        sender_name: quoted.sender_name.clone(),
+        text: raw.text.clone(),
+        has_attachments: raw.has_attachments,
+    }
+}
+
 /// The message we just sent, as the answer carries it.
-fn sent_message(
+pub(crate) fn sent_message(
     live: &Handle,
     chat: &ChatId,
     text: &str,
     sent_at_ms: u64,
     quote: Option<Quote>,
+    expire_timer_s: Option<u32>,
 ) -> Result<Message, BackendError> {
     let id = convert::message_id(sent_at_ms, &live.me.into())
         .ok_or_else(|| BackendError::new("could not build the message id (a bug)"))?;
@@ -223,6 +273,9 @@ fn sent_message(
         attachments: Vec::new(),
         extras: MessageExtras {
             quote,
+            expire_timer_s,
+            // Ours count from when we sent them.
+            expires_at_ms: expire_timer_s.map(|t| sent_at_ms.saturating_add(u64::from(t) * 1000)),
             ..MessageExtras::default()
         },
     })

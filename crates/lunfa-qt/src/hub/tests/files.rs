@@ -1,0 +1,139 @@
+//! Sending files (#35): picking, limits, and the send.
+
+use super::*;
+
+/// A file of `len` bytes in a fresh temp dir: (the dir, to remove after; the file's URL).
+fn temp_file(name: &str, len: usize) -> (std::path::PathBuf, String) {
+    // Tests run in parallel: each file gets its own dir.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("lunfa-files-test-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, vec![7u8; len]).unwrap();
+    (dir, file_url(&path))
+}
+
+/// `path` as QML's FileDialog gives it: `file:///home/a/b%20c` or `file:///C:/Users/a`.
+fn file_url(path: &std::path::Path) -> String {
+    let p = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace(' ', "%20");
+    if p.starts_with('/') {
+        format!("file://{p}")
+    } else {
+        format!("file:///{p}")
+    }
+}
+
+fn picked(rig: &Rig) -> Vec<serde_json::Value> {
+    serde_json::from_str::<Vec<serde_json::Value>>(&rig.hub.picked_files).unwrap()
+}
+
+#[test]
+fn picked_files_show_with_their_size_and_go_with_a_chat_switch() {
+    let mut rig = Rig::demo();
+    rig.hub.open_chat(String::from("chat-ana"));
+    rig.settle();
+    let (dir, a) = temp_file("plan.pdf", 2048);
+    let (dir2, b) = temp_file("foto de hoy.png", 10);
+    rig.hub.add_files(format!("{a}\n{b}\n{a}"));
+    let files = picked(&rig);
+    assert_eq!(files.len(), 2, "the same file once: {files:?}");
+    assert_eq!(files[0]["name"], "plan.pdf");
+    assert_eq!(files[1]["name"], "foto de hoy.png", "spaces decoded");
+    rig.hub.remove_file(0);
+    assert_eq!(picked(&rig).len(), 1);
+    rig.hub.remove_file(9);
+    assert_eq!(picked(&rig).len(), 1, "a wrong index changes nothing");
+    rig.hub.open_chat(String::from("chat-sofia"));
+    assert!(
+        picked(&rig).is_empty(),
+        "the files stay behind with their chat"
+    );
+    rig.settle();
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir2);
+    rig.finish();
+}
+
+#[test]
+fn files_that_cant_be_sent_say_why_and_are_left_out() {
+    let mut rig = Rig::demo();
+    rig.hub.open_chat(String::from("chat-ana"));
+    rig.settle();
+    rig.hub.add_files(String::from("https://example.com/x.png"));
+    assert!(picked(&rig).is_empty());
+    assert!(
+        rig.hub.last_error.contains("on this computer"),
+        "{}",
+        rig.hub.last_error
+    );
+    rig.hub.add_files(String::from("file:///no/such/file.txt"));
+    assert!(
+        rig.hub.last_error.contains("Can't read file.txt"),
+        "{}",
+        rig.hub.last_error
+    );
+    let (dir, _) = temp_file("x", 1);
+    rig.hub.add_files(file_url(&dir));
+    assert!(
+        rig.hub.last_error.contains("folder"),
+        "{}",
+        rig.hub.last_error
+    );
+    assert!(picked(&rig).is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+    rig.finish();
+}
+
+#[test]
+fn enter_sends_the_files_with_the_caption_in_one_message() {
+    let mut rig = Rig::demo();
+    rig.hub.open_chat(String::from("chat-ana"));
+    rig.settle();
+    let count = rig.models.message_count();
+    let (dir, a) = temp_file("plan.pdf", 2048);
+    rig.hub.add_files(a);
+    assert!(
+        rig.hub.send_text(String::new()),
+        "files alone are enough to send"
+    );
+    assert!(picked(&rig).is_empty(), "the composer is free at once");
+    rig.settle();
+    assert_eq!(rig.hub.last_error, "");
+    assert_eq!(rig.models.message_count(), count + 1);
+    let sent = rig.models.newest();
+    assert!(sent.mine);
+    assert!(
+        sent.attachments.contains("plan.pdf"),
+        "{}",
+        sent.attachments
+    );
+    let (dir2, b) = temp_file("b.pdf", 10);
+    rig.hub.add_files(b);
+    assert!(rig.hub.send_text(String::from("  el plan  ")));
+    rig.settle();
+    assert_eq!(rig.models.newest().text, "el plan");
+    assert!(
+        !rig.hub.send_text(String::new()),
+        "nothing picked, nothing typed"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir2);
+    rig.finish();
+}
+
+#[test]
+fn files_wait_while_editing() {
+    let mut rig = Rig::demo();
+    rig.hub.open_chat(String::from("group-asado"));
+    rig.settle();
+    rig.hub.edit_last();
+    let (dir, a) = temp_file("plan.pdf", 10);
+    rig.hub.add_files(a);
+    assert!(picked(&rig).is_empty(), "an edit changes only text");
+    let _ = std::fs::remove_dir_all(dir);
+    rig.finish();
+}
