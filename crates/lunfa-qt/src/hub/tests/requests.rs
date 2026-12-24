@@ -102,3 +102,12 @@ fn a_request_never_rings() {
     assert_eq!(rig.take_shown(), [("Diego".into(), "¿Y?".into())]);
     rig.finish();
 }
+
+#[test]
+fn reading_a_request_marks_it_read() {
+    let mut rig = open_request();
+    rig.hub.set_viewing(true);
+    rig.settle();
+    assert_eq!(row(&rig).map(|r| r.unread), Some(0));
+    rig.finish();
+}
