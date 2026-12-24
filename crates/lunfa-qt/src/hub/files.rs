@@ -89,7 +89,7 @@ pub(super) fn set_view_once(hub: &mut UiHub, on: bool) {
     let on = on && hub.picked_once_allowed;
     if hub.picked_once != on {
         hub.picked_once = on;
-        hub.sync_picked();
+        hub.picked_changed();
     }
 }
 
