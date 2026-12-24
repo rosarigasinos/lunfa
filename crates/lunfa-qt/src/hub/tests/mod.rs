@@ -338,4 +338,5 @@ mod notifications;
 mod shortcuts;
 mod startup;
 mod timer;
+mod view_once;
 mod voice;

@@ -165,6 +165,9 @@ Rectangle {
     property var problem: function (messageKey, attachmentKey) { return "" }
     signal retryRequested(string messageKey, string attachmentKey)
     signal pictureOpened(string messageKey, string attachmentKey)
+    // A view-once photo's "View photo" (#38).
+    signal viewOnceRequested(string messageKey)
+    function openViewOnce(messageKey) { pane.viewOnceRequested(messageKey) }
     // Main.qml forwards the hub's signal here. Handlers only take the values.
     signal attachmentLoaded(string message, string attachment, string url, string problem)
     function retry(messageKey, attachmentKey) { pane.retryRequested(messageKey, attachmentKey) }

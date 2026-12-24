@@ -153,6 +153,7 @@ ApplicationWindow {
             problem: function (message, attachment) { return window.hub.attachmentProblem(message, attachment) }
             onRetryRequested: (message, attachment) => window.hub.retryAttachment(message, attachment)
             onPictureOpened: (message, attachment) => window.hub.openPicture(message, attachment)
+            onViewOnceRequested: (message) => window.hub.openViewOnce(message)
             onSaveRequested: (message, attachment) => saveDialog.ask(message, attachment)
             voiceKey: window.hub.voiceKey
             voiceState: window.hub.voiceState
@@ -182,6 +183,7 @@ ApplicationWindow {
             pictureWidth: window.hub.viewerWidth
             pictureHeight: window.hub.viewerHeight
             placeholder: window.hub.viewerColor
+            once: window.hub.viewerOnce
             onCloseRequested: window.hub.closeViewer()
             onOpenChanged: if (open) forceActiveFocus()
             onSaveRequested: {

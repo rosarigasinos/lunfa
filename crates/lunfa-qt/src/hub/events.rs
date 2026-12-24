@@ -127,9 +127,13 @@ impl UiHub {
             | Event::ChatBlocked { .. }
             | Event::ChatUnblocked { .. }
             | Event::ChatDeleted { .. }
-            | Event::ChatRemoved { .. }
-            // View-once (#38): drawn by the UI that comes next.
-            | Event::ViewOnceOpened { .. } => {}
+            | Event::ChatRemoved { .. } => {}
+            Event::ViewOnceOpened {
+                request_id,
+                content_type,
+                data,
+                ..
+            } => self.view_once_opened(request_id, &content_type, &data),
             // The header follows the chat_updated that came first.
             Event::ChatTimerSet { request_id, .. } => {
                 self.pending.remove(&request_id);
@@ -433,6 +437,7 @@ impl UiHub {
                         message
                     }
                     Some(Pending::ChatTimer) => timer::timer_failure_text(code, &message),
+                    Some(Pending::ViewOnce) => view_once::failure_text(code, &message),
                     Some(Pending::Save { name, .. }) => match code {
                         ErrorCode::TooLarge => format!(
                             "Can't save {name} yet: Lunfa saves files of up to 16 MB for now."

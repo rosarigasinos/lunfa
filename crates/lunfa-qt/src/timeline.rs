@@ -60,6 +60,16 @@ pub(crate) struct MessageRow {
     pub(crate) unread: String,
 }
 
+/// What a view-once message holds (#38): "photo", "video" or "media" (unknown, or gone
+/// once viewed).
+pub(crate) fn view_once_media(attachment: Option<&lunfa_core::AttachmentSummary>) -> &'static str {
+    match attachment.map(|a| a.content_type.as_str()) {
+        Some(kind) if kind.starts_with("image/") => "photo",
+        Some(kind) if kind.starts_with("video/") => "video",
+        _ => "media",
+    }
+}
+
 fn kind_name(message: &Message) -> &'static str {
     if message.extras.deleted {
         return "deleted";
@@ -134,6 +144,21 @@ fn extras_json(message: &Message) -> String {
                 "tint": format::tint(&sender),
                 // The quoted message's key, to jump to it; "" when it isn't on this device.
                 "key": quote.message.as_ref().map(|id| id.as_str()).unwrap_or_default(),
+            }),
+        );
+    }
+    // View-once (#38): a button to open it once, or "Viewed"; never a thumbnail.
+    if extras.view_once && !extras.deleted {
+        let state = if extras.viewed || message.from_me {
+            "viewed"
+        } else {
+            "unopened"
+        };
+        out.insert(
+            "viewOnce".into(),
+            serde_json::json!({
+                "state": state,
+                "media": view_once_media(message.attachments.first()),
             }),
         );
     }
@@ -283,7 +308,10 @@ fn decorate(
             String::new()
         },
         grouped: !new_day && author_continues && close,
-        attachments: if message.extras.kind == MessageKind::Sticker && !message.extras.deleted {
+        // View-once media is never drawn in the timeline: the row shows a button instead.
+        attachments: if message.extras.view_once {
+            String::new()
+        } else if message.extras.kind == MessageKind::Sticker && !message.extras.deleted {
             attachments::describe_sticker(&message.attachments)
         } else {
             attachments::describe(&message.attachments)
