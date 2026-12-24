@@ -83,6 +83,26 @@ fn cancel_stops_the_link_quietly_and_a_new_one_can_start() {
 }
 
 #[test]
+fn a_cancel_that_comes_too_late_keeps_and_opens_the_account() {
+    let mut rig = rig(FakeBackend::linked_as_cancelled, None);
+    rig.hub.refresh();
+    rig.settle();
+    rig.hub.start_link(String::new(), true);
+    let url = next_event(&mut rig);
+    rig.hub.apply_events(vec![url]);
+    rig.hub.cancel_link();
+    rig.settle();
+    assert_eq!(rig.hub.link_state, "");
+    assert_eq!(
+        rig.hub.last_error, "",
+        "the late cancel's not_found is quiet"
+    );
+    assert_eq!(rig.hub.current_account, "fake-1", "the phone had linked it");
+    assert!(rig.hub.pending.is_empty(), "{:?}", rig.hub.pending);
+    rig.finish();
+}
+
+#[test]
 fn a_failed_link_says_why_and_try_again_starts_over() {
     let mut rig = rig(|| FakeBackend::failing("no network"), None);
     rig.hub.start_link(String::new(), true);

@@ -95,7 +95,12 @@ impl UiHub {
     /// An account was linked: from our dialog, or from a link the phone finished as the
     /// person cancelled it. Either way it joins the list, and our own link shows it.
     pub(super) fn linked(&mut self, request_id: RequestId, account: AccountSummary) {
-        let ours = matches!(self.pending.remove(&request_id), Some(Pending::Link));
+        // A link cancelled just as the phone finished still answers `linked` (and the
+        // cancel `not_found`): the account is kept, so it opens as after any link.
+        let ours = matches!(
+            self.pending.remove(&request_id),
+            Some(Pending::Link | Pending::LinkCancelling)
+        );
         if let Some(name) = account.name.filter(|n| !n.trim().is_empty()) {
             self.account_names.insert(account.id.clone(), name);
         }
