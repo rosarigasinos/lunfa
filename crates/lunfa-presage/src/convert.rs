@@ -21,8 +21,8 @@ use presage::libsignal_service::utils::parse_aci_with_fallback;
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
 use presage::libsignal_service::zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 use presage::proto::body_range::AssociatedValue;
-use presage::proto::{AttachmentPointer, BodyRange, DataMessage, GroupContextV2};
-use presage::proto::{call_message, sync_message};
+use presage::proto::{AttachmentPointer, BodyRange, DataMessage, GroupContextV2, SyncMessage};
+use presage::proto::{addressable_message, call_message, sync_message};
 use presage::store::Thread;
 
 /// The id of Note to Self in every account.
@@ -654,6 +654,39 @@ fn mentions(ranges: &[BodyRange], me: ServiceId) -> Vec<RawMention> {
     found
 }
 
+/// The messages another of our devices deleted for us only (Signal's `DeleteForMe`
+/// sync), by Lunfa id. Whole-chat deletes and attachment deletes are not read yet. Only
+/// our own devices may send it: anything else is dropped.
+pub(crate) fn deleted_for_me(content: &Content, me: Aci) -> Vec<MessageId> {
+    let ContentBody::SynchronizeMessage(SyncMessage {
+        content: Some(sync_message::Content::DeleteForMe(delete)),
+        ..
+    }) = &content.body
+    else {
+        return Vec::new();
+    };
+    if content.metadata.sender != ServiceId::Aci(me) {
+        return Vec::new();
+    }
+    delete
+        .message_deletes
+        .iter()
+        .flat_map(|deletes| &deletes.messages)
+        .filter_map(|m| {
+            let author = match m.author.as_ref()? {
+                addressable_message::Author::AuthorServiceId(text) => {
+                    ServiceId::parse_from_service_id_string(text)
+                }
+                addressable_message::Author::AuthorServiceIdBinary(bytes) => {
+                    ServiceId::parse_from_service_id_binary(bytes)
+                }
+                addressable_message::Author::AuthorE164(_) => None,
+            }?;
+            message_id(m.sent_timestamp?, &author)
+        })
+        .collect()
+}
+
 /// A change to a message already sent: a reaction, an edit or a delete for everyone
 /// (#32). The target is named by its author and sent time, as Signal names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1113,6 +1146,54 @@ pub(crate) mod tests {
             panic!("expected the sticker's image, got {:?}", t.attachments);
         };
         assert_eq!(image.content_type, "image/webp");
+    }
+
+    #[test]
+    fn deletes_for_us_come_only_from_our_own_devices() {
+        use presage::proto::sync_message::{DeleteForMe, delete_for_me};
+        use presage::proto::{AddressableMessage, addressable_message};
+        let sync = ContentBody::SynchronizeMessage(SyncMessage {
+            content: Some(sync_message::Content::DeleteForMe(DeleteForMe {
+                message_deletes: vec![delete_for_me::MessageDeletes {
+                    conversation: None,
+                    messages: vec![
+                        AddressableMessage {
+                            author: Some(addressable_message::Author::AuthorServiceId(
+                                aci(THEM).service_id_string(),
+                            )),
+                            sent_timestamp: Some(10),
+                        },
+                        AddressableMessage {
+                            author: Some(addressable_message::Author::AuthorServiceIdBinary(
+                                aci(ME).service_id_binary(),
+                            )),
+                            sent_timestamp: Some(20),
+                        },
+                        AddressableMessage {
+                            author: Some(addressable_message::Author::AuthorE164(
+                                "+31600000000".into(),
+                            )),
+                            sent_timestamp: Some(30),
+                        },
+                    ],
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let ids: Vec<String> = deleted_for_me(&content(aci(ME), sync.clone()), aci(ME))
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        assert_eq!(
+            ids,
+            [format!("10:{THEM}"), format!("20:{ME}")],
+            "no phone numbers"
+        );
+        assert!(
+            deleted_for_me(&content(aci(THEM), sync), aci(ME)).is_empty(),
+            "forged"
+        );
     }
 
     #[test]
