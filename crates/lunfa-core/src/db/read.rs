@@ -29,6 +29,11 @@ pub struct ChatLocalState {
     pub draft: Option<String>,
     /// As [`ChatSummary::scroll_anchor`].
     pub scroll_anchor: Option<(MessageId, i32)>,
+    /// As [`ChatSummary::request`], if the chat is a direct one (#208): nobody accepted
+    /// it and we sent nothing there.
+    pub request: bool,
+    /// As [`ChatSummary::blocked`], if the chat is a direct one.
+    pub blocked: bool,
 }
 
 impl ChatLocalState {
@@ -37,7 +42,37 @@ impl ChatLocalState {
         row.muted_until_ms = self.muted_until_ms;
         row.draft = self.draft;
         row.scroll_anchor = self.scroll_anchor;
+        let direct = row.kind == ChatKind::Direct;
+        row.blocked = direct && self.blocked;
+        row.request = direct && self.request && !self.blocked;
     }
+}
+
+/// The chat-list query, ending with `$tail` (a `WHERE` or an `ORDER BY`): one row per
+/// chat, with its unread count, newest message and that message's first attachment.
+macro_rules! chat_rows {
+    ($tail:literal) => {
+        concat!(
+            "SELECT c.id, c.kind, c.title, c.last_activity_ms, c.muted_until_ms, c.draft, \
+                 c.scroll_message, c.scroll_offset_px, \
+                 (SELECT count(*) FROM messages u \
+                  WHERE u.chat = c.id AND u.from_me = 0 AND u.sent_at_ms > c.read_up_to_ms \
+                    AND u.kind NOT IN ('group_update', 'call')) \
+                     AS unread, \
+                 m.seq AS last_seq, m.body, a.content_type, a.voice_note, \
+                 coalesce(k.blocked, 0) AS blocked, \
+                 (c.kind = 'direct' AND NOT coalesce(k.accepted, 0) AND NOT EXISTS ( \
+                     SELECT 1 FROM messages s WHERE s.chat = c.id AND s.from_me = 1 \
+                       AND s.kind != 'group_update')) AS request \
+             FROM chats c \
+             LEFT JOIN chat_consent k ON k.chat = c.id \
+             LEFT JOIN messages m ON m.seq = ( \
+                 SELECT seq FROM messages WHERE chat = c.id \
+                 ORDER BY sent_at_ms DESC, seq DESC LIMIT 1) \
+             LEFT JOIN attachments a ON a.message = m.seq AND a.position = 0 ",
+            $tail
+        )
+    };
 }
 
 /// The name shown for someone the database has no name for.
@@ -63,23 +98,9 @@ impl AppDb {
     /// [`DbError::Sql`] if the database cannot be read, or holds a value schema 1 does not
     /// allow.
     pub async fn chats(&self) -> Result<Vec<ChatSummary>, DbError> {
-        let rows = sqlx::query(
-            "SELECT c.id, c.kind, c.title, c.last_activity_ms, c.muted_until_ms, c.draft, \
-                 c.scroll_message, c.scroll_offset_px, \
-                 (SELECT count(*) FROM messages u \
-                  WHERE u.chat = c.id AND u.from_me = 0 AND u.sent_at_ms > c.read_up_to_ms \
-                    AND u.kind NOT IN ('group_update', 'call')) \
-                     AS unread, \
-                 m.seq AS last_seq, m.body, a.content_type, a.voice_note \
-             FROM chats c \
-             LEFT JOIN messages m ON m.seq = ( \
-                 SELECT seq FROM messages WHERE chat = c.id \
-                 ORDER BY sent_at_ms DESC, seq DESC LIMIT 1) \
-             LEFT JOIN attachments a ON a.message = m.seq AND a.position = 0 \
-             ORDER BY c.last_activity_ms DESC, c.id",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = sqlx::query(chat_rows!("ORDER BY c.last_activity_ms DESC, c.id"))
+            .fetch_all(&self.pool)
+            .await?;
         rows.iter().map(chat_summary).collect()
     }
 
@@ -197,8 +218,16 @@ impl AppDb {
         .bind(chat.as_str())
         .fetch_optional(&self.pool)
         .await?;
+        // Kept per person, so known before the chat's row is saved (a stranger's first
+        // message is pushed before the mirror saves it).
+        let consent = self.consent(chat).await?;
+        let request = !consent.accepted && !self.has_sent_in(chat).await?;
         let Some(row) = row else {
-            return Ok(ChatLocalState::default());
+            return Ok(ChatLocalState {
+                request,
+                blocked: consent.blocked,
+                ..ChatLocalState::default()
+            });
         };
         Ok(ChatLocalState {
             muted_until_ms: row
@@ -207,6 +236,8 @@ impl AppDb {
                 .transpose()?,
             draft: row.try_get("draft")?,
             scroll_anchor: scroll_anchor(&row)?,
+            request,
+            blocked: consent.blocked,
         })
     }
 
@@ -216,8 +247,13 @@ impl AppDb {
     ///
     /// As [`AppDb::chats`].
     pub async fn chat(&self, id: &ChatId) -> Result<Option<ChatSummary>, DbError> {
-        // The list is small (one row per chat), and this keeps one query for the row.
-        Ok(self.chats().await?.into_iter().find(|chat| chat.id == *id))
+        // Only this chat's row: counting every chat's unread messages grows with the
+        // whole history, and mark_read asks for a row each time.
+        let row = sqlx::query(chat_rows!("WHERE c.id = ?"))
+            .bind(id.as_str())
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(chat_summary).transpose()
     }
 
     /// The newest `limit` messages from others in `chat` sent after `after_ms` and up to
@@ -498,8 +534,9 @@ fn chat_summary(row: &SqliteRow) -> Result<ChatSummary, DbError> {
             .transpose()?,
         draft: row.try_get("draft")?,
         scroll_anchor: scroll_anchor(row)?,
-        request: false,
-        blocked: false,
+        // A blocked chat isn't a request any more: blocking answers it.
+        request: row.try_get::<bool, _>("request")? && !row.try_get::<bool, _>("blocked")?,
+        blocked: row.try_get("blocked")?,
     })
 }
 

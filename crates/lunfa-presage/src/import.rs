@@ -31,8 +31,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use lunfa_core::db::{
-    AppDb, Batch, DbError, NewAttachment, NewChat, NewExtras, NewMention, NewMessage, NewQuote,
-    RecipientId, Saved,
+    AppDb, Batch, Consent, DbError, NewAttachment, NewChat, NewExtras, NewMention, NewMessage,
+    NewQuote, RecipientId, Saved,
 };
 use lunfa_core::{AttachmentState, ChatId, ChatKind, MessageKind, MessageStatus};
 use presage::libsignal_service::protocol::{Aci, Pni, ServiceId};
@@ -204,12 +204,43 @@ impl Importer<'_> {
         }
     }
 
+    /// Keeps whether the phone had accepted (shared its profile with, or has in its
+    /// address book) or blocked this person (#208). Neither is kept as nothing: a request unless we wrote to them.
+    async fn consent(
+        &mut self,
+        id: ServiceId,
+        contact: &proto::Contact,
+    ) -> Result<(), ImportError> {
+        // Someone in the phone's address book counts as accepted, as on Android.
+        let in_contacts = [
+            &contact.system_given_name,
+            &contact.system_family_name,
+            &contact.system_nickname,
+        ]
+        .iter()
+        .any(|name| !name.trim().is_empty());
+        let consent = Consent {
+            accepted: contact.profile_sharing || in_contacts,
+            blocked: contact.blocked,
+        };
+        if consent == Consent::default() {
+            return Ok(());
+        }
+        if let Some(chat) = Chat::Direct(id).id() {
+            self.batch().await?.set_consent(&chat, consent).await?;
+        }
+        Ok(())
+    }
+
     async fn recipient(&mut self, recipient: proto::Recipient) -> Result<(), ImportError> {
         use proto::recipient::Destination;
         let who = match recipient.destination {
             Some(Destination::SelfRecipient(_)) => Who::Me,
             Some(Destination::Contact(contact)) => match service_id(&contact) {
-                Some(id) => Who::Person(id, contact_name(&contact)),
+                Some(id) => {
+                    self.consent(id, &contact).await?;
+                    Who::Person(id, contact_name(&contact))
+                }
                 None => Who::Other,
             },
             Some(Destination::Group(group)) => match <[u8; 32]>::try_from(group.master_key) {
@@ -778,6 +809,10 @@ mod proto {
         pub(super) pni: Option<Vec<u8>>,
         #[prost(string, optional, tag = "3")]
         pub(super) username: Option<String>,
+        #[prost(bool, tag = "5")]
+        pub(super) blocked: bool,
+        #[prost(bool, tag = "10")]
+        pub(super) profile_sharing: bool,
         #[prost(string, optional, tag = "11")]
         pub(super) profile_given_name: Option<String>,
         #[prost(string, optional, tag = "12")]

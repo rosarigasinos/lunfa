@@ -954,7 +954,8 @@ pub enum Event {
         message: MessageId,
     },
     /// Pushed: a chat is gone from this device (deleted here or on another of our
-    /// devices). Drop its row and close it if open.
+    /// devices). Drop its row and close it if open. Its scheduled sends are dropped
+    /// too, with no push of their own: drop them from any list of schedules.
     ChatRemoved {
         /// Whose chat.
         account: AccountId,

@@ -64,6 +64,20 @@ enum Pending {
     },
     /// An edit of one of our messages.
     Edit,
+    /// A scheduled-send command (#39).
+    Schedule,
+    /// A scheduled send sent now: answered as a send, and the schedule is gone then.
+    SendScheduledNow(lunfa_core::ScheduleId),
+    /// Files sent in one message; it shows when the core answers.
+    SendFiles,
+    /// Telling a chat we type, or stopped (#37).
+    Typing,
+    /// A reaction (or taking ours off).
+    React,
+    /// A delete, for everyone or only for us.
+    Delete {
+        for_everyone: bool,
+    },
     /// A send, shown at once as the local echo `local`.
     Send {
         local: MessageId,
@@ -85,6 +99,12 @@ enum Pending {
     },
     /// A voice note's bytes, to play.
     Voice(ThumbnailKey),
+    /// The lock screen's passphrase, being checked (#44).
+    Unlock,
+    /// Turning the app lock on or off, or a new passphrase (#44).
+    LockSetting,
+    /// Locking the window (#44).
+    LockNow,
 }
 
 /// Sets a member and emits its notify signal, only if the value changed.
@@ -107,11 +127,15 @@ mod accounts;
 mod attachments;
 mod chats;
 mod events;
+mod files;
+mod lock;
 mod messages;
 mod notifications;
 mod requests;
+mod schedule;
 mod shortcuts;
 mod startup;
+mod typing;
 mod voice;
 
 use notifications::NoNotifier;
@@ -189,8 +213,22 @@ pub(crate) struct UiHub {
     restore_scroll: Option<(MessageId, i32)>,
     /// A page of newer messages is on its way (after a jump).
     loading_newer: bool,
+    /// Each account's scheduled sends, soonest first (#39).
+    scheduled: HashMap<AccountId, Vec<lunfa_core::ScheduledSend>>,
+    /// The missed or failed schedules already said, so each is said once.
+    schedules_told: HashSet<(AccountId, lunfa_core::ScheduleId)>,
+    /// The files picked for the next send in the open chat (#35).
+    picked: Vec<files::Picked>,
+    /// The chat the picked files are for.
+    picked_chat: Option<ChatId>,
+    /// The chat we told we are typing in (#37), if any.
+    typing_to: Option<typing::TypingTo>,
+    /// Who is typing to us, per chat.
+    typists: typing::Typists,
     /// The message the composer is editing (Up in an empty composer), in the open chat.
     editing: Option<MessageId>,
+    /// The message the composer replies to, in the open chat; the next send quotes it.
+    replying: Option<MessageId>,
     /// The replies we jumped from to their quotes, newest last: the ↓ button walks back
     /// through them before going to the bottom (Telegram's "reply return").
     jump_returns: Vec<MessageId>,
@@ -234,10 +272,17 @@ pub(crate) struct UiHub {
     current_chat_muted: bool,
     /// What stands in for the composer in the open chat: "request", "blocked" or "".
     current_chat_gate: String,
+    current_chat_typing: String,
     has_older: bool,
     loading_older: bool,
     at_latest: bool,
     editing_text: String,
+    chat_scheduled: String,
+    chat_scheduled_count: i32,
+    chat_scheduled_attention: i32,
+    picked_files: String,
+    replying_name: String,
+    replying_text: String,
     can_jump_back: bool,
     unread_total: i32,
     tray_icon: String,
@@ -278,6 +323,20 @@ pub(crate) struct UiHub {
     voice: Option<voice::Playing>,
     /// How long each voice note played so far lasts, so its row keeps saying.
     voice_durations: HashMap<ThumbnailKey, std::time::Duration>,
+    /// The app lock (#44): what covers the window, and its settings' state.
+    lock: crate::lock::LockView,
+    /// "" (nothing), "startup" (the passphrase opens the databases) or "locked".
+    lock_cover: String,
+    app_lock_enabled: bool,
+    lock_busy: bool,
+    lock_problem: String,
+    lock_setting_busy: bool,
+    lock_setting_problem: String,
+    /// Locking after a while without use (#44).
+    auto_lock: crate::lock::AutoLock,
+    /// Its minutes for QML; 0 is off.
+    auto_lock_minutes: i32,
+
     /// The voice note in `voice`, as `message\nattachment`; "" for none.
     voice_key: String,
     /// "", "loading", "playing" or "paused".
@@ -351,7 +410,14 @@ impl UiHub {
             chat_state_loaded: HashSet::new(),
             restore_scroll: None,
             loading_newer: false,
+            scheduled: HashMap::new(),
+            schedules_told: HashSet::new(),
+            picked: Vec::new(),
+            picked_chat: None,
+            typing_to: None,
+            typists: HashMap::new(),
             editing: None,
+            replying: None,
             jump_returns: Vec::new(),
             chat_filter: String::new(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -389,10 +455,17 @@ impl UiHub {
             current_chat_badge: String::new(),
             current_chat_muted: false,
             current_chat_gate: String::new(),
+            current_chat_typing: String::new(),
             has_older: false,
             loading_older: false,
             at_latest: true,
             editing_text: String::new(),
+            chat_scheduled: String::from("[]"),
+            chat_scheduled_count: 0,
+            chat_scheduled_attention: 0,
+            picked_files: String::from("[]"),
+            replying_name: String::new(),
+            replying_text: String::new(),
             can_jump_back: false,
             unread_total: 0,
             tray_icon: crate::tray::icon_file(0),
@@ -418,6 +491,15 @@ impl UiHub {
             speaker: Box::new(crate::voice::DeviceSpeaker::default()),
             voice: None,
             voice_durations: HashMap::new(),
+            lock: crate::lock::LockView::default(),
+            lock_cover: String::new(),
+            app_lock_enabled: false,
+            lock_busy: false,
+            lock_problem: String::new(),
+            lock_setting_busy: false,
+            lock_setting_problem: String::new(),
+            auto_lock: crate::lock::AutoLock::default(),
+            auto_lock_minutes: 0,
             voice_key: String::new(),
             voice_state: String::new(),
             voice_progress: 0.0,
@@ -626,6 +708,38 @@ impl UiHub {
         Member = current_chat_gate,
         Notify = current_chat_changed
     );
+    // The open chat's scheduled sends (#39), soonest first, as JSON: [{key, text, when,
+    // state ("waiting", "missed", "failed"), problem}]; how many; and how many need the
+    // person (missed or failed).
+    qproperty!(
+        "chatScheduled",
+        Member = chat_scheduled,
+        Notify = chat_scheduled_changed
+    );
+    qproperty!(
+        "chatScheduledCount",
+        Member = chat_scheduled_count,
+        Notify = chat_scheduled_changed
+    );
+    qproperty!(
+        "chatScheduledAttention",
+        Member = chat_scheduled_attention,
+        Notify = chat_scheduled_changed
+    );
+
+    // The files picked for the next send, as JSON: [{name, size}] (#35).
+    qproperty!(
+        "pickedFiles",
+        Member = picked_files,
+        Notify = picked_changed
+    );
+
+    // Who is typing in the open chat: "typing…", "Ana is typing…"; "" for nobody (#37).
+    qproperty!(
+        "currentChatTyping",
+        Member = current_chat_typing,
+        Notify = current_chat_changed
+    );
     // Older messages exist above the loaded ones.
     qproperty!("hasOlder", Member = has_older, Notify = has_older_changed);
     qproperty!(
@@ -641,6 +755,18 @@ impl UiHub {
         "editingText",
         Member = editing_text,
         Notify = editing_changed
+    );
+    // Replying: who wrote the message the composer replies to ("You" for us), and its
+    // text as the bar shows it; both "" when not replying.
+    qproperty!(
+        "replyingName",
+        Member = replying_name,
+        Notify = replying_changed
+    );
+    qproperty!(
+        "replyingText",
+        Member = replying_text,
+        Notify = replying_changed
     );
     // A reply we jumped from is there to go back to: the ↓ button goes there first.
     qproperty!(
@@ -731,6 +857,32 @@ impl UiHub {
     );
     // The voice note playing or paused (#33): its key (`message\nattachment`), its state
     // ("", "loading", "playing", "paused"), how far it is (0 to 1) and the time (`0:03`).
+    // The app lock (#44). `lockCover`: "" (nothing covers the window), "startup" (the
+    // passphrase opens the databases) or "locked". The rest are the lock screen's and the
+    // settings' state.
+    qproperty!("lockCover", Member = lock_cover, Notify = lock_changed);
+    qproperty!(
+        "appLockEnabled",
+        Member = app_lock_enabled,
+        Notify = lock_changed
+    );
+    qproperty!("lockBusy", Member = lock_busy, Notify = lock_changed);
+    qproperty!("lockProblem", Member = lock_problem, Notify = lock_changed);
+    qproperty!(
+        "lockSettingBusy",
+        Member = lock_setting_busy,
+        Notify = lock_changed
+    );
+    qproperty!(
+        "lockSettingProblem",
+        Member = lock_setting_problem,
+        Notify = lock_changed
+    );
+    qproperty!(
+        "autoLockMinutes",
+        Member = auto_lock_minutes,
+        Notify = lock_changed
+    );
     qproperty!("voiceKey", Member = voice_key, Notify = voice_changed);
     qproperty!("voiceState", Member = voice_state, Notify = voice_changed);
     qproperty!(
@@ -799,6 +951,12 @@ impl UiHub {
     #[qsignal]
     fn editing_changed(&mut self);
     #[qsignal]
+    fn chat_scheduled_changed(&mut self);
+    #[qsignal]
+    fn picked_changed(&mut self);
+    #[qsignal]
+    fn replying_changed(&mut self);
+    #[qsignal]
     fn can_jump_back_changed(&mut self);
     /// Show row `index` (newest is 0) in the middle of the view and flash it: the message
     /// a quote pointed to.
@@ -832,6 +990,8 @@ impl UiHub {
     fn viewer_changed(&mut self);
     #[qsignal]
     fn voice_changed(&mut self);
+    #[qsignal]
+    fn lock_changed(&mut self);
 
     /// A thumbnail arrived (`url`, a `data:` URL) or could not be loaded (`problem`). QML
     /// handlers must not call back into the hub: it is still busy.
@@ -884,6 +1044,8 @@ impl UiHub {
         self.submit(Command::ListAccounts {
             request_id: accounts,
         });
+        let lock = self.request_id();
+        self.submit(Command::GetAppLock { request_id: lock });
     }
 
     /// Refreshes the time of the startup step under way; QML calls it while the startup
@@ -1009,6 +1171,7 @@ impl UiHub {
     /// The composer's text and cursor changed: kept as the open chat's draft.
     #[qslot]
     fn set_draft(&mut self, text: String, cursor: i32) {
+        lock::note_activity(self);
         messages::set_draft(self, text, cursor);
     }
 
@@ -1073,6 +1236,120 @@ impl UiHub {
     #[qslot]
     fn edit_last(&mut self) -> String {
         messages::edit_last(self)
+    }
+
+    /// What the schedule dialog offers, as JSON: `presets` [{label, date, hour, minute}]
+    /// and `days` [{label, date}] (#39).
+    #[qslot]
+    fn schedule_options(&mut self) -> String {
+        schedule::schedule_options(self)
+    }
+
+    /// Schedules `text` for the open chat at local `date` (YYYY-MM-DD) `hour`:`minute`.
+    /// Returns whether it was taken (the composer then clears); says why not otherwise.
+    #[qslot]
+    fn schedule_send(&mut self, text: String, date: String, hour: i32, minute: i32) -> bool {
+        schedule::schedule_send(self, text, date, hour, minute)
+    }
+
+    /// A schedule of the open chat as the edit dialog starts: `{text, date, hour, minute}`.
+    #[qslot]
+    fn scheduled_fields(&mut self, key: String) -> String {
+        schedule::scheduled_fields(self, &key)
+    }
+
+    /// Changes a schedule's text and time; a missed or failed one waits again.
+    #[qslot]
+    fn edit_scheduled(
+        &mut self,
+        key: String,
+        text: String,
+        date: String,
+        hour: i32,
+        minute: i32,
+    ) -> bool {
+        schedule::edit_scheduled(self, key, text, date, hour, minute)
+    }
+
+    /// Sends a schedule now (a missed or failed one, say).
+    #[qslot]
+    fn send_scheduled_now(&mut self, key: String) {
+        schedule::send_scheduled_now(self, key);
+    }
+
+    /// Drops a schedule.
+    #[qslot]
+    fn cancel_scheduled(&mut self, key: String) {
+        schedule::cancel_scheduled(self, key);
+    }
+
+    /// Picks files for the next send: `file:` URLs, one per line (the 📎 button's dialog,
+    /// or files dropped on the chat). Says why when some can't be sent.
+    #[qslot]
+    fn add_files(&mut self, urls: String) {
+        files::add_files(self, urls);
+    }
+
+    /// Takes picked file `index` back out (its ✕).
+    #[qslot]
+    fn remove_file(&mut self, index: i32) {
+        files::remove_file(self, index);
+    }
+
+    /// The message menu's Edit: starts editing message `key` of the open chat, if Signal
+    /// still lets us. Returns its text for the composer, or "" when it can't be edited.
+    #[qslot]
+    fn start_edit(&mut self, key: String) -> String {
+        messages::start_edit(self, key)
+    }
+
+    /// The message menu's Reply (or a double click): the next send from the composer
+    /// quotes message `key`. Returns whether it can be replied to.
+    #[qslot]
+    fn start_reply(&mut self, key: String) -> bool {
+        messages::start_reply(self, key)
+    }
+
+    /// Ctrl+Up / Ctrl+Down: picks an older or newer loaded message to reply to. Returns
+    /// its row to show, or -1 when nothing is picked now.
+    #[qslot]
+    fn step_reply(&mut self, older: bool) -> i32 {
+        messages::step_reply(self, older)
+    }
+
+    /// Stops replying (Esc, or the reply bar's ✕); the composer keeps its text.
+    #[qslot]
+    fn cancel_reply(&mut self) {
+        messages::cancel_reply(self);
+    }
+
+    /// Reacts to message `key` with `emoji`, or takes our reaction off if it is already
+    /// `emoji` (a click on our own reaction does that). The bubble changes when the core
+    /// says it did.
+    #[qslot]
+    fn react(&mut self, key: String, emoji: String) {
+        messages::react(self, key, emoji);
+    }
+
+    /// Deletes message `key`: for everyone (ours, within Signal's time limit), or only on
+    /// this account's devices. The timeline changes when the core says it did.
+    #[qslot]
+    fn delete_message(&mut self, key: String, for_everyone: bool) {
+        messages::delete_message(self, key, for_everyone);
+    }
+
+    /// What the message menu offers for message `key` of the open chat, as JSON:
+    /// `{"copy", "edit", "reply", "react", "delete", "delete_for_everyone"}`, each a bool,
+    /// and `"reaction"`: our reaction's emoji, or "".
+    #[qslot]
+    fn message_actions(&mut self, key: String) -> String {
+        messages::message_actions(self, &key)
+    }
+
+    /// The text the message menu's Copy puts on the clipboard, or "".
+    #[qslot]
+    fn message_text(&mut self, key: String) -> String {
+        messages::message_text(self, &key)
     }
 
     /// Stops editing without changing the message (Esc, or the edit bar's ✕).
@@ -1235,6 +1512,64 @@ impl UiHub {
     #[qslot]
     fn voice_duration(&mut self, message: String, attachment: String) -> String {
         voice::voice_duration(self, message, attachment)
+    }
+
+    /// The lock screen's passphrase: opens the databases at startup, or unlocks the
+    /// window. `lockBusy` while it is checked; `lockProblem` says why it didn't work.
+    #[qslot]
+    fn unlock_app(&mut self, passphrase: String) {
+        lock::unlock_app(self, passphrase);
+    }
+
+    /// Locks the window now (Ctrl+L), when the app lock is on.
+    #[qslot]
+    fn lock_app(&mut self) {
+        lock::lock_app(self);
+    }
+
+    /// Turns the app lock on with this passphrase, typed twice. `lockSettingProblem`
+    /// says why not.
+    #[qslot]
+    fn enable_app_lock(&mut self, passphrase: String, repeat: String) {
+        lock::enable_app_lock(self, passphrase, repeat);
+    }
+
+    /// Replaces the app lock's passphrase.
+    #[qslot]
+    fn change_app_lock(&mut self, old: String, new: String, repeat: String) {
+        lock::change_app_lock(self, old, new, repeat);
+    }
+
+    /// Turns the app lock off; the keys go back to the keyring.
+    #[qslot]
+    fn disable_app_lock(&mut self, passphrase: String) {
+        lock::disable_app_lock(self, passphrase);
+    }
+
+    /// The settings dialog closed: forget its last problem.
+    #[qslot]
+    fn clear_lock_problem(&mut self) {
+        lock::clear_lock_problem(self);
+    }
+
+    /// Lock after `minutes` without use (one of the choices; 0 is off), and save it.
+    #[qslot]
+    fn set_auto_lock(&mut self, minutes: i32) {
+        lock::set_auto_lock(self, minutes);
+    }
+
+    /// The window was used (pointer, keys, focus): QML calls this, at most every few
+    /// seconds.
+    #[qslot]
+    fn note_activity(&mut self) {
+        lock::note_activity(self);
+    }
+
+    /// Locks the window if it has gone unused for the auto-lock time; QML calls this
+    /// every few seconds while it could happen.
+    #[qslot]
+    fn check_idle(&mut self) {
+        lock::check_idle(self);
     }
 
     /// QML calls this a few times a second while a voice note plays: moves its progress

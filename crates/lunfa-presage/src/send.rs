@@ -229,6 +229,9 @@ impl PresageBackend {
             blocked: false,
         };
         live.fill_local(&mut row).await;
+        // We just wrote there: not a request, even before the mirror saves our message
+        // (#208).
+        row.request = false;
         if self
             .updates_tx
             .try_send(Update::ChatUpdated {

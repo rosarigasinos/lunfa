@@ -717,7 +717,11 @@ async fn drafts_and_scroll_anchors_are_kept_per_chat_and_cleared() {
     let dir = tempfile::tempdir().unwrap();
     let db = with_chat(&dir).await;
     let ana = chat_id("aci:ana");
-    let empty = crate::db::ChatLocalState::default();
+    // Ana's chat is a request until answered (#208); nothing else is kept yet.
+    let empty = crate::db::ChatLocalState {
+        request: true,
+        ..crate::db::ChatLocalState::default()
+    };
     assert_eq!(db.local_state(&ana).await.unwrap(), empty);
 
     db.set_draft(&ana, Some("ya voy")).await.unwrap();
@@ -736,6 +740,9 @@ async fn drafts_and_scroll_anchors_are_kept_per_chat_and_cleared() {
             muted_until_ms: Some(77),
             draft: Some("ya voy".into()),
             scroll_anchor: Some((anchor, -40)),
+            // Ana wrote first and nobody answered: a request (#208).
+            request: true,
+            blocked: false,
         }
     );
     // Filling a row built elsewhere copies all three.

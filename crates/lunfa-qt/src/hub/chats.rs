@@ -28,6 +28,7 @@ pub(super) fn open_chat(hub: &mut UiHub, chat_id: String) {
     hub.unseen = false;
     hub.sync_header();
     hub.sync_window();
+    hub.sync_header_typing();
     hub.load_latest_of(chat);
     hub.draft_restored(draft, cursor);
 }
@@ -61,6 +62,7 @@ pub(super) fn close_chat(hub: &mut UiHub) {
     hub.unseen = false;
     hub.sync_header();
     hub.sync_window();
+    hub.sync_header_typing();
     hub.draft_restored(String::new(), 0);
 }
 

@@ -121,6 +121,18 @@ impl Scheduler {
         Some(list.remove(at))
     }
 
+    /// Takes out `account`'s schedules for `chat`, returning them.
+    pub(crate) fn take_chat(&mut self, account: &AccountId, chat: &ChatId) -> Vec<ScheduledSend> {
+        let Some(list) = self.by_account.get_mut(account) else {
+            return Vec::new();
+        };
+        let (gone, kept) = std::mem::take(list)
+            .into_iter()
+            .partition(|s| &s.chat == chat);
+        *list = kept;
+        gone
+    }
+
     /// The soonest waiting send of any account.
     pub(crate) fn next_due(&self) -> Option<(AccountId, ScheduledSend)> {
         self.by_account
@@ -331,6 +343,26 @@ pub(crate) async fn handle<B: Backend>(
 
 /// Sends a scheduled send that came due, or marks it missed if it is too late: the
 /// events to push.
+/// Drops `chat`'s schedules once the chat is gone from this device (#208): they would
+/// bring it back when sent. Failures are logged; the schedule is dropped from memory
+/// either way, so it never fires this run.
+pub(crate) async fn drop_chat(
+    scheduler: &mut Scheduler,
+    store: &Store<'_>,
+    account: &AccountId,
+    chat: &ChatId,
+) {
+    let gone = scheduler.take_chat(account, chat);
+    for send in &gone {
+        if let Err(error) = store.remove(&send.id).await {
+            tracing::warn!(%account, %error, "could not delete a removed chat's scheduled send");
+        }
+    }
+    if !gone.is_empty() {
+        tracing::info!(%account, dropped = gone.len(), "dropped a removed chat's scheduled sends");
+    }
+}
+
 pub(crate) async fn fire<B: Backend>(
     backend: &B,
     allow: &SendAllowList,

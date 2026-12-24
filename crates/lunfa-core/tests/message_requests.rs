@@ -174,3 +174,23 @@ fn groups_take_no_requests_yet() {
         "{event:?}"
     );
 }
+
+#[test]
+fn a_request_can_be_read_here() {
+    // Reading a request clears its unread count here; the presage backend sends its
+    // person no read receipt until the chat is accepted.
+    let backend = FakeBackend::demo_static();
+    let Event::Messages { messages, .. } = run(
+        &backend,
+        json!({"type": "load_messages", "request_id": 5, "account": DEMO_ACCOUNT, "chat": DEMO_REQUEST_CHAT, "limit": 10}),
+    ) else {
+        panic!("no messages");
+    };
+    let newest = messages.last().unwrap();
+    let event = run(
+        &backend,
+        json!({"type": "mark_read", "request_id": 6, "account": DEMO_ACCOUNT, "chat": DEMO_REQUEST_CHAT, "up_to": newest.id}),
+    );
+    assert!(matches!(event, Event::MarkedRead { .. }), "{event:?}");
+    assert_eq!(chat(&backend, DEMO_REQUEST_CHAT).unwrap().unread_count, 0);
+}

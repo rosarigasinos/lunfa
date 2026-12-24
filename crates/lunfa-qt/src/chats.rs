@@ -34,6 +34,9 @@ pub(crate) struct ChatRow {
     pub(crate) request: bool,
     /// We blocked them (#208).
     pub(crate) blocked: bool,
+    /// Who is typing, in place of the preview: "typing…", "Ana is typing…"; "" for
+    /// nobody (#37).
+    pub(crate) typing: String,
 }
 
 /// The wire name of a chat kind.
@@ -68,6 +71,7 @@ fn row(clock: &dyn Clock, chat: &ChatSummary) -> ChatRow {
         muted: chat.is_muted(clock.now_ms()),
         request: chat.request,
         blocked: chat.blocked,
+        typing: String::new(),
     }
 }
 
@@ -94,6 +98,20 @@ pub(crate) struct ChatList {
     filter: String,
     /// The mouse is over the list: keep every row where it is.
     held: bool,
+    /// The typing line of each chat someone types in (see [`ChatRow::typing`]).
+    typing: std::collections::HashMap<ChatId, String>,
+}
+
+/// `chat`'s row, with its typing line.
+fn row_with(
+    clock: &dyn Clock,
+    typing: &std::collections::HashMap<ChatId, String>,
+    chat: &ChatSummary,
+) -> ChatRow {
+    ChatRow {
+        typing: typing.get(&chat.id).cloned().unwrap_or_default(),
+        ..row(clock, chat)
+    }
 }
 
 /// Lower case, without accents, so "martin" finds "Martín". Only the Latin accents;
@@ -130,7 +148,7 @@ impl ChatList {
         self.entries = chats
             .into_iter()
             .map(|chat| {
-                let row = row(clock, &chat);
+                let row = row_with(clock, &self.typing, &chat);
                 (chat, row)
             })
             .collect();
@@ -179,7 +197,7 @@ impl ChatList {
     }
 
     fn upsert_all(&mut self, clock: &dyn Clock, chat: ChatSummary) -> Vec<ModelOp<ChatRow>> {
-        let new_row = row(clock, &chat);
+        let new_row = row_with(clock, &self.typing, &chat);
         let mut ops = Vec::new();
         if let Some(old) = self.entries.iter().position(|(c, _)| c.id == chat.id) {
             let target = if self.held {
@@ -260,6 +278,26 @@ impl ChatList {
             .count()
     }
 
+    /// Shows `line` ("Ana is typing…") in place of `chat`'s preview; "" goes back to the
+    /// preview. Only that row changes, and it doesn't move.
+    pub(crate) fn set_typing(
+        &mut self,
+        clock: &dyn Clock,
+        chat: &ChatId,
+        line: &str,
+    ) -> Vec<ModelOp<ChatRow>> {
+        if line.is_empty() {
+            self.typing.remove(chat);
+        } else {
+            self.typing.insert(chat.clone(), line.to_owned());
+        }
+        let Some(summary) = self.get(chat).cloned() else {
+            return Vec::new();
+        };
+        let ops = self.upsert_all(clock, summary);
+        self.filtered(ops)
+    }
+
     /// Re-labels the times ("14:05" becomes "Yesterday" after midnight).
     pub(crate) fn relabel(&mut self, clock: &dyn Clock) -> Vec<ModelOp<ChatRow>> {
         let ops = self.relabel_all(clock);
@@ -269,7 +307,7 @@ impl ChatList {
     fn relabel_all(&mut self, clock: &dyn Clock) -> Vec<ModelOp<ChatRow>> {
         let mut ops = Vec::new();
         for (index, (chat, old)) in self.entries.iter_mut().enumerate() {
-            let new = row(clock, chat);
+            let new = row_with(clock, &self.typing, chat);
             if *old != new {
                 *old = new.clone();
                 ops.push(ModelOp::Set(index, new));
