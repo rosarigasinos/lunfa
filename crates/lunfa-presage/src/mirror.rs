@@ -52,8 +52,13 @@ pub(crate) enum Side {
     Call(CallSignal),
     /// Another of our devices deleted these messages for us only.
     RemovedForMe(Vec<lunfa_core::MessageId>),
-    /// Someone got or read these messages of ours.
-    Receipt(MessageStatus, Vec<lunfa_core::MessageId>),
+    /// Someone got or read these messages of ours: the status, the sender's direct
+    /// chat, and the messages.
+    Receipt(
+        MessageStatus,
+        lunfa_core::ChatId,
+        Vec<lunfa_core::MessageId>,
+    ),
 }
 
 /// Calls to us that rang and haven't ended, newest last, so the caller's hangup or our
@@ -236,15 +241,7 @@ async fn side(
             Some(row) => push_updated(db, updates, account, &row).await,
             None => Ok(()),
         },
-        Side::Receipt(status, ids) => {
-            for id in ids {
-                // Only forward: a late delivery receipt never undoes a read one.
-                if db.set_status(&id, status).await.map_err(db_failed)? {
-                    push_updated(db, updates, account, &id).await?;
-                }
-            }
-            Ok(())
-        }
+        Side::Receipt(status, from, ids) => receipt(db, updates, account, status, &from, ids).await,
         Side::RemovedForMe(ids) => {
             for id in ids {
                 remove_for_me(db, updates, account, &id).await?;
@@ -305,6 +302,31 @@ pub(crate) async fn push_updated(
         .is_err()
     {
         tracing::warn!("dropped a message update: the update queue is full");
+    }
+    Ok(())
+}
+
+/// Moves our messages' status forward for a receipt from `from`'s person. Only messages
+/// in their chat: a receipt names messages by sent time alone, so one from someone else
+/// must not tick ours to another person. (Groups: once we send to them.)
+async fn receipt(
+    db: &AppDb,
+    updates: &mpsc::Sender<Update>,
+    account: &AccountId,
+    status: MessageStatus,
+    from: &lunfa_core::ChatId,
+    ids: Vec<lunfa_core::MessageId>,
+) -> Result<(), BackendError> {
+    for id in ids {
+        let theirs = db
+            .message(&id)
+            .await
+            .map_err(db_failed)?
+            .is_some_and(|m| &m.chat == from);
+        // Only forward: a late delivery receipt never undoes a read one.
+        if theirs && db.set_status(&id, status).await.map_err(db_failed)? {
+            push_updated(db, updates, account, &id).await?;
+        }
     }
     Ok(())
 }
@@ -734,6 +756,63 @@ mod tests {
             .await
             .unwrap()
             .messages
+    }
+
+    #[tokio::test]
+    async fn a_receipt_ticks_only_messages_to_its_sender() {
+        let f = fixture().await;
+        save_texts(&f.store, 1..=3).await;
+        backfill(
+            &f.store,
+            &StoreFile::plain(f.path.clone()),
+            aci(ME),
+            &f.marks,
+            &f.db,
+            true,
+        )
+        .await
+        .unwrap();
+        let account = AccountId::try_from("acc-1").unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        // Message 3 is ours, to THEM.
+        let ours = convert::message_id(3, &aci(ME).into()).unwrap();
+        let stranger = Chat::Direct(aci("0e4a3a7c-5b1d-4f2e-8c9a-1d2e3f4a5b6c").into())
+            .id()
+            .unwrap();
+
+        receipt(
+            &f.db,
+            &tx,
+            &account,
+            MessageStatus::Read,
+            &stranger,
+            vec![ours.clone()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            f.db.message(&ours).await.unwrap().unwrap().status,
+            Some(MessageStatus::Sent),
+            "someone else's receipt changes nothing"
+        );
+        assert!(rx.try_recv().is_err());
+
+        receipt(
+            &f.db,
+            &tx,
+            &account,
+            MessageStatus::Read,
+            &them_chat(),
+            vec![ours.clone()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            f.db.message(&ours).await.unwrap().unwrap().status,
+            Some(MessageStatus::Read)
+        );
+        assert!(matches!(rx.try_recv(), Ok(Update::MessageUpdated { .. })));
+        f.close().await;
     }
 
     #[tokio::test]

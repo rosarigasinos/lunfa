@@ -198,12 +198,6 @@ pub(crate) fn next_backoff(current: Duration) -> Duration {
     current.saturating_mul(2).min(BACKOFF.1)
 }
 
-/// If `content` is a read sync from one of our devices, moves the read marks of the
-/// chats it covers and pushes their rows. `false` once nobody listens.
-///
-/// A read sync names a message by sender and time, not by chat: the message is looked
-/// up in the direct chat with its sender, then in the groups. A message not stored yet
-/// is skipped (Signal Desktop keeps such syncs until the message comes; not yet here).
 /// What is neither a text nor a change: receipts for our messages (read ones only if
 /// the account's read receipts are on), deletes for us from
 /// our other devices, and read syncs. Returns false only if the core is gone.
@@ -213,10 +207,10 @@ async fn apply_other(
     updates: &mpsc::Sender<Update>,
     content: &Content,
 ) -> bool {
-    if let Some((status, ids)) = convert::receipt(content, live.me) {
+    if let Some((status, from, ids)) = convert::receipt(content, live.me) {
         // As in Signal: with read receipts off, we don't see anyone else's either.
         if status != MessageStatus::Read || live.manager.settings().read_receipts {
-            hand_over(live, mirror::Side::Receipt(status, ids));
+            hand_over(live, mirror::Side::Receipt(status, from, ids));
         }
         return true;
     }
@@ -228,6 +222,12 @@ async fn apply_other(
     apply_read_sync(live, account, updates, content).await
 }
 
+/// If `content` is a read sync from one of our devices, moves the read marks of the
+/// chats it covers and pushes their rows. `false` once nobody listens.
+///
+/// A read sync names a message by sender and time, not by chat: the message is looked
+/// up in the direct chat with its sender, then in the groups. A message not stored yet
+/// is skipped (Signal Desktop keeps such syncs until the message comes; not yet here).
 async fn apply_read_sync(
     live: &Handle,
     account: &AccountId,
