@@ -127,8 +127,15 @@ ApplicationWindow {
                 onFilterEdited: (text) => window.hub.setChatFilter(text)
                 onListHovered: (hovered) => window.hub.setChatListHovered(hovered)
                 onFilterAccepted: window.hub.openFirstMatch()
+                searchHits: JSON.parse(window.hub.searchHits)
+                searchState: window.hub.searchState
+                searchMore: window.hub.searchMore
+                onSearchRequested: (text, kind) => window.hub.searchMessages(text, kind)
+                onSearchMoreRequested: window.hub.searchMoreHits()
+                onSearchHitOpened: (index) => window.hub.openSearchHit(index)
                 onSettingsRequested: settingsScreen.open()
                 onTelegramImportRequested: window.openTelegramImport()
+                onAddAccountRequested: linkDialog.begin()
             }
 
             ConversationPane {
@@ -307,6 +314,26 @@ ApplicationWindow {
             SettingsScreen {
                 id: settingsScreen
                 hub: window.hub
+            }
+
+            // Linking an account from the window (#213): the welcome screen on first run,
+            // and the dialog it and "Add account" open.
+            WelcomeScreen {
+                anchors.fill: parent
+                visible: window.hub.accounts === "none linked" && !window.hub.startupBlocking
+                staging: window.hub.server === "staging"
+                onLinkRequested: linkDialog.begin()
+            }
+
+            LinkDialog {
+                id: linkDialog
+                phase: window.hub.linkState
+                qr: window.hub.linkQr
+                problem: window.hub.linkProblem
+                countdown: window.hub.linkCountdown
+                onStartRequested: (deviceName, history) => window.hub.startLink(deviceName, history)
+                onCancelRequested: window.hub.cancelLink()
+                onTicked: window.hub.linkTick()
             }
 
             // Covers the window while there is nothing to show yet, or startup failed. A fast

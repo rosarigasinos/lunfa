@@ -38,8 +38,14 @@ impl UiHub {
                 let server = server.map(|s| s.as_str().to_owned()).unwrap_or_default();
                 update!(self.server = server, server_changed);
             }
-            // The window cannot link yet (M1); lunfa-cli can.
-            Event::LinkUrl { .. } | Event::Linked { .. } | Event::LinkCancelled { .. } => {}
+            Event::LinkUrl { for_request, url } => self.link_url(for_request, &url),
+            Event::Linked {
+                request_id,
+                account,
+            } => self.linked(request_id, account),
+            Event::LinkCancelled { request_id } => {
+                self.pending.remove(&request_id);
+            }
             Event::AttachmentData {
                 request_id,
                 account,
@@ -219,6 +225,12 @@ impl UiHub {
                 done_bytes,
                 total_bytes,
             } => self.telegram_reading(&account, done_bytes, total_bytes),
+            Event::SearchResults {
+                request_id,
+                messages,
+                next,
+                ..
+            } => self.search_results(request_id, messages, next),
             Event::Typing {
                 account,
                 chat,
@@ -349,10 +361,13 @@ impl UiHub {
                         .timeline
                         .unread_row()
                         .and_then(|row| i32::try_from(row).ok());
-                    match (place, unread) {
-                        (Some((row, offset)), _) => self.scroll_restore(row, offset),
-                        (None, Some(row)) => self.scroll_to_unread(row),
-                        (None, None) => self.maybe_mark_read(),
+                    // Opened from a search hit (#42): at that message, wherever it is.
+                    let at = self.open_at.take().filter(|(c, _)| c == &chat);
+                    match (at, place, unread) {
+                        (Some((_, at)), _, _) => self.jump_to_message(at.as_str().to_owned()),
+                        (None, Some((row, offset)), _) => self.scroll_restore(row, offset),
+                        (None, None, Some(row)) => self.scroll_to_unread(row),
+                        (None, None, None) => self.maybe_mark_read(),
                     }
                 }
                 Some(Pending::LoadOlder(chat)) => {
@@ -604,6 +619,22 @@ impl UiHub {
                     }
                     Some(Pending::LockSetting) => {
                         self.lock_failed(true, code, &message);
+                        return;
+                    }
+                    // The list says "no messages found"; a bad query isn't worth a bar.
+                    Some(Pending::Search) => {
+                        tracing::debug!(?code, "search failed");
+                        self.search_failed(request_id);
+                        return;
+                    }
+                    // The link dialog says so, with Try again.
+                    Some(Pending::Link) => {
+                        self.link_failed(code, &message);
+                        return;
+                    }
+                    // The person cancelled it: the dialog is already closed.
+                    Some(Pending::LinkCancelling | Pending::CancelLink) => {
+                        tracing::debug!(?code, "cancelled link answered");
                         return;
                     }
                     Some(Pending::SetReceipts) => super::receipts::failure_text(code, &message),

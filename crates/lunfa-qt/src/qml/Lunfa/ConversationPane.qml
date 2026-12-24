@@ -658,6 +658,7 @@ Rectangle {
             pendingJump = -1
             stick = false
             positionViewAtIndex(index, ListView.Center)
+            forceLayout()
             const item = itemAtIndex(index)
             if (item === null)
                 return
@@ -938,8 +939,9 @@ Rectangle {
         onDraftEdited: (text, cursor) => pane.draftEdited(text, cursor)
         editingText: pane.editingText
         onScheduleRequested: (text) => {
-            if (text.trim().length === 0) {
-                pane.showError(qsTr("Type the message to schedule first."))
+            // Picked files can go alone: the text is their caption (#39).
+            if (text.trim().length === 0 && pane.pickedFiles.length === 0) {
+                pane.showError(qsTr("Type the message, or pick files, to schedule first."))
                 return
             }
             scheduleDialog.openNew(pane.scheduleOptions())

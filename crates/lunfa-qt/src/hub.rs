@@ -13,8 +13,8 @@
 //!   the `lastError` property and the `errorOccurred` signal.
 //! - This file holds the QObject surface (properties, signals, slots) and the plumbing.
 //!   The work is in `hub/`, one module per feature: startup, accounts, chats, messages,
-//!   notifications, shortcuts, attachments, voice (voice notes), and `events` for the
-//!   core's events.
+//!   notifications, shortcuts, attachments, voice (voice notes), lock, link (linking an
+//!   account), and `events` for the core's events.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -44,6 +44,8 @@ use crate::timeline::{LOCAL_ID_PREFIX, Timeline};
 #[derive(Debug)]
 enum Pending {
     Ping(Instant),
+    /// A message search (#42); only the latest one's answer counts.
+    Search,
     ListChats,
     /// Changing the open chat's disappearing-message timer (#38).
     ChatTimer,
@@ -113,6 +115,12 @@ enum Pending {
     LockSetting,
     /// Locking the window (#44).
     LockNow,
+    /// Linking a new account from the window (#213).
+    Link,
+    /// A link the person cancelled: its `cancelled` answer is expected, and quiet.
+    LinkCancelling,
+    /// The `cancel_link` for it.
+    CancelLink,
     /// Reading a Telegram export into staging (#87).
     TelegramStage,
     /// The staged Telegram import, to show it again.
@@ -144,12 +152,14 @@ mod attachments;
 mod chats;
 mod events;
 mod files;
+mod link;
 mod lock;
 mod messages;
 mod notifications;
 mod receipts;
 mod requests;
 mod schedule;
+mod search;
 mod shortcuts;
 mod startup;
 mod telegram;
@@ -243,6 +253,15 @@ pub(crate) struct UiHub {
     picked: Vec<files::Picked>,
     /// The chat the picked files are for.
     picked_chat: Option<ChatId>,
+    /// Message search (#42).
+    search: search::Search,
+    /// The hits as QML draws them (JSON), the list's state ("", "searching", "none",
+    /// "found"), and whether more pages wait.
+    search_hits: String,
+    search_state: String,
+    search_more: bool,
+    /// A search hit was opened in another chat: jump to it once the chat has loaded.
+    open_at: Option<(ChatId, MessageId)>,
     /// The picked photo or video goes as view-once media (#38).
     picked_once: bool,
     /// What's picked can go as view-once: one photo or video, in a one-to-one chat.
@@ -382,6 +401,12 @@ pub(crate) struct UiHub {
     auto_lock: crate::lock::AutoLock,
     /// Its minutes for QML; 0 is off.
     auto_lock_minutes: i32,
+    /// Linking an account from the window (#213), and its state for QML.
+    link: crate::linking::LinkView,
+    link_state: String,
+    link_qr: String,
+    link_problem: String,
+    link_countdown: String,
 
     /// The voice note in `voice`, as `message\nattachment`; "" for none.
     voice_key: String,
@@ -461,6 +486,11 @@ impl UiHub {
             schedules_told: HashSet::new(),
             picked: Vec::new(),
             picked_chat: None,
+            search: search::Search::default(),
+            search_hits: String::from("[]"),
+            search_state: String::new(),
+            search_more: false,
+            open_at: None,
             picked_once: false,
             picked_once_allowed: false,
             typing_to: None,
@@ -562,6 +592,11 @@ impl UiHub {
             lock_setting_problem: String::new(),
             auto_lock: crate::lock::AutoLock::default(),
             auto_lock_minutes: 0,
+            link: crate::linking::LinkView::default(),
+            link_state: String::new(),
+            link_qr: String::new(),
+            link_problem: String::new(),
+            link_countdown: String::new(),
             voice_key: String::new(),
             voice_state: String::new(),
             voice_progress: 0.0,
@@ -845,6 +880,16 @@ impl UiHub {
         Notify = chat_scheduled_changed
     );
 
+    // Message search (#42): the hits as JSON ([{chat, who, when, snippet}], snippet as
+    // StyledText), the state ("", "searching", "none", "found") and whether more wait.
+    qproperty!("searchHits", Member = search_hits, Notify = search_changed);
+    qproperty!(
+        "searchState",
+        Member = search_state,
+        Notify = search_changed
+    );
+    qproperty!("searchMore", Member = search_more, Notify = search_changed);
+
     // The files picked for the next send, as JSON: [{name, size}] (#35).
     qproperty!(
         "pickedFiles",
@@ -986,6 +1031,17 @@ impl UiHub {
     // The app lock (#44). `lockCover`: "" (nothing covers the window), "startup" (the
     // passphrase opens the databases) or "locked". The rest are the lock screen's and the
     // settings' state.
+    // Linking an account (#213). `linkState`: "" (not linking), "waiting" (asked, no code
+    // yet), "showing" (the QR code is up) or "failed" (`linkProblem` says why).
+    // `linkQr` is the code as a `data:` URL; `linkCountdown` the time left, as `4:05`.
+    qproperty!("linkState", Member = link_state, Notify = link_changed);
+    qproperty!("linkQr", Member = link_qr, Notify = link_changed);
+    qproperty!("linkProblem", Member = link_problem, Notify = link_changed);
+    qproperty!(
+        "linkCountdown",
+        Member = link_countdown,
+        Notify = link_changed
+    );
     qproperty!("lockCover", Member = lock_cover, Notify = lock_changed);
     qproperty!(
         "appLockEnabled",
@@ -1085,6 +1141,8 @@ impl UiHub {
     #[qsignal]
     fn picked_changed(&mut self);
     #[qsignal]
+    fn search_changed(&mut self);
+    #[qsignal]
     fn receipts_changed(&mut self);
     #[qsignal]
     fn replying_changed(&mut self);
@@ -1124,6 +1182,8 @@ impl UiHub {
     fn voice_changed(&mut self);
     #[qsignal]
     fn lock_changed(&mut self);
+    #[qsignal]
+    fn link_changed(&mut self);
 
     /// A thumbnail arrived (`url`, a `data:` URL) or could not be loaded (`problem`). QML
     /// handlers must not call back into the hub: it is still busy.
@@ -1483,6 +1543,25 @@ impl UiHub {
         files::remove_file(self, index);
     }
 
+    /// Searches messages for `query` (debounced in QML), of `kind` ("" for any, media,
+    /// files, links, voice), from the first page (#42).
+    #[qslot]
+    fn search_messages(&mut self, query: String, kind: String) {
+        search::search_messages(self, query, kind);
+    }
+
+    /// The next page of hits, when the list reaches its end.
+    #[qslot]
+    fn search_more_hits(&mut self) {
+        search::search_more(self);
+    }
+
+    /// Opens hit `index` in its chat, at the message.
+    #[qslot]
+    fn open_search_hit(&mut self, index: i32) {
+        search::open_search_hit(self, index);
+    }
+
     /// The ① switch on a picked photo or video: send it as view-once media (#38).
     #[qslot]
     fn set_view_once(&mut self, on: bool) {
@@ -1705,6 +1784,25 @@ impl UiHub {
     #[qslot]
     fn voice_duration(&mut self, message: String, attachment: String) -> String {
         voice::voice_duration(self, message, attachment)
+    }
+
+    /// Links a new account (#213): asks the core for a QR code for the phone to scan.
+    /// `history`: bring the phone's message history.
+    #[qslot]
+    fn start_link(&mut self, device_name: String, history: bool) {
+        link::start_link(self, device_name, history);
+    }
+
+    /// Stops the link that's running, or closes a failed one.
+    #[qslot]
+    fn cancel_link(&mut self) {
+        link::cancel_link(self);
+    }
+
+    /// Each second while the QR code shows: counts down.
+    #[qslot]
+    fn link_tick(&mut self) {
+        link::link_tick(self);
     }
 
     /// The lock screen's passphrase: opens the databases at startup, or unlocks the
