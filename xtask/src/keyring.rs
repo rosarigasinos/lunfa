@@ -7,8 +7,10 @@
 //! really has none, even on a desktop whose packages would auto-start GNOME Keyring.
 //!
 //! Needs `dbus-run-session` and `gnome-keyring-daemon` (Debian/Ubuntu: `dbus`,
-//! `gnome-keyring`). Rows that need KeePassXC, a desktop prompt, Flatpak, macOS or
-//! Windows are not here yet (#80).
+//! `gnome-keyring`). Rows that need KeePassXC, a desktop prompt or Flatpak are not here
+//! yet (#80). On macOS and Windows, row 8 runs instead (`keyring/native.rs`).
+
+mod native;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -144,6 +146,15 @@ const ROWS: &[Row] = &[
 /// Runs every row with `cli` (a built `lunfa-cli`) and fails if any row's output differs
 /// from what it expects.
 pub(crate) fn matrix(cli: &Path) -> Result<()> {
+    if cfg!(any(target_os = "macos", windows)) {
+        native::matrix(cli)
+    } else {
+        linux(cli)
+    }
+}
+
+/// Rows 1, 4, 5 and 7, each in its own D-Bus session.
+fn linux(cli: &Path) -> Result<()> {
     for tool in ["dbus-run-session", "gnome-keyring-daemon"] {
         if which(tool).is_none() {
             bail!("{tool} is not installed (Debian/Ubuntu: apt install dbus gnome-keyring)");
@@ -252,7 +263,18 @@ fn run_row(cli: &Path, row: &Row, dir: &Path) -> Result<()> {
         Some(124) => bail!("hung: no answer within {} s", ROW_LIMIT.as_secs()),
         _ => {}
     }
-    for expect in row.expect {
+    check_output(&stdout, output.status.success(), row.expect)
+        .with_context(|| format!("exit status {}", output.status))?;
+    if took > Duration::from_secs(30) {
+        bail!("took {} s: a keyring check waited too long", took.as_secs());
+    }
+    Ok(())
+}
+
+/// Checks `--diagnose`'s output against `expect`, and that it exited with success only if
+/// every expected line passes.
+fn check_output(stdout: &str, success: bool, expect: &[Expect]) -> Result<()> {
+    for expect in expect {
         let prefix = format!(
             "{}  {}: ",
             if expect.ok { "ok  " } else { "FAIL" },
@@ -268,15 +290,9 @@ fn run_row(cli: &Path, row: &Row, dir: &Path) -> Result<()> {
             );
         }
     }
-    let any_fail = row.expect.iter().any(|e| !e.ok);
-    if any_fail == output.status.success() {
-        bail!(
-            "exit status {} does not match the checks; the diagnose printed:\n{stdout}",
-            output.status
-        );
-    }
-    if took > Duration::from_secs(30) {
-        bail!("took {} s: a keyring check waited too long", took.as_secs());
+    let any_fail = expect.iter().any(|e| !e.ok);
+    if any_fail == success {
+        bail!("the exit status does not match the checks; the diagnose printed:\n{stdout}");
     }
     Ok(())
 }

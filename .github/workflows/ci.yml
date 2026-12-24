@@ -287,6 +287,11 @@ jobs:
       - name: Smoke run offscreen on demo data, a chat open, with screenshot
         if: always()
         run: cargo xtask smoke --demo --screenshot target/screenshots/lunfa-demo-${{ matrix.os }}.png
+      # Keyring row 8 (#80): `lunfa-cli --diagnose` against the Keychain or Credential
+      # Manager, and a key made as at startup read back. Writes a real entry, so only here.
+      - name: Keyring check (Keychain, Credential Manager)
+        if: ${{ !cancelled() }}
+        run: cargo xtask keyring-matrix
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
