@@ -78,7 +78,7 @@ impl PresageBackend {
 
 impl PresageBackend {
     /// Whether `chat` is accepted, so its people may get read receipts and typing: we
-    /// sent something there (Signal's message requests; Lunfa has no accept step yet).
+    /// accepted it or sent something there, and its person isn't blocked (#208).
     /// `false` when Lunfa can't tell, such as before the app database is readable.
     pub(crate) async fn accepted(&self, account: &AccountId, chat: &ChatId) -> bool {
         if chat.as_str() == convert::NOTE_TO_SELF {
@@ -87,7 +87,7 @@ impl PresageBackend {
         let Some(db) = self.readable_db(account) else {
             return false;
         };
-        match db.has_sent_in(chat).await {
+        match db.is_accepted(chat).await {
             Ok(sent) => sent,
             Err(err) => {
                 tracing::warn!(error = %err, "could not tell whether a chat is accepted");

@@ -28,6 +28,10 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `edit_text` | `message_edited` | Edit one of our sent text messages (within 24 hours of sending). |
 | `react` | `reacted` | React to a message with an emoji, or take our reaction off. |
 | `delete_message` | `message_deleted` | Delete a message for us, or one of ours for everyone (within 24 hours). |
+| `accept_chat` | `chat_accepted` | Accept a message request: they get receipts, typing and our profile from now on. |
+| `block_chat` | `chat_blocked` | Block the person in a direct chat; the chat stays, marked blocked. |
+| `unblock_chat` | `chat_unblocked` | Unblock the person in a direct chat. |
+| `delete_chat` | `chat_deleted` | Delete a chat and its messages from this device (chat_removed is pushed). |
 | `set_typing` | `typing_sent` | Say whether we are typing in a chat (the core throttles it). |
 | `schedule_send` | `scheduled` | Schedule a text for later; Lunfa sends it while running (scheduled_sent is pushed then). |
 | `list_scheduled` | `scheduled_sends` | List an account's scheduled sends, soonest first. |
@@ -64,6 +68,10 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"edit_text","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0299","text":"hola de nuevo"}
 {"type":"react","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0000","emoji":"👍"}
 {"type":"delete_message","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0299","for_everyone":true}
+{"type":"accept_chat","request_id":1,"account":"demo-1","chat":"chat-request-diego"}
+{"type":"block_chat","request_id":1,"account":"demo-1","chat":"chat-request-diego"}
+{"type":"unblock_chat","request_id":1,"account":"demo-1","chat":"chat-request-diego"}
+{"type":"delete_chat","request_id":1,"account":"demo-1","chat":"chat-request-diego"}
 {"type":"set_typing","request_id":1,"account":"demo-1","chat":"chat-ana","typing":true}
 {"type":"schedule_send","request_id":1,"account":"demo-1","chat":"chat-ana","text":"feliz cumple 🎂","send_at_ms":4102444800000}
 {"type":"list_scheduled","request_id":1,"account":"demo-1"}

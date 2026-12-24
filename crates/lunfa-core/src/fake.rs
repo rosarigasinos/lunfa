@@ -31,7 +31,8 @@ use crate::api::{
     AccountSummary, ConnectionState, DELETE_WINDOW_MS, EDIT_WINDOW_MS, HistoryImport,
 };
 use crate::backend::{
-    AttachmentBytes, Backend, BackendError, CatchUp, MessagePage, NewerPage, OutgoingFile, Update,
+    AttachmentBytes, Backend, BackendError, CatchUp, ChatResponse, MessagePage, NewerPage,
+    OutgoingFile, Update,
 };
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant, ChatId, ChatKind,
@@ -54,6 +55,9 @@ pub const DEMO_SECOND_ACCOUNT: &str = "demo-2";
 pub const DEMO_SECOND_ACCOUNT_NAME: &str = "Club";
 /// The demo chat the command examples use (300 messages, for scrolling).
 pub const DEMO_EXAMPLE_CHAT: &str = "chat-ana";
+/// The demo's message request (#208): someone we never wrote to. Its bots stay quiet
+/// there, and nothing can be sent to it until it is accepted.
+pub const DEMO_REQUEST_CHAT: &str = "chat-request-diego";
 /// A demo message the command examples use: the first of Ana's.
 pub const DEMO_EXAMPLE_MESSAGE: &str = "chat-ana-0000";
 /// One of our own messages in [`DEMO_EXAMPLE_CHAT`], sent 10 minutes before the demo
@@ -354,7 +358,9 @@ impl FakeBackend {
         let chats = self.chats.borrow();
         let candidates: Vec<&FakeChat> = chats
             .iter()
-            .filter(|c| &c.account == account && !c.people.is_empty())
+            // The request chat stays as it is, so the demo's other chats keep their
+            // backlog (#208).
+            .filter(|c| &c.account == account && !c.people.is_empty() && !c.summary.request)
             .collect();
         let mut backlog_items = Vec::new();
         let away_since = self.now_ms();
@@ -531,7 +537,10 @@ impl FakeBackend {
     fn schedule_next_incoming(&self) {
         let n = self.next_counter();
         let chats = self.chats.borrow();
-        let candidates: Vec<&FakeChat> = chats.iter().filter(|c| !c.people.is_empty()).collect();
+        let candidates: Vec<&FakeChat> = chats
+            .iter()
+            .filter(|c| !c.people.is_empty() && !c.summary.request && !c.summary.blocked)
+            .collect();
         let Some(chat) = pick(&candidates, n) else {
             return;
         };
@@ -1344,6 +1353,60 @@ impl Backend for FakeBackend {
         Ok(())
     }
 
+    async fn closed_to_sends(&self, account: &AccountId, chat: &ChatId) -> Option<&'static str> {
+        let chats = self.chats.borrow();
+        let c = chats
+            .iter()
+            .find(|c| &c.account == account && &c.summary.id == chat)?;
+        c.summary.closed_to_sends()
+    }
+
+    async fn respond_to_chat(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        response: ChatResponse,
+    ) -> Result<(), BackendError> {
+        self.check_account(account)?;
+        let mut chats = self.chats.borrow_mut();
+        let index = chats
+            .iter()
+            .position(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        let update = if response == ChatResponse::Delete {
+            chats.remove(index);
+            Update::ChatRemoved {
+                account: account.clone(),
+                chat: chat.clone(),
+            }
+        } else {
+            let c = chats
+                .get_mut(index)
+                .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+            if c.summary.kind != ChatKind::Direct {
+                return Err(BackendError::unsupported(
+                    "only one-to-one chats take message requests for now",
+                ));
+            }
+            match response {
+                // Blocking a request also answers it, as Signal does.
+                ChatResponse::Accept => c.summary.request = false,
+                ChatResponse::Block => {
+                    c.summary.blocked = true;
+                    c.summary.request = false;
+                }
+                ChatResponse::Unblock | ChatResponse::Delete => c.summary.blocked = false,
+            }
+            Update::ChatUpdated {
+                account: account.clone(),
+                chat: c.summary.clone(),
+            }
+        };
+        drop(chats);
+        self.schedule(Duration::ZERO, Pending::Ready(Box::new(update)));
+        Ok(())
+    }
+
     async fn set_typing(
         &self,
         account: &AccountId,
@@ -1676,6 +1739,8 @@ fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
         muted_until_ms: None,
         draft: None,
         scroll_anchor: None,
+        request: false,
+        blocked: false,
     }
 }
 
@@ -1941,7 +2006,24 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
     .attach(&[DEMO_FAILS_ONCE])
     .build();
 
-    vec![notes, ana, martin, asado, sofia]
+    // A message request (#208), from someone we never wrote to.
+    let diego = ChatBuilder::new(
+        account,
+        ChatSummary {
+            request: true,
+            ..summary(DEMO_REQUEST_CHAT, ChatKind::Direct, "Diego")
+        },
+        &["Diego"],
+    )
+    .say(
+        Some("Diego"),
+        "Hola, ¿sos el del aviso de la bici?",
+        ago(60 * 6),
+    )
+    .unread(1)
+    .build();
+
+    vec![notes, ana, martin, asado, sofia, diego]
 }
 
 /// What a demo attachment is made of.
@@ -2162,6 +2244,7 @@ mod tests {
                 "Ana",
                 "Asado del domingo",
                 "Note to Self",
+                "Diego",
                 "Sofía"
             ]
         );
@@ -2345,6 +2428,7 @@ mod tests {
                 Update::HistoryImport { .. } => "history".to_owned(),
                 Update::AccountUpdated { .. } => "account".to_owned(),
                 Update::MessageRemoved { .. } => "removed".to_owned(),
+                Update::ChatRemoved { .. } => "chat removed".to_owned(),
                 Update::Typing { typing, name, .. } => {
                     assert_eq!(name.as_deref(), Some("Martín"));
                     if *typing { "typing" } else { "stopped" }.to_owned()

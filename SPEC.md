@@ -332,6 +332,9 @@ keyring → open database → show UI from the database → connect → drain qu
 - **M2, write.**
   - Send text and attachments, replies, reactions, edits and deletes.
   - Read receipts, typing indicators, disappearing messages and view-once.
+  - Message requests (#208): a chat from someone we never wrote to takes no reply,
+    reaction, receipt or typing until it is accepted; block, unblock and delete, in step
+    with the phone.
   - Scheduled and quiet sends.
 - **M3, Telegram feel.**
   - The must-haves, first-class search, the account switcher and app lock.

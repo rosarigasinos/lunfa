@@ -94,6 +94,12 @@ pub(crate) async fn run(
                             tracing::warn!(%account, "a message could not be decrypted");
                         }
                         Received::Content(content) => {
+                            if content.metadata.sender != ServiceId::from(me)
+                                && crate::requests::blocked(&live, content.metadata.sender).await
+                            {
+                                drop_blocked(&live, &content, me).await;
+                                continue;
+                            }
                             if crate::mutes::storage_changed(&content, me) {
                                 read_mutes(&live, &account, &updates);
                             }
@@ -204,6 +210,26 @@ fn read_mutes(live: &Handle, account: &AccountId, updates: &mpsc::Sender<Update>
     ));
 }
 
+/// Drops a message from someone blocked, as Signal does: never shown, and its copy in
+/// presage's store goes too, or the next start's backfill would bring it in.
+async fn drop_blocked(live: &Handle, content: &Content, me: Aci) {
+    tracing::debug!("dropped a message from someone blocked");
+    let (Some(text), Some(time)) = (convert::text(content, me), convert::store_time(content))
+    else {
+        return;
+    };
+    let thread = text.chat.thread(me);
+    if live
+        .store()
+        .clone()
+        .delete_message(&thread, time)
+        .await
+        .is_err()
+    {
+        tracing::warn!("could not delete a blocked person's message from the store");
+    }
+}
+
 /// Gives the mirror what an update can't carry. Never waits: when the mirror is behind
 /// (or not running, with no app database), the item is dropped and logged.
 fn hand_over(live: &Handle, item: mirror::Side) {
@@ -272,6 +298,9 @@ async fn apply_other(
     if !removed.is_empty() {
         hand_over(live, mirror::Side::RemovedForMe(removed));
         return true;
+    }
+    if let Some(news) = crate::requests::news(content, live.me) {
+        return crate::requests::apply(live, account, updates, news).await;
     }
     apply_read_sync(live, account, updates, content).await
 }

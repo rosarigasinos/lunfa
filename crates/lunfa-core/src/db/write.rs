@@ -1122,6 +1122,11 @@ impl Batch {
         save_recipient(&mut self.tx, id, name).await
     }
 
+    /// The batch's connection, for the other `db` modules' writes.
+    pub(super) fn conn(&mut self) -> &mut sqlx::SqliteConnection {
+        &mut self.tx
+    }
+
     /// [`AppDb::save_message`], in this batch.
     ///
     /// # Errors

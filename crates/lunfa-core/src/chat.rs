@@ -144,6 +144,31 @@ pub struct ChatSummary {
     /// newest message. Left out of the JSON when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scroll_anchor: Option<(MessageId, i32)>,
+    /// A message request (#208): someone we never accepted wrote first. Until it is
+    /// accepted ([`Command::AcceptChat`](crate::Command::AcceptChat)), here or on another
+    /// of our devices, they get no read receipts, typing or profile from us, and sends to
+    /// it answer `not_allowed`. Left out of the JSON when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub request: bool,
+    /// We blocked them ([`Command::BlockChat`](crate::Command::BlockChat)): nothing is
+    /// sent to them, and sends answer `not_allowed`. Left out of the JSON when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
+}
+
+impl ChatSummary {
+    /// Why nothing may be sent to this chat now, if so (#208): it is a message request
+    /// not yet accepted, or its person is blocked.
+    #[must_use]
+    pub fn closed_to_sends(&self) -> Option<&'static str> {
+        if self.blocked {
+            Some("this person is blocked: unblock them to send")
+        } else if self.request {
+            Some("this is a message request: accept it to send")
+        } else {
+            None
+        }
+    }
 }
 
 /// [`ChatSummary::muted_until_ms`] for a chat muted until it's unmuted: Signal's
