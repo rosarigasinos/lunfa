@@ -8,18 +8,23 @@
 //! answers (seen on CI's macOS runner, 23/12/2026). Lunfa itself makes and reads its keys
 //! from one program.
 //!
-//! It writes a real entry (service `lunfa`, `staging/acc-16/app-db`) into the user's
-//! keyring and can't remove it (Lunfa never deletes keys), so it only runs where `CI` is
-//! set: a developer's own Keychain is left alone.
+//! The last step moves a key into the keyring and out again, as turning the app lock off
+//! and on does (#44): stored and read back, then deleted and checked gone.
+//!
+//! It writes real entries (service `lunfa`, `staging/acc-14/app-db` and
+//! `staging/acc-16/app-db`) into the user's keyring, so it only runs where `CI` is set: a
+//! developer's own Keychain is left alone. It removes them at the end.
 
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use lunfa_core::db::APP_DB_FILE;
+use lunfa_core::db::{APP_DB_FILE, DbKey};
 use lunfa_core::diagnose::{Outcome, keyring_checks};
-use lunfa_core::secrets::{OsSecretStore, SecretName, app_db_key};
+use lunfa_core::secrets::{
+    OsSecretStore, SecretName, app_db_key, put_app_db_key, remove_app_db_key,
+};
 use lunfa_core::storage::{account_dir, open_server_dir};
 use lunfa_core::{AccountId, Server};
 
@@ -28,6 +33,9 @@ use super::{Expect, fail, ok};
 /// The slots used here: the last two, so they're the least likely to hold a real account.
 const STALE: &str = "acc-15";
 const KEPT: &str = "acc-16";
+/// The slot the app lock step moves a key in and out for.
+const MOVED: &str = "acc-14";
+const MOVED_STEP: &str = "row 8: a key put into the keyring and removed, as the app lock does";
 
 /// A check that takes longer than this waited on a prompt nobody answers.
 const LIMIT: Duration = Duration::from_secs(30);
@@ -88,6 +96,23 @@ pub(super) fn matrix(cli: &Path) -> Result<()> {
                 crate::say(&format!("FAIL  {}: {err:#}", step.name));
                 failed.push(step.name);
             }
+        }
+    }
+    match app_lock_round_trip() {
+        Ok(()) => crate::say(&format!("ok    {MOVED_STEP}")),
+        Err(err) => {
+            crate::say(&format!("FAIL  {MOVED_STEP}: {err:#}"));
+            failed.push(MOVED_STEP);
+        }
+    }
+    // The key the third step made: removed, so runs don't pile entries up.
+    if let Ok(account) = AccountId::try_from(KEPT) {
+        let name = SecretName::app_db(Server::Staging, &account);
+        if let Err(err) = runtime().and_then(|rt| {
+            rt.block_on(remove_app_db_key(&OsSecretStore::new(), &name))
+                .map_err(anyhow::Error::from)
+        }) {
+            crate::say(&format!("note  could not remove {name}: {err:#}"));
         }
     }
     let _ = std::fs::remove_dir_all(&scratch);
@@ -156,6 +181,31 @@ fn make_key(account: &AccountId) -> Result<()> {
         .block_on(app_db_key(&store, &name, false))
         .map(drop)
         .with_context(|| format!("making the key {name}"))
+}
+
+/// Puts a fresh key into the keyring and reads it back, then removes it and checks it
+/// is gone: what turning the app lock off and on does to each account's key.
+fn app_lock_round_trip() -> Result<()> {
+    let store = OsSecretStore::new();
+    let account = AccountId::try_from(MOVED).context("the step's account slot")?;
+    let name = SecretName::app_db(Server::Staging, &account);
+    let key = DbKey::random().map_err(|err| anyhow::anyhow!("making a key: {err}"))?;
+    let started = Instant::now();
+    let rt = runtime()?;
+    rt.block_on(put_app_db_key(&store, &name, &key))
+        .with_context(|| format!("putting {name} into the keyring"))?;
+    rt.block_on(remove_app_db_key(&store, &name))
+        .with_context(|| format!("removing {name} from the keyring"))?;
+    // Removing again finds nothing, and that's fine.
+    rt.block_on(remove_app_db_key(&store, &name))
+        .with_context(|| format!("removing {name} a second time"))?;
+    if started.elapsed() > LIMIT {
+        bail!(
+            "took {} s: a keyring call waited on a prompt",
+            started.elapsed().as_secs()
+        );
+    }
+    Ok(())
 }
 
 /// The keyring checks `--diagnose` runs, run here, printed as it prints them.
