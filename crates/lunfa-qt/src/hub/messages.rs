@@ -1,7 +1,7 @@
 //! The open chat: paging, jumps, drafts, scroll places, edits, sends and marking read.
 
 use super::*;
-use lunfa_core::ChatSummary;
+use lunfa_core::{ChatSummary, DELETE_WINDOW_MS, REACTION_MAX_CHARS};
 
 pub(super) fn set_scroll_anchor(hub: &mut UiHub, key: String, offset: i32) {
     let Some(chat) = hub.timeline.chat().cloned() else {
@@ -233,6 +233,252 @@ pub(super) fn edit_last(hub: &mut UiHub) -> String {
     text
 }
 
+/// The message menu's Edit: starts editing message `key`, if Signal still lets us.
+/// Returns its text for the composer, or "" when it can't be edited.
+pub(super) fn start_edit(hub: &mut UiHub, key: String) -> String {
+    let Some(message) =
+        message_by_key(hub, &key).filter(|m| crate::timeline::can_edit(m, hub.clock.now_ms()))
+    else {
+        return String::new();
+    };
+    let (id, text) = (message.id.clone(), message.text.clone());
+    hub.cancel_reply();
+    hub.editing = Some(id);
+    update!(hub.editing_text = text.clone(), editing_changed);
+    text
+}
+
+/// What the message menu offers for message `key`, as JSON for QML (see
+/// [`MessageActions`]). Every field is false for a message not in the window.
+pub(super) fn message_actions(hub: &UiHub, key: &str) -> String {
+    let now = hub.clock.now_ms();
+    let actions = message_by_key(hub, key).map(|m| MessageActions {
+        copy: !copy_text(m).is_empty(),
+        edit: crate::timeline::can_edit(m, now),
+        reply: can_reply(m),
+        react: can_react(m),
+        delete: is_stored(m),
+        delete_for_everyone: can_delete_for_everyone(m, now),
+        reaction: our_reaction(m).unwrap_or_default().to_owned(),
+    });
+    serde_json::to_string(&actions.unwrap_or_default()).unwrap_or_default()
+}
+
+pub(super) fn start_reply(hub: &mut UiHub, key: String) -> bool {
+    let Some(message) = message_by_key(hub, &key).filter(|m| can_reply(m)) else {
+        return false;
+    };
+    let id = message.id.clone();
+    let name = if message.from_me {
+        String::from("You")
+    } else {
+        message
+            .sender_name
+            .clone()
+            .unwrap_or_else(|| hub.current_chat_title.clone())
+    };
+    let text = quote_preview(message);
+    if hub.editing.is_some() {
+        hub.cancel_edit();
+    }
+    hub.replying = Some(id);
+    hub.replying_name = name;
+    hub.replying_text = text;
+    hub.replying_changed();
+    true
+}
+
+pub(super) fn cancel_reply(hub: &mut UiHub) {
+    if hub.replying.take().is_some() {
+        hub.replying_name.clear();
+        hub.replying_text.clear();
+        hub.replying_changed();
+    }
+}
+
+pub(super) fn react(hub: &mut UiHub, key: String, emoji: String) {
+    let emoji = emoji.trim().to_owned();
+    if emoji.is_empty() || emoji.chars().count() > REACTION_MAX_CHARS {
+        return;
+    }
+    let Some(message) = message_by_key(hub, &key).filter(|m| can_react(m)) else {
+        return;
+    };
+    let id = message.id.clone();
+    // A click on the emoji we already reacted with takes it off (Signal, Telegram).
+    let remove = our_reaction(message) == Some(emoji.as_str());
+    let (Some(account), Some(chat)) = (hub.account.clone(), hub.timeline.chat().cloned()) else {
+        return;
+    };
+    let request_id = hub.request_id();
+    hub.pending.insert(request_id, Pending::React);
+    hub.submit(Command::React {
+        request_id,
+        account,
+        chat,
+        message: id,
+        emoji,
+        remove,
+    });
+}
+
+pub(super) fn delete_message(hub: &mut UiHub, key: String, for_everyone: bool) {
+    let now = hub.clock.now_ms();
+    let Some(message) = message_by_key(hub, &key).filter(|m| {
+        if for_everyone {
+            can_delete_for_everyone(m, now)
+        } else {
+            is_stored(m)
+        }
+    }) else {
+        return;
+    };
+    let id = message.id.clone();
+    if hub.editing.as_ref() == Some(&id) {
+        hub.cancel_edit();
+    }
+    if hub.replying.as_ref() == Some(&id) {
+        hub.cancel_reply();
+    }
+    let (Some(account), Some(chat)) = (hub.account.clone(), hub.timeline.chat().cloned()) else {
+        return;
+    };
+    let request_id = hub.request_id();
+    hub.pending
+        .insert(request_id, Pending::Delete { for_everyone });
+    hub.submit(Command::DeleteMessage {
+        request_id,
+        account,
+        chat,
+        message: id,
+        for_everyone,
+    });
+}
+
+/// The text the message menu's Copy puts on the clipboard: what the bubble says, or ""
+/// when there is nothing to copy.
+pub(super) fn message_text(hub: &UiHub, key: &str) -> String {
+    message_by_key(hub, key)
+        .map(|m| copy_text(m).to_owned())
+        .unwrap_or_default()
+}
+
+/// What the message menu offers (see [`message_actions`]).
+#[derive(Debug, Default, serde::Serialize)]
+struct MessageActions {
+    /// Copy text: it has text someone wrote.
+    copy: bool,
+    /// Edit: ours, and Signal still lets us.
+    edit: bool,
+    /// Reply.
+    reply: bool,
+    /// The reaction strip.
+    react: bool,
+    /// Delete for me.
+    delete: bool,
+    /// Delete for everyone: ours, and Signal still lets us.
+    delete_for_everyone: bool,
+    /// Our reaction's emoji, or "": the strip marks it, and picking it again takes it off.
+    reaction: String,
+}
+
+/// Stored by the core: not a local echo still on its way.
+fn is_stored(message: &Message) -> bool {
+    !message.id.as_str().starts_with(LOCAL_ID_PREFIX)
+}
+
+/// Something people wrote, still there: not a group change or a call line, nor deleted.
+fn is_conversation(message: &Message) -> bool {
+    use lunfa_core::MessageKind;
+    matches!(
+        message.extras.kind,
+        MessageKind::Text | MessageKind::Sticker | MessageKind::StoryReply
+    ) && !message.extras.deleted
+}
+
+/// Ours count once Signal has them; a failed or sending one can't be quoted or reacted to.
+fn has_reached_signal(message: &Message) -> bool {
+    !message.from_me
+        || matches!(
+            message.status,
+            Some(MessageStatus::Sent | MessageStatus::Delivered | MessageStatus::Read)
+        )
+}
+
+fn can_reply(message: &Message) -> bool {
+    is_stored(message) && is_conversation(message) && has_reached_signal(message)
+}
+
+fn can_react(message: &Message) -> bool {
+    can_reply(message)
+}
+
+/// Ours, sent, not deleted yet, and younger than Signal's [`DELETE_WINDOW_MS`].
+fn can_delete_for_everyone(message: &Message, now_ms: u64) -> bool {
+    message.from_me
+        && is_stored(message)
+        && is_conversation(message)
+        && has_reached_signal(message)
+        && now_ms.saturating_sub(message.sent_at_ms) <= DELETE_WINDOW_MS
+}
+
+fn our_reaction(message: &Message) -> Option<&str> {
+    message
+        .extras
+        .reactions
+        .iter()
+        .find(|r| r.from_me)
+        .map(|r| r.emoji.as_str())
+}
+
+/// The reply bar's line for `message`: its text, else what it carries.
+fn quote_preview(message: &Message) -> String {
+    use lunfa_core::MessageKind;
+    if !message.text.is_empty() && message.extras.kind != MessageKind::Sticker {
+        return message.text.clone();
+    }
+    if message.extras.kind == MessageKind::Sticker {
+        return String::from("Sticker");
+    }
+    match message.attachments.first() {
+        Some(a) if a.content_type.starts_with("image/") => String::from("Photo"),
+        Some(a) if a.content_type.starts_with("video/") => String::from("Video"),
+        Some(a) if a.content_type.starts_with("audio/") => String::from("Voice message"),
+        Some(_) => String::from("File"),
+        None => String::new(),
+    }
+}
+
+/// The quote a local echo shows until the core's stored message replaces it.
+fn echo_quote(message: &Message) -> lunfa_core::Quote {
+    lunfa_core::Quote {
+        message: Some(message.id.clone()),
+        from_me: message.from_me,
+        sender_name: message.sender_name.clone(),
+        text: if message.extras.kind == lunfa_core::MessageKind::Sticker {
+            String::new()
+        } else {
+            message.text.clone()
+        },
+        has_attachments: !message.attachments.is_empty(),
+    }
+}
+
+fn message_by_key<'a>(hub: &'a UiHub, key: &str) -> Option<&'a Message> {
+    let id = MessageId::try_from(key.to_owned()).ok()?;
+    hub.timeline.find(&id)
+}
+
+/// A message's own text: none for a deleted message, a group change or a call (their
+/// text is the core's wording, not something anyone wrote), nor a sticker's emoji.
+fn copy_text(message: &Message) -> &str {
+    if message.extras.deleted || message.extras.kind != lunfa_core::MessageKind::Text {
+        ""
+    } else {
+        &message.text
+    }
+}
+
 pub(super) fn cancel_edit(hub: &mut UiHub) {
     hub.editing = None;
     update!(hub.editing_text = String::new(), editing_changed);
@@ -260,6 +506,13 @@ pub(super) fn send_text(hub: &mut UiHub, text: String) -> bool {
     let Some(local) = hub.local_id() else {
         return false;
     };
+    let quoted = hub.replying.as_ref().and_then(|id| hub.timeline.find(id));
+    let quote = quoted.map(|m| m.id.clone());
+    let extras = lunfa_core::MessageExtras {
+        quote: quoted.map(echo_quote),
+        ..Default::default()
+    };
+    hub.cancel_reply();
     let echo = Message {
         id: local.clone(),
         chat: chat.clone(),
@@ -269,7 +522,7 @@ pub(super) fn send_text(hub: &mut UiHub, text: String) -> bool {
         sent_at_ms: hub.clock.now_ms(),
         status: Some(MessageStatus::Sending),
         attachments: Vec::new(),
-        extras: lunfa_core::MessageExtras::default(),
+        extras,
     };
     if !hub.timeline.at_latest() {
         // The echo goes at the bottom; show the bottom first.
@@ -284,7 +537,7 @@ pub(super) fn send_text(hub: &mut UiHub, text: String) -> bool {
         account,
         chat,
         text: text.to_owned(),
-        quote: None,
+        quote,
     });
     true
 }
@@ -424,6 +677,13 @@ impl UiHub {
             .is_some_and(|id| self.timeline.find(id).is_none())
         {
             self.cancel_edit();
+        }
+        if self
+            .replying
+            .as_ref()
+            .is_some_and(|id| self.timeline.find(id).is_none())
+        {
+            self.cancel_reply();
         }
         update!(
             self.has_older = self.timeline.has_older(),

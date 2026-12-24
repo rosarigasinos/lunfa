@@ -110,9 +110,6 @@ impl UiHub {
             Event::AppLock { .. } => {}
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}
-            // The UI doesn't react or delete yet (composer work, M2).
-            Event::Reacted { .. } | Event::MessageDeleted { .. } | Event::MessageRemoved { .. } => {
-            }
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {
@@ -305,6 +302,39 @@ impl UiHub {
                     self.sink.messages(ops);
                 }
             }
+            // Our reaction: the pushed MessageUpdated draws it too, from any device.
+            Event::Reacted {
+                request_id,
+                account,
+                message,
+            } => {
+                self.pending.remove(&request_id);
+                if self.account.as_ref() == Some(&account) {
+                    let ops = self.timeline.update(&*self.clock, message);
+                    self.sink.messages(ops);
+                }
+            }
+            // Drawn from the push that follows: MessageUpdated (deleted for everyone) or
+            // MessageRemoved (only for us).
+            Event::MessageDeleted { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
+            Event::MessageRemoved {
+                account,
+                chat,
+                message,
+            } => {
+                if self.account.as_ref() == Some(&account) && self.timeline.chat() == Some(&chat) {
+                    if self.editing.as_ref() == Some(&message) {
+                        self.cancel_edit();
+                    }
+                    if self.replying.as_ref() == Some(&message) {
+                        self.cancel_reply();
+                    }
+                    let ops = self.timeline.remove(&*self.clock, &message);
+                    self.sink.messages(ops);
+                }
+            }
             Event::MessageUpdated { account, message } => {
                 // A reaction to one of ours, in any account.
                 if self.account.as_ref() == Some(&account) || self.others.contains_key(&account) {
@@ -372,6 +402,17 @@ impl UiHub {
                     }
                     Some(Pending::Edit) if code == ErrorCode::NotAllowed => {
                         format!("Couldn't edit the message: {message}")
+                    }
+                    Some(Pending::React) => format!("Couldn't react: {message}"),
+                    Some(Pending::Delete { for_everyone: true })
+                        if code == ErrorCode::NotAllowed =>
+                    {
+                        String::from(
+                            "Couldn't delete it for everyone: Signal only allows that for a day after sending.",
+                        )
+                    }
+                    Some(Pending::Delete { .. }) => {
+                        format!("Couldn't delete the message: {message}")
                     }
                     Some(Pending::Send { local }) => {
                         let ops = self.timeline.fail(&*self.clock, &local);

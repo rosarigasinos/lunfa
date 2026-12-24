@@ -1,0 +1,118 @@
+// The message menu: right click on a bubble, or the Menu key on the message the keyboard
+// is on. A strip of quick reactions on top (Signal's six), then Reply, Copy text, Edit and
+// Delete. What it offers comes from the hub (hub.rs, messageActions); it only draws.
+import QtQuick
+import QtQuick.Controls.Fusion
+
+Menu {
+    id: menu
+
+    // The message it is for, and what the hub says it may do with it.
+    property string key: ""
+    property var actions: ({})
+
+    // Signal's six default reactions.
+    readonly property var quickReactions: ["❤️", "👍", "👎", "😂", "😮", "😢"]
+
+    // Wide enough for the whole strip of reactions.
+    width: Math.max(implicitWidth, 6 * 34 + 5 * 2 + 24)
+
+    signal reactRequested(string key, string emoji)
+    signal replyRequested(string key)
+    signal copyRequested(string key)
+    signal editRequested(string key)
+    signal deleteRequested(string key)
+
+    // Opens for message `key` at the mouse, or at `x`, `y` in `parentItem` when given.
+    function openFor(key, actions, parentItem, x, y) {
+        menu.key = key
+        menu.actions = actions
+        if (parentItem !== undefined && parentItem !== null)
+            menu.popup(parentItem, x, y)
+        else
+            menu.popup()
+    }
+
+    // The quick reactions. Ours is ringed; picking it again takes it off.
+    MenuItem {
+        id: strip
+        visible: menu.actions.react === true
+        height: visible ? implicitHeight : 0
+        enabled: visible
+        // The row of emoji takes the clicks, not the item.
+        hoverEnabled: false
+        background: Item {}
+        Accessible.ignored: true
+        contentItem: Row {
+            spacing: 2
+            Repeater {
+                model: menu.quickReactions
+
+                delegate: Rectangle {
+                    id: chip
+                    required property string modelData
+                    readonly property bool ours: menu.actions.reaction === modelData
+                    width: 34
+                    height: 34
+                    radius: 17
+                    color: chipMouse.containsMouse ? Theme.field : "transparent"
+                    border.color: ours ? Theme.accent : "transparent"
+                    border.width: 2
+                    Accessible.role: Accessible.Button
+                    Accessible.name: ours ? qsTr("Remove reaction %1").arg(modelData) : qsTr("React with %1").arg(modelData)
+                    Accessible.onPressAction: chip.pick()
+
+                    function pick() {
+                        menu.reactRequested(menu.key, chip.modelData)
+                        menu.close()
+                    }
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: chip.modelData
+                        textFormat: Text.PlainText
+                        font.pixelSize: 20
+                    }
+
+                    MouseArea {
+                        id: chipMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: chip.pick()
+                    }
+                }
+            }
+        }
+    }
+
+    MenuSeparator {
+        visible: strip.visible
+        height: visible ? implicitHeight : 0
+    }
+
+    MenuItem {
+        text: qsTr("Reply")
+        visible: menu.actions.reply === true
+        height: visible ? implicitHeight : 0
+        onTriggered: menu.replyRequested(menu.key)
+    }
+    MenuItem {
+        text: qsTr("Copy text")
+        visible: menu.actions.copy === true
+        height: visible ? implicitHeight : 0
+        onTriggered: menu.copyRequested(menu.key)
+    }
+    MenuItem {
+        text: qsTr("Edit")
+        visible: menu.actions.edit === true
+        height: visible ? implicitHeight : 0
+        onTriggered: menu.editRequested(menu.key)
+    }
+    MenuItem {
+        text: qsTr("Delete…")
+        visible: menu.actions.delete === true
+        height: visible ? implicitHeight : 0
+        onTriggered: menu.deleteRequested(menu.key)
+    }
+}

@@ -12,6 +12,7 @@ FocusRing 1.0 FocusRing.qml
 HistoryBanner 1.0 HistoryBanner.qml
 Main 1.0 Main.qml
 MessageDelegate 1.0 MessageDelegate.qml
+MessageMenu 1.0 MessageMenu.qml
 MessageMeta 1.0 MessageMeta.qml
 PictureViewer 1.0 PictureViewer.qml
 QuoteBlock 1.0 QuoteBlock.qml

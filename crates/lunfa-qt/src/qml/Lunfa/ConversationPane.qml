@@ -53,6 +53,74 @@ Rectangle {
         return true
     }
 
+    // Replying (the message menu's Reply, or a double click): who wrote the message and
+    // its text, "" when not replying (hub.rs, replyingName).
+    property string replyingName: ""
+    property string replyingText: ""
+    signal replyCancelled()
+    // Esc: stops replying if it is. Returns whether it was.
+    function cancelReply() {
+        if (pane.replyingName.length === 0 || pane.editingText.length > 0)
+            return false
+        pane.replyCancelled()
+        return true
+    }
+
+    // The message menu (#36). function(key) -> what it offers, parsed (hub.rs,
+    // messageActions); function(key) -> the text to copy; function(key) -> the text to
+    // edit, or "" (hub.rs, startEdit); function(key) -> bool (hub.rs, startReply).
+    property var actions: function (key) { return ({}) }
+    property var messageText: function (key) { return "" }
+    property var startEdit: function (key) { return "" }
+    property var startReply: function (key) { return false }
+    signal reactRequested(string key, string emoji)
+    signal deleteRequested(string key, bool forEveryone)
+    // Bubbles call these through their `media` property.
+    function openMenu(key, item, x, y) {
+        messageMenu.openFor(key, pane.actions(key), item, x, y)
+    }
+    function react(key, emoji) { pane.reactRequested(key, emoji) }
+    function reply(key) {
+        if (pane.startReply(key))
+            composer.focusField()
+    }
+
+    // Screenshot checks: open the menu on the newest message. Returns whether it did.
+    function openMenuOnNewest() {
+        const item = timeline.itemAtIndex(0)
+        if (item === null)
+            return false
+        item.openMenu()
+        return messageMenu.opened || messageMenu.visible
+    }
+    // Screenshot checks: reply to the newest message from someone else. Returns its key,
+    // or "" when there was none to reply to.
+    function replyToNewestTheirs() {
+        for (let i = 0; i < timeline.count; ++i) {
+            const item = timeline.itemAtIndex(i)
+            if (item === null)
+                break
+            if (!item.mine && !item.isEvent && pane.startReply(item.key))
+                return item.key
+        }
+        return ""
+    }
+    // Screenshot checks: our reaction's emoji on loaded message `key`, or "".
+    function ourReactionOn(key) {
+        for (let i = 0; i < timeline.count; ++i) {
+            const item = timeline.itemAtIndex(i)
+            if (item === null)
+                break
+            if (item.key !== key)
+                continue
+            const mine = item.reactions.find(r => r.mine)
+            return mine === undefined ? "" : mine.emoji
+        }
+        return ""
+    }
+    readonly property bool menuOpen: messageMenu.opened
+    function closeMenu() { messageMenu.close() }
+
     // Screenshot checks: start editing our last message, as Up does. Returns whether it did.
     function editLastMessage() { return composer.startEditLast() }
     // Screenshot checks: the key of the newest loaded message a quote points to, or "".
@@ -324,6 +392,15 @@ Rectangle {
             case Qt.Key_End:
                 currentIndex = 0
                 positionViewAtBeginning()
+                break
+            case Qt.Key_Menu:
+                if (currentItem !== null)
+                    currentItem.openMenu()
+                break
+            case Qt.Key_F10:
+                if (!(event.modifiers & Qt.ShiftModifier) || currentItem === null)
+                    return
+                currentItem.openMenu()
                 break
             case Qt.Key_Return:
             case Qt.Key_Enter: {
@@ -597,12 +674,88 @@ Rectangle {
         editingText: pane.editingText
         editLast: pane.editLast
         onEditCancelled: pane.editCancelled()
+        replyingName: pane.replyingName
+        replyingText: pane.replyingText
+        onReplyCancelled: pane.replyCancelled()
         // After a send, show the bottom, where the message appears.
         send: function (text) {
             const taken = pane.send(text)
             if (taken)
                 Qt.callLater(timeline.positionViewAtBeginning)
             return taken
+        }
+    }
+
+    MessageMenu {
+        id: messageMenu
+        onReactRequested: (key, emoji) => pane.react(key, emoji)
+        onReplyRequested: (key) => pane.reply(key)
+        onCopyRequested: (key) => {
+            const text = pane.messageText(key)
+            if (text.length === 0)
+                return
+            clipboard.text = text
+            clipboard.selectAll()
+            clipboard.copy()
+            clipboard.text = ""
+        }
+        onEditRequested: (key) => composer.beginEdit(pane.startEdit(key))
+        onDeleteRequested: (key) => {
+            deleteDialog.key = key
+            deleteDialog.forEveryone = pane.actions(key).delete_for_everyone === true
+            deleteDialog.open()
+        }
+    }
+
+    // QML has no clipboard API: a hidden field copies for the menu's Copy text.
+    TextEdit {
+        id: clipboard
+        visible: false
+        textFormat: TextEdit.PlainText
+    }
+
+    // Delete…: for me, or for everyone when Signal still allows it (Signal Desktop's
+    // dialog has the same two choices).
+    Dialog {
+        id: deleteDialog
+        property string key: ""
+        property bool forEveryone: false
+        anchors.centerIn: parent
+        modal: true
+        width: 440
+        padding: 20
+        topPadding: 8
+        title: qsTr("Delete message?")
+        background: Rectangle {
+            color: Theme.header
+            radius: 8
+            border.color: Theme.divider
+        }
+        Label {
+            width: deleteDialog.availableWidth
+            wrapMode: Text.Wrap
+            color: Theme.text
+            font.pixelSize: Theme.fontBody
+            text: deleteDialog.forEveryone
+                ? qsTr("Delete it only on your devices, or for everyone in this chat.")
+                : qsTr("It goes from your devices. The others in the chat still have it.")
+        }
+        footer: DialogButtonBox {
+            Button {
+                text: qsTr("Cancel")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            Button {
+                text: qsTr("Delete for me")
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                onClicked: pane.deleteRequested(deleteDialog.key, false)
+            }
+            Button {
+                visible: deleteDialog.forEveryone
+                text: qsTr("Delete for everyone")
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                onClicked: pane.deleteRequested(deleteDialog.key, true)
+            }
         }
     }
 
@@ -615,6 +768,8 @@ Rectangle {
         timeline.pendingRestore = null
         timeline.pendingJump = -1
         pane.flashKey = ""
+        messageMenu.close()
+        deleteDialog.close()
         composer.clear()
         if (pane.open)
             composer.focusField()

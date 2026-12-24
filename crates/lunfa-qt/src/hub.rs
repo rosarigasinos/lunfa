@@ -62,6 +62,12 @@ enum Pending {
     },
     /// An edit of one of our messages.
     Edit,
+    /// A reaction (or taking ours off).
+    React,
+    /// A delete, for everyone or only for us.
+    Delete {
+        for_everyone: bool,
+    },
     /// A send, shown at once as the local echo `local`.
     Send {
         local: MessageId,
@@ -188,6 +194,8 @@ pub(crate) struct UiHub {
     loading_newer: bool,
     /// The message the composer is editing (Up in an empty composer), in the open chat.
     editing: Option<MessageId>,
+    /// The message the composer replies to, in the open chat; the next send quotes it.
+    replying: Option<MessageId>,
     /// The replies we jumped from to their quotes, newest last: the ↓ button walks back
     /// through them before going to the bottom (Telegram's "reply return").
     jump_returns: Vec<MessageId>,
@@ -233,6 +241,8 @@ pub(crate) struct UiHub {
     loading_older: bool,
     at_latest: bool,
     editing_text: String,
+    replying_name: String,
+    replying_text: String,
     can_jump_back: bool,
     unread_total: i32,
     tray_icon: String,
@@ -343,6 +353,7 @@ impl UiHub {
             restore_scroll: None,
             loading_newer: false,
             editing: None,
+            replying: None,
             jump_returns: Vec::new(),
             chat_filter: String::new(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -383,6 +394,8 @@ impl UiHub {
             loading_older: false,
             at_latest: true,
             editing_text: String::new(),
+            replying_name: String::new(),
+            replying_text: String::new(),
             can_jump_back: false,
             unread_total: 0,
             tray_icon: crate::tray::icon_file(0),
@@ -624,6 +637,18 @@ impl UiHub {
         Member = editing_text,
         Notify = editing_changed
     );
+    // Replying: who wrote the message the composer replies to ("You" for us), and its
+    // text as the bar shows it; both "" when not replying.
+    qproperty!(
+        "replyingName",
+        Member = replying_name,
+        Notify = replying_changed
+    );
+    qproperty!(
+        "replyingText",
+        Member = replying_text,
+        Notify = replying_changed
+    );
     // A reply we jumped from is there to go back to: the ↓ button goes there first.
     qproperty!(
         "canJumpBack",
@@ -780,6 +805,8 @@ impl UiHub {
     fn at_latest_changed(&mut self);
     #[qsignal]
     fn editing_changed(&mut self);
+    #[qsignal]
+    fn replying_changed(&mut self);
     #[qsignal]
     fn can_jump_back_changed(&mut self);
     /// Show row `index` (newest is 0) in the middle of the view and flash it: the message
@@ -1027,6 +1054,55 @@ impl UiHub {
     #[qslot]
     fn edit_last(&mut self) -> String {
         messages::edit_last(self)
+    }
+
+    /// The message menu's Edit: starts editing message `key` of the open chat, if Signal
+    /// still lets us. Returns its text for the composer, or "" when it can't be edited.
+    #[qslot]
+    fn start_edit(&mut self, key: String) -> String {
+        messages::start_edit(self, key)
+    }
+
+    /// The message menu's Reply (or a double click): the next send from the composer
+    /// quotes message `key`. Returns whether it can be replied to.
+    #[qslot]
+    fn start_reply(&mut self, key: String) -> bool {
+        messages::start_reply(self, key)
+    }
+
+    /// Stops replying (Esc, or the reply bar's ✕); the composer keeps its text.
+    #[qslot]
+    fn cancel_reply(&mut self) {
+        messages::cancel_reply(self);
+    }
+
+    /// Reacts to message `key` with `emoji`, or takes our reaction off if it is already
+    /// `emoji` (a click on our own reaction does that). The bubble changes when the core
+    /// says it did.
+    #[qslot]
+    fn react(&mut self, key: String, emoji: String) {
+        messages::react(self, key, emoji);
+    }
+
+    /// Deletes message `key`: for everyone (ours, within Signal's time limit), or only on
+    /// this account's devices. The timeline changes when the core says it did.
+    #[qslot]
+    fn delete_message(&mut self, key: String, for_everyone: bool) {
+        messages::delete_message(self, key, for_everyone);
+    }
+
+    /// What the message menu offers for message `key` of the open chat, as JSON:
+    /// `{"copy", "edit", "reply", "react", "delete", "delete_for_everyone"}`, each a bool,
+    /// and `"reaction"`: our reaction's emoji, or "".
+    #[qslot]
+    fn message_actions(&mut self, key: String) -> String {
+        messages::message_actions(self, &key)
+    }
+
+    /// The text the message menu's Copy puts on the clipboard, or "".
+    #[qslot]
+    fn message_text(&mut self, key: String) -> String {
+        messages::message_text(self, &key)
     }
 
     /// Stops editing without changing the message (Esc, or the edit bar's ✕).
