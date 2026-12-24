@@ -10,6 +10,7 @@ Composer 1.0 Composer.qml
 ConversationPane 1.0 ConversationPane.qml
 FocusRing 1.0 FocusRing.qml
 HistoryBanner 1.0 HistoryBanner.qml
+LockScreen 1.0 LockScreen.qml
 Main 1.0 Main.qml
 MessageDelegate 1.0 MessageDelegate.qml
 MessageMenu 1.0 MessageMenu.qml

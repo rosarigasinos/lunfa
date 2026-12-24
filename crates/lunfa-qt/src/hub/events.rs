@@ -106,8 +106,11 @@ impl UiHub {
             }
             // Only the account count shows yet; the account rail (#112) draws names.
             Event::AccountUpdated { .. } => {}
-            // The app lock screen (#44) is UI work still to come.
-            Event::AppLock { .. } => {}
+            Event::AppLock {
+                request_id,
+                enabled,
+                locked,
+            } => self.app_lock_reported(request_id, enabled, locked),
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}
             // The new unread count arrives as chat_updated: the badge changes only then.
@@ -117,11 +120,14 @@ impl UiHub {
                 }
             }
             Event::StartupState {
+                request_id,
                 state,
                 elapsed_ms,
                 failure,
                 ..
             } => {
+                // "Passphrase needed" shows the lock screen, not a startup failure.
+                let failure = self.startup_lock(state, request_id, failure);
                 if state == StartupState::Ready {
                     self.notifications.queue_drained();
                 }
@@ -437,6 +443,19 @@ impl UiHub {
                     Some(Pending::Voice(key)) => {
                         self.voice_failed(&key, code);
                         return;
+                    }
+                    // The lock screen or the settings dialog says so, where it happened.
+                    Some(Pending::Unlock) => {
+                        self.lock_failed(false, code, &message);
+                        return;
+                    }
+                    Some(Pending::LockSetting) => {
+                        self.lock_failed(true, code, &message);
+                        return;
+                    }
+                    Some(Pending::LockNow) => {
+                        self.lock_now_failed();
+                        message
                     }
                     // The tile or the viewer says so, where it happened: no error bar.
                     Some(Pending::Attachment { key, variant }) => {
