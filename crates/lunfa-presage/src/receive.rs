@@ -422,6 +422,10 @@ async fn push_text(
     let mut chat = history::chat_row(store, &text.chat, &text, unread).await;
     if let Some(row) = &mut chat {
         live.fill_local(row).await;
+        // presage's store has the timer this message set; the mirror may not yet (#38).
+        if let Chat::Direct(person) = text.chat {
+            row.expire_timer_s = mirror::chat_timer(store, person).await;
+        }
     }
     let message = history::message(store, &mut history::Names::default(), live.me, text).await;
     let (Some(message), Some(chat)) = (message, chat) else {

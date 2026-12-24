@@ -62,6 +62,7 @@ mod settings_sync;
 mod store_file;
 mod tasks;
 mod timeline;
+mod timers;
 mod transfer;
 mod typing;
 
@@ -318,6 +319,15 @@ impl Backend for PresageBackend {
         typing: bool,
     ) -> Result<(), BackendError> {
         Box::pin(self.send_typing(account, chat, typing)).await
+    }
+
+    async fn set_chat_timer(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        seconds: Option<u32>,
+    ) -> Result<(), BackendError> {
+        Box::pin(self.send_chat_timer(account, chat, seconds)).await
     }
 
     async fn closed_to_sends(&self, account: &AccountId, chat: &ChatId) -> Option<&'static str> {

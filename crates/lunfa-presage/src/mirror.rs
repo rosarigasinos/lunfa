@@ -681,12 +681,34 @@ async fn read_mark(db: &AppDb, marks: &Marks, row: &ChatSummary) -> Result<(), B
 async fn save_chat(db: &AppDb, store: &SqliteStore, chat: &Chat) -> Result<(), BackendError> {
     let Some(id) = chat.id() else { return Ok(()) };
     db.save_chat(&NewChat {
-        id,
+        id: id.clone(),
         kind: chat.kind(),
         title: history::chat_title(store, chat).await,
     })
     .await
-    .map_err(db_failed)
+    .map_err(db_failed)?;
+    // The chat's timer as presage keeps it (#38): it follows each message's timer by
+    // version, so it is right even when messages come out of order.
+    // Only 1:1 chats' timers are read yet.
+    if let Chat::Direct(person) = chat {
+        let timer = chat_timer(store, *person).await;
+        db.set_chat_timer(&id, timer).await.map_err(db_failed)?;
+    }
+    Ok(())
+}
+
+/// The disappearing-message timer of the 1:1 chat with `person` in presage's store, if
+/// on.
+pub(crate) async fn chat_timer(store: &SqliteStore, person: ServiceId) -> Option<u32> {
+    use presage::store::ContentsStore as _;
+    let thread = presage::store::Thread::Contact(person);
+    store
+        .expire_timer(&thread)
+        .await
+        .ok()
+        .flatten()
+        .map(|(timer, _)| timer)
+        .filter(|t| *t > 0)
 }
 
 /// Whether a message's chat is in the database already.

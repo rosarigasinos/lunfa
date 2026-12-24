@@ -326,6 +326,16 @@ pub fn timer_change_text(who: Option<&str>, seconds: Option<u32>) -> String {
     }
 }
 
+/// A timer notice's wording when who changed it isn't known (chat-list previews):
+/// "Disappearing messages set to 1 week", "Disappearing messages turned off".
+#[must_use]
+pub fn timer_summary(seconds: Option<u32>) -> String {
+    match seconds.filter(|s| *s > 0) {
+        None => "Disappearing messages turned off".to_owned(),
+        Some(s) => format!("Disappearing messages set to {}", timer_words(s)),
+    }
+}
+
 /// A timer in words, in its largest whole unit: "1 week", "8 hours", "90 seconds".
 fn timer_words(seconds: u32) -> String {
     const UNITS: [(u32, &str); 5] = [
