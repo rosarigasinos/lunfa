@@ -266,3 +266,40 @@ async fn turning_it_on_again_removes_a_left_keyring_copy() {
     lock.enable(&pass("correct horse")).await.unwrap();
     assert!(!in_keyring(&store, &ids()[1]).await);
 }
+
+#[tokio::test]
+async fn a_key_file_left_by_an_earlier_try_never_replaces_a_key_file() {
+    let root = tempfile::tempdir().unwrap();
+    let store = MemorySecretStore::new();
+    two_accounts(&store, root.path()).await;
+    let lock = accounts(&store, root.path());
+    lock.enable(&pass("correct horse")).await.unwrap();
+    // As if a change to another passphrase had stopped after wrapping the second
+    // account aside, before renaming it.
+    let second = account_dir(root.path(), &ids()[1]);
+    let key = read_wrapped_key(&second, pass("correct horse"))
+        .await
+        .unwrap();
+    write_key_file(&lock.file(&ids()[1], NEXT), key, pass("battery staple"))
+        .await
+        .unwrap();
+
+    // Turning it on again with the passphrase in use changes no key file.
+    lock.enable(&pass("correct horse")).await.unwrap();
+    for id in ids() {
+        let (db, _) = open(&store, root.path(), &id, Some(&pass("correct horse")))
+            .await
+            .unwrap();
+        db.close().await;
+    }
+    // Nor does a change that skips that account: the leftover stays aside.
+    lock.change(&pass("correct horse"), &pass("tr0ub4dor&3"))
+        .await
+        .unwrap();
+    for id in ids() {
+        let (db, _) = open(&store, root.path(), &id, Some(&pass("tr0ub4dor&3")))
+            .await
+            .unwrap();
+        db.close().await;
+    }
+}
