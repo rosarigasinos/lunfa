@@ -89,7 +89,9 @@ pub enum Command {
     /// ([`crate::passphrase`]), and the keyring entry is deleted. From then on Lunfa asks
     /// for the passphrase at every start. **A forgotten passphrase means linking again.**
     /// At least [`PASSPHRASE_MIN_CHARS`](crate::passphrase::PASSPHRASE_MIN_CHARS)
-    /// characters. Refused (`not_allowed`) when it is already on.
+    /// characters. When it is already on, the passphrase must open it, and the command
+    /// finishes a try that stopped partway (accounts still in the keyring, keyring copies
+    /// left) or else changes nothing.
     EnableAppLock {
         /// Echoed back in the answer.
         request_id: RequestId,

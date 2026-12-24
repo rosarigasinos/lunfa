@@ -96,7 +96,8 @@ xtask               repo checks: layer rules, generated docs, offscreen smoke ru
 - **App lock** (#44, Nico 23/12/2026): turning it on moves every account's key from the
   keyring into `key.wrapped` and deletes the keyring entry, so Lunfa asks for the
   passphrase at every start. A forgotten passphrase means linking again. While Lunfa
-  runs, locking covers the window only (`lunfa-core/src/app_lock.rs`).
+  runs, locking covers the window only, and the passphrase stays in memory (wiped on
+  exit) so an account linked later is wrapped too (`lunfa-core/src/app_lock.rs`).
 - **Attachments** are encrypted on disk and never written out as plaintext temp files.
 - **Receiving:** save the decrypted message and the new encryption state in one
   transaction, then acknowledge the message to the server. Reactions, edits and deletes
@@ -253,6 +254,11 @@ keyring → open database → show UI from the database → connect → drain qu
 - Each step shows its elapsed time and offers Retry, Use passphrase and Show log.
 - Keyring calls time out after 5 s, or 60 s when the keyring may prompt: an unlock, or
   a per-access confirmation (KeePassXC, Keychain, Credential Manager).
+- **A locked keyring is waited on** (Linux, #80, Nico 23/12/2026): when the keyring step
+  fails and the default collection is still locked, the core reads its `Locked`
+  property every second and starts the step again by itself once the user unlocks it.
+  Retry and Use passphrase stay offered meanwhile. Stores that can't say (macOS,
+  Windows, the Flatpak portal) keep the plain timeout.
 - **Linux pre-flight:** check whether anything provides `org.freedesktop.secrets`, and
   whether it exposes a default collection. KeePassXC with no exposed group is the case
   that made Flare hang; say so in plain words.
@@ -379,10 +385,11 @@ The aim is to beat Signal Desktop on all four.
 - **D3, public name and app id: name decided 05/12/2026 → Lunfa.**
   - Free on AUR, Flathub, GitHub and crates.io; the EUIPO/USPTO trademark search
     is still to do.
-  - The app id is still open:
-  - Flathub requires a reverse-DNS id for a domain we control. `gilgamezh.me` gives
-    `me.gilgamezh.<App>`; `io.gilgamezh.<App>` needs gilgamezh.io; the fallback is
-    `io.github.gilgamezh.<App>`.
+  - **App id decided 23/12/2026 → `io.github.rosarigasinos.Lunfa`.** Flathub takes
+    `io.github.<owner>.<Name>` for a project hosted at `github.com/<owner>`, so there is
+    no domain to buy or renew. It names the `.desktop` file and icon, the Wayland app id,
+    notifications' `desktop-entry` hint and the Windows AppUserModelID. Changing it after
+    the first release would break pinned launchers and notification settings.
 - **D4, quiet send.** Ship "quiet send" with the `urgent=false` delivery hint and an
   honest label, or drop silent sends until Signal adds a real flag?
 - **D5, where imported history lives.** presage's store, or Lunfa's app database (M1)?

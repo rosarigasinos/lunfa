@@ -287,6 +287,11 @@ jobs:
       - name: Smoke run offscreen on demo data, a chat open, with screenshot
         if: always()
         run: cargo xtask smoke --demo --screenshot target/screenshots/lunfa-demo-${{ matrix.os }}.png
+      # Keyring row 8 (#80): `lunfa-cli --diagnose` against the Keychain or Credential
+      # Manager, and a key made as at startup read back. Writes a real entry, so only here.
+      - name: Keyring check (Keychain, Credential Manager)
+        if: ${{ !cancelled() }}
+        run: cargo xtask keyring-matrix
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -299,19 +304,21 @@ jobs:
   # results not listed here: a macOS job that never got a runner reported `abandoned`, and
   # a gate that only rejected `failure` and `cancelled` let #59 and #65 merge untested.
   #
-  # One exception (Nico, 14/12/2026), in the merge queue only: a macOS `app` job that
-  # GitHub cancelled because no runner picked it up (no steps ran, no runner name) doesn't
-  # fail the entry. GitHub's macOS capacity ran out that day and threw good PRs out of the
-  # queue. The push run on main tests macOS again after every merge, so a macOS break
-  # still shows up within minutes (#59 and #65 had no such run behind them). A macOS job
-  # that started and failed, or any other job, still fails the gate.
+  # One exception (Nico, 14/12/2026), in the merge queue and on main only: a macOS `app`
+  # job that GitHub cancelled because no runner picked it up (no steps ran, no runner
+  # name) doesn't fail the gate, it warns. GitHub's macOS capacity ran out that day and
+  # threw good PRs out of the queue; on 23/12 it turned main red three times with no code
+  # failing. `macos-main.yml` makes sure macOS still really runs on main: every 2 hours it
+  # starts this workflow on main again until the latest commit's macOS job has run, and
+  # fails if that job failed. A macOS job that started and failed, or any other job,
+  # still fails the gate.
   passed:
     name: CI passed
     if: always()
     needs: [changes, checks, deny, msrv, qt]
     runs-on: ubuntu-24.04
     permissions:
-      actions: read # to read the app jobs' runners in the merge queue
+      actions: read # to read the app jobs' runners
     steps:
       - env:
           OTHERS: >-
@@ -319,6 +326,7 @@ jobs:
             ${{ needs.deny.result }} ${{ needs.msrv.result }}
           QT: ${{ needs.qt.result }}
           EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
           GH_TOKEN: ${{ github.token }}
           JOBS_URL: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=100
         run: |
@@ -332,10 +340,13 @@ jobs:
           case $QT in
             success | skipped) exit 0 ;;
           esac
-          if [ "$EVENT" != merge_group ]; then
-            echo "an app job ended as '$QT'"; exit 1
-          fi
-          # Merge queue: look at each app job. Tab-separated: name, conclusion, steps run,
+          # The merge queue, and main (its push run, or a run of the macOS check), may let
+          # a macOS job that got no runner through; a pull request may not.
+          case "$EVENT/$REF" in
+            merge_group/* | push/refs/heads/main | workflow_dispatch/refs/heads/main) ;;
+            *) echo "an app job ended as '$QT'"; exit 1 ;;
+          esac
+          # Look at each app job. Tab-separated: name, conclusion, steps run,
           # runner name.
           gh api "$JOBS_URL" --jq '.jobs[] | select(.name | startswith("app (")) |
             [.name, (.conclusion // "none"), (.steps | length), (.runner_name // "")] | @tsv' |
@@ -347,7 +358,7 @@ jobs:
                 */success | */skipped) ;;
                 "app (macos-"*/cancelled)
                   if [ "$steps" = 0 ] && [ -z "$runner" ]; then
-                    echo "::warning::$name got no runner; allowed in the merge queue (main's push run tests macOS again)"
+                    echo "::warning::$name got no runner; allowed here: the macOS check on main (macos-main.yml) runs it again until it really runs"
                   else
                     echo "$name was cancelled after it started"; bad=1
                   fi ;;

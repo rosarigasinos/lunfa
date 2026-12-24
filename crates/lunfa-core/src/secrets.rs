@@ -91,6 +91,13 @@ pub trait SecretStore: Send + Sync + fmt::Debug {
         std::future::ready(Vec::new())
     }
 
+    /// Whether the keyring is locked right now, waiting for the user: `None` when the
+    /// store can't tell (the default). Never prompts. On Linux it reads the default
+    /// collection's `Locked` property, uncached, so it needs no signal from the keyring.
+    fn is_locked(&self) -> impl Future<Output = Result<Option<bool>, StoreError>> + Send {
+        std::future::ready(Ok(None))
+    }
+
     /// The secret called `name`, or `None` if there is none.
     fn get(
         &self,
@@ -196,6 +203,12 @@ pub async fn unlock(store: &impl SecretStore) -> Result<(), KeyError> {
     timed(PROMPT, store.unlock()).await
 }
 
+/// Whether the keyring is locked, waiting for the user, within [`QUICK`]: `None` when the
+/// store can't tell, fails or doesn't answer. Never prompts.
+pub async fn keyring_locked(store: &impl SecretStore) -> Option<bool> {
+    timed(QUICK, store.is_locked()).await.ok().flatten()
+}
+
 /// Whether the keyring holds a usable database key called `name`. Makes nothing. For
 /// `--diagnose`; reading may show the keyring's confirmation prompt.
 ///
@@ -291,6 +304,11 @@ impl SecretStore for OsSecretStore {
 
     fn preflight(&self) -> impl Future<Output = Vec<Check>> + Send {
         os::preflight()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_locked(&self) -> impl Future<Output = Result<Option<bool>, StoreError>> + Send {
+        self.inner.is_locked()
     }
 
     fn get(
@@ -415,6 +433,19 @@ mod os {
 
         pub(super) async fn unlock(&self) -> Result<(), StoreError> {
             self.keyring().await?.unlock().await.map_err(failed)
+        }
+
+        /// Inside Flatpak the Secret portal has no lock the user unlocks.
+        pub(super) async fn is_locked(&self) -> Result<Option<bool>, StoreError> {
+            if oo7::ashpd::is_sandboxed() {
+                return Ok(None);
+            }
+            self.keyring()
+                .await?
+                .is_locked()
+                .await
+                .map(Some)
+                .map_err(failed)
         }
 
         pub(super) async fn get(

@@ -13,6 +13,7 @@ mod desktop;
 mod format;
 mod history;
 mod hub;
+mod identity;
 mod links;
 mod lock;
 mod models;
@@ -360,6 +361,7 @@ fn run(args: &Args) -> Result<ExitCode> {
 
     let mut app = QApp::new();
     app.application_name("Lunfa");
+    identity::apply();
 
     let chats = Rc::new(RefCell::new(ChatListModel::default()));
     ChatListModel::attach_qobject(&chats);

@@ -53,7 +53,8 @@ jobs:
           app=dist/Lunfa.app
           mkdir -p "$app/Contents/MacOS"
           cp target/debug/lunfa "$app/Contents/MacOS/lunfa"
-          # The bundle id is a placeholder for test builds: the real app id is open (D3).
+          # Test builds get their own bundle id, under the app id (D3), so they never
+          # take the place of a real install.
           cat > "$app/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -62,7 +63,7 @@ jobs:
             <key>CFBundleExecutable</key><string>lunfa</string>
             <key>CFBundleName</key><string>Lunfa</string>
             <key>CFBundleDisplayName</key><string>Lunfa (test build)</string>
-            <key>CFBundleIdentifier</key><string>io.github.gilgamezh.lunfa-test</string>
+            <key>CFBundleIdentifier</key><string>io.github.rosarigasinos.Lunfa.Test</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>${BUNDLE_VERSION}</string>
             <key>CFBundleVersion</key><string>${GITHUB_RUN_NUMBER}</string>
