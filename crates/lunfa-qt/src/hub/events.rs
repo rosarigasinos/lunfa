@@ -122,6 +122,9 @@ impl UiHub {
             | Event::ChatRemoved { .. }
             // Chat timers (#38): the picker is UI work still to come; chat_updated redraws.
             | Event::ChatTimerSet { .. }
+            // The read-receipt list (#85): its settings screen is UI work still to come.
+            | Event::ReadReceipts { .. }
+            | Event::ReadReceiptsSet { .. }
             | Event::ViewOnceOpened { .. } => {}
             Event::Scheduled {
                 request_id,

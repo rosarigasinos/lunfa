@@ -36,7 +36,7 @@ use crate::api::{
 };
 use crate::backend::{
     AttachmentBytes, Backend, BackendError, CatchUp, ChatResponse, MessagePage, NewerPage,
-    OutgoingFile, Update,
+    OutgoingFile, ReadReceipts, Update,
 };
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant, ChatId, ChatKind,
@@ -215,6 +215,11 @@ pub struct FakeBackend {
     /// The demo account's starting scheduled sends, in place of the demo's two
     /// ([`FakeBackend::with_scheduled`]).
     scheduled: Option<Vec<ScheduledSend>>,
+    /// The demo's Signal read-receipt setting is off ([`FakeBackend::with_read_receipts_off`]):
+    /// only people on the list (#85) send read ticks.
+    receipts_off: bool,
+    /// Each account's read-receipt list (#85).
+    receipt_people: RefCell<BTreeMap<AccountId, std::collections::BTreeSet<ChatId>>>,
 }
 
 /// How a [`FakeBackend`] catches up at startup.
@@ -408,6 +413,14 @@ impl FakeBackend {
     #[must_use]
     pub fn with_scheduled(mut self, sends: Vec<ScheduledSend>) -> Self {
         self.scheduled = Some(sends);
+        self
+    }
+
+    /// This backend, with the demo's Signal read-receipt setting off: read ticks come
+    /// only from people on the read-receipt list (#85).
+    #[must_use]
+    pub fn with_read_receipts_off(mut self) -> Self {
+        self.receipts_off = true;
         self
     }
 
@@ -724,6 +737,17 @@ impl FakeBackend {
                     return Vec::new();
                 };
                 let account = c.account.clone();
+                // As in Signal: with read receipts off, only the list's read ticks show.
+                if status == MessageStatus::Read
+                    && self.receipts_off
+                    && !self
+                        .receipt_people
+                        .borrow()
+                        .get(&account)
+                        .is_some_and(|people| people.contains(&chat))
+                {
+                    return Vec::new();
+                }
                 let Some(m) = c.messages.iter_mut().find(|m| m.id == message) else {
                     return Vec::new();
                 };
@@ -1500,6 +1524,48 @@ impl Backend for FakeBackend {
             .iter()
             .find(|c| &c.account == account && &c.summary.id == chat)?;
         c.summary.closed_to_sends()
+    }
+
+    async fn read_receipts(&self, account: &AccountId) -> Result<ReadReceipts, BackendError> {
+        self.check_account(account)?;
+        Ok(ReadReceipts {
+            signal: Some(!self.receipts_off),
+            people: self
+                .receipt_people
+                .borrow()
+                .get(account)
+                .map(|people| people.iter().cloned().collect())
+                .unwrap_or_default(),
+        })
+    }
+
+    async fn set_read_receipts(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        on: bool,
+    ) -> Result<(), BackendError> {
+        self.check_account(account)?;
+        let kind = self
+            .chats
+            .borrow()
+            .iter()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .map(|c| c.summary.kind)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        if kind != ChatKind::Direct {
+            return Err(BackendError::not_allowed(
+                "the read-receipt list holds people, not groups or Note to Self",
+            ));
+        }
+        let mut lists = self.receipt_people.borrow_mut();
+        let people = lists.entry(account.clone()).or_default();
+        if on {
+            people.insert(chat.clone());
+        } else {
+            people.remove(chat);
+        }
+        Ok(())
     }
 
     async fn respond_to_chat(

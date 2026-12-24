@@ -245,6 +245,16 @@ pub enum CatchUp {
     Drained,
 }
 
+/// What [`Backend::read_receipts`] answers (#85).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadReceipts {
+    /// The account's Signal read-receipt setting, as the phone last said; `None` until
+    /// it has been heard.
+    pub signal: Option<bool>,
+    /// The people on the list, by their direct chat.
+    pub people: Vec<ChatId>,
+}
+
 /// Everything the core needs from a Signal implementation.
 ///
 /// Implementations may be `!Send`: presage's store is. The core owns its backend on one
@@ -678,6 +688,40 @@ pub trait Backend {
         let _ = (account, chat, seconds);
         Err(BackendError::unsupported(
             "chat timers are not built for this backend",
+        ))
+    }
+
+    /// An account's read-receipt list (#85) and its Signal read-receipt setting. The
+    /// default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendError`] `not_found` for an unknown account; others on failure.
+    async fn read_receipts(&self, account: &AccountId) -> Result<ReadReceipts, BackendError> {
+        let _ = account;
+        Err(BackendError::unsupported(
+            "read-receipt lists are not built for this backend",
+        ))
+    }
+
+    /// Puts `chat`'s person on the account's read-receipt list (#85), or takes them
+    /// off. From then on, with Signal's setting off, what we read of theirs in Lunfa
+    /// gets a read receipt, and their read receipts become ticks. The default answers
+    /// `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendError`] `not_found` for an unknown account or chat; `not_allowed` for a
+    /// group or Note to Self.
+    async fn set_read_receipts(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        on: bool,
+    ) -> Result<(), BackendError> {
+        let _ = (account, chat, on);
+        Err(BackendError::unsupported(
+            "read-receipt lists are not built for this backend",
         ))
     }
 
