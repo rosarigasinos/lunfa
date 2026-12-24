@@ -158,7 +158,11 @@ fn one_photo_can_go_view_once_without_a_caption() {
         !rig.hub.send_text(String::from("mirá")),
         "no caption with view-once"
     );
-    assert!(rig.hub.last_error.contains("without a caption"), "{}", rig.hub.last_error);
+    assert!(
+        rig.hub.last_error.contains("without a caption"),
+        "{}",
+        rig.hub.last_error
+    );
     assert_eq!(picked(&rig).len(), 1, "the photo stays picked");
     let count = rig.models.message_count();
     assert!(rig.hub.send_text(String::new()));
@@ -167,7 +171,10 @@ fn one_photo_can_go_view_once_without_a_caption() {
     assert_eq!(rig.models.message_count(), count + 1);
     let sent = rig.models.newest();
     let extras: serde_json::Value = serde_json::from_str(&sent.extras).unwrap();
-    assert_eq!(extras["viewOnce"]["state"], "viewed", "ours can't be opened: {extras}");
+    assert_eq!(
+        extras["viewOnce"]["state"], "viewed",
+        "ours can't be opened: {extras}"
+    );
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(dir2);
     rig.finish();

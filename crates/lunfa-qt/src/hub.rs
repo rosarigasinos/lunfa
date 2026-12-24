@@ -767,11 +767,7 @@ impl UiHub {
     );
     // The picked photo or video goes as view-once (#38), and whether it may: one photo or
     // video in a one-to-one chat.
-    qproperty!(
-        "pickedOnce",
-        Member = picked_once,
-        Notify = picked_changed
-    );
+    qproperty!("pickedOnce", Member = picked_once, Notify = picked_changed);
     qproperty!(
         "pickedOnceAllowed",
         Member = picked_once_allowed,
