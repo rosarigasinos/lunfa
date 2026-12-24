@@ -8,6 +8,7 @@ use crate::api::{AccountSummary, ConnectionState, HistoryImport};
 use crate::chat::{AttachmentId, AttachmentVariant, ChatId, ChatSummary, Message, MessageId};
 use crate::db::{AppDb, DbKey};
 use crate::ids::AccountId;
+use crate::search::{SearchRequest, SearchResults};
 use crate::server::Server;
 
 /// How we answer a chat ([`Backend::respond_to_chat`]), as Signal's message request
@@ -477,6 +478,19 @@ pub trait Backend {
         let _ = (account, chat, message, for_everyone);
         Err(BackendError::unsupported(
             "this backend can't delete messages yet",
+        ))
+    }
+
+    /// Searches messages without app databases (#42). A running core with databases
+    /// searches them itself and never calls this; the demo backend answers from memory.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::Unsupported`] by default.
+    async fn search(&self, request: &SearchRequest) -> Result<SearchResults, BackendError> {
+        let _ = request;
+        Err(BackendError::unsupported(
+            "search needs the app databases, which this run hasn't opened",
         ))
     }
 

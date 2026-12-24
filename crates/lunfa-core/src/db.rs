@@ -33,11 +33,13 @@ mod history;
 mod read;
 mod receipts;
 mod schedule;
+mod search;
 mod write;
 
 pub use consent::Consent;
 pub use history::PendingHistory;
 pub use read::{ChatLocalState, PREVIEW_MAX_CHARS, StoredAttachment};
+pub use search::{FoundMessage, SearchFrom};
 pub use write::{
     Batch, Change, Expired, NewAttachment, NewChat, NewExtras, NewMention, NewMessage, NewQuote,
     PENDING_CHANGE_MAX_AGE_MS, RecipientId, Saved,

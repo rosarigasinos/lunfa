@@ -45,6 +45,10 @@ use crate::chat::{
 };
 use crate::ids::AccountId;
 use crate::schedule::{ScheduleState, ScheduledSend};
+use crate::search::{
+    SearchChat, SearchHit, SearchKind, SearchPage, SearchRequest, SearchResults, mark_words,
+    opening, text_matches, title_matches, words,
+};
 use crate::server::Server;
 
 /// The URL the fake hands out. It is not a real link: nothing can scan it.
@@ -1683,6 +1687,97 @@ impl Backend for FakeBackend {
         }
         self.schedule(Duration::ZERO, Pending::Ready(Box::new(update)));
         Ok(())
+    }
+
+    /// The demo's search: plain word-prefix matching over the chats in memory, newest
+    /// first; `next` is how many hits came before.
+    async fn search(&self, request: &SearchRequest) -> Result<SearchResults, BackendError> {
+        let skip: usize = match &request.before {
+            Some(text) => text.parse().map_err(|_| {
+                BackendError::not_found("before is not a next from an earlier page")
+            })?,
+            None => 0,
+        };
+        let query = words(&request.query);
+        if query.is_empty() && request.filters.is_empty() {
+            return Ok(SearchResults::default());
+        }
+        let filters = &request.filters;
+        let now = self.now_ms();
+        let chats = self.chats.borrow();
+        let wanted = chats.iter().filter(|c| {
+            request.account.as_ref().is_none_or(|a| *a == c.account)
+                && filters.chat.as_ref().is_none_or(|id| *id == c.summary.id)
+        });
+        let mut hits: Vec<SearchHit> = Vec::new();
+        for chat in wanted.clone() {
+            for m in &chat.messages {
+                let kind_ok = match filters.kind {
+                    None => true,
+                    Some(SearchKind::Media) => m.attachments.iter().any(|a| {
+                        a.content_type.starts_with("image/") || a.content_type.starts_with("video/")
+                    }),
+                    Some(SearchKind::Voice) => m.attachments.iter().any(|a| a.voice_note),
+                    Some(SearchKind::Files) => m.attachments.iter().any(|a| {
+                        !a.voice_note
+                            && !a.content_type.starts_with("image/")
+                            && !a.content_type.starts_with("video/")
+                    }),
+                    Some(SearchKind::Links) => {
+                        m.text.contains("http://") || m.text.contains("https://")
+                    }
+                };
+                let shown = !m.extras.deleted
+                    && !m.extras.view_once
+                    && !matches!(m.extras.kind, MessageKind::GroupUpdate | MessageKind::Call)
+                    && m.extras.expires_at_ms.is_none_or(|at| at > now)
+                    && kind_ok
+                    && filters.sender.as_ref().is_none_or(|person| {
+                        !m.from_me
+                            && chat.summary.kind == ChatKind::Direct
+                            && *person == chat.summary.id
+                    })
+                    && filters.from_ms.is_none_or(|t| m.sent_at_ms >= t)
+                    && filters.to_ms.is_none_or(|t| m.sent_at_ms <= t)
+                    && (query.is_empty() || text_matches(&m.text, &query));
+                if !shown {
+                    continue;
+                }
+                let snippet = opening(&m.text);
+                hits.push(SearchHit {
+                    account: chat.account.clone(),
+                    chat: chat.summary.id.clone(),
+                    chat_title: chat.summary.title.clone(),
+                    message: m.id.clone(),
+                    sender_name: m.sender_name.clone().filter(|_| !m.from_me),
+                    from_me: m.from_me,
+                    sent_at_ms: m.sent_at_ms,
+                    highlights: mark_words(&snippet, &query),
+                    snippet,
+                });
+            }
+        }
+        hits.sort_by_key(|hit| std::cmp::Reverse(hit.sent_at_ms));
+        let limit = usize::try_from(request.limit).unwrap_or(usize::MAX);
+        let more = hits.len() > skip.saturating_add(limit);
+        let hits: Vec<SearchHit> = hits.into_iter().skip(skip).take(limit).collect();
+        let next = more.then(|| (skip + hits.len()).to_string());
+        let found = if skip == 0 && !query.is_empty() {
+            wanted
+                .filter(|c| title_matches(&c.summary.title, &query))
+                .take(crate::SEARCH_CHATS_MAX)
+                .map(|c| SearchChat {
+                    account: c.account.clone(),
+                    chat: c.summary.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(SearchResults {
+            chats: found,
+            page: SearchPage { hits, next },
+        })
     }
 
     async fn set_typing(

@@ -24,6 +24,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `cancel_link` | `link_cancelled` | Stop a running link; it answers cancelled and leaves nothing behind. |
 | `list_chats` | `chats` | List an account's chats, most recent activity first. |
 | `load_messages` | `messages` | Load a window of a chat's messages, oldest first (`before`/`after` scroll, `around` jumps). |
+| `search` | `search_results` | Search messages and chat titles across accounts, offline, newest first. |
 | `send_text` | `message_sent` | Send a text message, optionally replying to one; progress follows as message_updated. |
 | `send_files` | `message_sent` | Send files as one message with an optional caption; the upload follows as message_updated. |
 | `edit_text` | `message_edited` | Edit one of our sent text messages (within 24 hours of sending). |
@@ -69,6 +70,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"cancel_link","request_id":1,"link":0}
 {"type":"list_chats","request_id":1,"account":"demo-1"}
 {"type":"load_messages","request_id":1,"account":"demo-1","chat":"chat-ana","before":null,"limit":20}
+{"type":"search","request_id":1,"query":"asado","limit":20}
 {"type":"send_text","request_id":1,"account":"demo-1","chat":"chat-ana","text":"hola","quote":"chat-ana-0000"}
 {"type":"send_files","request_id":1,"account":"demo-1","chat":"chat-ana","files":["/home/ana/Pictures/asado.jpg"],"text":"el asado del sábado"}
 {"type":"edit_text","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0299","text":"hola de nuevo"}

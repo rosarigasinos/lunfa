@@ -33,6 +33,9 @@ use crate::guard::SendAllowList;
 use crate::ids::{AccountId, RequestId};
 use crate::passphrase::{Passphrase, PassphraseError};
 use crate::schedule::{self, SCHEDULE_TICK, Scheduler};
+use crate::search::{
+    self, SEARCH_LIMIT_MAX, SEARCH_QUERY_MAX_CHARS, SearchFilters, SearchRequest, SearchResults,
+};
 use crate::secrets::{KeyError, MemorySecretStore, SecretStore, keyring_locked};
 use crate::startup::{OpenError, StartupPlan, open_app_db};
 use crate::storage::InstanceLock;
@@ -460,6 +463,16 @@ pub async fn dispatch<B: Backend>(
             account,
             chat,
         } => respond(backend, request_id, account, chat, ChatResponse::Delete).await,
+        command @ Command::Search { .. } => {
+            let request_id = command.request_id();
+            match search_request(command) {
+                Ok(request) => match backend.search(&request).await {
+                    Ok(found) => search_results(request_id, found),
+                    Err(err) => backend_error(request_id, err),
+                },
+                Err(refused) => invalid(request_id, refused),
+            }
+        }
         Command::SetTyping {
             request_id,
             account,
@@ -1008,6 +1021,57 @@ fn pushed(update: Update) -> Event {
             account,
             state,
         },
+    }
+}
+
+/// Checks a [`Command::Search`] and turns it into what a search runs on; `Err` says
+/// what is wrong with it.
+fn search_request(command: Command) -> Result<SearchRequest, String> {
+    let Command::Search {
+        query,
+        account,
+        chat,
+        sender,
+        kind,
+        from_ms,
+        to_ms,
+        before,
+        limit,
+        ..
+    } = command
+    else {
+        return Err("not a search".to_owned());
+    };
+    if limit == 0 || limit > SEARCH_LIMIT_MAX {
+        return Err(format!("limit must be 1 to {SEARCH_LIMIT_MAX}"));
+    }
+    if query.chars().count() > SEARCH_QUERY_MAX_CHARS {
+        return Err(format!(
+            "query must be at most {SEARCH_QUERY_MAX_CHARS} characters"
+        ));
+    }
+    Ok(SearchRequest {
+        query,
+        account,
+        filters: SearchFilters {
+            chat,
+            sender,
+            kind,
+            from_ms,
+            to_ms,
+        },
+        before,
+        limit,
+    })
+}
+
+/// The answer to a search.
+fn search_results(request_id: RequestId, found: SearchResults) -> Event {
+    Event::SearchResults {
+        request_id,
+        chats: found.chats,
+        messages: found.page.hits,
+        next: found.page.next,
     }
 }
 
@@ -2001,6 +2065,32 @@ async fn run_commands<B: Backend, S: SecretStore>(
                     startup.retry_broken(backend, events, cancel).await;
                 }
                 continue;
+            }
+            // With a startup plan the app databases are open: search them, not the backend.
+            command @ Command::Search { .. } if startup.plan.is_some() => {
+                let request_id = command.request_id();
+                match search_request(command) {
+                    Ok(request) => {
+                        match search::in_databases(&startup.databases, &request, schedule::now_ms())
+                            .await
+                        {
+                            Ok(found) => search_results(request_id, found),
+                            Err(search::SearchError::BadCursor) => invalid(
+                                request_id,
+                                "before is not a next from an earlier page".to_owned(),
+                            ),
+                            Err(search::SearchError::Db(err)) => {
+                                tracing::warn!(error = %err, "search failed");
+                                Event::Error {
+                                    request_id: Some(request_id),
+                                    code: ErrorCode::Backend,
+                                    message: "could not read the app database".to_owned(),
+                                }
+                            }
+                        }
+                    }
+                    Err(refused) => invalid(request_id, refused),
+                }
             }
             command @ (Command::ScheduleSend { .. }
             | Command::ListScheduled { .. }

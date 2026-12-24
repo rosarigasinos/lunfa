@@ -19,6 +19,7 @@ use crate::chat::{
 use crate::ids::{AccountId, RequestId};
 use crate::passphrase::Passphrase;
 use crate::schedule::ScheduledSend;
+use crate::search::{SEARCH_LIMIT_DEFAULT, SearchChat, SearchHit, SearchKind};
 use crate::server::Server;
 
 /// Version of the JSON command protocol. Bump it when a change would break a script or an
@@ -219,6 +220,46 @@ pub enum Command {
         around: Option<MessageId>,
         /// How many, 1 to [`LOAD_MESSAGES_MAX`].
         #[serde(default = "default_load_limit")]
+        limit: u32,
+    },
+    /// Search messages and chat titles (#42), across every account or one, from the
+    /// local databases (works offline). Every word must start some word of the message,
+    /// ignoring case and accents; a quoted part must match as a phrase. An empty `query`
+    /// with a filter lists every message the filters match. Messages come newest first,
+    /// [`SEARCH_LIMIT_MAX`](crate::SEARCH_LIMIT_MAX) at most a page; pass the answer's
+    /// `next` as `before` for the next page. Open a hit with [`Command::LoadMessages`]
+    /// `around` it. Deleted messages, expired disappearing messages, view-once media,
+    /// calls and group changes never show; message requests and blocked chats do.
+    Search {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// What was typed, up to [`SEARCH_QUERY_MAX_CHARS`](crate::SEARCH_QUERY_MAX_CHARS)
+        /// characters.
+        #[serde(default)]
+        query: String,
+        /// Only this account's messages; every account's when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<AccountId>,
+        /// Only this chat (with `account`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat: Option<ChatId>,
+        /// Only this person's messages, by their direct chat's id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<ChatId>,
+        /// Only messages of this kind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<SearchKind>,
+        /// Sent at or after this time (ms since the epoch).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_ms: Option<u64>,
+        /// Sent at or before this time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_ms: Option<u64>,
+        /// The `next` of the page before; absent for the first page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+        /// How many messages, 1 to [`SEARCH_LIMIT_MAX`](crate::SEARCH_LIMIT_MAX).
+        #[serde(default = "default_search_limit")]
         limit: u32,
     },
     /// Send a text message. The answer carries the message as stored (usually `sending`
@@ -621,6 +662,10 @@ fn default_load_limit() -> u32 {
     LOAD_MESSAGES_DEFAULT
 }
 
+fn default_search_limit() -> u32 {
+    SEARCH_LIMIT_DEFAULT
+}
+
 /// The default for [`Command::GetLog`]'s `limit`.
 pub const LOG_LINES_DEFAULT: u32 = 200;
 /// The most lines one [`Command::GetLog`] returns, and how many the core keeps.
@@ -676,6 +721,7 @@ impl Command {
             | Self::CancelLink { request_id, .. }
             | Self::ListChats { request_id, .. }
             | Self::LoadMessages { request_id, .. }
+            | Self::Search { request_id, .. }
             | Self::SendText { request_id, .. }
             | Self::SendFiles { request_id, .. }
             | Self::EditText { request_id, .. }
@@ -862,6 +908,19 @@ pub enum Event {
         /// and `around` windows can have them; absent means `false`.
         #[serde(default, skip_serializing_if = "is_false")]
         has_newer: bool,
+    },
+    /// Answer to [`Command::Search`].
+    SearchResults {
+        /// From the command.
+        request_id: RequestId,
+        /// Chats whose title matches every word, on the first page only, at most
+        /// [`SEARCH_CHATS_MAX`](crate::SEARCH_CHATS_MAX); empty with no words.
+        chats: Vec<SearchChat>,
+        /// Messages found, newest first.
+        messages: Vec<SearchHit>,
+        /// Pass as `before` for the next page; absent on the last.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
     },
     /// Answer to [`Command::SendText`] and [`Command::SendFiles`]: the message as stored.
     MessageSent {
@@ -1172,6 +1231,7 @@ impl Event {
             | Self::LinkCancelled { request_id }
             | Self::Chats { request_id, .. }
             | Self::Messages { request_id, .. }
+            | Self::SearchResults { request_id, .. }
             | Self::MessageSent { request_id, .. }
             | Self::MessageEdited { request_id, .. }
             | Self::Reacted { request_id, .. }
@@ -1491,6 +1551,10 @@ impl CommandKind {
                 "Load a window of a chat's messages, oldest first (`before`/`after` scroll, `around` jumps).",
                 EventKind::Messages,
             ),
+            Self::Search => (
+                "Search messages and chat titles across accounts, offline, newest first.",
+                EventKind::SearchResults,
+            ),
             Self::SendText => (
                 "Send a text message, optionally replying to one; progress follows as message_updated.",
                 EventKind::MessageSent,
@@ -1650,6 +1714,18 @@ impl CommandKind {
                 before: None,
                 after: None,
                 around: None,
+                limit: 20,
+            },
+            Self::Search => Command::Search {
+                request_id,
+                query: "asado".to_owned(),
+                account: None,
+                chat: None,
+                sender: None,
+                kind: None,
+                from_ms: None,
+                to_ms: None,
+                before: None,
                 limit: 20,
             },
             Self::SendText => Command::SendText {
