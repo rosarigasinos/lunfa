@@ -145,6 +145,11 @@ How imports work:
   - A send missed while the app was closed asks at the next start: send now, edit or
     drop.
   - Schedules are stored encrypted, per account.
+  - Files can be scheduled too. They are read when scheduled and kept in the encrypted
+    app database until sent or cancelled, never as plain files (at most 500 MiB per
+    account). Saving and sending briefly hold two or three copies in memory. The
+    database file doesn't shrink after they go: its free pages stay, encrypted, until
+    a vacuum (a follow-up).
   - Later: a headless Lunfa on an always-on machine could fire them.
 - **Known gap: a failed send may have gone out.** libsignal-service sends to the
   recipient first, then the copy to our own devices, and fails the whole send if only

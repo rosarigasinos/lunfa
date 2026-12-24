@@ -445,6 +445,13 @@ pub enum Command {
         /// When, in Unix milliseconds: at least
         /// [`SCHEDULE_MIN_AHEAD_MS`](crate::SCHEDULE_MIN_AHEAD_MS) from now.
         send_at_ms: u64,
+        /// Files to send with it, as [`Command::SendFiles`]'s (absolute paths, the same
+        /// limits); `text` is then their caption and may be empty. They are read now and
+        /// kept encrypted in the account's database until the send goes out or is
+        /// cancelled; all of an account's scheduled files together take at most
+        /// [`SCHEDULED_FILES_MAX_BYTES`](crate::SCHEDULED_FILES_MAX_BYTES).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
     },
     /// List an account's scheduled sends, soonest first: [`Event::ScheduledSends`].
     ListScheduled {
@@ -462,7 +469,8 @@ pub enum Command {
         account: AccountId,
         /// Which.
         id: ScheduleId,
-        /// The new text.
+        /// The new text: a caption, which may be empty, if it has files. Its files
+        /// stay as they are.
         text: String,
         /// The new time, as in [`Command::ScheduleSend`].
         send_at_ms: u64,
@@ -1731,6 +1739,7 @@ impl CommandKind {
                 text: "feliz cumple 🎂".to_owned(),
                 quote: None,
                 send_at_ms: EXAMPLE_SEND_AT_MS,
+                files: Vec::new(),
             },
             Self::ListScheduled => Command::ListScheduled {
                 request_id,

@@ -140,6 +140,7 @@ pub(super) fn schedule_send(
         account,
         chat,
         text,
+        files: Vec::new(),
         quote: None,
         send_at_ms,
     });

@@ -1325,6 +1325,7 @@ impl Backend for FakeBackend {
                 id: ScheduleId::new_unchecked(id),
                 chat: ChatId::new_unchecked(DEMO_EXAMPLE_CHAT),
                 text: text.to_owned(),
+                files: Vec::new(),
                 quote: None,
                 send_at_ms: now.saturating_add(days * DAY_MS),
                 state: ScheduleState::Waiting,

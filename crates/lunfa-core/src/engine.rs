@@ -283,26 +283,24 @@ pub async fn dispatch<B: Backend>(
                     };
                 }
             };
-            let sent = if view_once {
+            if view_once {
                 // One file: checked above.
                 let Some(file) = read.into_iter().next() else {
                     return invalid(request_id, "no file to send".to_owned());
                 };
-                backend
+                match backend
                     .send_view_once(&account, &chat, file, quote.as_ref())
                     .await
+                {
+                    Ok(message) => Event::MessageSent {
+                        request_id,
+                        account,
+                        message,
+                    },
+                    Err(err) => backend_error(request_id, err),
+                }
             } else {
-                backend
-                    .send_files(&account, &chat, &text, read, quote.as_ref())
-                    .await
-            };
-            match sent {
-                Ok(message) => Event::MessageSent {
-                    request_id,
-                    account,
-                    message,
-                },
-                Err(err) => backend_error(request_id, err),
+                send_read_files(backend, allow, request_id, account, chat, text, read, quote).await
             }
         }
         Command::EditText {
@@ -849,9 +847,41 @@ pub(crate) async fn check_allowed<B: Backend>(
     None
 }
 
+/// Sends files already read, with their caption: [`Command::SendFiles`] once its files
+/// are read, and a scheduled send with files when it comes due (checked again then).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a command's fields, passed on as they are"
+)]
+pub(crate) async fn send_read_files<B: Backend>(
+    backend: &B,
+    allow: &SendAllowList,
+    request_id: RequestId,
+    account: AccountId,
+    chat: ChatId,
+    text: String,
+    files: Vec<OutgoingFile>,
+    quote: Option<MessageId>,
+) -> Event {
+    if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat).await {
+        return refused;
+    }
+    match backend
+        .send_files(&account, &chat, &text, files, quote.as_ref())
+        .await
+    {
+        Ok(message) => Event::MessageSent {
+            request_id,
+            account,
+            message,
+        },
+        Err(err) => backend_error(request_id, err),
+    }
+}
+
 /// Reads the files [`Command::SendFiles`] names, checking each size before reading it.
 /// Errors never name the file: a path can say a lot about someone.
-fn read_files(paths: &[String]) -> Result<Vec<OutgoingFile>, (ErrorCode, String)> {
+pub(crate) fn read_files(paths: &[String]) -> Result<Vec<OutgoingFile>, (ErrorCode, String)> {
     let mut total: u64 = 0;
     let mut read = Vec::with_capacity(paths.len());
     for (n, path) in paths.iter().enumerate() {
