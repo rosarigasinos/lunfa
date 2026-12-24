@@ -49,6 +49,10 @@ enum Pending {
     ChatTimer,
     /// Opening a view-once photo (#38).
     ViewOnce,
+    /// The shown account's read-receipt list (#85).
+    GetReceipts,
+    /// A change to it.
+    SetReceipts,
     /// Accept, block, unblock or delete the open chat (#208).
     ChatAction(requests::ChatAction),
     /// The shown account's connection state.
@@ -135,6 +139,7 @@ mod files;
 mod lock;
 mod messages;
 mod notifications;
+mod receipts;
 mod requests;
 mod schedule;
 mod shortcuts;
@@ -285,6 +290,13 @@ pub(crate) struct UiHub {
     /// The open chat's disappearing-message timer in seconds, 0 when off (#38), and in
     /// words ("1 week", "" when off).
     current_chat_timer: i32,
+    /// The read-receipt lists (#85), by account, once the core has answered.
+    receipts: HashMap<AccountId, receipts::Receipts>,
+    /// The open chat's ✓✓ switch: "on", "off", or "" when the list doesn't matter
+    /// there (Signal's setting on or unknown, a group, Note to Self).
+    current_chat_receipts: String,
+    /// What the settings screen says about read receipts.
+    read_receipts_note: String,
     current_chat_timer_text: String,
     /// What stands in for the composer in the open chat: "request", "blocked" or "".
     current_chat_gate: String,
@@ -476,6 +488,9 @@ impl UiHub {
             current_chat_badge: String::new(),
             current_chat_muted: false,
             current_chat_timer: 0,
+            receipts: HashMap::new(),
+            current_chat_receipts: String::new(),
+            read_receipts_note: String::new(),
             current_chat_timer_text: String::new(),
             current_chat_gate: String::new(),
             current_chat_typing: String::new(),
@@ -724,6 +739,18 @@ impl UiHub {
         "currentChatMuted",
         Member = current_chat_muted,
         Notify = current_chat_changed
+    );
+    // Read receipts for a few people (#85): the open chat's ✓✓ switch ("on", "off", ""
+    // when it doesn't apply) and the settings screen's note.
+    qproperty!(
+        "currentChatReceipts",
+        Member = current_chat_receipts,
+        Notify = receipts_changed
+    );
+    qproperty!(
+        "readReceiptsNote",
+        Member = read_receipts_note,
+        Notify = receipts_changed
     );
     // The open chat's disappearing-message timer (#38): seconds (0 off), and in words.
     qproperty!(
@@ -1000,6 +1027,8 @@ impl UiHub {
     #[qsignal]
     fn picked_changed(&mut self);
     #[qsignal]
+    fn receipts_changed(&mut self);
+    #[qsignal]
     fn replying_changed(&mut self);
     #[qsignal]
     fn can_jump_back_changed(&mut self);
@@ -1143,6 +1172,13 @@ impl UiHub {
     #[qslot]
     fn set_chat_timer(&mut self, seconds: i32) {
         timer::set_chat_timer(self, seconds);
+    }
+
+    /// The ✓✓ switch: puts the open chat's person on the read-receipt list, or takes
+    /// them off (#85).
+    #[qslot]
+    fn set_chat_receipts(&mut self, on: bool) {
+        receipts::set_chat_receipts(self, on);
     }
 
     /// The timer's choices for the menu, as JSON: `[{seconds, label}]`, Off first.

@@ -356,6 +356,7 @@ mod files;
 mod lock;
 mod messages;
 mod notifications;
+mod receipts;
 mod requests;
 mod schedule;
 mod shortcuts;

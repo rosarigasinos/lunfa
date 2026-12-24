@@ -115,8 +115,16 @@ impl UiHub {
             Event::ChatStateSaved { .. } => {}
             // Message requests (#208): the chat_updated or chat_removed push before each
             // answer redraws the chat.
+            // Blocking takes the person off the read-receipt list (#85): ask for it again.
+            Event::ChatBlocked {
+                request_id,
+                account,
+                ..
+            } => {
+                self.pending.remove(&request_id);
+                self.forget_receipts(&account);
+            }
             Event::ChatAccepted { request_id, .. }
-            | Event::ChatBlocked { request_id, .. }
             | Event::ChatUnblocked { request_id, .. }
             | Event::ChatDeleted { request_id, .. } => {
                 self.pending.remove(&request_id);
@@ -132,8 +140,18 @@ impl UiHub {
             Event::ChatTimerSet { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
-            // The read-receipt list (#85): its UI is on its own PR.
-            Event::ReadReceipts { .. } | Event::ReadReceiptsSet { .. } => {}
+            Event::ReadReceipts {
+                request_id,
+                account,
+                signal,
+                people,
+            } => self.receipts_listed(request_id, account, signal, people),
+            Event::ReadReceiptsSet {
+                request_id,
+                account,
+                chat,
+                on,
+            } => self.receipts_set(request_id, account, chat, on),
             Event::Scheduled {
                 request_id,
                 account,
@@ -551,6 +569,12 @@ impl UiHub {
                     }
                     Some(Pending::LockSetting) => {
                         self.lock_failed(true, code, &message);
+                        return;
+                    }
+                    Some(Pending::SetReceipts) => super::receipts::failure_text(code, &message),
+                    // No list from this backend: the switch and note stay hidden.
+                    Some(Pending::GetReceipts) => {
+                        tracing::debug!(?code, "get_read_receipts failed");
                         return;
                     }
                     Some(Pending::LockNow) => {
