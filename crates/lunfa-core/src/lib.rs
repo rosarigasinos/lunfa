@@ -6,6 +6,7 @@
 //! - [`session`] is the JSON-lines format scripts and agents use.
 
 pub mod api;
+mod app_lock;
 pub mod backend;
 mod base64;
 pub mod chat;

@@ -106,6 +106,8 @@ impl UiHub {
             }
             // Only the account count shows yet; the account rail (#112) draws names.
             Event::AccountUpdated { .. } => {}
+            // The app lock screen (#44) is UI work still to come.
+            Event::AppLock { .. } => {}
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}
             // The new unread count arrives as chat_updated: the badge changes only then.

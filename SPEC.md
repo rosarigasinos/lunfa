@@ -93,6 +93,11 @@ xtask               repo checks: layer rules, generated docs, offscreen smoke ru
   database key, and the same passphrase doubles as Telegram-style app lock. Argon2id
   v1.3, 64 MiB, 3 passes, 1 lane, 16-byte salt; AES-256-GCM wraps the key into
   `key.wrapped` (format in `lunfa-core/src/passphrase.rs`).
+- **App lock** (#44, Nico 23/12/2026): turning it on moves every account's key from the
+  keyring into `key.wrapped` and deletes the keyring entry, so Lunfa asks for the
+  passphrase at every start. A forgotten passphrase means linking again. While Lunfa
+  runs, locking covers the window only, and the passphrase stays in memory (wiped on
+  exit) so an account linked later is wrapped too (`lunfa-core/src/app_lock.rs`).
 - **Attachments** are encrypted on disk and never written out as plaintext temp files.
 - **Receiving:** save the decrypted message and the new encryption state in one
   transaction, then acknowledge the message to the server. Reactions, edits and deletes

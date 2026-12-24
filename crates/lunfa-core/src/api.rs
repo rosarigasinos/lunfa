@@ -78,6 +78,58 @@ pub enum Command {
         /// The passphrase.
         passphrase: Passphrase,
     },
+    /// Whether the app lock is on and whether the window is locked. Answered with
+    /// [`Event::AppLock`].
+    GetAppLock {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+    },
+    /// Turns the app lock on (`SPEC.md`, "Storage and secrets"; #44): each account's
+    /// database key moves from the keyring into a file protected by `passphrase`
+    /// ([`crate::passphrase`]), and the keyring entry is deleted. From then on Lunfa asks
+    /// for the passphrase at every start. **A forgotten passphrase means linking again.**
+    /// At least [`PASSPHRASE_MIN_CHARS`](crate::passphrase::PASSPHRASE_MIN_CHARS)
+    /// characters. When it is already on, the passphrase must open it, and the command
+    /// finishes a try that stopped partway (accounts still in the keyring, keyring copies
+    /// left) or else changes nothing.
+    EnableAppLock {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The new passphrase.
+        passphrase: Passphrase,
+    },
+    /// Locks the window. Only the window: the core keeps running (receiving, and later
+    /// scheduled sends), and its databases stay open. Refused (`not_allowed`) when the
+    /// app lock is off.
+    LockApp {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+    },
+    /// Unlocks the window, if `passphrase` opens the accounts' key files (Argon2id: about
+    /// a second).
+    UnlockApp {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The passphrase in use.
+        passphrase: Passphrase,
+    },
+    /// Changes the app lock's passphrase: every key file is rewrapped, all or none.
+    ChangeAppLock {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The passphrase in use.
+        old_passphrase: Passphrase,
+        /// The new one.
+        new_passphrase: Passphrase,
+    },
+    /// Turns the app lock off: the keys go back into the keyring, and the key files are
+    /// removed.
+    DisableAppLock {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The passphrase in use.
+        passphrase: Passphrase,
+    },
     /// Read this run's most recent log lines (the Show log button). Lines hold no message
     /// text, phone numbers or keys ([`crate::logging`]).
     GetLog {
@@ -297,6 +349,12 @@ impl Command {
             | Self::GetStartupState { request_id }
             | Self::RetryStartup { request_id }
             | Self::UsePassphrase { request_id, .. }
+            | Self::GetAppLock { request_id }
+            | Self::EnableAppLock { request_id, .. }
+            | Self::ChangeAppLock { request_id, .. }
+            | Self::DisableAppLock { request_id, .. }
+            | Self::LockApp { request_id }
+            | Self::UnlockApp { request_id, .. }
             | Self::GetLog { request_id, .. }
             | Self::GetConnectionState { request_id, .. }
             | Self::ListAccounts { request_id }
@@ -368,6 +426,17 @@ pub enum Event {
         elapsed_ms: u64,
         /// Why startup stopped at `state`; `None` while it is going (or done).
         failure: Option<StartupFailure>,
+    },
+    /// The app lock: answers the app lock commands, and is also pushed with no request
+    /// id whenever it changes. A start with the lock on stops at `passphrase_needed`;
+    /// [`Command::UsePassphrase`] then opens it, unlocked.
+    AppLock {
+        /// From the command, or `None` when the core pushed it.
+        request_id: Option<RequestId>,
+        /// Whether the keys are protected by a passphrase.
+        enabled: bool,
+        /// Whether the window is locked. Never true while `enabled` is false.
+        locked: bool,
     },
     /// Answer to [`Command::GetLog`].
     Log {
@@ -567,6 +636,7 @@ impl Event {
             | Self::AttachmentData { request_id, .. }
             | Self::Log { request_id, .. } => Some(*request_id),
             Self::StartupState { request_id, .. }
+            | Self::AppLock { request_id, .. }
             | Self::ConnectionState { request_id, .. }
             | Self::Error { request_id, .. } => *request_id,
             Self::LinkUrl { .. }
@@ -756,6 +826,8 @@ pub enum ErrorCode {
     PassphraseNeeded,
     /// The passphrase does not open the account's key (or its key file was changed).
     WrongPassphrase,
+    /// The keyring failed while a key was moved into or out of it.
+    Keyring,
 }
 
 /// What the registry says about one command.
@@ -796,6 +868,27 @@ impl CommandKind {
             Self::UsePassphrase => (
                 "Open the databases with a passphrase instead of the keyring; progress follows as startup_state.",
                 EventKind::StartupState,
+            ),
+            Self::GetAppLock => (
+                "Ask whether the app lock is on and the window locked.",
+                EventKind::AppLock,
+            ),
+            Self::EnableAppLock => (
+                "Turn the app lock on: keys move from the keyring into passphrase-protected files.",
+                EventKind::AppLock,
+            ),
+            Self::ChangeAppLock => ("Change the app lock's passphrase.", EventKind::AppLock),
+            Self::DisableAppLock => (
+                "Turn the app lock off: keys go back into the keyring.",
+                EventKind::AppLock,
+            ),
+            Self::LockApp => (
+                "Lock the window (the core keeps running).",
+                EventKind::AppLock,
+            ),
+            Self::UnlockApp => (
+                "Unlock the window with the app lock's passphrase.",
+                EventKind::AppLock,
             ),
             Self::GetLog => (
                 "Read this run's newest log lines (no message text, numbers or keys).",
@@ -863,6 +956,25 @@ impl CommandKind {
             Self::GetStartupState => Command::GetStartupState { request_id },
             Self::RetryStartup => Command::RetryStartup { request_id },
             Self::UsePassphrase => Command::UsePassphrase {
+                request_id,
+                passphrase: Passphrase::new("correct horse battery".to_owned()),
+            },
+            Self::GetAppLock => Command::GetAppLock { request_id },
+            Self::EnableAppLock => Command::EnableAppLock {
+                request_id,
+                passphrase: Passphrase::new("correct horse battery".to_owned()),
+            },
+            Self::ChangeAppLock => Command::ChangeAppLock {
+                request_id,
+                old_passphrase: Passphrase::new("correct horse battery".to_owned()),
+                new_passphrase: Passphrase::new("battery staple horse".to_owned()),
+            },
+            Self::DisableAppLock => Command::DisableAppLock {
+                request_id,
+                passphrase: Passphrase::new("battery staple horse".to_owned()),
+            },
+            Self::LockApp => Command::LockApp { request_id },
+            Self::UnlockApp => Command::UnlockApp {
                 request_id,
                 passphrase: Passphrase::new("correct horse battery".to_owned()),
             },

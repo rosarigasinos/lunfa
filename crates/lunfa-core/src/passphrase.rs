@@ -194,7 +194,7 @@ pub fn wrap(
     wrap_with(key, passphrase, params, salt, nonce)
 }
 
-fn check_new(passphrase: &Passphrase) -> Result<(), PassphraseError> {
+pub(crate) fn check_new(passphrase: &Passphrase) -> Result<(), PassphraseError> {
     let chars = passphrase.0.chars().count();
     if chars < PASSPHRASE_MIN_CHARS || passphrase.bytes().len() > PASSPHRASE_MAX_BYTES {
         return Err(PassphraseError::BadPassphrase);
@@ -314,20 +314,31 @@ pub async fn write_wrapped_key(
     key: DbKey,
     passphrase: Passphrase,
 ) -> Result<(), PassphraseError> {
+    let path = account_dir.join(WRAPPED_KEY_FILE);
+    let aside = account_dir.join(format!("{WRAPPED_KEY_FILE}.new"));
+    write_key_file(&aside, key, passphrase).await?;
+    std::fs::rename(&aside, &path).map_err(|source| PassphraseError::Io { path, source })?;
+    Ok(())
+}
+
+/// Wraps `key` with `passphrase` into a key file at `path`, written and synced but not
+/// put in place: the app lock rewraps every account's key this way before renaming any
+/// (`crate::app_lock`).
+pub(crate) async fn write_key_file(
+    path: &Path,
+    key: DbKey,
+    passphrase: Passphrase,
+) -> Result<(), PassphraseError> {
     let bytes = tokio::task::spawn_blocking(move || wrap(&key, &passphrase, KdfParams::DEFAULT))
         .await
         .map_err(|_| PassphraseError::Interrupted)??;
-    let path = account_dir.join(WRAPPED_KEY_FILE);
-    let aside = account_dir.join(format!("{WRAPPED_KEY_FILE}.new"));
-    let io = |path: &Path| {
-        let path = path.to_owned();
-        move |source| PassphraseError::Io { path, source }
+    let io = |source| PassphraseError::Io {
+        path: path.to_owned(),
+        source,
     };
-    let mut file = std::fs::File::create(&aside).map_err(io(&aside))?;
-    file.write_all(&bytes).map_err(io(&aside))?;
-    file.sync_all().map_err(io(&aside))?;
-    drop(file);
-    std::fs::rename(&aside, &path).map_err(io(&path))?;
+    let mut file = std::fs::File::create(path).map_err(io)?;
+    file.write_all(&bytes).map_err(io)?;
+    file.sync_all().map_err(io)?;
     Ok(())
 }
 
