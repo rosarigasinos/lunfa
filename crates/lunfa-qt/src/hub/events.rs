@@ -39,7 +39,7 @@ impl UiHub {
                 update!(self.server = server, server_changed);
             }
             // The window cannot link yet (M1); lunfa-cli can.
-            Event::LinkUrl { .. } | Event::Linked { .. } => {}
+            Event::LinkUrl { .. } | Event::Linked { .. } | Event::LinkCancelled { .. } => {}
             Event::AttachmentData {
                 request_id,
                 account,

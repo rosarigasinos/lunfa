@@ -155,10 +155,14 @@ pub enum Command {
         /// Echoed back in the answer.
         request_id: RequestId,
     },
-    /// Link Lunfa to a Signal account as a secondary device.
+    /// Link Lunfa to a Signal account as a secondary device (#213).
     ///
     /// The core first sends [`Event::LinkUrl`] with the URL to show as a QR code, then
-    /// waits for the phone to scan it. While it waits, the core answers no other command.
+    /// waits for the phone to scan it, beside the other commands: the app stays usable
+    /// while it waits. One link at a time: a second answers `busy`. Stop it with
+    /// [`Command::CancelLink`]. The answer is [`Event::Linked`], or `timeout`,
+    /// `cancelled`, `not_allowed` (production servers, for now) or `backend`. A link that
+    /// did not finish leaves no account behind.
     LinkDevice {
         /// Echoed back in the answer.
         request_id: RequestId,
@@ -167,6 +171,22 @@ pub enum Command {
         /// Give up after this many seconds, at most [`LINK_TIMEOUT_MAX_SECS`].
         #[serde(default = "default_link_timeout")]
         timeout_secs: u32,
+        /// Ask the phone for its message history (Link & Sync). The phone still asks the
+        /// person; its progress comes as [`Event::HistoryImport`]. `false` links with no
+        /// history.
+        #[serde(default = "default_true")]
+        history: bool,
+    },
+    /// Stop a running [`Command::LinkDevice`]: it answers `cancelled`, and nothing of it
+    /// is kept. The answer is [`Event::LinkCancelled`]; `not_found` if that link is not
+    /// running (it already ended). If the phone had linked the account just as the
+    /// cancel came, it is kept: the link answers [`Event::Linked`] and the cancel
+    /// `not_found`.
+    CancelLink {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The `request_id` of the link to stop.
+        link: RequestId,
     },
     /// List an account's chats, most recent activity first.
     ListChats {
@@ -621,6 +641,10 @@ fn default_link_timeout() -> u32 {
     LINK_TIMEOUT_DEFAULT_SECS
 }
 
+fn default_true() -> bool {
+    true
+}
+
 impl Command {
     /// The id the answer will carry.
     #[must_use]
@@ -641,6 +665,7 @@ impl Command {
             | Self::GetConnectionState { request_id, .. }
             | Self::ListAccounts { request_id }
             | Self::LinkDevice { request_id, .. }
+            | Self::CancelLink { request_id, .. }
             | Self::ListChats { request_id, .. }
             | Self::LoadMessages { request_id, .. }
             | Self::SendText { request_id, .. }
@@ -791,6 +816,11 @@ pub enum Event {
         for_request: RequestId,
         /// A `sgnl://linkdevice` URL. It holds a one-time public key, no secret.
         url: String,
+    },
+    /// Answer to [`Command::CancelLink`]: the link stopped, and answered `cancelled`.
+    LinkCancelled {
+        /// From the command.
+        request_id: RequestId,
     },
     /// Answer to [`Command::LinkDevice`]: the phone accepted the link.
     Linked {
@@ -1131,6 +1161,7 @@ impl Event {
             | Self::Info { request_id, .. }
             | Self::Accounts { request_id, .. }
             | Self::Linked { request_id, .. }
+            | Self::LinkCancelled { request_id }
             | Self::Chats { request_id, .. }
             | Self::Messages { request_id, .. }
             | Self::MessageSent { request_id, .. }
@@ -1360,6 +1391,8 @@ pub enum ErrorCode {
     /// Another Lunfa is running on the same data: startup waits, and goes on by itself
     /// once that one quits.
     AlreadyRunning,
+    /// Stopped on request: a link stopped by [`Command::CancelLink`].
+    Cancelled,
 }
 
 /// What the registry says about one command.
@@ -1437,6 +1470,10 @@ impl CommandKind {
             Self::LinkDevice => (
                 "Link to a Signal account as a secondary device (sends link_url first).",
                 EventKind::Linked,
+            ),
+            Self::CancelLink => (
+                "Stop a running link; it answers cancelled and leaves nothing behind.",
+                EventKind::LinkCancelled,
             ),
             Self::ListChats => (
                 "List an account's chats, most recent activity first.",
@@ -1588,6 +1625,11 @@ impl CommandKind {
                 request_id,
                 device_name: "Lunfa".to_owned(),
                 timeout_secs: 60,
+                history: true,
+            },
+            Self::CancelLink => Command::CancelLink {
+                request_id,
+                link: RequestId(request_id.0.saturating_sub(1)),
             },
             Self::ListChats => Command::ListChats {
                 request_id,

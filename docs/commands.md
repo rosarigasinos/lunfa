@@ -21,6 +21,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `get_connection_state` | `connection_state` | Ask whether an account is offline, connecting, catching up or connected. |
 | `list_accounts` | `accounts` | List the Signal accounts Lunfa has linked. |
 | `link_device` | `linked` | Link to a Signal account as a secondary device (sends link_url first). |
+| `cancel_link` | `link_cancelled` | Stop a running link; it answers cancelled and leaves nothing behind. |
 | `list_chats` | `chats` | List an account's chats, most recent activity first. |
 | `load_messages` | `messages` | Load a window of a chat's messages, oldest first (`before`/`after` scroll, `around` jumps). |
 | `send_text` | `message_sent` | Send a text message, optionally replying to one; progress follows as message_updated. |
@@ -64,7 +65,8 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"get_log","request_id":1,"limit":50}
 {"type":"get_connection_state","request_id":1,"account":"demo-1"}
 {"type":"list_accounts","request_id":1}
-{"type":"link_device","request_id":1,"device_name":"Lunfa","timeout_secs":60}
+{"type":"link_device","request_id":1,"device_name":"Lunfa","timeout_secs":60,"history":true}
+{"type":"cancel_link","request_id":1,"link":0}
 {"type":"list_chats","request_id":1,"account":"demo-1"}
 {"type":"load_messages","request_id":1,"account":"demo-1","chat":"chat-ana","before":null,"limit":20}
 {"type":"send_text","request_id":1,"account":"demo-1","chat":"chat-ana","text":"hola","quote":"chat-ana-0000"}
