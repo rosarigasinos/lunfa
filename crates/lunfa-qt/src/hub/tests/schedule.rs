@@ -125,6 +125,7 @@ fn with_missed() -> FakeBackend {
         id: ScheduleId::try_from("missed-1").unwrap(),
         chat: ChatId::try_from(CHAT).unwrap(),
         text: String::from("Feliz cumple"),
+        files: Vec::new(),
         quote: None,
         send_at_ms: DEMO_STATIC_NOW_MS - 3_600_000,
         state: ScheduleState::Missed,

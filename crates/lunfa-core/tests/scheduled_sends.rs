@@ -103,6 +103,7 @@ fn seed(id: &str, chat: &str, send_at_ms: u64) -> ScheduledSend {
         id: ScheduleId::try_from(id).unwrap(),
         chat: ChatId::try_from(chat).unwrap(),
         text: "feliz cumple".into(),
+        files: Vec::new(),
         quote: None,
         send_at_ms,
         state: ScheduleState::Waiting,
@@ -115,6 +116,7 @@ fn schedule(text: &str, send_at_ms: u64) -> Command {
         account: account(),
         chat: chat(),
         text: text.into(),
+        files: Vec::new(),
         quote: None,
         send_at_ms,
     }
@@ -204,6 +206,7 @@ fn bad_schedules_are_refused() {
                 account: AccountId::try_from("demo-9").unwrap(),
                 chat: chat(),
                 text: "hola".into(),
+                files: Vec::new(),
                 quote: None,
                 send_at_ms: later,
             },
@@ -381,6 +384,7 @@ fn with_databases_schedules_are_kept_in_the_account_s_database() {
             account: acc.clone(),
             chat: ChatId::try_from("note-to-self").unwrap(),
             text: "llamar al plomero".into(),
+            files: Vec::new(),
             quote: None,
             send_at_ms: now_ms() + 3_600_000,
         },
@@ -401,4 +405,192 @@ fn with_databases_schedules_are_kept_in_the_account_s_database() {
     };
     assert_eq!(scheduled.len(), 1, "no demo schedules with databases");
     core.shutdown().unwrap();
+}
+
+/// A file to schedule, and the directory that holds it.
+fn photo() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("asado.jpg");
+    std::fs::write(&path, b"jpeg bytes").unwrap();
+    let path = path.display().to_string();
+    (dir, path)
+}
+
+fn schedule_files(files: Vec<String>, text: &str, send_at_ms: u64) -> Command {
+    Command::ScheduleSend {
+        request_id: RequestId(1),
+        account: account(),
+        chat: chat(),
+        text: text.into(),
+        files,
+        quote: None,
+        send_at_ms,
+    }
+}
+
+#[test]
+fn files_are_read_when_scheduled_and_sent_when_due() {
+    let (core, mut events) = start(FakeBackend::demo_static);
+    let mut pushed = Vec::new();
+    let (dir, path) = photo();
+    let event = ask(
+        &core,
+        &mut events,
+        schedule_files(vec![path], "  ", now_ms() + 3_600_000),
+        &mut pushed,
+    );
+    let Event::Scheduled { scheduled, .. } = event else {
+        panic!("expected scheduled, got {event:?}");
+    };
+    // An empty caption is fine with files, and the list shows them.
+    assert_eq!(scheduled.text, "");
+    assert_eq!(scheduled.files.len(), 1);
+    assert_eq!(scheduled.files[0].name, "asado.jpg");
+    assert_eq!(scheduled.files[0].size_bytes, 10);
+    assert!(list(&core, &mut events).iter().any(|s| s.files.len() == 1));
+
+    // The original goes away: what was read is what is sent.
+    drop(dir);
+    let event = ask(
+        &core,
+        &mut events,
+        Command::SendScheduledNow {
+            request_id: RequestId(2),
+            account: account(),
+            id: scheduled.id.clone(),
+        },
+        &mut pushed,
+    );
+    let Event::MessageSent { message, .. } = event else {
+        panic!("expected message_sent, got {event:?}");
+    };
+    assert_eq!(message.attachments.len(), 1);
+    assert!(
+        !list(&core, &mut events)
+            .iter()
+            .any(|s| s.id == scheduled.id)
+    );
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn bad_scheduled_files_are_refused() {
+    let (core, mut events) = start(FakeBackend::demo_static);
+    let mut pushed = Vec::new();
+    let at = now_ms() + 3_600_000;
+    // A relative path, and a file that isn't there.
+    let event = ask(
+        &core,
+        &mut events,
+        schedule_files(vec!["asado.jpg".into()], "", at),
+        &mut pushed,
+    );
+    assert_eq!(code(&event), Some(ErrorCode::InvalidCommand));
+    let event = ask(
+        &core,
+        &mut events,
+        schedule_files(vec!["/no/such/asado.jpg".into()], "", at),
+        &mut pushed,
+    );
+    assert_eq!(code(&event), Some(ErrorCode::NotFound));
+    // Without files, the text is still needed.
+    let event = ask(
+        &core,
+        &mut events,
+        schedule_files(Vec::new(), " ", at),
+        &mut pushed,
+    );
+    assert_eq!(code(&event), Some(ErrorCode::InvalidCommand));
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn with_databases_scheduled_files_are_kept_encrypted_and_sent() {
+    use lunfa_core::secrets::MemorySecretStore;
+    use lunfa_core::startup::StartupPlan;
+    use lunfa_core::{AccountSummary, SendAllowList, Server};
+
+    let dir = tempfile::tempdir().unwrap();
+    let acc = AccountId::try_from("acc-1").unwrap();
+    let accounts = vec![AccountSummary {
+        id: acc.clone(),
+        name: None,
+    }];
+    let plan = StartupPlan {
+        server: Server::Staging,
+        server_dir: dir.path().to_owned(),
+        store: MemorySecretStore::new(),
+    };
+    let (core, mut events) =
+        Core::spawn_with_startup(SendAllowList::default(), Some(plan), move || {
+            FakeBackend::with_accounts(accounts)
+        })
+        .unwrap();
+    loop {
+        if let Event::StartupState { state, .. } = events.blocking_recv().unwrap()
+            && state == StartupState::Ready
+        {
+            break;
+        }
+    }
+    let mut pushed = Vec::new();
+    let (files_dir, path) = photo();
+    let event = ask(
+        &core,
+        &mut events,
+        Command::ScheduleSend {
+            request_id: RequestId(1),
+            account: acc.clone(),
+            chat: ChatId::try_from("note-to-self").unwrap(),
+            text: "la lista".into(),
+            files: vec![path],
+            quote: None,
+            send_at_ms: now_ms() + 3_600_000,
+        },
+        &mut pushed,
+    );
+    let Event::Scheduled { scheduled, .. } = event else {
+        panic!("{event:?}");
+    };
+    drop(files_dir);
+    // Nothing of the file sits in plain text anywhere under the data directory.
+    for entry in walk(dir.path()) {
+        let bytes = std::fs::read(&entry).unwrap_or_default();
+        assert!(
+            !bytes.windows(10).any(|w| w == b"jpeg bytes"),
+            "{} holds the file in plain text",
+            entry.display()
+        );
+    }
+    let event = ask(
+        &core,
+        &mut events,
+        Command::SendScheduledNow {
+            request_id: RequestId(2),
+            account: acc,
+            id: scheduled.id,
+        },
+        &mut pushed,
+    );
+    // This fake account has no chats, so the send itself is refused, but only once the
+    // files were read back from the database: missing ones answer `unavailable`.
+    assert!(
+        matches!(&event, Event::Error { code: ErrorCode::NotFound, message, .. }
+            if message.contains("no chat")),
+        "{event:?}"
+    );
+    core.shutdown().unwrap();
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(walk(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
 }
