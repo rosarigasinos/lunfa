@@ -4,7 +4,9 @@
 #![cfg(test)]
 
 use lunfa_core::session::{MAX_LINE_BYTES, decode_command, encode_event};
-use lunfa_core::{CommandKind, ErrorCode, Event, FakeBackend, RequestId, SendAllowList, dispatch};
+use lunfa_core::{
+    Command, CommandKind, ErrorCode, Event, FakeBackend, RequestId, SendAllowList, dispatch,
+};
 use proptest::prelude::*;
 use strum::IntoEnumIterator;
 
@@ -58,7 +60,14 @@ proptest! {
         failing in any::<bool>(),
     ) {
         let backend = if failing { FakeBackend::failing("x") } else { FakeBackend::demo_static() };
-        let command = kind.example(RequestId(id));
+        let mut command = kind.example(RequestId(id));
+        // send_files reads real files: point its example at one that exists.
+        let dir = tempfile::tempdir().unwrap();
+        if let Command::SendFiles { files, .. } = &mut command {
+            let photo = dir.path().join("asado.jpg");
+            std::fs::write(&photo, b"jpeg").unwrap();
+            *files = vec![photo.display().to_string()];
+        }
         let event = runtime().block_on(dispatch(&backend, &SendAllowList::default(), command, &mut |_| {}));
         prop_assert_eq!(event.request_id(), Some(RequestId(id)));
         let expected = kind.info().reply;
