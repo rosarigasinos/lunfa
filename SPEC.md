@@ -146,6 +146,11 @@ How imports work:
     drop.
   - Schedules are stored encrypted, per account.
   - Later: a headless Lunfa on an always-on machine could fire them.
+- **Known gap: a failed send may have gone out.** libsignal-service sends to the
+  recipient first, then the copy to our own devices, and fails the whole send if only
+  the copy fails. Lunfa then shows the message failed though it arrived, and a retry
+  sends it twice. A failed scheduled send says "it may have gone out"; the fix needs a
+  presage patch.
 - **Silent sends.** Signal's protocol has no "notify without sound" flag. The only
   lever is the `urgent=false` delivery hint, which delays the recipient's notification
   instead of muting it. v1 offers this as **"quiet send"**, with that caveat shown in
@@ -210,6 +215,10 @@ an **MCP server** all call the same commands.
   - **Reads:** caps per call and per minute, so a hijacked agent can't dump a whole
     history. No bulk export through MCP; exports stay a human action.
   - **Attachments** aren't exposed or forwarded unless the grant says so.
+  - **Never free file paths.** `send_files` reads any absolute path the caller names,
+    which suits the UI and the CLI. An MCP tool must never pass an agent's path
+    through, or a hijacked agent could send `~/.ssh` to a chat: files come only from a
+    picker the user drives.
   - **Grants are narrow and expire:** a chat allow-list, and they end after a set
     time or when Lunfa closes.
   - **Taint check:** sending into a chat right after reading untrusted text from

@@ -654,19 +654,37 @@ fn read_files(paths: &[String]) -> Result<Vec<OutgoingFile>, (ErrorCode, String)
         if !meta.is_file() {
             return Err((ErrorCode::InvalidCommand, format!("file {n} is not a file")));
         }
-        let size = meta.len();
-        total = total.saturating_add(size);
-        if size > SEND_FILE_MAX_BYTES || total > SEND_FILES_TOTAL_MAX_BYTES {
-            return Err((
+        let too_large = || {
+            (
                 ErrorCode::TooLarge,
                 format!(
                     "file {n} is too large: at most {} MiB each and {} MiB in all",
                     SEND_FILE_MAX_BYTES / (1024 * 1024),
                     SEND_FILES_TOTAL_MAX_BYTES / (1024 * 1024)
                 ),
-            ));
+            )
+        };
+        if meta.len() > SEND_FILE_MAX_BYTES
+            || total.saturating_add(meta.len()) > SEND_FILES_TOTAL_MAX_BYTES
+        {
+            return Err(too_large());
         }
-        let data = std::fs::read(path).map_err(not_read)?;
+        // Read at most one byte past the cap: a file that grew since the check still
+        // can't get past it.
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(
+                std::fs::File::open(path).map_err(not_read)?,
+                SEND_FILE_MAX_BYTES.saturating_add(1),
+            ),
+            &mut data,
+        )
+        .map_err(not_read)?;
+        let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        total = total.saturating_add(size);
+        if size > SEND_FILE_MAX_BYTES || total > SEND_FILES_TOTAL_MAX_BYTES {
+            return Err(too_large());
+        }
         let file_name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
