@@ -17,6 +17,8 @@
 //! 4. Only then is `presage.sqlite.plain` removed.
 //!
 //! [`recover`] finishes or undoes a migration a crash stopped between steps 3 and 4.
+//! A failed try leaves `presage.sqlite.encrypt-failed` with the reason ([`failed`]), for
+//! `lunfa-cli --diagnose` ([`check`]); the next successful try removes it.
 //!
 //! A store linked during this run stays plain until the next start: linking happens
 //! before the account's app database (and so its key) exists.
@@ -26,6 +28,7 @@ use std::sync::Arc;
 
 use lunfa_core::BackendError;
 use lunfa_core::db::DbKey;
+use lunfa_core::diagnose::Check;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{Connection as _, Row as _};
 
@@ -33,6 +36,8 @@ use sqlx::{Connection as _, Row as _};
 const ENCRYPTING: &str = "encrypting";
 /// The original, kept until the encrypted copy has opened in its place.
 const PLAIN: &str = "plain";
+/// Why the last try to encrypt the store failed, while it stays plain.
+const FAILED: &str = "encrypt-failed";
 
 /// The first 16 bytes of every plain SQLite file. SQLCipher encrypts them too.
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
@@ -263,6 +268,61 @@ pub(crate) async fn encrypt(path: &Path, key: &DbKey) -> Result<bool, BackendErr
     remove_db(&plain);
     tracing::info!("encrypted the account store");
     Ok(true)
+}
+
+/// Notes why encrypting the store failed, for `--diagnose`. Best effort: the store
+/// stays usable either way.
+pub(crate) fn failed(path: &Path, reason: &str) {
+    if let Err(err) = std::fs::write(sibling(path, FAILED), reason) {
+        tracing::warn!(error = %err, "could not note the failed store encryption");
+    }
+}
+
+/// Removes the note [`failed`] left, if any.
+pub(crate) fn clear_failed(path: &Path) {
+    if let Err(err) = std::fs::remove_file(sibling(path, FAILED))
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(error = %err, "could not remove the failed store encryption note");
+    }
+}
+
+/// The `--diagnose` check for one account's store, or `None` if the account has none.
+/// Reads only the file's first bytes and the notes beside it: no key needed.
+pub(crate) fn check(name: String, path: &Path) -> Option<Check> {
+    let state = match state(path) {
+        Ok(state) => state,
+        Err(err) => return Some(Check::fail(name, err.to_string())),
+    };
+    let interrupted = sibling(path, PLAIN).exists() || sibling(path, ENCRYPTING).exists();
+    let leftover = if interrupted {
+        "; an interrupted encryption is finished or undone at the next start"
+    } else {
+        ""
+    };
+    match state {
+        State::Missing if !interrupted => None,
+        // Only the original is left; the next start puts it back.
+        State::Missing => Some(Check::ok(name, format!("not encrypted yet{leftover}"))),
+        State::Encrypted => Some(Check::ok(name, format!("encrypted{leftover}"))),
+        State::Plain => match std::fs::read_to_string(sibling(path, FAILED)) {
+            Ok(reason) => Some(Check::fail(
+                name,
+                format!(
+                    "not encrypted: the last try failed ({}). The store still works \
+                     unencrypted, and Lunfa tries again at each start{leftover}",
+                    reason.trim()
+                ),
+            )),
+            Err(_) => Some(Check::ok(
+                name,
+                format!(
+                    "not encrypted yet: it is encrypted at the next start that reads its \
+                     key (a store linked in this run waits for one restart){leftover}"
+                ),
+            )),
+        },
+    }
 }
 
 async fn open_keyed(path: &Path, key: &DbKey) -> Result<SqliteConnection, BackendError> {

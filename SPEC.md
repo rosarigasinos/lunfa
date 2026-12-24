@@ -83,6 +83,8 @@ xtask               repo checks: layer rules, generated docs, offscreen smoke ru
     (HKDF-SHA256) from the app store's key, so one secret opens both (#28, 23/12/2026).
     A store made before that is encrypted in place; its deleted plain copy can stay in
     free disk blocks until overwritten (full-disk encryption covers that).
+    `--diagnose` says which stores are still plain, and fails if a try to encrypt one
+    failed.
   - Lunfa's own app store: chats, messages with real columns, reactions, attachments,
     transcripts, schedules and unread counters, plus full-text search.
 - **The key** is a random 256-bit value, kept in the OS keyring: Secret Service or the

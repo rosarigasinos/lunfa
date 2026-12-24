@@ -183,11 +183,17 @@ impl PresageBackend {
             // it open, so it is encrypted at the next start.
             (State::Plain, Some(_)) if self.linked_this_run.borrow().contains(account) => {}
             // Made before stores were encrypted.
-            (State::Plain, Some(key)) => {
-                if let Err(err) = store_file::encrypt(&file.path, key).await {
+            (State::Plain, Some(key)) => match store_file::encrypt(&file.path, key).await {
+                Ok(true) => store_file::clear_failed(&file.path),
+                Ok(false) => store_file::failed(
+                    &file.path,
+                    "the encrypted copy did not hold the same rows as the original",
+                ),
+                Err(err) => {
                     tracing::warn!(%account, error = %err, "keeping the account store unencrypted");
+                    store_file::failed(&file.path, &err.to_string());
                 }
-            }
+            },
             (State::Plain | State::Encrypted, _) => {}
         }
         // Still plain (encryption failed, or a store linked this run, whose key isn't

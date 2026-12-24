@@ -355,6 +355,27 @@ impl Backend for PresageBackend {
         }
     }
 
+    fn diagnose(&self) -> Vec<lunfa_core::diagnose::Check> {
+        let slots = match self.slots() {
+            Ok(slots) => slots,
+            Err(err) => {
+                return vec![lunfa_core::diagnose::Check::fail(
+                    "account stores",
+                    err.to_string(),
+                )];
+            }
+        };
+        slots
+            .iter()
+            .filter_map(|account| {
+                store_file::check(
+                    format!("account {account} store"),
+                    &self.store_path(account),
+                )
+            })
+            .collect()
+    }
+
     fn attach_app_db(&self, account: &AccountId, db: AppDb) {
         if slot_number(account).is_some() {
             self.app_db_watch(account).send_replace(Some(db));

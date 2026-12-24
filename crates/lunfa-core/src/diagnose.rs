@@ -31,14 +31,18 @@ pub struct Check {
 }
 
 impl Check {
-    pub(crate) fn ok(name: impl Into<String>, text: impl Into<String>) -> Self {
+    /// A check that passed.
+    #[must_use]
+    pub fn ok(name: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             outcome: Outcome::Ok(text.into()),
         }
     }
 
-    pub(crate) fn fail(name: impl Into<String>, text: impl Into<String>) -> Self {
+    /// A check that failed, and what to do about it.
+    #[must_use]
+    pub fn fail(name: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             outcome: Outcome::Fail(text.into()),
