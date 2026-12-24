@@ -52,6 +52,8 @@ pub(crate) enum Side {
     Call(CallSignal),
     /// Another of our devices deleted these messages for us only.
     RemovedForMe(Vec<lunfa_core::MessageId>),
+    /// Someone got or read these messages of ours.
+    Receipt(MessageStatus, Vec<lunfa_core::MessageId>),
 }
 
 /// Calls to us that rang and haven't ended, newest last, so the caller's hangup or our
@@ -234,6 +236,15 @@ async fn side(
             Some(row) => push_updated(db, updates, account, &row).await,
             None => Ok(()),
         },
+        Side::Receipt(status, ids) => {
+            for id in ids {
+                // Only forward: a late delivery receipt never undoes a read one.
+                if db.set_status(&id, status).await.map_err(db_failed)? {
+                    push_updated(db, updates, account, &id).await?;
+                }
+            }
+            Ok(())
+        }
         Side::RemovedForMe(ids) => {
             for id in ids {
                 remove_for_me(db, updates, account, &id).await?;

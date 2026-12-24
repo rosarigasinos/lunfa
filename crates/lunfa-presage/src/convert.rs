@@ -14,7 +14,7 @@
 //! | A person, by PNI | `pni:<uuid>` |
 //! | A group | `group:<64 hex digits>`: the public group identifier |
 
-use lunfa_core::{ChatId, ChatKind, MessageId, MessageKind};
+use lunfa_core::{ChatId, ChatKind, MessageId, MessageKind, MessageStatus};
 use presage::libsignal_service::content::{Content, ContentBody};
 use presage::libsignal_service::protocol::{Aci, Pni, ServiceId};
 use presage::libsignal_service::utils::parse_aci_with_fallback;
@@ -22,7 +22,7 @@ use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
 use presage::libsignal_service::zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 use presage::proto::body_range::AssociatedValue;
 use presage::proto::{AttachmentPointer, BodyRange, DataMessage, GroupContextV2, SyncMessage};
-use presage::proto::{addressable_message, call_message, sync_message};
+use presage::proto::{addressable_message, call_message, receipt_message, sync_message};
 use presage::store::Thread;
 
 /// The id of Note to Self in every account.
@@ -654,6 +654,25 @@ fn mentions(ranges: &[BodyRange], me: ServiceId) -> Vec<RawMention> {
     found
 }
 
+/// What a receipt says about our messages: delivered or read (a "viewed" receipt, for a
+/// voice note say, counts as read), and which ones, by Lunfa id. Signal names them by
+/// their sent time only: the receipt comes from the person they were sent to.
+pub(crate) fn receipt(content: &Content, me: Aci) -> Option<(MessageStatus, Vec<MessageId>)> {
+    let ContentBody::ReceiptMessage(receipt) = &content.body else {
+        return None;
+    };
+    let status = match receipt.r#type() {
+        receipt_message::Type::Delivery => MessageStatus::Delivered,
+        receipt_message::Type::Read | receipt_message::Type::Viewed => MessageStatus::Read,
+    };
+    let ids = receipt
+        .timestamp
+        .iter()
+        .filter_map(|&sent_at_ms| message_id(sent_at_ms, &me.into()))
+        .collect();
+    Some((status, ids))
+}
+
 /// The messages another of our devices deleted for us only (Signal's `DeleteForMe`
 /// sync), by Lunfa id. Whole-chat deletes and attachment deletes are not read yet. Only
 /// our own devices may send it: anything else is dropped.
@@ -1146,6 +1165,30 @@ pub(crate) mod tests {
             panic!("expected the sticker's image, got {:?}", t.attachments);
         };
         assert_eq!(image.content_type, "image/webp");
+    }
+
+    #[test]
+    fn receipts_name_our_messages_by_sent_time() {
+        use presage::proto::ReceiptMessage;
+        let from_them = |kind: receipt_message::Type| {
+            let body = ContentBody::ReceiptMessage(ReceiptMessage {
+                r#type: Some(kind.into()),
+                timestamp: vec![10, 20],
+            });
+            receipt(&content(aci(THEM), body), aci(ME))
+        };
+        let ours = |status| {
+            let id = |t| message_id(t, &aci(ME).into()).unwrap();
+            Some((status, vec![id(10), id(20)]))
+        };
+        let delivered = from_them(receipt_message::Type::Delivery);
+        assert_eq!(delivered, ours(MessageStatus::Delivered));
+        let read = from_them(receipt_message::Type::Read);
+        assert_eq!(read, ours(MessageStatus::Read));
+        let viewed = from_them(receipt_message::Type::Viewed);
+        assert_eq!(viewed, ours(MessageStatus::Read), "viewed counts as read");
+        let text = ContentBody::DataMessage(data("hola", 5));
+        assert_eq!(receipt(&content(aci(THEM), text), aci(ME)), None);
     }
 
     #[test]
