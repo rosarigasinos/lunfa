@@ -19,6 +19,7 @@ list_accounts        -> accounts         List the Signal accounts Lunfa has link
 link_device          -> linked           Link to a Signal account as a secondary device (sends link_url first).
 list_chats           -> chats            List an account's chats, most recent activity first.
 load_messages        -> messages         Load a window of a chat's messages, oldest first (`before`/`after` scroll, `around` jumps).
+search               -> search_results   Search messages and chat titles across accounts, offline, newest first.
 send_text            -> message_sent     Send a text message, optionally replying to one; progress follows as message_updated.
 send_files           -> message_sent     Send files as one message with an optional caption; the upload follows as message_updated.
 edit_text            -> message_edited   Edit one of our sent text messages (within 24 hours of sending).
