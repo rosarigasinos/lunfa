@@ -921,6 +921,9 @@ pub enum ErrorCode {
     WrongPassphrase,
     /// The keyring failed while a key was moved into or out of it.
     Keyring,
+    /// Another Lunfa is running on the same data: startup waits, and goes on by itself
+    /// once that one quits.
+    AlreadyRunning,
 }
 
 /// What the registry says about one command.

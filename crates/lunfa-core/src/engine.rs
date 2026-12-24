@@ -31,6 +31,7 @@ use crate::ids::{AccountId, RequestId};
 use crate::passphrase::{Passphrase, PassphraseError};
 use crate::secrets::{KeyError, MemorySecretStore, SecretStore, keyring_locked};
 use crate::startup::{OpenError, StartupPlan, open_app_db};
+use crate::storage::InstanceLock;
 
 /// How many commands may wait for the core before senders get [`ErrorCode::Busy`].
 pub const COMMAND_QUEUE: usize = 64;
@@ -832,8 +833,14 @@ async fn run<B, F, S>(
         "core started"
     );
     let mut startup = Startup::new(plan);
-    startup.open_databases(&backend, &events, &cancel).await;
-    if !cancel.is_cancelled() {
+    // Held until the core stops, after the databases are closed.
+    let instance = startup
+        .hold_instance(&mut commands, &events, &cancel, &drain)
+        .await;
+    if instance.is_some() {
+        startup.open_databases(&backend, &events, &cancel).await;
+    }
+    if instance.is_some() && !cancel.is_cancelled() {
         run_commands(
             &backend,
             &allow,
@@ -851,6 +858,7 @@ async fn run<B, F, S>(
     for (_, db) in startup.databases {
         db.close().await;
     }
+    drop(instance);
     tracing::info!("core stopped");
 }
 
@@ -1000,7 +1008,85 @@ impl Progress {
     }
 }
 
+/// How often startup looks again whether the other Lunfa has quit.
+const INSTANCE_POLL: Duration = Duration::from_secs(1);
+
 impl<S: SecretStore> Startup<S> {
+    /// Takes the plan's server directory for this process ([`InstanceLock`]) before
+    /// anything reads it. While another Lunfa holds it, startup stops at `starting` with
+    /// [`ErrorCode::AlreadyRunning`] and nothing reaches the backend: every command but
+    /// the startup ones is refused. It goes on by itself once the other one quits, or at
+    /// Retry. `None` if the core stopped meanwhile; `Some(None)` without a plan (the
+    /// fakes) or on a file system without locks, where it goes on unguarded.
+    async fn hold_instance(
+        &mut self,
+        commands: &mut mpsc::Receiver<Command>,
+        events: &mpsc::Sender<Event>,
+        cancel: &CancellationToken,
+        drain: &CancellationToken,
+    ) -> Option<Option<InstanceLock>> {
+        let Some(plan) = &self.plan else {
+            return Some(None);
+        };
+        let dir = plan.server_dir.clone();
+        loop {
+            match InstanceLock::try_acquire(&dir) {
+                Ok(Some(lock)) => {
+                    if self.progress.retry() {
+                        push_now(events, self.progress.event(None));
+                    }
+                    return Some(Some(lock));
+                }
+                Ok(None) if self.progress.failure.is_none() => {
+                    self.progress.fail(
+                        ErrorCode::AlreadyRunning,
+                        None,
+                        format!(
+                            "Lunfa is already running with this data ({}). Quit the other \
+                             one (a window, or lunfa-cli) and this one goes on by itself",
+                            dir.display()
+                        ),
+                    );
+                    push_now(events, self.progress.event(None));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not check for another Lunfa: going on");
+                    return Some(None);
+                }
+            }
+            let command = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return None,
+                () = drain.cancelled() => return None,
+                command = commands.recv() => match command {
+                    Some(command) => command,
+                    None => return None,
+                },
+                () = tokio::time::sleep(INSTANCE_POLL) => continue,
+            };
+            let request_id = command.request_id();
+            let answer = match command {
+                Command::GetStartupState { .. } => self.progress.event(Some(request_id)),
+                Command::RetryStartup { .. } => {
+                    // Looked at again right away; a new failure is pushed if still held.
+                    self.progress.retry();
+                    self.progress.event(Some(request_id))
+                }
+                _ => Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::AlreadyRunning,
+                    message: "Lunfa is already running with this data; quit the other one \
+                              first"
+                        .to_owned(),
+                },
+            };
+            if !send(events, cancel, answer).await {
+                return None;
+            }
+        }
+    }
+
     fn new(plan: Option<StartupPlan<S>>) -> Self {
         Self {
             plan,

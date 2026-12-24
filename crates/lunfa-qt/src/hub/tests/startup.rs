@@ -172,3 +172,44 @@ fn connecting_shows_in_the_header_until_ready() {
     assert_eq!(rig.hub.connection, "");
     rig.finish();
 }
+
+#[test]
+fn what_the_core_refused_while_another_lunfa_ran_is_asked_again() {
+    use lunfa_core::StartupFailure;
+    let mut rig = Rig::demo();
+    rig.settle();
+    let state = |failure: Option<StartupFailure>| Event::StartupState {
+        request_id: None,
+        account: None,
+        state: StartupState::Starting,
+        elapsed_ms: 0,
+        failure,
+    };
+    let busy = StartupFailure {
+        code: ErrorCode::AlreadyRunning,
+        account: None,
+        reason: "Lunfa is already running with this data".into(),
+    };
+    let asked = rig.hub.next_request;
+    rig.hub.apply_events(vec![
+        state(Some(busy)),
+        Event::Error {
+            request_id: Some(RequestId(asked)),
+            code: ErrorCode::AlreadyRunning,
+            message: "Lunfa is already running with this data".into(),
+        },
+    ]);
+    assert_eq!(
+        rig.hub.last_error, "",
+        "the startup screen says it, not an error"
+    );
+    assert_eq!(rig.hub.next_request, asked, "nothing asked while it waits");
+    // The other one quit.
+    rig.hub.apply_events(vec![state(None)]);
+    let again = rig.hub.next_request;
+    assert!(again > asked, "everything the window shows is asked again");
+    rig.hub.apply_events(vec![state(None)]);
+    assert_eq!(rig.hub.next_request, again, "only once");
+    rig.settle();
+    rig.finish();
+}
