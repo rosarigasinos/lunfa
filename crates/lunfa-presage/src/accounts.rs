@@ -34,7 +34,7 @@ impl PresageBackend {
         let mut accounts = Vec::new();
         for id in self.slots()? {
             let file = self.store_file(&id);
-            if self.linking(&id) {
+            if self.linking(&id).await {
                 continue;
             }
             store_file::recover(&file.path)?;
@@ -82,8 +82,9 @@ impl PresageBackend {
         // from its first write. Without it, it stays plain until the next start.
         let file = self.store_file(&account);
         let marker = self.linking_marker(&account);
-        if marker.exists() {
-            // A link that never finished: its store holds no account.
+        // A link that never finished: its store holds no account (`free_slot` cleared
+        // the marker of one that did), unless it can't be read, and then it stays.
+        if marker.exists() && self.registered(&file).await == Some(false) {
             store_file::remove_db(&file.path);
         }
         if let Some(dir) = marker.parent() {
@@ -161,7 +162,7 @@ impl PresageBackend {
     /// Whether `account`'s store exists and holds a linked account.
     pub(crate) async fn is_linked(&self, account: &AccountId) -> Result<bool, BackendError> {
         let file = self.store_file(account);
-        if self.linking(account) {
+        if self.linking(account).await {
             return Ok(false);
         }
         store_file::recover(&file.path)?;
@@ -196,9 +197,38 @@ impl PresageBackend {
         lunfa_core::storage::account_dir(&self.server_dir, account).join(LINKING_MARKER)
     }
 
-    /// Whether a link into `account`'s slot is under way or never finished.
-    fn linking(&self, account: &AccountId) -> bool {
-        self.linking_marker(account).try_exists().unwrap_or(false)
+    /// Whether a link into `account`'s slot is under way or never finished. A marker
+    /// that outlived a link that did finish (its removal failed, or Lunfa stopped right
+    /// then) is cleared, once the store can be read and holds an account.
+    async fn linking(&self, account: &AccountId) -> bool {
+        let marker = self.linking_marker(account);
+        if !marker.try_exists().unwrap_or(false) {
+            return false;
+        }
+        if self.registered(&self.store_file(account)).await == Some(true) {
+            tracing::warn!(%account, "cleared a linking marker left by a finished link");
+            if let Err(err) = std::fs::remove_file(&marker) {
+                tracing::warn!(%account, error = %err, "could not clear the linking marker");
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Whether the store holds an account; `None` if that can't be read (no file, or
+    /// encrypted with no key yet).
+    async fn registered(&self, file: &StoreFile) -> Option<bool> {
+        match store_file::state(&file.path).ok()? {
+            State::Missing => return None,
+            State::Encrypted if file.key.is_none() => return None,
+            State::Plain | State::Encrypted => {}
+        }
+        let store = Self::open_store_file(file).await.ok()?;
+        let registered = store.is_registered().await;
+        if let Err(err) = presage::store::Store::close(&store).await {
+            tracing::warn!(error = %err, "could not close the presage store");
+        }
+        Some(registered)
     }
 
     pub(crate) fn store_path(&self, account: &AccountId) -> PathBuf {

@@ -532,3 +532,24 @@ fn a_link_that_never_finished_leaves_no_account() {
         assert_eq!(next.free_slot().await.unwrap(), acc);
     });
 }
+
+/// QA's hardening for #207: a marker that outlived a finished link never hides or
+/// deletes the account.
+#[test]
+fn a_stale_linking_marker_never_hides_an_account() {
+    let (_root, b) = backend(Server::Staging);
+    let acc = slot(1).unwrap();
+    block_on(async {
+        let store = fake_link(&b, &acc).await;
+        presage::store::Store::close(&store).await.unwrap();
+        let marker = b.store_path(&acc).with_file_name("linking");
+        std::fs::write(&marker, b"").unwrap();
+        assert_eq!(
+            b.list_accounts().await.unwrap().len(),
+            1,
+            "still an account"
+        );
+        assert!(!marker.exists(), "the stale marker is cleared");
+        assert_eq!(b.free_slot().await.unwrap(), slot(2).unwrap());
+    });
+}
