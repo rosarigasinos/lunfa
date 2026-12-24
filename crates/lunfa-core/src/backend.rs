@@ -583,6 +583,16 @@ pub trait Backend {
         std::future::pending().await
     }
 
+    /// The account id the next [`Backend::link_device`] will use, if the backend knows
+    /// it ahead. The core then opens that account's app database first and hands over
+    /// its store key ([`Backend::attach_store_key`]), so whatever the backend keeps for
+    /// the account is encrypted from the moment of linking. A failed link leaves that
+    /// database empty, for the next link to reuse. The default is `None`: the database
+    /// is opened after the link only.
+    async fn link_slot(&self) -> Option<AccountId> {
+        None
+    }
+
     /// Hands the backend `account`'s open app database, once the core has opened it: at
     /// startup, and right after linking. The core still owns it and closes it at
     /// shutdown; a clone shares the same connection. The default ignores it: a backend
