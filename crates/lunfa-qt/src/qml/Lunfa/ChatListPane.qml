@@ -90,6 +90,7 @@ Rectangle {
     signal listHovered(bool hovered)
     // ⋮ → Settings.
     signal settingsRequested()
+    signal addAccountRequested()
 
     color: Theme.sidebar
 
@@ -190,6 +191,10 @@ Rectangle {
                 x: menuButton.width - width
                 y: menuButton.height
 
+                MenuItem {
+                    text: qsTr("Add account…")
+                    onTriggered: pane.addAccountRequested()
+                }
                 MenuItem {
                     text: qsTr("Settings")
                     onTriggered: pane.settingsRequested()

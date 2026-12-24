@@ -38,8 +38,14 @@ impl UiHub {
                 let server = server.map(|s| s.as_str().to_owned()).unwrap_or_default();
                 update!(self.server = server, server_changed);
             }
-            // The window cannot link yet (M1); lunfa-cli can.
-            Event::LinkUrl { .. } | Event::Linked { .. } | Event::LinkCancelled { .. } => {}
+            Event::LinkUrl { for_request, url } => self.link_url(for_request, &url),
+            Event::Linked {
+                request_id,
+                account,
+            } => self.linked(request_id, account),
+            Event::LinkCancelled { request_id } => {
+                self.pending.remove(&request_id);
+            }
             Event::AttachmentData {
                 request_id,
                 account,
@@ -585,6 +591,16 @@ impl UiHub {
                     Some(Pending::Search) => {
                         tracing::debug!(?code, "search failed");
                         self.search_failed(request_id);
+                        return;
+                    }
+                    // The link dialog says so, with Try again.
+                    Some(Pending::Link) => {
+                        self.link_failed(code, &message);
+                        return;
+                    }
+                    // The person cancelled it: the dialog is already closed.
+                    Some(Pending::LinkCancelling | Pending::CancelLink) => {
+                        tracing::debug!(?code, "cancelled link answered");
                         return;
                     }
                     Some(Pending::SetReceipts) => super::receipts::failure_text(code, &message),
