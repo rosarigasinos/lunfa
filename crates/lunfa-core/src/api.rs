@@ -13,9 +13,12 @@
 use serde::{Deserialize, Serialize};
 use strum::{EnumDiscriminants, EnumIter, IntoEnumIterator, IntoStaticStr};
 
-use crate::chat::{AttachmentId, AttachmentVariant, ChatId, ChatSummary, Message, MessageId};
+use crate::chat::{
+    AttachmentId, AttachmentVariant, ChatId, ChatSummary, Message, MessageId, ScheduleId,
+};
 use crate::ids::{AccountId, RequestId};
 use crate::passphrase::Passphrase;
+use crate::schedule::ScheduledSend;
 use crate::server::Server;
 
 /// Version of the JSON command protocol. Bump it when a change would break a script or an
@@ -214,6 +217,30 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quote: Option<MessageId>,
     },
+    /// Send files the person picked, as one message with an optional caption, like
+    /// Signal (several pictures make an album). The answer is [`Event::MessageSent`] at
+    /// once, with status `sending` and the attachments described; the upload runs after,
+    /// and [`Event::MessageUpdated`] brings `sent` or `failed`. The core reads the files
+    /// named and nothing else, and never writes them anywhere. The send allow-list applies
+    /// as for [`Command::SendText`].
+    SendFiles {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// From which account.
+        account: AccountId,
+        /// To which chat.
+        chat: ChatId,
+        /// Absolute paths: 1 to [`SEND_FILES_MAX`] files, each at most
+        /// [`SEND_FILE_MAX_BYTES`], together at most [`SEND_FILES_TOTAL_MAX_BYTES`]
+        /// (`too_large` otherwise). A file that can't be read answers `not_found`.
+        files: Vec<String>,
+        /// The caption: [`Command::SendText`]'s rules, except that it may be empty.
+        #[serde(default)]
+        text: String,
+        /// The message this one replies to, as for [`Command::SendText`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quote: Option<MessageId>,
+    },
     /// Edit one of our sent text messages: replace its text with `text`. Signal allows it
     /// for [`EDIT_WINDOW_MS`] after sending; an older message, someone else's, or one not
     /// sent yet answers `not_allowed`. The answer carries the message as it is now; our
@@ -288,6 +315,70 @@ pub enum Command {
         chat: ChatId,
         /// Typing now, or stopped.
         typing: bool,
+    },
+    /// Schedule a text for later (#39). Lunfa sends it itself at `send_at_ms`, while it
+    /// runs: Signal's servers can't hold it. The answer is [`Event::Scheduled`]; when it
+    /// goes out, [`Event::ScheduledSent`] is pushed with the message. A send that comes due
+    /// while Lunfa can't send it (closed, or more than
+    /// [`SCHEDULE_MISSED_AFTER_MS`](crate::SCHEDULE_MISSED_AFTER_MS) late) is not sent on
+    /// its own: it is pushed as [`Event::ScheduledUpdated`], `missed`, for the UI to ask.
+    ScheduleSend {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// From which account.
+        account: AccountId,
+        /// Where it goes.
+        chat: ChatId,
+        /// The text: as [`Command::SendText`]'s.
+        text: String,
+        /// Reply to this message, as [`Command::SendText`]'s `quote`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quote: Option<MessageId>,
+        /// When, in Unix milliseconds: at least
+        /// [`SCHEDULE_MIN_AHEAD_MS`](crate::SCHEDULE_MIN_AHEAD_MS) from now.
+        send_at_ms: u64,
+    },
+    /// List an account's scheduled sends, soonest first: [`Event::ScheduledSends`].
+    ListScheduled {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+    },
+    /// Change a scheduled send's text and time; a missed or failed one waits again. The
+    /// answer is [`Event::Scheduled`].
+    EditScheduled {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+        /// Which.
+        id: ScheduleId,
+        /// The new text.
+        text: String,
+        /// The new time, as in [`Command::ScheduleSend`].
+        send_at_ms: u64,
+    },
+    /// Send a scheduled message now (a missed or failed one, say). The answer is
+    /// [`Event::MessageSent`], as for [`Command::SendText`], and the message is pushed as
+    /// [`Event::MessageAdded`]; the schedule is gone then. If sending fails the schedule
+    /// stays, `failed`.
+    SendScheduledNow {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+        /// Which.
+        id: ScheduleId,
+    },
+    /// Drop a scheduled send: [`Event::ScheduleCancelled`].
+    CancelScheduled {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+        /// Which.
+        id: ScheduleId,
     },
     /// Mark a chat's messages as read, up to and including `up_to` (usually the newest
     /// one on screen). The answer is [`Event::MarkedRead`]; the chat's new unread count
@@ -375,6 +466,13 @@ pub const DELETE_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 /// emoji fits, the longest family and couple sequences with skin tones included (10 to
 /// 15); a sentence doesn't.
 pub const REACTION_MAX_CHARS: usize = 32;
+/// The most files one [`Command::SendFiles`] sends: Signal's limit per message.
+pub const SEND_FILES_MAX: usize = 32;
+/// The largest file [`Command::SendFiles`] sends: 100 MiB, Signal's limit.
+pub const SEND_FILE_MAX_BYTES: u64 = 100 * 1024 * 1024;
+/// The most bytes one [`Command::SendFiles`] sends in all. The files are held in memory
+/// until they are uploaded, so this keeps one send from taking gigabytes.
+pub const SEND_FILES_TOTAL_MAX_BYTES: u64 = 300 * 1024 * 1024;
 /// How often [`Command::SetTyping`] repeats Signal's "started" while we keep typing.
 pub const TYPING_REFRESH_MS: u64 = 10_000;
 /// How long an [`Event::Typing`] with `typing: true` lasts without a refresh; then the
@@ -436,10 +534,16 @@ impl Command {
             | Self::ListChats { request_id, .. }
             | Self::LoadMessages { request_id, .. }
             | Self::SendText { request_id, .. }
+            | Self::SendFiles { request_id, .. }
             | Self::EditText { request_id, .. }
             | Self::React { request_id, .. }
             | Self::DeleteMessage { request_id, .. }
             | Self::SetTyping { request_id, .. }
+            | Self::ScheduleSend { request_id, .. }
+            | Self::ListScheduled { request_id, .. }
+            | Self::EditScheduled { request_id, .. }
+            | Self::SendScheduledNow { request_id, .. }
+            | Self::CancelScheduled { request_id, .. }
             | Self::MarkRead { request_id, .. }
             | Self::SetDraft { request_id, .. }
             | Self::SetScrollAnchor { request_id, .. }
@@ -603,7 +707,7 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "is_false")]
         has_newer: bool,
     },
-    /// Answer to [`Command::SendText`]: the message as stored.
+    /// Answer to [`Command::SendText`] and [`Command::SendFiles`]: the message as stored.
     MessageSent {
         /// From the command.
         request_id: RequestId,
@@ -653,6 +757,52 @@ pub enum Event {
         account: AccountId,
         /// From the command.
         chat: ChatId,
+    },
+    /// Answer to [`Command::ScheduleSend`] and [`Command::EditScheduled`]: the send as
+    /// kept.
+    Scheduled {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// The send.
+        scheduled: ScheduledSend,
+    },
+    /// Answer to [`Command::ListScheduled`].
+    ScheduledSends {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// Soonest first.
+        scheduled: Vec<ScheduledSend>,
+    },
+    /// Answer to [`Command::CancelScheduled`]: it's gone.
+    ScheduleCancelled {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        id: ScheduleId,
+    },
+    /// Pushed: a scheduled send went out at its time; the schedule is gone. The message
+    /// is pushed as [`Event::MessageAdded`] first, so timelines show it as any other.
+    ScheduledSent {
+        /// Whose.
+        account: AccountId,
+        /// Which schedule it was.
+        id: ScheduleId,
+        /// The message sent.
+        message: Message,
+    },
+    /// Pushed: a scheduled send was missed or failed, and waits for the user: send now
+    /// ([`Command::SendScheduledNow`]), edit or drop.
+    ScheduledUpdated {
+        /// Whose.
+        account: AccountId,
+        /// The send, with its new state.
+        scheduled: ScheduledSend,
     },
     /// Answer to [`Command::SetDraft`] and [`Command::SetScrollAnchor`]: saved. Nothing
     /// is pushed: the UI that set it already knows.
@@ -711,8 +861,9 @@ pub enum Event {
         message: Message,
     },
     /// Pushed: a message is gone from this device: we deleted it for ourselves, here or on
-    /// another of our devices. Drop it from the timeline. (A delete for everyone is a
-    /// [`Event::MessageUpdated`] with `extras.deleted` instead.)
+    /// another of our devices, or its disappearing timer ran out. Drop it from the
+    /// timeline. (A delete for everyone is a [`Event::MessageUpdated`] with
+    /// `extras.deleted` instead.)
     MessageRemoved {
         /// Whose chat.
         account: AccountId,
@@ -772,6 +923,9 @@ impl Event {
             | Self::Reacted { request_id, .. }
             | Self::MessageDeleted { request_id, .. }
             | Self::TypingSent { request_id, .. }
+            | Self::Scheduled { request_id, .. }
+            | Self::ScheduledSends { request_id, .. }
+            | Self::ScheduleCancelled { request_id, .. }
             | Self::MarkedRead { request_id, .. }
             | Self::ChatStateSaved { request_id, .. }
             | Self::AttachmentData { request_id, .. }
@@ -785,6 +939,8 @@ impl Event {
             | Self::MessageUpdated { .. }
             | Self::MessageRemoved { .. }
             | Self::Typing { .. }
+            | Self::ScheduledSent { .. }
+            | Self::ScheduledUpdated { .. }
             | Self::ChatUpdated { .. }
             | Self::AccountUpdated { .. }
             | Self::HistoryImport { .. } => None,
@@ -1070,6 +1226,10 @@ impl CommandKind {
                 "Send a text message, optionally replying to one; progress follows as message_updated.",
                 EventKind::MessageSent,
             ),
+            Self::SendFiles => (
+                "Send files as one message with an optional caption; the upload follows as message_updated.",
+                EventKind::MessageSent,
+            ),
             Self::EditText => (
                 "Edit one of our sent text messages (within 24 hours of sending).",
                 EventKind::MessageEdited,
@@ -1086,6 +1246,23 @@ impl CommandKind {
                 "Say whether we are typing in a chat (the core throttles it).",
                 EventKind::TypingSent,
             ),
+            Self::ScheduleSend => (
+                "Schedule a text for later; Lunfa sends it while running (scheduled_sent is pushed then).",
+                EventKind::Scheduled,
+            ),
+            Self::ListScheduled => (
+                "List an account's scheduled sends, soonest first.",
+                EventKind::ScheduledSends,
+            ),
+            Self::EditScheduled => (
+                "Change a scheduled send's text and time; a missed or failed one waits again.",
+                EventKind::Scheduled,
+            ),
+            Self::SendScheduledNow => (
+                "Send a scheduled message now (a missed or failed one, say).",
+                EventKind::MessageSent,
+            ),
+            Self::CancelScheduled => ("Drop a scheduled send.", EventKind::ScheduleCancelled),
             Self::MarkRead => (
                 "Mark a chat read up to a message; the new unread count follows as chat_updated.",
                 EventKind::MarkedRead,
@@ -1176,6 +1353,14 @@ impl CommandKind {
                 text: "hola".to_owned(),
                 quote: Some(MessageId::new_unchecked(crate::fake::DEMO_EXAMPLE_MESSAGE)),
             },
+            Self::SendFiles => Command::SendFiles {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                files: vec!["/home/ana/Pictures/asado.jpg".to_owned()],
+                text: "el asado del sábado".to_owned(),
+                quote: None,
+            },
             Self::EditText => Command::EditText {
                 request_id,
                 account: example_account(),
@@ -1203,6 +1388,35 @@ impl CommandKind {
                 account: example_account(),
                 chat: example_chat(),
                 typing: true,
+            },
+            Self::ScheduleSend => Command::ScheduleSend {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                text: "feliz cumple 🎂".to_owned(),
+                quote: None,
+                send_at_ms: EXAMPLE_SEND_AT_MS,
+            },
+            Self::ListScheduled => Command::ListScheduled {
+                request_id,
+                account: example_account(),
+            },
+            Self::EditScheduled => Command::EditScheduled {
+                request_id,
+                account: example_account(),
+                id: ScheduleId::new_unchecked(crate::fake::DEMO_SCHEDULED),
+                text: "¡feliz cumple! 🎂".to_owned(),
+                send_at_ms: EXAMPLE_SEND_AT_MS,
+            },
+            Self::SendScheduledNow => Command::SendScheduledNow {
+                request_id,
+                account: example_account(),
+                id: ScheduleId::new_unchecked(crate::fake::DEMO_SCHEDULED_SECOND),
+            },
+            Self::CancelScheduled => Command::CancelScheduled {
+                request_id,
+                account: example_account(),
+                id: ScheduleId::new_unchecked(crate::fake::DEMO_SCHEDULED),
             },
             Self::MarkRead => Command::MarkRead {
                 request_id,
@@ -1236,6 +1450,9 @@ impl CommandKind {
 }
 
 /// The demo backend's account and chat, so the examples run against `--backend demo`.
+/// The examples' time to send at: 01/01/2100, always ahead.
+const EXAMPLE_SEND_AT_MS: u64 = 4_102_444_800_000;
+
 fn example_account() -> AccountId {
     AccountId::new_unchecked(crate::fake::DEMO_ACCOUNT)
 }

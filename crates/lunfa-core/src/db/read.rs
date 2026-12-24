@@ -364,6 +364,7 @@ impl AppDb {
                 concat!(
                     "SELECT m.seq, m.id, m.from_me, m.sent_at_ms, m.body, m.status, r.name, \
                          m.kind, m.edited_at_ms, m.deleted, m.quote_author, \
+                         m.expire_timer_s, m.expires_at_ms, \
                          m.quote_sent_at_ms, m.quote_text, m.quote_has_attachments, \
                          q.id AS quote_id, qr.name AS quote_name \
                      FROM messages m LEFT JOIN recipients r ON r.id = m.author \
@@ -596,6 +597,14 @@ fn extras(row: &SqliteRow, me: Option<&str>) -> Result<MessageExtras, DbError> {
             .transpose()?,
         deleted: row.try_get("deleted")?,
         mentions: Vec::new(),
+        expire_timer_s: row
+            .try_get::<Option<i64>, _>("expire_timer_s")?
+            .map(|v| u32::try_from(v).map_err(|_| corrupt("messages.expire_timer_s")))
+            .transpose()?,
+        expires_at_ms: row
+            .try_get::<Option<i64>, _>("expires_at_ms")?
+            .map(|v| to_u64(v, "messages.expires_at_ms"))
+            .transpose()?,
     })
 }
 
@@ -682,7 +691,7 @@ fn to_u64(value: i64, what: &'static str) -> Result<u64, DbError> {
 }
 
 /// A value schema 1's checks should have kept out. Names the column, never the value.
-fn corrupt(column: &'static str) -> DbError {
+pub(super) fn corrupt(column: &'static str) -> DbError {
     DbError::Sql(sqlx::Error::ColumnDecode {
         index: column.to_owned(),
         source: "a value schema 1 does not allow".into(),

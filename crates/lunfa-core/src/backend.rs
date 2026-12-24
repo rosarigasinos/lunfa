@@ -105,6 +105,28 @@ impl std::fmt::Debug for AttachmentBytes {
     }
 }
 
+/// A file to send ([`Backend::send_files`]): read by the core from a path the person
+/// picked, held in memory until it is uploaded.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OutgoingFile {
+    /// The file's name, without its folder.
+    pub file_name: String,
+    /// Its MIME type, from its name ([`crate::content_type_for`]).
+    pub content_type: String,
+    /// The bytes.
+    pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for OutgoingFile {
+    /// The type and size, never the name or the bytes: they are someone's file.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutgoingFile")
+            .field("content_type", &self.content_type)
+            .field("len", &self.data.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// One page of a chat's messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessagePage {
@@ -312,6 +334,36 @@ pub trait Backend {
         let _ = (account, chat, text, quote);
         Err(BackendError::unsupported(
             "this backend can't send replies yet",
+        ))
+    }
+
+    /// Scheduled sends to start with, for a backend without app databases, where the core
+    /// would otherwise read them (#39): the demo's. The default has none.
+    fn demo_scheduled(&self) -> Vec<(AccountId, crate::schedule::ScheduledSend)> {
+        Vec::new()
+    }
+
+    /// Sends `files` as one message with `text` as its caption (maybe empty), replying to
+    /// `quote` if given. Answers at once with the message as stored, status `sending`;
+    /// the upload runs after, and [`Update::MessageUpdated`] brings `sent` or `failed`.
+    /// The core has already read and checked the files, the caption and the send
+    /// allow-list. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account, chat or quoted message;
+    /// others on failure.
+    async fn send_files(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        files: Vec<OutgoingFile>,
+        quote: Option<&MessageId>,
+    ) -> Result<Message, BackendError> {
+        let _ = (account, chat, text, files, quote);
+        Err(BackendError::unsupported(
+            "this backend can't send files yet",
         ))
     }
 
@@ -531,6 +583,16 @@ pub trait Backend {
         std::future::pending().await
     }
 
+    /// The account id the next [`Backend::link_device`] will use, if the backend knows
+    /// it ahead. The core then opens that account's app database first and hands over
+    /// its store key ([`Backend::attach_store_key`]), so whatever the backend keeps for
+    /// the account is encrypted from the moment of linking. A failed link leaves that
+    /// database empty, for the next link to reuse. The default is `None`: the database
+    /// is opened after the link only.
+    async fn link_slot(&self) -> Option<AccountId> {
+        None
+    }
+
     /// Hands the backend `account`'s open app database, once the core has opened it: at
     /// startup, and right after linking. The core still owns it and closes it at
     /// shutdown; a clone shares the same connection. The default ignores it: a backend
@@ -552,6 +614,14 @@ pub trait Backend {
     /// key is needed. The default has none: a backend that keeps nothing on disk.
     fn diagnose(&self) -> Vec<crate::diagnose::Check> {
         Vec::new()
+    }
+
+    /// Forgets messages whose disappearing timer ran out (#38): the core has deleted them
+    /// from the app database already, and the backend drops any copy of its own (its
+    /// store, cached attachment bytes). Best effort; failures are logged. The default
+    /// does nothing: a backend that keeps no copies.
+    async fn forget_messages(&self, account: &AccountId, messages: &[(ChatId, MessageId)]) {
+        let _ = (account, messages);
     }
 
     /// Stops the backend's own tasks and closes its databases, waiting for them. The

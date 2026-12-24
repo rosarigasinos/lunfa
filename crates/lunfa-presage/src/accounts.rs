@@ -3,12 +3,14 @@
 use std::path::{Path, PathBuf};
 
 use futures::channel::oneshot;
+use lunfa_core::db::DbKey;
 use lunfa_core::{AccountId, AccountSummary, BackendError, Server};
 use presage::Manager;
 use presage::libsignal_service::configuration::SignalServers;
 use presage::model::identity::OnNewIdentity;
 use presage::store::{ContentsStore as _, StateStore};
 use presage_store_sqlite::SqliteStore;
+use sqlx::sqlite::SqliteConnectOptions;
 
 use crate::store_file::{self, State, StoreFile};
 use crate::{PresageBackend, transfer};
@@ -21,6 +23,10 @@ const SLOT_PREFIX: &str = "acc-";
 pub const MAX_ACCOUNTS: u32 = 16;
 /// The account store's file inside an account directory.
 pub const STORE_FILE: &str = "presage.sqlite";
+/// In an account directory while a link into it is under way: its store, created
+/// before the phone answered, isn't an account until the link finishes. A store found
+/// with it is left over from a link that never finished, and goes at the next link.
+const LINKING_MARKER: &str = "linking";
 
 impl PresageBackend {
     /// Every linked account, in slot order ([`lunfa_core::Backend::accounts`]).
@@ -28,11 +34,15 @@ impl PresageBackend {
         let mut accounts = Vec::new();
         for id in self.slots()? {
             let file = self.store_file(&id);
+            if self.linking(&id).await {
+                continue;
+            }
             store_file::recover(&file.path)?;
             match store_file::state(&file.path)? {
                 State::Missing => continue,
-                // Linked (only a registered store is ever encrypted); its name comes once
-                // the core hands over the key and the account loads.
+                // Linked (a store is encrypted unregistered only during a link, under
+                // the marker); its name comes once the core hands over the key and the
+                // account loads.
                 State::Encrypted if file.key.is_none() => {
                     accounts.push(AccountSummary {
                         id,
@@ -76,9 +86,30 @@ impl PresageBackend {
         // presage's link_secondary_device starts by wiping the store's registration, so
         // a new link always takes a slot with no linked account.
         let account = self.free_slot().await?;
-        self.linked_this_run.borrow_mut().insert(account.clone());
-        let path = self.store_path(&account);
-        let store = Self::open_store(&path).await?;
+        // With the key handed over first (Backend::link_slot), the store is encrypted
+        // from its first write. Without it, it stays plain until the next start.
+        let file = self.store_file(&account);
+        let marker = self.linking_marker(&account);
+        // A link that never finished: its store holds no account (`free_slot` cleared
+        // the marker of one that did), unless it can't be read, and then it stays.
+        if marker.exists() && self.registered(&file).await == Some(false) {
+            store_file::remove_db(&file.path);
+        }
+        if let Some(dir) = marker.parent() {
+            std::fs::create_dir_all(dir).map_err(|err| {
+                BackendError::new(format!("could not create the account directory: {err}"))
+            })?;
+        }
+        std::fs::write(&marker, b"").map_err(|err| {
+            BackendError::new(format!("could not mark the account as linking: {err}"))
+        })?;
+        let store = match &file.key {
+            Some(key) => Self::open_new_store(&file.path, key).await?,
+            None => {
+                self.linked_this_run.borrow_mut().insert(account.clone());
+                Self::open_store(&file.path).await?
+            }
+        };
 
         let (url_tx, url_rx) = oneshot::channel();
         let link = Manager::link_secondary_device(
@@ -102,6 +133,10 @@ impl PresageBackend {
         let (linked, ()) = futures::join!(link, show_url);
         match linked {
             Ok(manager) => {
+                // An account now; first, so nothing below can leave it looking unfinished.
+                if let Err(err) = std::fs::remove_file(&marker) {
+                    tracing::warn!(%account, error = %err, "could not clear the linking marker");
+                }
                 tracing::info!(%account, server = %self.server, "linked");
                 if let Some(report) = &self.history {
                     self.start_transfer(&account, &manager, report.clone());
@@ -136,6 +171,9 @@ impl PresageBackend {
     /// Whether `account`'s store exists and holds a linked account.
     pub(crate) async fn is_linked(&self, account: &AccountId) -> Result<bool, BackendError> {
         let file = self.store_file(account);
+        if self.linking(account).await {
+            return Ok(false);
+        }
         store_file::recover(&file.path)?;
         match store_file::state(&file.path)? {
             State::Missing => return Ok(false),
@@ -164,6 +202,44 @@ impl PresageBackend {
         )))
     }
 
+    fn linking_marker(&self, account: &AccountId) -> PathBuf {
+        lunfa_core::storage::account_dir(&self.server_dir, account).join(LINKING_MARKER)
+    }
+
+    /// Whether a link into `account`'s slot is under way or never finished. A marker
+    /// that outlived a link that did finish (its removal failed, or Lunfa stopped right
+    /// then) is cleared, once the store can be read and holds an account.
+    async fn linking(&self, account: &AccountId) -> bool {
+        let marker = self.linking_marker(account);
+        if !marker.try_exists().unwrap_or(false) {
+            return false;
+        }
+        if self.registered(&self.store_file(account)).await == Some(true) {
+            tracing::warn!(%account, "cleared a linking marker left by a finished link");
+            if let Err(err) = std::fs::remove_file(&marker) {
+                tracing::warn!(%account, error = %err, "could not clear the linking marker");
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Whether the store holds an account; `None` if that can't be read (no file, or
+    /// encrypted with no key yet).
+    async fn registered(&self, file: &StoreFile) -> Option<bool> {
+        match store_file::state(&file.path).ok()? {
+            State::Missing => return None,
+            State::Encrypted if file.key.is_none() => return None,
+            State::Plain | State::Encrypted => {}
+        }
+        let store = Self::open_store_file(file).await.ok()?;
+        let registered = store.is_registered().await;
+        if let Err(err) = presage::store::Store::close(&store).await {
+            tracing::warn!(error = %err, "could not close the presage store");
+        }
+        Some(registered)
+    }
+
     pub(crate) fn store_path(&self, account: &AccountId) -> PathBuf {
         lunfa_core::storage::account_dir(&self.server_dir, account).join(STORE_FILE)
     }
@@ -179,6 +255,34 @@ impl PresageBackend {
     /// Opens an existing store, with its key when it is encrypted.
     pub(crate) async fn open_store_file(file: &StoreFile) -> Result<SqliteStore, BackendError> {
         let options = file.options()?.foreign_keys(true);
+        SqliteStore::open_with_options(options, OnNewIdentity::Trust)
+            .await
+            .map_err(|err| BackendError::new(format!("could not open the account store: {err}")))
+    }
+
+    /// Opens a store to link into, encrypted with `key`: created encrypted if missing,
+    /// and a plain one left by an earlier try encrypted first.
+    pub(crate) async fn open_new_store(
+        path: &Path,
+        key: &DbKey,
+    ) -> Result<SqliteStore, BackendError> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|err| {
+                BackendError::new(format!("could not create the account directory: {err}"))
+            })?;
+        }
+        if store_file::state(path)? == State::Plain && !store_file::encrypt(path, key).await? {
+            return Err(BackendError::new(
+                "could not encrypt the store an earlier link left behind",
+            ));
+        }
+        let options = store_file::keyed(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .foreign_keys(true),
+            key,
+        );
         SqliteStore::open_with_options(options, OnNewIdentity::Trust)
             .await
             .map_err(|err| BackendError::new(format!("could not open the account store: {err}")))
