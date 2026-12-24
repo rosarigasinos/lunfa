@@ -18,7 +18,9 @@ fn rt() -> tokio::runtime::Runtime {
 fn the_demo_plays_every_state_in_order_after_a_link() {
     let rt = rt();
     let demo = FakeBackend::demo();
-    let linked = rt.block_on(demo.link_device("Lunfa", &mut |_| {})).unwrap();
+    let linked = rt
+        .block_on(demo.link_device("Lunfa", true, &mut |_| {}))
+        .unwrap();
     let mut states = Vec::new();
     while states.len() < 7 {
         if let Update::HistoryImport { account, progress } = rt.block_on(demo.next_update()) {
@@ -48,7 +50,8 @@ fn the_demo_plays_every_state_in_order_after_a_link() {
 fn the_static_fake_plays_nothing() {
     let rt = rt();
     let fake = FakeBackend::demo_static();
-    rt.block_on(fake.link_device("Lunfa", &mut |_| {})).unwrap();
+    rt.block_on(fake.link_device("Lunfa", true, &mut |_| {}))
+        .unwrap();
     let next = rt.block_on(async {
         tokio::time::timeout(std::time::Duration::from_secs(60), fake.next_update()).await
     });

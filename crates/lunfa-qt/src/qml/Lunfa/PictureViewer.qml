@@ -16,6 +16,8 @@ Rectangle {
     property int pictureWidth: 0
     property int pictureHeight: 0
     property string placeholder: ""
+    // A view-once photo (#38): no Save as…, and a note that it's gone once closed.
+    property bool once: false
 
     signal closeRequested()
     // Save as… was clicked.
@@ -121,7 +123,16 @@ Rectangle {
     }
 
     // Above the click-to-close area.
+    Text {
+        visible: viewer.once
+        anchors { top: parent.top; horizontalCenter: parent.horizontalCenter; topMargin: 16 }
+        text: qsTr("View-once photo: it's gone when you close it.")
+        color: "white"
+        font.pixelSize: Theme.fontBody
+    }
+
     ToolButton {
+        visible: !viewer.once
         anchors { top: parent.top; right: parent.right; topMargin: 8; rightMargin: 48 }
         text: "⤓"
         font.pixelSize: 20

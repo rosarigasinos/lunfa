@@ -120,6 +120,15 @@ async fn fill(account: &AccountId, db: &AppDb) {
             pointer: None,
         }];
         db.save_message(&voice).await.unwrap();
+        // View-once media never shows (#38).
+        let mut once = message("aci:ana", "aci:ana", 6000, None);
+        once.attachments = vec![NewAttachment {
+            content_type: "image/jpeg".into(),
+            ..voice.attachments[0].clone()
+        }];
+        once.attachments[0].voice_note = false;
+        once.extras.view_once = true;
+        db.save_message(&once).await.unwrap();
     } else {
         with_chat(db, "aci:bruno", "Bruno").await;
         for m in [
@@ -170,10 +179,12 @@ fn start() -> (tempfile::TempDir, Core, Events) {
             AccountSummary {
                 id: acc(1),
                 name: None,
+                problem: None,
             },
             AccountSummary {
                 id: acc(2),
                 name: None,
+                problem: None,
             },
         ])
     })
@@ -349,6 +360,14 @@ fn filters_alone_list_what_they_match() {
             *kind = Some(SearchKind::Links);
         }
     });
+    let media = filtered(6, &|c| {
+        if let Command::Search { kind, .. } = c {
+            *kind = Some(SearchKind::Media);
+        }
+    });
+    let (hits, _, _) = found(ask(&core, &mut events, media));
+    assert!(hits.is_empty(), "view-once media never shows: {hits:?}");
+
     let (hits, _, _) = found(ask(&core, &mut events, links));
     assert_eq!(hits, vec![pair("acc-2", "1000:aci:bruno")]);
 

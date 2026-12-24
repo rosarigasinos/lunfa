@@ -103,7 +103,7 @@ impl AppDb {
              FROM {source} JOIN chats c ON c.id = m.chat \
              LEFT JOIN recipients r ON r.id = m.author \
              WHERE {matching} \
-               AND m.deleted = 0 AND m.kind NOT IN ('group_update', 'call') \
+               AND m.deleted = 0 AND m.view_once = 0 AND m.kind NOT IN ('group_update', 'call') \
                AND (m.expires_at_ms IS NULL OR m.expires_at_ms > ?) \
                AND (? IS NULL OR m.chat = ?) \
                AND (? IS NULL OR m.author = ?) \

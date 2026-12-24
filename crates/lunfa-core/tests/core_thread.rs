@@ -15,6 +15,7 @@ fn link(request_id: u64, timeout_secs: u32) -> Command {
         request_id: RequestId(request_id),
         device_name: "Lunfa".into(),
         timeout_secs,
+        history: true,
     }
 }
 
@@ -171,6 +172,12 @@ fn ask(core: &Core, events: &mut Events, command: Command, pushed: &mut Vec<Even
 
 fn startup_state(id: u64) -> Command {
     Command::GetStartupState {
+        request_id: RequestId(id),
+    }
+}
+
+fn list_accounts(id: u64) -> Command {
+    Command::ListAccounts {
         request_id: RequestId(id),
     }
 }
@@ -415,6 +422,11 @@ fn every_registry_command_gets_exactly_its_reply() {
     for (n, info) in registry().enumerate() {
         let id = RequestId(u64::try_from(n).unwrap() + 100);
         let mut example = info.kind.example(id);
+        // Its example names the link just before it, which ended already: tested in
+        // tests/linking.rs.
+        if matches!(example, Command::CancelLink { .. }) {
+            continue;
+        }
         if let Command::SendFiles { files, .. } = &mut example {
             *files = vec![photo.display().to_string()];
         }
@@ -507,6 +519,7 @@ fn accounts_come_back_in_order() {
         .map(|id| AccountSummary {
             id: AccountId::try_from(id).unwrap(),
             name: None,
+            problem: None,
         })
         .collect();
     let expected = accounts.clone();
@@ -638,6 +651,7 @@ mod startup {
         vec![AccountSummary {
             id: AccountId::try_from("acc-1").unwrap(),
             name: None,
+            problem: None,
         }]
     }
 
@@ -836,6 +850,7 @@ mod startup {
             .map(|id| AccountSummary {
                 id: AccountId::try_from(id).unwrap(),
                 name: None,
+                problem: None,
             })
             .collect()
     }
@@ -891,6 +906,22 @@ mod startup {
         assert_eq!(left.len(), 1, "{events:?}");
         assert!(left[0].contains("acc-1"), "{}", left[0]);
         assert!(left[0].contains("has no key"), "{}", left[0]);
+        // The account list says which account and why, for the rail.
+        let missing = Some("its key is missing from the keyring".to_owned());
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::AccountUpdated { account }
+                if account.id.as_str() == "acc-1" && account.problem == missing)),
+            "{events:?}"
+        );
+        let mut pushed = Vec::new();
+        let listed = ask(&core, &mut rx, list_accounts(10), &mut pushed);
+        let Event::Accounts { accounts, .. } = listed else {
+            panic!("{listed:?}");
+        };
+        assert_eq!(accounts[0].problem, missing);
+        assert_eq!(accounts[1].problem, None);
         // Nothing of acc-1's was made anew or written over.
         assert!(
             rt.block_on(store.get(&first)).unwrap().is_none(),
@@ -899,7 +930,6 @@ mod startup {
         assert_eq!(std::fs::read(&db_file).unwrap(), before);
 
         // Retry with the key still gone: the same error again, nothing else.
-        let mut pushed = Vec::new();
         let answer = ask(&core, &mut rx, retry(1), &mut pushed);
         assert!(
             matches!(
@@ -932,6 +962,19 @@ mod startup {
             !pushed.iter().any(|e| matches!(e, Event::Error { .. })),
             "{pushed:?}"
         );
+        // It opened: the rail's mark goes, and the list agrees.
+        assert!(
+            pushed
+                .iter()
+                .any(|e| matches!(e, Event::AccountUpdated { account }
+                if account.id.as_str() == "acc-1" && account.problem.is_none())),
+            "{pushed:?}"
+        );
+        let listed = ask(&core, &mut rx, list_accounts(11), &mut pushed);
+        let Event::Accounts { accounts, .. } = listed else {
+            panic!("{listed:?}");
+        };
+        assert!(accounts.iter().all(|a| a.problem.is_none()), "{accounts:?}");
         core.shutdown().unwrap();
         // A third start opens both without a word.
         let (core, events, _rx) = start_two_with(dir.path(), store);
@@ -1100,24 +1143,30 @@ mod startup {
                 request_id: RequestId(1),
                 device_name: "test".into(),
                 timeout_secs: 5,
+                history: true,
             })
             .unwrap();
-        // Commands run in order: the ping is answered after the new database opened.
+        let account = loop {
+            match events.blocking_recv().unwrap() {
+                Event::Linked { account, .. } => break account.id,
+                Event::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        };
+        // The new database opens before the next command is read: a ping sent now is
+        // answered after it.
         sender
             .submit_blocking(Command::Ping {
                 request_id: RequestId(2),
             })
             .unwrap();
-        let mut linked = None;
         loop {
             match events.blocking_recv().unwrap() {
-                Event::Linked { account, .. } => linked = Some(account.id),
                 Event::Pong { .. } => break,
                 Event::Error { message, .. } => panic!("{message}"),
                 _ => {}
             }
         }
-        let account = linked.unwrap();
         assert_eq!(account.as_str(), "fake-2");
         assert!(dir.path().join("fake-2").join(APP_DB_FILE).exists());
         core.shutdown().unwrap();
@@ -1343,6 +1392,7 @@ mod startup {
                 .map(|id| AccountSummary {
                     id: AccountId::try_from(id).unwrap(),
                     name: None,
+                    problem: None,
                 })
                 .collect::<Vec<_>>()
         };
@@ -1535,9 +1585,10 @@ impl lunfa_core::Backend for Closing {
     async fn link_device(
         &self,
         name: &str,
+        history: bool,
         url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, lunfa_core::BackendError> {
-        self.0.link_device(name, url).await
+        self.0.link_device(name, history, url).await
     }
     async fn chats(
         &self,
