@@ -16,6 +16,12 @@ Rectangle {
     required property string kind
     // Muted on one of the account's devices (chats.rs, ChatRow::muted).
     required property bool muted
+    // A message request, or a chat we blocked (chats.rs, ChatRow; #208): the preview line
+    // says so instead.
+    required property bool request
+    required property bool blocked
+    readonly property string gateText: row.blocked ? qsTr("Blocked")
+        : row.request ? qsTr("Message request") : ""
     // "typing…" or "Ana is typing…" in place of the preview; "" for nobody (#37).
     required property string typing
     property bool selected: false
@@ -29,6 +35,7 @@ Rectangle {
     Accessible.role: Accessible.ListItem
     Accessible.name: (row.unread > 0 ? qsTr("%1, %n unread", "", row.unread).arg(row.title) : row.title)
         + (row.muted ? qsTr(", muted") : "")
+        + (row.gateText.length > 0 ? ". " + row.gateText : "")
         + (row.typing.length > 0 ? ". " + row.typing
            : row.preview.length > 0 ? ". " + row.preview : "")
     Accessible.selected: row.selected
@@ -94,8 +101,8 @@ Rectangle {
         Text {
             id: previewText
             anchors { left: parent.left; right: unreadPill.visible ? unreadPill.left : parent.right; rightMargin: unreadPill.visible ? 8 : 0; top: titleText.bottom; topMargin: 3 }
-            text: row.typing.length > 0 ? row.typing : row.preview
-            color: row.typing.length > 0 && !row.selected ? Theme.accent : row.faint
+            text: row.typing.length > 0 ? row.typing : row.gateText.length > 0 ? row.gateText : row.preview
+            color: (row.typing.length > 0 || (row.request && !row.blocked)) && !row.selected ? Theme.accent : row.faint
             elide: Text.ElideRight
             maximumLineCount: 1
             textFormat: Text.PlainText
