@@ -463,6 +463,9 @@ pub(crate) fn thread_of(
 /// device syncs for a call it placed. Reactions, deletions, edits, receipts, typing,
 /// group calls and stories give `None`: the first three change another message (see
 /// [`change`]). A message with only attachments is a text with an empty body.
+/// `DataMessage.Flags.EXPIRATION_TIMER_UPDATE`: the message sets the chat's timer.
+pub(crate) const EXPIRATION_TIMER_UPDATE: u32 = 2;
+
 pub(crate) fn text(content: &Content, me: Aci) -> Option<Text> {
     let sender = content.metadata.sender;
     let me = ServiceId::Aci(me);
@@ -572,7 +575,18 @@ fn from_data(
     } else {
         data.attachments.iter().filter_map(raw_attachment).collect()
     };
-    let (kind, body) = if let Some(sticker) = &data.sticker {
+    let timer_change = data.flags() & EXPIRATION_TIMER_UPDATE != 0;
+    let (kind, body) = if timer_change {
+        // A group's timer changes with the group (a group change); only 1:1 here (#38).
+        if data.group_v2.is_some() {
+            return None;
+        }
+        let timer = data.expire_timer.filter(|t| *t > 0);
+        (
+            MessageKind::TimerChange,
+            lunfa_core::chat::timer_summary(timer),
+        )
+    } else if let Some(sticker) = &data.sticker {
         (
             MessageKind::Sticker,
             sticker.emoji.clone().unwrap_or_default(),
@@ -632,7 +646,8 @@ fn from_data(
         quote,
         mentions,
         attachments,
-        // Group-change notices carry the group's timer too, but Signal keeps them.
+        // Group-change notices carry the group's timer too, but Signal keeps them. A
+        // timer notice's is the new timer.
         expire_timer_s: data
             .expire_timer
             .filter(|t| *t > 0 && kind != MessageKind::GroupUpdate && kind != MessageKind::Call),

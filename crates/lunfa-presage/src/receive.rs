@@ -233,8 +233,18 @@ async fn drop_blocked(live: &Handle, content: &Content, me: Aci) {
 /// Gives the mirror what an update can't carry. Never waits: when the mirror is behind
 /// (or not running, with no app database), the item is dropped and logged.
 fn hand_over(live: &Handle, item: mirror::Side) {
-    if live.side.try_send(item).is_err() {
-        tracing::debug!("the app database mirror is not taking changes; one was dropped");
+    match live.side.try_send(item) {
+        Ok(()) => {}
+        // No app database for this account (it didn't open): nothing to keep in step.
+        Err(_) if live.app_db.borrow().is_none() => {
+            tracing::debug!("no app database mirror; a change was not kept");
+        }
+        Err(_) => {
+            tracing::warn!(
+                "the app database mirror is behind; a change was dropped (texts come back \
+                 with the next start's copy, reactions, edits and deletes don't)"
+            );
+        }
     }
 }
 
@@ -422,6 +432,10 @@ async fn push_text(
     let mut chat = history::chat_row(store, &text.chat, &text, unread).await;
     if let Some(row) = &mut chat {
         live.fill_local(row).await;
+        // presage's store has the timer this message set; the mirror may not yet (#38).
+        if let (Chat::Direct(person), Some(db)) = (text.chat, live.app_db.borrow().clone()) {
+            row.expire_timer_s = crate::timers::reconcile(store, &db, person).await;
+        }
     }
     let message = history::message(store, &mut history::Names::default(), live.me, text).await;
     let (Some(message), Some(chat)) = (message, chat) else {

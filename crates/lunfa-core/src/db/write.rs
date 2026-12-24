@@ -356,8 +356,9 @@ impl AppDb {
         set_muted(&mut conn, chat, until_ms).await
     }
 
-    /// Keeps `chat`'s disappearing-message timer (#38), `None` for off. Returns whether
-    /// it changed.
+    /// Keeps `chat`'s disappearing-message timer (#38), `None` for off, at Signal's
+    /// timer `version`. An older version than the one kept changes nothing. Returns
+    /// whether the timer changed.
     ///
     /// # Errors
     ///
@@ -367,23 +368,33 @@ impl AppDb {
         &self,
         chat: &ChatId,
         timer_s: Option<u32>,
+        version: u32,
     ) -> Result<bool, DbError> {
-        let timer = timer_s.filter(|t| *t > 0).map(i64::from);
-        let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chats WHERE id = ?)")
-            .bind(chat.as_str())
-            .fetch_one(&self.pool)
-            .await?;
-        if !known {
-            return Err(DbError::NotFound("chat"));
-        }
-        let done = sqlx::query(
-            "UPDATE chats SET expire_timer_s = ?1 WHERE id = ?2 AND expire_timer_s IS NOT ?1",
-        )
-        .bind(timer)
-        .bind(chat.as_str())
-        .execute(&self.pool)
-        .await?;
-        Ok(done.rows_affected() > 0)
+        let mut conn = self.pool.acquire().await?;
+        set_chat_timer(&mut conn, chat, timer_s, version).await
+    }
+
+    /// `chat`'s disappearing-message timer and its version (see
+    /// [`AppDb::set_chat_timer`]); `None` if the chat is not saved.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read.
+    pub async fn chat_timer(&self, chat: &ChatId) -> Result<Option<(Option<u32>, u32)>, DbError> {
+        let row: Option<(Option<i64>, i64)> =
+            sqlx::query_as("SELECT expire_timer_s, expire_timer_version FROM chats WHERE id = ?")
+                .bind(chat.as_str())
+                .fetch_optional(&self.pool)
+                .await?;
+        row.map(|(timer, version)| {
+            let timer = timer
+                .map(|t| u32::try_from(t).map_err(|_| DbError::Invalid("chats.expire_timer_s")))
+                .transpose()?;
+            let version = u32::try_from(version)
+                .map_err(|_| DbError::Invalid("chats.expire_timer_version"))?;
+            Ok((timer, version))
+        })
+        .transpose()
     }
 
     /// Keeps `text` as `chat`'s unsent draft, or clears it with `None` or an empty text.
@@ -941,6 +952,35 @@ async fn save_chat(conn: &mut SqliteConnection, chat: &NewChat) -> Result<(), Db
     Ok(())
 }
 
+/// [`AppDb::set_chat_timer`] on one connection.
+async fn set_chat_timer(
+    conn: &mut SqliteConnection,
+    chat: &ChatId,
+    timer_s: Option<u32>,
+    version: u32,
+) -> Result<bool, DbError> {
+    let timer = timer_s.filter(|t| *t > 0).map(i64::from);
+    let old: Option<(Option<i64>, i64)> =
+        sqlx::query_as("SELECT expire_timer_s, expire_timer_version FROM chats WHERE id = ?")
+            .bind(chat.as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((old_timer, old_version)) = old else {
+        return Err(DbError::NotFound("chat"));
+    };
+    let version = i64::from(version);
+    if version < old_version {
+        return Ok(false);
+    }
+    sqlx::query("UPDATE chats SET expire_timer_s = ?, expire_timer_version = ? WHERE id = ?")
+        .bind(timer)
+        .bind(version)
+        .bind(chat.as_str())
+        .execute(&mut *conn)
+        .await?;
+    Ok(old_timer != timer)
+}
+
 /// [`AppDb::set_muted`] on one connection.
 async fn set_muted(
     conn: &mut SqliteConnection,
@@ -1141,6 +1181,20 @@ impl Batch {
         until_ms: Option<u64>,
     ) -> Result<bool, DbError> {
         set_muted(&mut self.tx, chat, until_ms).await
+    }
+
+    /// [`AppDb::set_chat_timer`] inside the batch.
+    ///
+    /// # Errors
+    ///
+    /// As [`AppDb::set_chat_timer`].
+    pub async fn set_chat_timer(
+        &mut self,
+        chat: &ChatId,
+        timer_s: Option<u32>,
+        version: u32,
+    ) -> Result<bool, DbError> {
+        set_chat_timer(&mut self.tx, chat, timer_s, version).await
     }
 
     /// [`AppDb::save_recipient`], in this batch.

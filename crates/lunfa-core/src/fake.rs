@@ -18,6 +18,10 @@
 //! reconnects it and delivers a short backlog while `catching_up`, then goes back to
 //! `connected`. The live demo does this by itself every [`DEMO_DROP_EVERY`], so the UI
 //! can show the offline and catching-up states without pulling a cable.
+//!
+//! Disappearing messages (#38): a chat's timer can be set, and our sends then carry it,
+//! but the demo keeps no app database, so nothing is ever removed when it runs out, and
+//! the contacts' replies carry no timer.
 
 mod media;
 
@@ -1069,6 +1073,11 @@ impl Backend for FakeBackend {
     async fn connection_state(&self, account: &AccountId) -> Result<ConnectionState, BackendError> {
         self.check_account(account)?;
         Ok(self.connection_of(account))
+    }
+
+    async fn link_slot(&self) -> Option<AccountId> {
+        let next = self.accounts.borrow().len().saturating_add(1);
+        AccountId::try_from(format!("fake-{next}")).ok()
     }
 
     async fn link_device(

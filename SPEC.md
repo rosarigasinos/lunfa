@@ -332,6 +332,10 @@ keyring → open database → show UI from the database → connect → drain qu
 - **M2, write.**
   - Send text and attachments, replies, reactions, edits and deletes.
   - Read receipts, typing indicators, disappearing messages and view-once.
+  - A one-to-one chat's timer is set and followed with Signal's timer versions. Link &
+    Sync brings each chat's timer and version, and presage's store takes them before
+    our first send, so those sends disappear on the other side too. Not yet: group and
+    Note to Self timers.
   - Message requests (#208): a chat from someone we never wrote to takes no reply,
     reaction, receipt or typing until it is accepted; block, unblock and delete, in step
     with the phone.
