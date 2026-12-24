@@ -156,6 +156,17 @@ impl Store<'_> {
         }
     }
 
+    async fn mark_sending(&self, id: &ScheduleId) -> Result<(), String> {
+        match self {
+            Self::Db(db) => db
+                .mark_scheduled_sending(id)
+                .await
+                .map_err(|err| format!("could not save the schedule before sending it: {err}")),
+            Self::Memory => Ok(()),
+            Self::NotOpen => Err(NOT_OPEN.to_owned()),
+        }
+    }
+
     async fn remove(&self, id: &ScheduleId) -> Result<(), String> {
         match self {
             Self::Db(db) => db
@@ -290,7 +301,7 @@ pub(crate) async fn handle<B: Backend>(
             let Some(send) = scheduler.get(&account, &id).cloned() else {
                 return error(ErrorCode::NotFound, format!("no scheduled send {id}"));
             };
-            let answer = send_one(backend, allow, request_id, &account, &send).await;
+            let answer = send_one(backend, allow, &store, request_id, &account, &send).await;
             settle(scheduler, &store, &account, send, &answer, pushed).await;
             answer
         }
@@ -339,7 +350,7 @@ pub(crate) async fn fire<B: Backend>(
         keep(scheduler, &store, account, send, &mut pushed).await;
         return pushed;
     }
-    let answer = send_one(backend, allow, RequestId(0), account, &send).await;
+    let answer = send_one(backend, allow, &store, RequestId(0), account, &send).await;
     let id = send.id.clone();
     settle(scheduler, &store, account, send, &answer, &mut pushed).await;
     if let Event::MessageSent { message, .. } = answer {
@@ -358,10 +369,19 @@ pub(crate) async fn fire<B: Backend>(
 async fn send_one<B: Backend>(
     backend: &B,
     allow: &SendAllowList,
+    store: &Store<'_>,
     request_id: RequestId,
     account: &AccountId,
     send: &ScheduledSend,
 ) -> Event {
+    // Written first, so a send cut off by a quit or a crash is never sent twice.
+    if let Err(message) = store.mark_sending(&send.id).await {
+        return Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::Backend,
+            message,
+        };
+    }
     let command = Command::SendText {
         request_id,
         account: account.clone(),
@@ -395,6 +415,13 @@ async fn settle(
         }
         other => {
             let error = match other {
+                // The backend may fail after the message reached them (the copy to our
+                // own devices goes second), so a retry could send it twice.
+                Event::Error {
+                    code: ErrorCode::Backend,
+                    message,
+                    ..
+                } => format!("{message} (it may have gone out: check the chat before sending it again)"),
                 Event::Error { message, .. } => message.clone(),
                 other => format!("the send answered {}", <&str>::from(other.kind())),
             };

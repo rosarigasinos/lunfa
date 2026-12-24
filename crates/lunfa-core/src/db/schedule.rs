@@ -60,6 +60,25 @@ impl AppDb {
         Ok(())
     }
 
+    /// Records that a scheduled send is going out now. Its row goes once it went, so
+    /// one that is still `sending` when read back was cut off: it reads as failed
+    /// ([`STOPPED_WHILE_SENDING`]), never to be sent again by itself.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::NotFound`] if it isn't saved; [`DbError::Sql`] if the database cannot be
+    /// written.
+    pub async fn mark_scheduled_sending(&self, id: &ScheduleId) -> Result<(), DbError> {
+        let done = sqlx::query("UPDATE scheduled_sends SET state = 'sending' WHERE id = ?")
+            .bind(id.as_str())
+            .execute(&self.pool)
+            .await?;
+        if done.rows_affected() == 0 {
+            return Err(DbError::NotFound("scheduled send"));
+        }
+        Ok(())
+    }
+
     /// Removes a scheduled send. Returns whether there was one.
     ///
     /// # Errors
@@ -74,6 +93,10 @@ impl AppDb {
     }
 }
 
+/// Why a scheduled send cut off mid-send reads as failed.
+pub(crate) const STOPPED_WHILE_SENDING: &str =
+    "Lunfa stopped while sending this, so it may have gone out: check the chat before sending it again";
+
 fn from_row(row: Row) -> Result<ScheduledSend, DbError> {
     let (id, chat, text, quote, at, state, error) = row;
     let bad = super::read::corrupt;
@@ -82,6 +105,9 @@ fn from_row(row: Row) -> Result<ScheduledSend, DbError> {
         "missed" => ScheduleState::Missed,
         "failed" => ScheduleState::Failed {
             error: error.unwrap_or_default(),
+        },
+        "sending" => ScheduleState::Failed {
+            error: STOPPED_WHILE_SENDING.to_owned(),
         },
         _ => return Err(bad("scheduled_sends.state")),
     };
@@ -102,6 +128,37 @@ fn from_row(row: Row) -> Result<ScheduledSend, DbError> {
 mod tests {
     use super::*;
     use crate::db::{APP_DB_FILE, DbKey};
+
+    #[tokio::test]
+    async fn a_send_cut_off_mid_send_reads_back_as_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = AppDb::open(&dir.path().join(APP_DB_FILE), &DbKey::from_bytes([3; 32]))
+            .await
+            .unwrap();
+        let send = ScheduledSend {
+            id: ScheduleId::try_from("sch-1").unwrap(),
+            chat: ChatId::try_from("aci:ana").unwrap(),
+            text: "hola".into(),
+            quote: None,
+            send_at_ms: 2_000,
+            state: ScheduleState::Waiting,
+        };
+        db.save_scheduled_send(&send).await.unwrap();
+        db.mark_scheduled_sending(&send.id).await.unwrap();
+        // Lunfa stopped here, before the row went.
+        let back = db.scheduled_sends().await.unwrap();
+        assert_eq!(
+            back[0].state,
+            ScheduleState::Failed {
+                error: STOPPED_WHILE_SENDING.into()
+            }
+        );
+        assert!(matches!(
+            db.mark_scheduled_sending(&ScheduleId::try_from("sch-2").unwrap()).await,
+            Err(DbError::NotFound(_))
+        ));
+        db.close().await;
+    }
 
     #[tokio::test]
     async fn schedules_survive_a_reopen_and_can_be_replaced_and_removed() {
