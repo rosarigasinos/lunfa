@@ -187,71 +187,15 @@ pub(crate) async fn encrypt(path: &Path, key: &DbKey) -> Result<bool, BackendErr
         )
         .await
         .map_err(|err| failed("open", &err))?;
-        // Nobody else may have the store open: another Lunfa (a second window, or
-        // lunfa-cli) would go on writing to the file renamed away below, and lose it.
-        // An exclusive lock, kept until this connection closes, waits for a moment
-        // (sqlx's busy timeout) and fails if one has it open: presage opens it in WAL
-        // mode, where every open connection holds a shared lock.
-        sqlx::query("PRAGMA locking_mode = EXCLUSIVE")
-            .execute(&mut plain)
-            .await
-            .map_err(|err| failed("lock", &err))?;
-        sqlx::query("BEGIN EXCLUSIVE")
-            .execute(&mut plain)
-            .await
-            .map_err(|err| {
-                failed(
-                    "lock",
-                    &format!("{err}; another program, maybe a second Lunfa, has it open"),
-                )
-            })?;
-        sqlx::query("COMMIT")
-            .execute(&mut plain)
-            .await
-            .map_err(|err| failed("lock", &err))?;
-        // Everything in the WAL goes into the main file, so the export sees it all.
-        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .execute(&mut plain)
-            .await
-            .map_err(|err| failed("checkpoint", &err))?;
-        let target = encrypting
-            .to_str()
-            .ok_or_else(|| BackendError::new("the data directory path is not valid UTF-8"))?
-            .replace('\'', "''");
-        let attach = format!(
-            "ATTACH DATABASE '{target}' AS encrypted KEY {}",
-            key.sqlcipher_pragma().as_str()
-        );
-        sqlx::query(sqlx::AssertSqlSafe(attach))
-            .execute(&mut plain)
-            .await
-            .map_err(|err| failed("attach", &err))?;
-        sqlx::query("SELECT sqlcipher_export('encrypted')")
-            .execute(&mut plain)
-            .await
-            .map_err(|err| failed("export", &err))?;
-        let version: i64 = sqlx::query_scalar("PRAGMA main.user_version")
-            .fetch_one(&mut plain)
-            .await
-            .map_err(|err| failed("version", &err))?;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "PRAGMA encrypted.user_version = {version}"
-        )))
-        .execute(&mut plain)
-        .await
-        .map_err(|err| failed("version", &err))?;
-        sqlx::query("DETACH DATABASE encrypted")
-            .execute(&mut plain)
-            .await
-            .map_err(|err| failed("detach", &err))?;
-        let before = counts(&mut plain).await?;
-        let mut copy = open_keyed(&encrypting, key).await?;
-        let after = counts(&mut copy).await?;
-        copy.close().await.map_err(|err| failed("close", &err))?;
+        // Every way out closes the connection: one dropped open is closed later on
+        // sqlx's worker thread, which can crash a process that is exiting.
+        let copied = copy_and_count(&mut plain, &encrypting, key, &failed).await;
         // Closed (and the lock let go) only now, just before the swap: Windows can't
         // rename a file that is open.
-        plain.close().await.map_err(|err| failed("close", &err))?;
-        Ok::<bool, BackendError>(before == after)
+        let closed = plain.close().await.map_err(|err| failed("close", &err));
+        let same = copied?;
+        closed?;
+        Ok::<bool, BackendError>(same)
     };
     match copied.await {
         Ok(true) => {}
@@ -349,6 +293,78 @@ pub(crate) fn check(name: String, path: &Path) -> Option<Check> {
     }
 }
 
+/// [`encrypt`]'s work on the open store: lock it, export it to `encrypting` with `key`,
+/// and say whether the copy holds the same rows. The caller closes `plain`.
+async fn copy_and_count(
+    plain: &mut SqliteConnection,
+    encrypting: &Path,
+    key: &DbKey,
+    failed: &impl Fn(&str, &dyn std::fmt::Display) -> BackendError,
+) -> Result<bool, BackendError> {
+    // Nobody else may have the store open: another Lunfa (a second window, or
+    // lunfa-cli) would go on writing to the file renamed away below, and lose it.
+    // An exclusive lock, kept until this connection closes, waits for a moment
+    // (sqlx's busy timeout) and fails if one has it open: presage opens it in WAL
+    // mode, where every open connection holds a shared lock.
+    sqlx::query("PRAGMA locking_mode = EXCLUSIVE")
+        .execute(&mut *plain)
+        .await
+        .map_err(|err| failed("lock", &err))?;
+    sqlx::query("BEGIN EXCLUSIVE")
+        .execute(&mut *plain)
+        .await
+        .map_err(|err| {
+            failed(
+                "lock",
+                &format!("{err}; another program, maybe a second Lunfa, has it open"),
+            )
+        })?;
+    sqlx::query("COMMIT")
+        .execute(&mut *plain)
+        .await
+        .map_err(|err| failed("lock", &err))?;
+    // Everything in the WAL goes into the main file, so the export sees it all.
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&mut *plain)
+        .await
+        .map_err(|err| failed("checkpoint", &err))?;
+    let target = encrypting
+        .to_str()
+        .ok_or_else(|| BackendError::new("the data directory path is not valid UTF-8"))?
+        .replace('\'', "''");
+    let attach = format!(
+        "ATTACH DATABASE '{target}' AS encrypted KEY {}",
+        key.sqlcipher_pragma().as_str()
+    );
+    sqlx::query(sqlx::AssertSqlSafe(attach))
+        .execute(&mut *plain)
+        .await
+        .map_err(|err| failed("attach", &err))?;
+    sqlx::query("SELECT sqlcipher_export('encrypted')")
+        .execute(&mut *plain)
+        .await
+        .map_err(|err| failed("export", &err))?;
+    let version: i64 = sqlx::query_scalar("PRAGMA main.user_version")
+        .fetch_one(&mut *plain)
+        .await
+        .map_err(|err| failed("version", &err))?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "PRAGMA encrypted.user_version = {version}"
+    )))
+    .execute(&mut *plain)
+    .await
+    .map_err(|err| failed("version", &err))?;
+    sqlx::query("DETACH DATABASE encrypted")
+        .execute(&mut *plain)
+        .await
+        .map_err(|err| failed("detach", &err))?;
+    let before = counts(plain).await?;
+    let mut copy = open_keyed(encrypting, key).await?;
+    let after = counts(&mut copy).await;
+    copy.close().await.map_err(|err| failed("close", &err))?;
+    Ok(before == after?)
+}
+
 async fn open_keyed(path: &Path, key: &DbKey) -> Result<SqliteConnection, BackendError> {
     let options = keyed(
         SqliteConnectOptions::new()
@@ -360,15 +376,19 @@ async fn open_keyed(path: &Path, key: &DbKey) -> Result<SqliteConnection, Backen
         .await
         .map_err(|err| BackendError::new(format!("could not open the encrypted store: {err}")))?;
     // SQLCipher reports a wrong key only on the first read.
-    sqlx::query("SELECT count(*) FROM sqlite_master")
+    let read = sqlx::query("SELECT count(*) FROM sqlite_master")
         .execute(&mut db)
-        .await
-        .map_err(|err| {
-            BackendError::new(format!(
-                "could not read the encrypted account store ({err}). If its key changed (the \
-                 keyring entry or key.wrapped was replaced), the account must be linked again"
-            ))
-        })?;
+        .await;
+    if let Err(err) = read {
+        // Closed here, not dropped: see `encrypt`.
+        if let Err(close) = db.close().await {
+            tracing::debug!(error = %close, "could not close the store after a failed read");
+        }
+        return Err(BackendError::new(format!(
+            "could not read the encrypted account store ({err}). If its key changed (the \
+             keyring entry or key.wrapped was replaced), the account must be linked again"
+        )));
+    }
     Ok(db)
 }
 
