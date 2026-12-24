@@ -15,6 +15,7 @@ mod history;
 mod hub;
 mod identity;
 mod links;
+mod lock;
 mod models;
 mod notify;
 mod save;
@@ -94,6 +95,10 @@ struct Args {
     /// editing our last message, and fail unless both show (`cargo smoke`, #41).
     #[arg(long, requires_all = ["screenshot", "open_chat"], hide = true)]
     screenshot_edit_jump: bool,
+    /// With --screenshot and --open-chat: open the message menu, reply to someone's
+    /// message and react to it, and fail unless all three show (`cargo smoke`, #36).
+    #[arg(long, requires_all = ["screenshot", "open_chat"], hide = true)]
+    screenshot_compose: bool,
     /// With --screenshot: type this into the chat search first (`cargo smoke`, #41).
     #[arg(long, value_name = "TEXT", requires = "screenshot", hide = true)]
     screenshot_search: Option<String>,
@@ -399,6 +404,11 @@ fn run(args: &Args) -> Result<ExitCode> {
         .unwrap_or_default();
     hub.borrow_mut()
         .set_shortcuts(&shortcuts::Shortcuts::with_overrides(&overrides));
+    let auto_lock = settings_path_for_shortcuts
+        .as_deref()
+        .map(settings::load_auto_lock)
+        .unwrap_or(0);
+    hub.borrow_mut().set_auto_lock_saved(auto_lock);
     UiHub::attach_qobject(&hub);
     if let Some(preview) = args.preview_startup {
         let (state, elapsed_ms, failure) = preview.state();
@@ -478,6 +488,7 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
         .or_else(|| flag(args.screenshot_scroll_check, "scroll-check"))
         .or_else(|| flag(args.screenshot_settings, "settings"))
         .or_else(|| flag(args.screenshot_edit_jump, "edit-jump"))
+        .or_else(|| flag(args.screenshot_compose, "compose"))
         .or_else(|| flag(args.screenshot_shortcuts, "shortcuts"))
         .or_else(|| text(&args.screenshot_failed_send, "failed-send"))
         .or_else(|| text(&args.screenshot_open_picture, "open-picture"))
@@ -569,6 +580,7 @@ mod tests {
         assert_eq!(mode(&["--screenshot-scroll-check"]), m("scroll-check", ""));
         assert_eq!(mode(&["--screenshot-settings"]), m("settings", ""));
         assert_eq!(mode(&["--screenshot-edit-jump"]), m("edit-jump", ""));
+        assert_eq!(mode(&["--screenshot-compose"]), m("compose", ""));
         assert_eq!(mode(&["--screenshot-shortcuts"]), m("shortcuts", ""));
         assert_eq!(
             mode(&["--demo-fail-sends", "--screenshot-failed-send", "hi"]),

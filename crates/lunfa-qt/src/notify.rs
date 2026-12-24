@@ -224,6 +224,9 @@ pub(crate) struct Notifications {
     live: bool,
     /// The account's connection is catching up or down (#63): what arrives is backlog.
     behind: bool,
+    /// The app lock covers the window (#44): notifications say only that something came,
+    /// whatever the privacy setting.
+    locked: bool,
     shown: HashMap<Group, Shown>,
 }
 
@@ -272,12 +275,13 @@ impl Notifications {
         if chat.muted && !self.breaks_mute(message) {
             return None;
         }
+        let privacy = self.privacy();
         let show = self.prefs.enabled.then(|| {
             let group = self.group_of(account, &message.chat);
             let shown = self.shown.entry(group.clone()).or_default();
             shown.count = shown.count.saturating_add(1);
             shown.chats.insert((account.clone(), message.chat.clone()));
-            let mut shown_toast = toast(self.prefs.privacy, group, shown, chat, message);
+            let mut shown_toast = toast(privacy, group, shown, chat, message);
             shown_toast.sound = self.prefs.sound;
             NotifyOp::Show(shown_toast)
         });
@@ -354,6 +358,25 @@ impl Notifications {
         self.clear()
     }
 
+    /// What notifications say now: the setting, or nothing while the app is locked.
+    fn privacy(&self) -> Privacy {
+        if self.locked {
+            Privacy::Nothing
+        } else {
+            self.prefs.privacy
+        }
+    }
+
+    /// The app lock covers the window, or no longer does. Locking closes what is shown,
+    /// as it may name a sender or quote a message.
+    pub(crate) fn set_locked(&mut self, locked: bool) -> Vec<NotifyOp> {
+        if locked == self.locked {
+            return Vec::new();
+        }
+        self.locked = locked;
+        if locked { self.clear() } else { Vec::new() }
+    }
+
     /// Turns notifications on or off. Off closes the ones shown.
     pub(crate) fn set_enabled(&mut self, enabled: bool) -> Vec<NotifyOp> {
         if enabled == self.prefs.enabled {
@@ -406,7 +429,7 @@ impl Notifications {
     }
 
     fn group_of(&self, account: &AccountId, chat: &ChatId) -> Group {
-        match self.prefs.privacy {
+        match self.privacy() {
             Privacy::Nothing => Group::All,
             Privacy::NameAndMessage | Privacy::NameOnly => {
                 Group::Chat(account.clone(), chat.clone())
@@ -610,6 +633,32 @@ mod tests {
         }];
         let toast = shown(n.incoming(&acc(), MARTIN, &photo));
         assert_eq!(toast.body, "Photo");
+    }
+
+    #[test]
+    fn while_locked_notifications_name_no_one() {
+        let mut n = live(Privacy::NameAndMessage);
+        let first = message("group-asado", Some("Lucía"), "uno");
+        assert_eq!(
+            shown(n.incoming(&acc(), ASADO, &first)).title,
+            "Asado del domingo"
+        );
+        assert!(
+            !n.set_locked(true).is_empty(),
+            "locking closes what names a sender"
+        );
+        let second = message("group-asado", Some("Lucía"), "dos");
+        let toast = shown(n.incoming(&acc(), ASADO, &second));
+        assert_eq!(
+            (toast.title.as_str(), toast.body.as_str()),
+            ("Lunfa", "New message")
+        );
+        assert!(n.set_locked(false).is_empty());
+        let third = message("group-asado", Some("Lucía"), "tres");
+        assert_eq!(
+            shown(n.incoming(&acc(), ASADO, &third)).title,
+            "Asado del domingo"
+        );
     }
 
     #[test]

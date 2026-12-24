@@ -16,6 +16,8 @@ Rectangle {
     required property string kind
     // Muted on one of the account's devices (chats.rs, ChatRow::muted).
     required property bool muted
+    // "typing…" or "Ana is typing…" in place of the preview; "" for nobody (#37).
+    required property string typing
     property bool selected: false
 
     signal activated()
@@ -27,7 +29,8 @@ Rectangle {
     Accessible.role: Accessible.ListItem
     Accessible.name: (row.unread > 0 ? qsTr("%1, %n unread", "", row.unread).arg(row.title) : row.title)
         + (row.muted ? qsTr(", muted") : "")
-        + (row.preview.length > 0 ? ". " + row.preview : "")
+        + (row.typing.length > 0 ? ". " + row.typing
+           : row.preview.length > 0 ? ". " + row.preview : "")
     Accessible.selected: row.selected
     Accessible.onPressAction: row.activated()
 
@@ -91,8 +94,8 @@ Rectangle {
         Text {
             id: previewText
             anchors { left: parent.left; right: unreadPill.visible ? unreadPill.left : parent.right; rightMargin: unreadPill.visible ? 8 : 0; top: titleText.bottom; topMargin: 3 }
-            text: row.preview
-            color: row.faint
+            text: row.typing.length > 0 ? row.typing : row.preview
+            color: row.typing.length > 0 && !row.selected ? Theme.accent : row.faint
             elide: Text.ElideRight
             maximumLineCount: 1
             textFormat: Text.PlainText

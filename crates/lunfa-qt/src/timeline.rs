@@ -548,15 +548,7 @@ impl Timeline {
             .iter()
             .map(|e| &e.message)
             .find(|m| m.from_me && !m.id.as_str().starts_with(LOCAL_ID_PREFIX))
-            .filter(|m| {
-                matches!(
-                    m.status,
-                    Some(MessageStatus::Sent | MessageStatus::Delivered | MessageStatus::Read)
-                ) && m.extras.kind == MessageKind::Text
-                    && !m.extras.deleted
-                    && !m.text.is_empty()
-                    && now_ms.saturating_sub(m.sent_at_ms) <= EDIT_WINDOW_MS
-            })
+            .filter(|m| can_edit(m, now_ms))
     }
 
     /// Adds a page of older messages (oldest first) above the window.
@@ -670,14 +662,14 @@ impl Timeline {
         self.redecorate(clock, index)
     }
 
-    /// Drops a message that is gone from this device (deleted for us, or disappeared).
+    /// Takes message `id` out of the window (deleted for us, on this or another of our
+    /// devices). The row above it is decorated against the one below now.
     pub(crate) fn remove(&mut self, clock: &dyn Clock, id: &MessageId) -> Vec<ModelOp<MessageRow>> {
         let Some(index) = self.position(id) else {
             return Vec::new();
         };
         self.entries.remove(index);
         let mut ops = vec![ModelOp::Remove(index)];
-        // The row above (newer) was decorated against this one.
         if let Some(newer) = index.checked_sub(1) {
             ops.extend(self.redecorate(clock, newer));
         }
@@ -709,6 +701,11 @@ impl Timeline {
     /// The row of the "unread messages" line, if it is in the window.
     pub(crate) fn unread_row(&self) -> Option<usize> {
         self.position(self.unread.at.as_ref()?)
+    }
+
+    /// The window's messages, newest first (row 0 first).
+    pub(crate) fn messages(&self) -> impl Iterator<Item = &Message> {
+        self.entries.iter().map(|e| &e.message)
     }
 
     /// The row of message `id`, if it is in the window.
@@ -764,6 +761,21 @@ impl Timeline {
     pub(crate) fn rows(&self) -> Vec<MessageRow> {
         self.entries.iter().map(|e| e.row.clone()).collect()
     }
+}
+
+/// Whether Signal still lets us edit `message` at `now_ms`: ours, sent (not sending or
+/// failed), plain text, not deleted, and younger than [`EDIT_WINDOW_MS`].
+pub(crate) fn can_edit(message: &Message, now_ms: u64) -> bool {
+    message.from_me
+        && !message.id.as_str().starts_with(LOCAL_ID_PREFIX)
+        && matches!(
+            message.status,
+            Some(MessageStatus::Sent | MessageStatus::Delivered | MessageStatus::Read)
+        )
+        && message.extras.kind == MessageKind::Text
+        && !message.extras.deleted
+        && !message.text.is_empty()
+        && now_ms.saturating_sub(message.sent_at_ms) <= EDIT_WINDOW_MS
 }
 
 #[cfg(test)]
