@@ -229,6 +229,10 @@ pub(crate) struct UiHub {
     picked: Vec<files::Picked>,
     /// The chat the picked files are for.
     picked_chat: Option<ChatId>,
+    /// The picked photo or video goes as view-once media (#38).
+    picked_once: bool,
+    /// What's picked can go as view-once: one photo or video, in a one-to-one chat.
+    picked_once_allowed: bool,
     /// The chat we told we are typing in (#37), if any.
     typing_to: Option<typing::TypingTo>,
     /// Who is typing to us, per chat.
@@ -429,6 +433,8 @@ impl UiHub {
             schedules_told: HashSet::new(),
             picked: Vec::new(),
             picked_chat: None,
+            picked_once: false,
+            picked_once_allowed: false,
             typing_to: None,
             typists: HashMap::new(),
             editing: None,
@@ -760,6 +766,14 @@ impl UiHub {
     qproperty!(
         "pickedFiles",
         Member = picked_files,
+        Notify = picked_changed
+    );
+    // The picked photo or video goes as view-once (#38), and whether it may: one photo or
+    // video in a one-to-one chat.
+    qproperty!("pickedOnce", Member = picked_once, Notify = picked_changed);
+    qproperty!(
+        "pickedOnceAllowed",
+        Member = picked_once_allowed,
         Notify = picked_changed
     );
 
@@ -1343,6 +1357,12 @@ impl UiHub {
     #[qslot]
     fn remove_file(&mut self, index: i32) {
         files::remove_file(self, index);
+    }
+
+    /// The ① switch on a picked photo or video: send it as view-once media (#38).
+    #[qslot]
+    fn set_view_once(&mut self, on: bool) {
+        files::set_view_once(self, on);
     }
 
     /// The message menu's Edit: starts editing message `key` of the open chat, if Signal

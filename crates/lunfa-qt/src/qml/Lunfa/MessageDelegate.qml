@@ -35,7 +35,9 @@ Item {
     // View-once media (#38): {state: "unopened" | "viewed", media: "photo" | "video" | "media"}.
     readonly property var viewOnce: more.viewOnce !== undefined ? more.viewOnce : null
     readonly property bool canOpenOnce: viewOnce !== null && viewOnce.state === "unopened" && viewOnce.media === "photo"
+    // Ours can't be opened, so it says what went rather than "Viewed".
     readonly property string viewOnceText: viewOnce === null ? ""
+        : mine ? (viewOnce.media === "video" ? qsTr("View-once video") : qsTr("View-once photo"))
         : viewOnce.state === "viewed" ? qsTr("Viewed")
         : viewOnce.media === "photo" ? qsTr("View photo")
         : viewOnce.media === "video" ? qsTr("View-once video: open it on your phone")
