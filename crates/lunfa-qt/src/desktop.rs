@@ -2,7 +2,7 @@
 //! [`crate::notify::Notifications`] decides.
 //!
 //! - [`TrayNotifier`]: the tray icon's message (`SystemTrayIcon.showMessage` in QML). It's
-//!   a fallback for Windows and macOS until Lunfa has an app identity for native toasts
+//!   a fallback for Windows and macOS until Lunfa shows native toasts there
 //!   (D3, #24; packaging, #49), and for Linux desktops with no notification service.
 //!   It shows one message at a time and can't close one.
 //! - `dbus::DbusNotifier` (Linux): `org.freedesktop.Notifications` over the session bus,
@@ -237,6 +237,8 @@ pub(crate) mod dbus {
             let actions = [DEFAULT_ACTION, "Open"];
             let mut hints: HashMap<&str, Variant<'_>> = HashMap::new();
             hints.insert("category", Variant::from("im.received"));
+            // Which app this is, so the server shows Lunfa's icon and settings (D3).
+            hints.insert("desktop-entry", Variant::from(crate::identity::APP_ID));
             // The sound theme's message sound, or silence: a server that plays sounds of its
             // own (GNOME, KDE) follows the person's switch. Many (mako, dunst) play none.
             if toast.sound {

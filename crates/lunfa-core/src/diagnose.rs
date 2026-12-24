@@ -8,7 +8,7 @@ use std::path::Path;
 
 use crate::db::APP_DB_FILE;
 use crate::ids::AccountId;
-use crate::secrets::{SecretName, SecretStore, has_app_db_key, unlock};
+use crate::secrets::{SecretName, SecretStore, has_app_db_key, keyring_locked, unlock};
 use crate::server::Server;
 use crate::storage::account_dir;
 
@@ -82,7 +82,16 @@ pub async fn keyring_checks(
     match unlock(store).await {
         Ok(()) => checks.push(Check::ok("keyring", "opened and unlocked")),
         Err(err) => {
-            checks.push(Check::fail("keyring", err.to_string()));
+            let text = if keyring_locked(store).await == Some(true) {
+                format!(
+                    "the keyring is locked and was not unlocked ({err}). Unlock it in your \
+                     keyring app (GNOME Keyring: Passwords and Keys; KeePassXC: open its \
+                     database); Lunfa goes on by itself once it is unlocked"
+                )
+            } else {
+                err.to_string()
+            };
+            checks.push(Check::fail("keyring", text));
             return checks;
         }
     }
@@ -215,6 +224,8 @@ mod tests {
     struct Scripted {
         preflight_fails: bool,
         unlock_fails: bool,
+        /// What `is_locked` says.
+        locked: Option<bool>,
         unlocks: std::sync::atomic::AtomicUsize,
         inner: MemorySecretStore,
     }
@@ -240,6 +251,9 @@ mod tests {
             } else {
                 Ok(())
             }
+        }
+        async fn is_locked(&self) -> Result<Option<bool>, crate::secrets::StoreError> {
+            Ok(self.locked)
         }
         async fn get(
             &self,
@@ -283,6 +297,23 @@ mod tests {
             "no keyring or account lines after a failed pre-flight"
         );
         assert_eq!(store.unlocks.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_locked_keyring_is_named_in_plain_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Scripted {
+            unlock_fails: true,
+            locked: Some(true),
+            ..Scripted::default()
+        };
+        let checks = keyring_checks(&store, Server::Staging, dir.path()).await;
+        let last = lines(&checks).pop().unwrap();
+        assert!(
+            last.starts_with("FAIL  keyring: the keyring is locked and was not unlocked"),
+            "{last}"
+        );
+        assert!(last.contains("goes on by itself"), "{last}");
     }
 
     #[tokio::test]
