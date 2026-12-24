@@ -3,12 +3,14 @@
 use std::path::{Path, PathBuf};
 
 use futures::channel::oneshot;
+use lunfa_core::db::DbKey;
 use lunfa_core::{AccountId, AccountSummary, BackendError, Server};
 use presage::Manager;
 use presage::libsignal_service::configuration::SignalServers;
 use presage::model::identity::OnNewIdentity;
 use presage::store::{ContentsStore as _, StateStore};
 use presage_store_sqlite::SqliteStore;
+use sqlx::sqlite::SqliteConnectOptions;
 
 use crate::store_file::{self, State, StoreFile};
 use crate::{PresageBackend, transfer};
@@ -68,9 +70,16 @@ impl PresageBackend {
         // presage's link_secondary_device starts by wiping the store's registration, so
         // a new link always takes a slot with no linked account.
         let account = self.free_slot().await?;
-        self.linked_this_run.borrow_mut().insert(account.clone());
-        let path = self.store_path(&account);
-        let store = Self::open_store(&path).await?;
+        // With the key handed over first (Backend::link_slot), the store is encrypted
+        // from its first write. Without it, it stays plain until the next start.
+        let file = self.store_file(&account);
+        let store = match &file.key {
+            Some(key) => Self::open_new_store(&file.path, key).await?,
+            None => {
+                self.linked_this_run.borrow_mut().insert(account.clone());
+                Self::open_store(&file.path).await?
+            }
+        };
 
         let (url_tx, url_rx) = oneshot::channel();
         let link = Manager::link_secondary_device(
@@ -170,6 +179,34 @@ impl PresageBackend {
     /// Opens an existing store, with its key when it is encrypted.
     pub(crate) async fn open_store_file(file: &StoreFile) -> Result<SqliteStore, BackendError> {
         let options = file.options()?.foreign_keys(true);
+        SqliteStore::open_with_options(options, OnNewIdentity::Trust)
+            .await
+            .map_err(|err| BackendError::new(format!("could not open the account store: {err}")))
+    }
+
+    /// Opens a store to link into, encrypted with `key`: created encrypted if missing,
+    /// and a plain one left by an earlier try encrypted first.
+    pub(crate) async fn open_new_store(
+        path: &Path,
+        key: &DbKey,
+    ) -> Result<SqliteStore, BackendError> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|err| {
+                BackendError::new(format!("could not create the account directory: {err}"))
+            })?;
+        }
+        if store_file::state(path)? == State::Plain && !store_file::encrypt(path, key).await? {
+            return Err(BackendError::new(
+                "could not encrypt the store an earlier link left behind",
+            ));
+        }
+        let options = store_file::keyed(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .foreign_keys(true),
+            key,
+        );
         SqliteStore::open_with_options(options, OnNewIdentity::Trust)
             .await
             .map_err(|err| BackendError::new(format!("could not open the account store: {err}")))

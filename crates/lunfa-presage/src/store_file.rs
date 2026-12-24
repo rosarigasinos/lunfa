@@ -21,8 +21,12 @@
 //! A failed try leaves `presage.sqlite.encrypt-failed` with the reason ([`failed`]), for
 //! `lunfa-cli --diagnose` ([`check`]); the next successful try removes it.
 //!
-//! A store linked during this run stays plain until the next start: linking happens
-//! before the account's app database (and so its key) exists.
+//! A new link is encrypted from its first write: the core opens the new account's app
+//! database before linking ([`lunfa_core::Backend::link_slot`]) and hands over the key,
+//! and the link opens the store with it ([`PresageBackend::open_new_store`]). Only if
+//! that database could not be opened does a link stay plain until the next start.
+//!
+//! [`PresageBackend::open_new_store`]: crate::PresageBackend::open_new_store
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

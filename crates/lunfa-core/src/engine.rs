@@ -1200,6 +1200,13 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 continue;
             }
             command => {
+                // A new account's database (and so its key) comes before the link, so the
+                // backend's own store is encrypted from its first write (#28).
+                if matches!(command, Command::LinkDevice { .. })
+                    && let Some(account) = backend.link_slot().await
+                {
+                    startup.open_linked(backend, &account, events, cancel).await;
+                }
                 // Progress must not wait on a slow reader inside the command, so it is
                 // queued without waiting; the queue holds EVENT_QUEUE events and progress
                 // is rare.
@@ -1280,7 +1287,9 @@ async fn load_attachment<B: Backend>(
 }
 
 impl<S: SecretStore> Startup<S> {
-    /// Opens a just-linked account's app database and hands it to the backend, so
+    /// Opens a new account's app database and hands it and its store key to the backend:
+    /// before the link when the backend names the slot ([`Backend::link_slot`]), so its
+    /// store is encrypted from the start, and again right after (a no-op then), so
     /// history that arrives with the link (Link & Sync) has somewhere to go. A failure is
     /// pushed as an error with no request id; the account stays linked.
     async fn open_linked<B: Backend>(
