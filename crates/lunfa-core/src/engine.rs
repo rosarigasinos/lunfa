@@ -416,6 +416,32 @@ pub async fn dispatch<B: Backend>(
                 Err(err) => backend_error(request_id, err),
             }
         }
+        Command::GetReadReceipts {
+            request_id,
+            account,
+        } => match backend.read_receipts(&account).await {
+            Ok(list) => Event::ReadReceipts {
+                request_id,
+                account,
+                signal: list.signal,
+                people: list.people,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
+        Command::SetReadReceipts {
+            request_id,
+            account,
+            chat,
+            on,
+        } => match backend.set_read_receipts(&account, &chat, on).await {
+            Ok(()) => Event::ReadReceiptsSet {
+                request_id,
+                account,
+                chat,
+                on,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
         Command::AcceptChat {
             request_id,
             account,

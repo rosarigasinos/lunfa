@@ -132,6 +132,8 @@ impl UiHub {
             Event::ChatTimerSet { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
+            // The read-receipt list (#85): its UI is on its own PR.
+            Event::ReadReceipts { .. } | Event::ReadReceiptsSet { .. } => {}
             Event::Scheduled {
                 request_id,
                 account,

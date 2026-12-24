@@ -54,6 +54,7 @@ mod mark_read;
 mod marks;
 mod mirror;
 mod mutes;
+mod receipts;
 mod receive;
 mod requests;
 mod send;
@@ -368,6 +369,22 @@ impl Backend for PresageBackend {
 
     async fn closed_to_sends(&self, account: &AccountId, chat: &ChatId) -> Option<&'static str> {
         Box::pin(self.closed_chat(account, chat)).await
+    }
+
+    async fn read_receipts(
+        &self,
+        account: &AccountId,
+    ) -> Result<lunfa_core::ReadReceipts, BackendError> {
+        Box::pin(self.receipt_list(account)).await
+    }
+
+    async fn set_read_receipts(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        on: bool,
+    ) -> Result<(), BackendError> {
+        Box::pin(self.set_receipt_person(account, chat, on)).await
     }
 
     async fn respond_to_chat(

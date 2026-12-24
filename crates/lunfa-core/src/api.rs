@@ -380,6 +380,30 @@ pub enum Command {
         #[serde(default)]
         seconds: Option<u32>,
     },
+    /// Ask an account's read-receipt list (#85) and its Signal setting. The answer is
+    /// [`Event::ReadReceipts`].
+    GetReadReceipts {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose list.
+        account: AccountId,
+    },
+    /// Put a person on the account's read-receipt list (#85), or take them off. With
+    /// Signal's read-receipt setting off, people on the list still get read receipts
+    /// for what we read in Lunfa, and we see their read ticks; with it on, everyone
+    /// does and the list changes nothing. Only what is read in Lunfa: the phone follows
+    /// Signal's setting. The answer is [`Event::ReadReceiptsSet`]. A group or Note to
+    /// Self answers `not_allowed`: the list holds people.
+    SetReadReceipts {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose list.
+        account: AccountId,
+        /// The person, by their direct chat.
+        chat: ChatId,
+        /// On the list or off it.
+        on: bool,
+    },
     /// Schedule a text for later (#39). Lunfa sends it itself at `send_at_ms`, while it
     /// runs: Signal's servers can't hold it. The answer is [`Event::Scheduled`]; when it
     /// goes out, [`Event::ScheduledSent`] is pushed with the message. A send that comes due
@@ -630,6 +654,8 @@ impl Command {
             | Self::DeleteChat { request_id, .. }
             | Self::SetTyping { request_id, .. }
             | Self::SetChatTimer { request_id, .. }
+            | Self::GetReadReceipts { request_id, .. }
+            | Self::SetReadReceipts { request_id, .. }
             | Self::ScheduleSend { request_id, .. }
             | Self::ListScheduled { request_id, .. }
             | Self::EditScheduled { request_id, .. }
@@ -889,6 +915,30 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seconds: Option<u32>,
     },
+    /// Answer to [`Command::GetReadReceipts`].
+    ReadReceipts {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// The account's Signal read-receipt setting, as the phone last said; `None`
+        /// until Lunfa has heard it. When it is on, the list changes nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal: Option<bool>,
+        /// The people on the list, by their direct chat.
+        people: Vec<ChatId>,
+    },
+    /// Answer to [`Command::SetReadReceipts`]: the list is saved.
+    ReadReceiptsSet {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// From the command.
+        on: bool,
+    },
     /// Answer to [`Command::SetTyping`].
     TypingSent {
         /// From the command.
@@ -1093,6 +1143,8 @@ impl Event {
             | Self::ChatDeleted { request_id, .. }
             | Self::TypingSent { request_id, .. }
             | Self::ChatTimerSet { request_id, .. }
+            | Self::ReadReceipts { request_id, .. }
+            | Self::ReadReceiptsSet { request_id, .. }
             | Self::Scheduled { request_id, .. }
             | Self::ScheduledSends { request_id, .. }
             | Self::ScheduleCancelled { request_id, .. }
@@ -1438,6 +1490,14 @@ impl CommandKind {
                 "Set or turn off a chat's disappearing-message timer.",
                 EventKind::ChatTimerSet,
             ),
+            Self::GetReadReceipts => (
+                "Ask an account's read-receipt list and its Signal read-receipt setting.",
+                EventKind::ReadReceipts,
+            ),
+            Self::SetReadReceipts => (
+                "Put a person on the read-receipt list (they get receipts with Signal's setting off), or take them off.",
+                EventKind::ReadReceiptsSet,
+            ),
             Self::ScheduleSend => (
                 "Schedule a text for later; Lunfa sends it while running (scheduled_sent is pushed then).",
                 EventKind::Scheduled,
@@ -1611,6 +1671,16 @@ impl CommandKind {
                 account: example_account(),
                 chat: example_chat(),
                 seconds: Some(CHAT_TIMER_EXAMPLE_S),
+            },
+            Self::GetReadReceipts => Command::GetReadReceipts {
+                request_id,
+                account: example_account(),
+            },
+            Self::SetReadReceipts => Command::SetReadReceipts {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                on: true,
             },
             Self::ScheduleSend => Command::ScheduleSend {
                 request_id,
