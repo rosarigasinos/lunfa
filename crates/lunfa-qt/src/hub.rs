@@ -85,6 +85,12 @@ enum Pending {
     },
     /// A voice note's bytes, to play.
     Voice(ThumbnailKey),
+    /// The lock screen's passphrase, being checked (#44).
+    Unlock,
+    /// Turning the app lock on or off, or a new passphrase (#44).
+    LockSetting,
+    /// Locking the window (#44).
+    LockNow,
 }
 
 /// Sets a member and emits its notify signal, only if the value changed.
@@ -108,6 +114,7 @@ mod attachments;
 mod chats;
 mod events;
 mod files;
+mod lock;
 mod messages;
 mod notifications;
 mod shortcuts;
@@ -281,6 +288,20 @@ pub(crate) struct UiHub {
     voice: Option<voice::Playing>,
     /// How long each voice note played so far lasts, so its row keeps saying.
     voice_durations: HashMap<ThumbnailKey, std::time::Duration>,
+    /// The app lock (#44): what covers the window, and its settings' state.
+    lock: crate::lock::LockView,
+    /// "" (nothing), "startup" (the passphrase opens the databases) or "locked".
+    lock_cover: String,
+    app_lock_enabled: bool,
+    lock_busy: bool,
+    lock_problem: String,
+    lock_setting_busy: bool,
+    lock_setting_problem: String,
+    /// Locking after a while without use (#44).
+    auto_lock: crate::lock::AutoLock,
+    /// Its minutes for QML; 0 is off.
+    auto_lock_minutes: i32,
+
     /// The voice note in `voice`, as `message\nattachment`; "" for none.
     voice_key: String,
     /// "", "loading", "playing" or "paused".
@@ -419,6 +440,15 @@ impl UiHub {
             speaker: Box::new(crate::voice::DeviceSpeaker::default()),
             voice: None,
             voice_durations: HashMap::new(),
+            lock: crate::lock::LockView::default(),
+            lock_cover: String::new(),
+            app_lock_enabled: false,
+            lock_busy: false,
+            lock_problem: String::new(),
+            lock_setting_busy: false,
+            lock_setting_problem: String::new(),
+            auto_lock: crate::lock::AutoLock::default(),
+            auto_lock_minutes: 0,
             voice_key: String::new(),
             voice_state: String::new(),
             voice_progress: 0.0,
@@ -730,6 +760,32 @@ impl UiHub {
     );
     // The voice note playing or paused (#33): its key (`message\nattachment`), its state
     // ("", "loading", "playing", "paused"), how far it is (0 to 1) and the time (`0:03`).
+    // The app lock (#44). `lockCover`: "" (nothing covers the window), "startup" (the
+    // passphrase opens the databases) or "locked". The rest are the lock screen's and the
+    // settings' state.
+    qproperty!("lockCover", Member = lock_cover, Notify = lock_changed);
+    qproperty!(
+        "appLockEnabled",
+        Member = app_lock_enabled,
+        Notify = lock_changed
+    );
+    qproperty!("lockBusy", Member = lock_busy, Notify = lock_changed);
+    qproperty!("lockProblem", Member = lock_problem, Notify = lock_changed);
+    qproperty!(
+        "lockSettingBusy",
+        Member = lock_setting_busy,
+        Notify = lock_changed
+    );
+    qproperty!(
+        "lockSettingProblem",
+        Member = lock_setting_problem,
+        Notify = lock_changed
+    );
+    qproperty!(
+        "autoLockMinutes",
+        Member = auto_lock_minutes,
+        Notify = lock_changed
+    );
     qproperty!("voiceKey", Member = voice_key, Notify = voice_changed);
     qproperty!("voiceState", Member = voice_state, Notify = voice_changed);
     qproperty!(
@@ -833,6 +889,8 @@ impl UiHub {
     fn viewer_changed(&mut self);
     #[qsignal]
     fn voice_changed(&mut self);
+    #[qsignal]
+    fn lock_changed(&mut self);
 
     /// A thumbnail arrived (`url`, a `data:` URL) or could not be loaded (`problem`). QML
     /// handlers must not call back into the hub: it is still busy.
@@ -885,6 +943,8 @@ impl UiHub {
         self.submit(Command::ListAccounts {
             request_id: accounts,
         });
+        let lock = self.request_id();
+        self.submit(Command::GetAppLock { request_id: lock });
     }
 
     /// Refreshes the time of the startup step under way; QML calls it while the startup
@@ -982,6 +1042,7 @@ impl UiHub {
     /// The composer's text and cursor changed: kept as the open chat's draft.
     #[qslot]
     fn set_draft(&mut self, text: String, cursor: i32) {
+        lock::note_activity(self);
         messages::set_draft(self, text, cursor);
     }
 
@@ -1221,6 +1282,64 @@ impl UiHub {
     #[qslot]
     fn voice_duration(&mut self, message: String, attachment: String) -> String {
         voice::voice_duration(self, message, attachment)
+    }
+
+    /// The lock screen's passphrase: opens the databases at startup, or unlocks the
+    /// window. `lockBusy` while it is checked; `lockProblem` says why it didn't work.
+    #[qslot]
+    fn unlock_app(&mut self, passphrase: String) {
+        lock::unlock_app(self, passphrase);
+    }
+
+    /// Locks the window now (Ctrl+L), when the app lock is on.
+    #[qslot]
+    fn lock_app(&mut self) {
+        lock::lock_app(self);
+    }
+
+    /// Turns the app lock on with this passphrase, typed twice. `lockSettingProblem`
+    /// says why not.
+    #[qslot]
+    fn enable_app_lock(&mut self, passphrase: String, repeat: String) {
+        lock::enable_app_lock(self, passphrase, repeat);
+    }
+
+    /// Replaces the app lock's passphrase.
+    #[qslot]
+    fn change_app_lock(&mut self, old: String, new: String, repeat: String) {
+        lock::change_app_lock(self, old, new, repeat);
+    }
+
+    /// Turns the app lock off; the keys go back to the keyring.
+    #[qslot]
+    fn disable_app_lock(&mut self, passphrase: String) {
+        lock::disable_app_lock(self, passphrase);
+    }
+
+    /// The settings dialog closed: forget its last problem.
+    #[qslot]
+    fn clear_lock_problem(&mut self) {
+        lock::clear_lock_problem(self);
+    }
+
+    /// Lock after `minutes` without use (one of the choices; 0 is off), and save it.
+    #[qslot]
+    fn set_auto_lock(&mut self, minutes: i32) {
+        lock::set_auto_lock(self, minutes);
+    }
+
+    /// The window was used (pointer, keys, focus): QML calls this, at most every few
+    /// seconds.
+    #[qslot]
+    fn note_activity(&mut self) {
+        lock::note_activity(self);
+    }
+
+    /// Locks the window if it has gone unused for the auto-lock time; QML calls this
+    /// every few seconds while it could happen.
+    #[qslot]
+    fn check_idle(&mut self) {
+        lock::check_idle(self);
     }
 
     /// QML calls this a few times a second while a voice note plays: moves its progress

@@ -334,6 +334,7 @@ mod attachments;
 mod basics;
 mod chats;
 mod files;
+mod lock;
 mod messages;
 mod notifications;
 mod shortcuts;

@@ -66,183 +66,207 @@ ApplicationWindow {
         window.hub.setViewing(window.viewingChat)
     }
 
+    // The page and, over it, the lock screen: what a screenshot saves (ScreenshotRun.qml).
     Item {
-        id: page
+        id: frame
         anchors.fill: parent
-        focus: true
 
-        // Type-to-search: a printable key that no field took goes to the chat search.
-        Keys.onPressed: (event) => {
-            if (event.text.length === 1 && event.text >= " " && event.text !== "?"
-                    && !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))) {
-                chatList.startSearch(event.text)
-                event.accepted = true
-            }
-        }
+        // Use of the window, for auto-lock: the pointer moving or pressing anywhere.
+        // Passive, so every item still gets its events.
+        HoverHandler { onPointChanged: window.noteUse() }
+        PointHandler { onActiveChanged: window.noteUse() }
 
-        // Two or more linked accounts: a rail to switch between them (#43).
-        AccountRail {
-            id: accountRail
-            readonly property var parsed: JSON.parse(window.hub.accountList)
-            visible: parsed.length > 1
-            anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
-            width: visible ? 64 : 0
-            accounts: parsed
-            onAccountPicked: (accountId) => window.hub.switchAccount(accountId)
-        }
-
-        ChatListPane {
-            id: chatList
-            anchors { left: accountRail.right; top: parent.top; bottom: parent.bottom }
-            width: Theme.listWidth
-            model: window.chats
-            currentChatId: window.hub.currentChatId
-            server: window.hub.server
-            demo: window.hub.backend.startsWith("demo")
-            emptyText: window.hub.accounts === "none linked"
-                ? qsTr("No Signal account is linked yet. Link one with:\nlunfa-cli link")
-                : (window.hub.chatCount === 0 && window.hub.accounts !== "…" ? qsTr("No chats yet") : "")
-            connection: window.hub.connection
-            historyKind: window.hub.historyKind
-            historyText: window.hub.historyText
-            historyProgress: window.hub.historyProgress
-            onHistoryDismissed: window.hub.dismissHistory()
-            connectionDetail: window.hub.startupErrors.length > 0 ? window.hub.startupErrors[0] : ""
-            onRetryRequested: window.hub.retryStartup()
-            onChatActivated: (chatId) => window.hub.openChat(chatId)
-            filterText: window.hub.chatFilter
-            onFilterEdited: (text) => window.hub.setChatFilter(text)
-            onListHovered: (hovered) => window.hub.setChatListHovered(hovered)
-            onFilterAccepted: window.hub.openFirstMatch()
-            onSettingsRequested: settingsScreen.open()
-        }
-
-        ConversationPane {
-            id: conversation
-            anchors { left: chatList.right; right: parent.right; top: parent.top; bottom: parent.bottom }
-            model: window.messages
-            chatId: window.hub.currentChatId
-            title: window.hub.currentChatTitle
-            kind: window.hub.currentChatKind
-            initials: window.hub.currentChatInitials
-            tint: window.hub.currentChatTint
-            unreadBadge: window.hub.currentChatBadge
-            muted: window.hub.currentChatMuted
-            hasOlder: window.hub.hasOlder
-            loadingOlder: window.hub.loadingOlder
-            atLatest: window.hub.atLatest
-            haveChats: window.hub.chatCount > 0
-            send: function (text) { return window.hub.sendText(text) }
-            onLoadOlderRequested: window.hub.loadOlder()
-            onLoadLatestRequested: window.hub.loadLatest()
-            onLoadNewerRequested: window.hub.loadNewer()
-            // Scrolled for the person (a restore, the unread line): what's on screen may
-            // now include the newest without viewingChat changing, so report it again.
-            onPlaced: window.hub.setViewing(window.viewingChat)
-            onJumpRequested: (key, from) => window.hub.jumpToQuote(key, from)
-            canJumpBack: window.hub.canJumpBack
-            onJumpBackRequested: window.hub.jumpBack()
-            editingText: window.hub.editingText
-            pickedFiles: JSON.parse(window.hub.pickedFiles)
-            onAttachRequested: attachDialog.open()
-            onFileRemoved: (index) => window.hub.removeFile(index)
-            onFilesDropped: (urls) => window.hub.addFiles(urls)
-            editLast: function () { return window.hub.editLast() }
-            onEditCancelled: window.hub.cancelEdit()
-            thumbnail: function (message, attachment) { return window.hub.attachmentThumbnail(message, attachment) }
-            problem: function (message, attachment) { return window.hub.attachmentProblem(message, attachment) }
-            onRetryRequested: (message, attachment) => window.hub.retryAttachment(message, attachment)
-            onPictureOpened: (message, attachment) => window.hub.openPicture(message, attachment)
-            onSaveRequested: (message, attachment) => saveDialog.ask(message, attachment)
-            voiceKey: window.hub.voiceKey
-            voiceState: window.hub.voiceState
-            voiceProgress: window.hub.voiceProgress
-            voiceTime: window.hub.voiceTime
-            voiceDuration: function (message, attachment) { return window.hub.voiceDuration(message, attachment) }
-            onVoiceToggled: (message, attachment) => window.hub.toggleVoice(message, attachment)
-            onDraftEdited: (text, cursor) => window.hub.setDraft(text, cursor)
-            onScrollAnchorChanged: (key, offset) => window.hub.setScrollAnchor(key, offset)
-        }
-
-        ShortcutsSheet {
-            id: shortcutsSheet
-            ids: window.hub.shortcutIds
-            labels: window.hub.shortcutLabels
-            keys: window.hub.shortcutKeys
-        }
-
-        PictureViewer {
-            id: viewer
+        Item {
+            id: page
             anchors.fill: parent
-            z: 10
-            open: window.hub.viewerOpen
-            source: window.hub.viewerSource
-            preview: window.hub.viewerPreview
-            problem: window.hub.viewerProblem
-            pictureWidth: window.hub.viewerWidth
-            pictureHeight: window.hub.viewerHeight
-            placeholder: window.hub.viewerColor
-            onCloseRequested: window.hub.closeViewer()
-            onOpenChanged: if (open) forceActiveFocus()
-            onSaveRequested: {
-                const keys = window.hub.viewerKeys()
-                if (keys.length === 2)
-                    saveDialog.ask(keys[0], keys[1])
+            focus: true
+            // The app lock covers everything (#44): not drawn at all, so nothing shows through.
+            visible: window.hub.lockCover === ""
+
+            // Type-to-search: a printable key that no field took goes to the chat search.
+            Keys.onPressed: (event) => {
+                if (event.text.length === 1 && event.text >= " " && event.text !== "?"
+                        && !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))) {
+                    chatList.startSearch(event.text)
+                    event.accepted = true
+                }
+            }
+
+            // Two or more linked accounts: a rail to switch between them (#43).
+            AccountRail {
+                id: accountRail
+                readonly property var parsed: JSON.parse(window.hub.accountList)
+                visible: parsed.length > 1
+                anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
+                width: visible ? 64 : 0
+                accounts: parsed
+                onAccountPicked: (accountId) => window.hub.switchAccount(accountId)
+            }
+
+            ChatListPane {
+                id: chatList
+                anchors { left: accountRail.right; top: parent.top; bottom: parent.bottom }
+                width: Theme.listWidth
+                model: window.chats
+                currentChatId: window.hub.currentChatId
+                server: window.hub.server
+                demo: window.hub.backend.startsWith("demo")
+                emptyText: window.hub.accounts === "none linked"
+                    ? qsTr("No Signal account is linked yet. Link one with:\nlunfa-cli link")
+                    : (window.hub.chatCount === 0 && window.hub.accounts !== "…" ? qsTr("No chats yet") : "")
+                connection: window.hub.connection
+                historyKind: window.hub.historyKind
+                historyText: window.hub.historyText
+                historyProgress: window.hub.historyProgress
+                onHistoryDismissed: window.hub.dismissHistory()
+                connectionDetail: window.hub.startupErrors.length > 0 ? window.hub.startupErrors[0] : ""
+                onRetryRequested: window.hub.retryStartup()
+                onChatActivated: (chatId) => window.hub.openChat(chatId)
+                filterText: window.hub.chatFilter
+                onFilterEdited: (text) => window.hub.setChatFilter(text)
+                onListHovered: (hovered) => window.hub.setChatListHovered(hovered)
+                onFilterAccepted: window.hub.openFirstMatch()
+                onSettingsRequested: settingsScreen.open()
+            }
+
+            ConversationPane {
+                id: conversation
+                anchors { left: chatList.right; right: parent.right; top: parent.top; bottom: parent.bottom }
+                model: window.messages
+                chatId: window.hub.currentChatId
+                title: window.hub.currentChatTitle
+                kind: window.hub.currentChatKind
+                initials: window.hub.currentChatInitials
+                tint: window.hub.currentChatTint
+                unreadBadge: window.hub.currentChatBadge
+                muted: window.hub.currentChatMuted
+                hasOlder: window.hub.hasOlder
+                loadingOlder: window.hub.loadingOlder
+                atLatest: window.hub.atLatest
+                haveChats: window.hub.chatCount > 0
+                send: function (text) { return window.hub.sendText(text) }
+                onLoadOlderRequested: window.hub.loadOlder()
+                onLoadLatestRequested: window.hub.loadLatest()
+                onLoadNewerRequested: window.hub.loadNewer()
+                // Scrolled for the person (a restore, the unread line): what's on screen may
+                // now include the newest without viewingChat changing, so report it again.
+                onPlaced: window.hub.setViewing(window.viewingChat)
+                onJumpRequested: (key, from) => window.hub.jumpToQuote(key, from)
+                canJumpBack: window.hub.canJumpBack
+                onJumpBackRequested: window.hub.jumpBack()
+                editingText: window.hub.editingText
+                pickedFiles: JSON.parse(window.hub.pickedFiles)
+                onAttachRequested: attachDialog.open()
+                onFileRemoved: (index) => window.hub.removeFile(index)
+                onFilesDropped: (urls) => window.hub.addFiles(urls)
+                editLast: function () { return window.hub.editLast() }
+                onEditCancelled: window.hub.cancelEdit()
+                thumbnail: function (message, attachment) { return window.hub.attachmentThumbnail(message, attachment) }
+                problem: function (message, attachment) { return window.hub.attachmentProblem(message, attachment) }
+                onRetryRequested: (message, attachment) => window.hub.retryAttachment(message, attachment)
+                onPictureOpened: (message, attachment) => window.hub.openPicture(message, attachment)
+                onSaveRequested: (message, attachment) => saveDialog.ask(message, attachment)
+                voiceKey: window.hub.voiceKey
+                voiceState: window.hub.voiceState
+                voiceProgress: window.hub.voiceProgress
+                voiceTime: window.hub.voiceTime
+                voiceDuration: function (message, attachment) { return window.hub.voiceDuration(message, attachment) }
+                onVoiceToggled: (message, attachment) => window.hub.toggleVoice(message, attachment)
+                onDraftEdited: (text, cursor) => window.hub.setDraft(text, cursor)
+                onScrollAnchorChanged: (key, offset) => window.hub.setScrollAnchor(key, offset)
+            }
+
+            ShortcutsSheet {
+                id: shortcutsSheet
+                ids: window.hub.shortcutIds
+                labels: window.hub.shortcutLabels
+                keys: window.hub.shortcutKeys
+            }
+
+            PictureViewer {
+                id: viewer
+                anchors.fill: parent
+                z: 10
+                open: window.hub.viewerOpen
+                source: window.hub.viewerSource
+                preview: window.hub.viewerPreview
+                problem: window.hub.viewerProblem
+                pictureWidth: window.hub.viewerWidth
+                pictureHeight: window.hub.viewerHeight
+                placeholder: window.hub.viewerColor
+                onCloseRequested: window.hub.closeViewer()
+                onOpenChanged: if (open) forceActiveFocus()
+                onSaveRequested: {
+                    const keys = window.hub.viewerKeys()
+                    if (keys.length === 2)
+                        saveDialog.ask(keys[0], keys[1])
+                }
+            }
+
+            // 📎: pick files to send in the open chat (#35).
+            FileDialog {
+                id: attachDialog
+                title: qsTr("Send files")
+                fileMode: FileDialog.OpenFiles
+                onAccepted: window.hub.addFiles(attachDialog.selectedFiles.map(u => u.toString()).join("\n"))
+            }
+
+            // Save as… (#33): asks where, starting in Downloads with the attachment's own
+            // name, then the hub fetches the whole file and writes it there.
+            FileDialog {
+                id: saveDialog
+                property string messageKey: ""
+                property string attachmentKey: ""
+                title: qsTr("Save as")
+                fileMode: FileDialog.SaveFile
+
+                function ask(messageKey, attachmentKey) {
+                    const name = window.hub.attachmentSaveName(messageKey, attachmentKey)
+                    if (name.length === 0)
+                        return
+                    saveDialog.messageKey = messageKey
+                    saveDialog.attachmentKey = attachmentKey
+                    saveDialog.currentFolder = StandardPaths.writableLocation(StandardPaths.DownloadLocation)
+                    saveDialog.selectedFile = saveDialog.currentFolder + "/" + encodeURIComponent(name)
+                    saveDialog.open()
+                }
+
+                onAccepted: window.hub.saveAttachment(saveDialog.messageKey, saveDialog.attachmentKey,
+                                                      saveDialog.selectedFile.toString())
+            }
+
+            SettingsScreen {
+                id: settingsScreen
+                hub: window.hub
+            }
+
+            // Covers the window while there is nothing to show yet, or startup failed. A fast
+            // start never shows it: it waits a moment first, unless something failed.
+            StartupScreen {
+                id: startupScreen
+                anchors.fill: parent
+                visible: window.hub.startupBlocking && (startupDelay.elapsed || window.hub.startupErrors.length > 0)
+                step: window.hub.startupStep
+                stepMs: window.hub.startupStepMs
+                errors: window.hub.startupErrors
+                failed: window.hub.startupFailed
+                errorStep: window.hub.startupErrorStep
+                log: window.hub.startupLog
+                onContinueRequested: window.hub.continueStartup()
+                onRetryRequested: window.hub.retryStartup()
+                onLogRequested: window.hub.showLog()
             }
         }
 
-        // Save as… (#33): asks where, starting in Downloads with the attachment's own
-        // name, then the hub fetches the whole file and writes it there.
-        FileDialog {
-            id: saveDialog
-            property string messageKey: ""
-            property string attachmentKey: ""
-            title: qsTr("Save as")
-            fileMode: FileDialog.SaveFile
-
-            function ask(messageKey, attachmentKey) {
-                const name = window.hub.attachmentSaveName(messageKey, attachmentKey)
-                if (name.length === 0)
-                    return
-                saveDialog.messageKey = messageKey
-                saveDialog.attachmentKey = attachmentKey
-                saveDialog.currentFolder = StandardPaths.writableLocation(StandardPaths.DownloadLocation)
-                saveDialog.selectedFile = saveDialog.currentFolder + "/" + encodeURIComponent(name)
-                saveDialog.open()
-            }
-
-            onAccepted: window.hub.saveAttachment(saveDialog.messageKey, saveDialog.attachmentKey,
-                                                  saveDialog.selectedFile.toString())
-        }
-
-        // 📎: pick files to send in the open chat (#35).
-        FileDialog {
-            id: attachDialog
-            title: qsTr("Send files")
-            fileMode: FileDialog.OpenFiles
-            onAccepted: window.hub.addFiles(attachDialog.selectedFiles.map(u => u.toString()).join("\n"))
-        }
-
-        SettingsScreen {
-            id: settingsScreen
-            hub: window.hub
-        }
-
-        // Covers the window while there is nothing to show yet, or startup failed. A fast
-        // start never shows it: it waits a moment first, unless something failed.
-        StartupScreen {
-            id: startupScreen
+        // The app lock (#44): instead of everything else, while Lunfa is locked or startup
+        // needs the passphrase.
+        LockScreen {
             anchors.fill: parent
-            visible: window.hub.startupBlocking && (startupDelay.elapsed || window.hub.startupErrors.length > 0)
-            step: window.hub.startupStep
-            stepMs: window.hub.startupStepMs
-            errors: window.hub.startupErrors
-            failed: window.hub.startupFailed
-            errorStep: window.hub.startupErrorStep
-            log: window.hub.startupLog
-            onContinueRequested: window.hub.continueStartup()
-            onRetryRequested: window.hub.retryStartup()
-            onLogRequested: window.hub.showLog()
+            visible: !window.unlocked
+            cover: window.hub.lockCover
+            busy: window.hub.lockBusy
+            problem: window.hub.lockProblem
+            onUnlockRequested: (passphrase) => window.hub.unlockApp(passphrase)
         }
     }
 
@@ -256,48 +280,64 @@ ApplicationWindow {
         return keys.length > 0 ? keys.split(", ") : []
     }
 
+    // Shortcuts work only while nothing covers the window (the app lock, #44).
+    readonly property bool unlocked: window.hub.lockCover === ""
+
+    Shortcut {
+        sequences: window.keysFor("lock")
+        enabled: window.unlocked && window.hub.appLockEnabled
+        onActivated: window.hub.lockApp()
+    }
+
     // Typing in a text field: plain keys like "?" are text there, not shortcuts.
     readonly property bool typing: window.activeFocusItem !== null
         && window.activeFocusItem.hasOwnProperty("cursorPosition")
 
     Shortcut {
+        enabled: window.unlocked
         sequences: window.keysFor("next_chat")
         onActivated: window.hub.openAdjacentChat(1)
     }
     Shortcut {
+        enabled: window.unlocked
         sequences: window.keysFor("previous_chat")
         onActivated: window.hub.openAdjacentChat(-1)
     }
     Shortcut {
+        enabled: window.unlocked
         sequences: window.keysFor("search")
         onActivated: chatList.startSearch("")
     }
     Shortcut {
+        enabled: window.unlocked
         sequences: window.keysFor("recent_chat")
         onActivated: window.hub.walkRecentChats(false)
     }
     Shortcut {
+        enabled: window.unlocked
         sequences: window.keysFor("recent_chat_forward")
         onActivated: window.hub.walkRecentChats(true)
     }
     Shortcut {
+        enabled: window.unlocked
         sequences: window.keysFor("settings")
         onActivated: settingsScreen.opened ? settingsScreen.close() : settingsScreen.open()
     }
     Shortcut {
+        enabled: window.unlocked
         sequences: window.keysFor("shortcuts")
         onActivated: shortcutsSheet.opened ? shortcutsSheet.close() : shortcutsSheet.open()
     }
     Shortcut {
         sequence: "?"
-        enabled: !window.typing && !shortcutsSheet.opened && !settingsScreen.opened
+        enabled: window.unlocked && (!window.typing && !shortcutsSheet.opened && !settingsScreen.opened)
         onActivated: shortcutsSheet.open()
     }
     // Esc closes one layer at a time: the picture viewer, the error bar, then the chat.
     // The sheet and menus close themselves first.
     Shortcut {
         sequences: window.keysFor("close")
-        enabled: !shortcutsSheet.opened && !settingsScreen.opened
+        enabled: window.unlocked && (!shortcutsSheet.opened && !settingsScreen.opened)
         onActivated: {
             if (viewer.open)
                 window.hub.closeViewer()
@@ -447,6 +487,27 @@ ApplicationWindow {
         function onTrayMessage(title, body) { trayLoader.item.showMessage(title, body) }
     }
 
+    // Auto-lock (#44): the hub counts the time since the window was last used and
+    // locks it when the chosen time has passed. QML only reports use, at most every
+    // few seconds: the pointer (above), focus moving, the window coming to the front;
+    // typing counts in the hub (setDraft).
+    property real lastUseNote: 0
+    function noteUse() {
+        const now = Date.now()
+        if (now - lastUseNote < 5000)
+            return
+        lastUseNote = now
+        window.hub.noteActivity()
+    }
+    onActiveChanged: if (active) noteUse()
+    onActiveFocusItemChanged: noteUse()
+    Timer {
+        interval: 15000
+        repeat: true
+        running: window.unlocked && window.hub.appLockEnabled && window.hub.autoLockMinutes > 0
+        onTriggered: window.hub.checkIdle()
+    }
+
     // "14:05" turns into "Yesterday" at midnight.
     Timer {
         interval: 60000
@@ -458,7 +519,7 @@ ApplicationWindow {
     // Screenshot runs (`cargo smoke`): the mode's steps, then the picture.
     ScreenshotRun {
         appWindow: window
-        page: page
+        page: frame
         chatList: chatList
         conversation: conversation
         viewer: viewer
