@@ -324,8 +324,7 @@ async fn side(
     match item {
         Side::Text(text) => {
             save_chat(db, live.store(), &text.chat).await?;
-            save_text(db, live.store(), names, &text).await?;
-            crate::view_once::opened_on_arrival(db, live, updates, account, &text).await
+            save_text(db, live.store(), names, &text).await.map(|_| ())
         }
         Side::SendingFiles(text) => sending_files(db, live.store(), &text).await,
         Side::FilesFailed(id) => db
@@ -431,10 +430,27 @@ async fn remove_chat_for_me(
             tracing::info!(%account, "removed a chat deleted on another device");
         }
         ChatDeletePlan::Messages(ids) => {
-            for id in &ids {
-                remove_for_me(db, updates, account, id).await?;
+            // One transaction, then every update waits for room in the queue: past
+            // ~1000 a dropped tail would lose the chat row with its new preview (QA).
+            let removed = db.remove_messages(&ids).await.map_err(db_failed)?;
+            tracing::info!(%account, messages = removed.len(), "removed messages of a chat deleted on another device");
+            for message in removed {
+                let update = Update::MessageRemoved {
+                    account: account.clone(),
+                    chat: delete.chat.clone(),
+                    message,
+                };
+                if updates.send(update).await.is_err() {
+                    return Ok(());
+                }
             }
-            tracing::info!(%account, messages = ids.len(), "removed messages of a chat deleted on another device");
+            if let Some(chat) = db.chat(&delete.chat).await.map_err(db_failed)? {
+                let update = Update::ChatUpdated {
+                    account: account.clone(),
+                    chat,
+                };
+                let _ = updates.send(update).await;
+            }
         }
     }
     Ok(())
@@ -678,8 +694,9 @@ fn new_extras(text: &Text) -> NewExtras {
         mentions: new_mentions(&text.mentions),
         expire_timer_s: text.expire_timer_s,
         view_once: text.view_once,
-        // Ours can't be opened: viewed from the start, saved with no attachments.
-        viewed: text.view_once && text.from_me,
+        // Ours can't be opened, nor one opened on another device before it came
+        // (`view_once::opened_before_arrival`): viewed from the start, no attachments.
+        viewed: text.view_once && (text.from_me || text.attachments.is_empty()),
     }
 }
 
@@ -973,6 +990,19 @@ mod tests {
     use super::*;
     use crate::PresageBackend;
     use crate::convert::tests::{ME, THEM, aci, content, content_to, data};
+
+    #[test]
+    fn view_once_media_with_nothing_to_open_is_saved_opened() {
+        // Opened on another device before it came: the receive loop drops its
+        // attachment (`view_once::opened_before_arrival`), so nothing openable is saved.
+        let mut d = data("x", 5);
+        d.is_view_once = Some(true);
+        let text =
+            convert::text(&content(aci(THEM), ContentBody::DataMessage(d)), aci(ME)).unwrap();
+        assert!(text.view_once && text.attachments.is_empty());
+        let extras = new_extras(&text);
+        assert!(extras.view_once && extras.viewed);
+    }
 
     struct Fixture {
         _dir: tempfile::TempDir,

@@ -126,6 +126,10 @@ pub(crate) async fn run(
                                             person.as_str().to_owned(),
                                         );
                                     }
+                                    let text = crate::view_once::opened_before_arrival(
+                                        &live, &account, text,
+                                    )
+                                    .await;
                                     hand_over(&live, mirror::Side::Text(text.clone()));
                                     push_text(&live, &account, &updates, text).await
                                 }

@@ -914,6 +914,32 @@ impl AppDb {
         Ok(done.rows_affected() > 0)
     }
 
+    /// [`AppDb::remove_message`] for many messages at once, in one transaction: a chat
+    /// deleted on another device can name thousands. Returns the ones that were there.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written; nothing is removed then.
+    pub async fn remove_messages(&self, messages: &[MessageId]) -> Result<Vec<MessageId>, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let mut removed = Vec::new();
+        for message in messages {
+            let done = sqlx::query("DELETE FROM messages WHERE id = ?")
+                .bind(message.as_str())
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM pending_changes WHERE target = ?")
+                .bind(message.as_str())
+                .execute(&mut *tx)
+                .await?;
+            if done.rows_affected() > 0 {
+                removed.push(message.clone());
+            }
+        }
+        tx.commit().await?;
+        Ok(removed)
+    }
+
     /// Rewrites a call's line once its outcome is known, as "Missed voice call" (#32).
     /// Only a call row is touched, and only if its text changes. Returns whether it did.
     ///

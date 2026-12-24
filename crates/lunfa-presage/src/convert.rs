@@ -174,7 +174,8 @@ pub(crate) struct Text {
     /// The @mentions in `body`.
     pub(crate) mentions: Vec<RawMention>,
     /// Its attachments, in the sender's order (#166). View-once media keeps its one
-    /// photo or video, or none when it's ours: we can't open our own (#38).
+    /// photo or video, or none when it's ours (we can't open our own, #38) or was opened
+    /// on another device before it came: no attachment means opened.
     pub(crate) attachments: Vec<RawAttachment>,
     /// A disappearing message's timer, in seconds (#38).
     pub(crate) expire_timer_s: Option<u32>,
