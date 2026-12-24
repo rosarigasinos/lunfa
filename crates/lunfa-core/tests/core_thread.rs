@@ -866,6 +866,84 @@ mod startup {
     }
 
     #[test]
+    fn a_second_lunfa_on_the_same_data_waits_and_touches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        // The first Lunfa, holding the data.
+        let first = lunfa_core::storage::InstanceLock::try_acquire(dir.path())
+            .unwrap()
+            .unwrap();
+        let (core, events, mut rx) = start(dir.path(), MemorySecretStore::new());
+        let Some(Event::StartupState {
+            state: StartupState::Starting,
+            failure: Some(failure),
+            ..
+        }) = events.last()
+        else {
+            panic!("expected already_running, got {events:?}");
+        };
+        assert_eq!(failure.code, ErrorCode::AlreadyRunning);
+        assert!(failure.reason.contains("already running"), "{failure:?}");
+        // Nothing reaches the backend: no account is listed, no database made.
+        let mut pushed = Vec::new();
+        let answer = ask(
+            &core,
+            &mut rx,
+            Command::ListAccounts {
+                request_id: RequestId(1),
+            },
+            &mut pushed,
+        );
+        assert!(
+            matches!(
+                answer,
+                Event::Error {
+                    code: ErrorCode::AlreadyRunning,
+                    ..
+                }
+            ),
+            "{answer:?}"
+        );
+        assert!(!dir.path().join("acc-1").exists());
+        // Retry while it's still held: the same failure again.
+        let answer = ask(&core, &mut rx, retry(2), &mut pushed);
+        assert!(matches!(answer, Event::StartupState { .. }), "{answer:?}");
+        let again = until_ready_or_failed(&mut rx);
+        assert!(
+            matches!(again.last(), Some(Event::StartupState { failure: Some(f), .. }) if f.code == ErrorCode::AlreadyRunning),
+            "{again:?}"
+        );
+
+        // The first one quits: this one goes on by itself.
+        drop(first);
+        let rest = until_ready_or_failed(&mut rx);
+        assert_eq!(
+            states(&rest),
+            [
+                StartupState::Starting,
+                StartupState::Keyring,
+                StartupState::OpenDatabase,
+                StartupState::ShowCachedUi,
+                StartupState::Ready
+            ],
+            "{rest:?}"
+        );
+        assert!(dir.path().join("acc-1").join(APP_DB_FILE).exists());
+        // And now it holds the data against a third.
+        assert!(
+            lunfa_core::storage::InstanceLock::try_acquire(dir.path())
+                .unwrap()
+                .is_none()
+        );
+        core.shutdown().unwrap();
+        assert!(
+            lunfa_core::storage::InstanceLock::try_acquire(dir.path())
+                .unwrap()
+                .is_some(),
+            "let go at shutdown"
+        );
+    }
+
+    #[test]
     fn linking_opens_the_new_account_s_database() {
         let dir = tempfile::tempdir().unwrap();
         let plan = StartupPlan {
