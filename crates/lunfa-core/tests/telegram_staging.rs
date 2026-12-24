@@ -288,8 +288,14 @@ fn a_staged_import_is_kept_in_the_app_database_across_restarts() {
     let Event::TelegramStaged { batch, chats, .. } = answer else {
         panic!("{answer:?}");
     };
-    // This account has no Signal chats: everything stays local.
-    assert!(chats.iter().all(|c| c.choice == TelegramChoice::Local));
+    // This account has no Signal chats: everything stays local, but for empty chats,
+    // which are skipped.
+    assert!(chats.iter().all(|c| c.choice
+        == if c.messages == 0 {
+            TelegramChoice::Skip
+        } else {
+            TelegramChoice::Local
+        }));
     let (answer, _) = ask(
         &core,
         &mut events,
