@@ -1347,7 +1347,7 @@ impl Backend for FakeBackend {
         let c = chats
             .iter()
             .find(|c| &c.account == account && &c.summary.id == chat)?;
-        closed_to_sends(&c.summary)
+        c.summary.closed_to_sends()
     }
 
     async fn respond_to_chat(
@@ -1716,17 +1716,6 @@ const LIVE_LINES: &[&str] = &[
 
 const REACTION_EMOJI: &[&str] = &["❤️", "😂", "👍", "🔥"];
 const REPLY_LINES: &[&str] = &["Dale 👍", "jaja sí", "Ahí te contesto", "Buenísimo", "Ok!"];
-
-/// Why nothing may be sent to a chat now (#208), if so.
-fn closed_to_sends(chat: &ChatSummary) -> Option<&'static str> {
-    if chat.blocked {
-        Some("this person is blocked: unblock them to send")
-    } else if chat.request {
-        Some("this is a message request: accept it to send")
-    } else {
-        None
-    }
-}
 
 fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
     ChatSummary {

@@ -156,6 +156,21 @@ pub struct ChatSummary {
     pub blocked: bool,
 }
 
+impl ChatSummary {
+    /// Why nothing may be sent to this chat now, if so (#208): it is a message request
+    /// not yet accepted, or its person is blocked.
+    #[must_use]
+    pub fn closed_to_sends(&self) -> Option<&'static str> {
+        if self.blocked {
+            Some("this person is blocked: unblock them to send")
+        } else if self.request {
+            Some("this is a message request: accept it to send")
+        } else {
+            None
+        }
+    }
+}
+
 /// [`ChatSummary::muted_until_ms`] for a chat muted until it's unmuted: Signal's
 /// `i64::MAX`.
 pub const MUTED_FOREVER_MS: u64 = 9_223_372_036_854_775_807;

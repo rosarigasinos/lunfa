@@ -70,8 +70,13 @@ impl AppDb {
                   WHERE u.chat = c.id AND u.from_me = 0 AND u.sent_at_ms > c.read_up_to_ms \
                     AND u.kind NOT IN ('group_update', 'call')) \
                      AS unread, \
-                 m.seq AS last_seq, m.body, a.content_type, a.voice_note \
+                 m.seq AS last_seq, m.body, a.content_type, a.voice_note, \
+                 coalesce(k.blocked, 0) AS blocked, \
+                 (c.kind = 'direct' AND NOT coalesce(k.accepted, 0) AND NOT EXISTS ( \
+                     SELECT 1 FROM messages s WHERE s.chat = c.id AND s.from_me = 1 \
+                       AND s.kind != 'group_update')) AS request \
              FROM chats c \
+             LEFT JOIN chat_consent k ON k.chat = c.id \
              LEFT JOIN messages m ON m.seq = ( \
                  SELECT seq FROM messages WHERE chat = c.id \
                  ORDER BY sent_at_ms DESC, seq DESC LIMIT 1) \
@@ -498,8 +503,9 @@ fn chat_summary(row: &SqliteRow) -> Result<ChatSummary, DbError> {
             .transpose()?,
         draft: row.try_get("draft")?,
         scroll_anchor: scroll_anchor(row)?,
-        request: false,
-        blocked: false,
+        // A blocked chat isn't a request any more: blocking answers it.
+        request: row.try_get::<bool, _>("request")? && !row.try_get::<bool, _>("blocked")?,
+        blocked: row.try_get("blocked")?,
     })
 }
 

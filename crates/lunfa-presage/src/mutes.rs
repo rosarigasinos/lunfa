@@ -8,13 +8,14 @@
 //! - whenever our phone says the Storage Service changed (`FetchLatest` with type
 //!   `STORAGE_MANIFEST`), as presage itself does.
 //!
-//! A changed mute goes into the app database and the chat's row is pushed again.
+//! A changed mute goes into the app database and the chat's row is pushed again. The
+//! same records say who we accepted or blocked (#208, see `requests.rs`).
 //! Lunfa never writes the Storage Service: muting from Lunfa is #54.
 //!
 //! Logs carry counts only.
 
 use lunfa_core::chat::MUTED_FOREVER_MS;
-use lunfa_core::db::AppDb;
+use lunfa_core::db::{AppDb, Consent};
 use lunfa_core::{AccountId, ChatId, Update};
 use presage::libsignal_service::StorageService;
 use presage::libsignal_service::content::{Content, ContentBody};
@@ -75,8 +76,36 @@ pub(crate) fn mutes(records: Vec<StorageRecord>) -> Vec<(Chat, Option<u64>)> {
         .collect()
 }
 
-/// Reads every contact's and group's mute from the Storage Service.
-async fn read(live: &Handle) -> Result<Vec<(Chat, Option<u64>)>, String> {
+/// Who each contact record says we accepted (`whitelisted`, Signal's profile sharing)
+/// or blocked (#208). Records that say neither are left out, as are ones with no ACI.
+pub(crate) fn consents(records: &[StorageRecord]) -> Vec<(ChatId, Consent)> {
+    records
+        .iter()
+        .filter_map(|record| {
+            let Some(storage_record::Record::Contact(contact)) = &record.record else {
+                return None;
+            };
+            let consent = Consent {
+                accepted: contact.whitelisted,
+                blocked: contact.blocked,
+            };
+            if consent == Consent::default() {
+                return None;
+            }
+            let aci = Uuid::from_slice(&contact.aci_binary)
+                .ok()
+                .or_else(|| Uuid::parse_str(&contact.aci).ok())?;
+            Some((Chat::Direct(Aci::from(aci).into()).id()?, consent))
+        })
+        .collect()
+}
+
+/// What [`read`] finds: each chat's mute, and who was accepted or blocked.
+type Found = (Vec<(Chat, Option<u64>)>, Vec<(ChatId, Consent)>);
+
+/// Reads every contact's and group's mute, and who was accepted or blocked, from the
+/// Storage Service.
+async fn read(live: &Handle) -> Result<Found, String> {
     let master_key = live
         .manager
         .store()
@@ -100,14 +129,16 @@ async fn read(live: &Handle) -> Result<Vec<(Chat, Option<u64>)>, String> {
         .map(|id| id.raw.clone())
         .collect();
     let mut found = Vec::new();
+    let mut consents = Vec::new();
     for chunk in ids.chunks(READ_CHUNK) {
         let records = storage
             .read_items(chunk.to_vec(), Some(&manifest.record_ikm))
             .await
             .map_err(|err| format!("could not read Storage Service records: {err}"))?;
+        consents.extend(self::consents(&records));
         found.extend(mutes(records));
     }
-    Ok(found)
+    Ok((found, consents))
 }
 
 /// Saves the mutes that changed and pushes those chats' rows again. Returns how many
@@ -155,10 +186,22 @@ pub(crate) async fn sync(live: Handle, account: AccountId, updates: mpsc::Sender
         return;
     };
     match read(&live).await {
-        Ok(found) => {
+        Ok((found, consents)) => {
             let read = found.len();
             let changed = apply(&db, &account, &updates, found).await;
             tracing::info!(%account, read, changed, "read chat mutes from the Storage Service");
+            let mut raised = Vec::new();
+            for (chat, consent) in consents {
+                match crate::requests::raise(&db, &chat, consent).await {
+                    Ok(true) => raised.push(chat),
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(error = %err, "could not save who was accepted or blocked")
+                    }
+                }
+            }
+            tracing::info!(%account, changed = raised.len(), "read accepted and blocked people from the Storage Service");
+            crate::requests::push_rows(&db, &account, &updates, &raised).await;
         }
         Err(err) => tracing::warn!(%account, error = %err, "could not read chat mutes"),
     }
