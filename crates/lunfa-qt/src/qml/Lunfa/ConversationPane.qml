@@ -16,6 +16,8 @@ Rectangle {
     property string kind: ""
     property string initials: ""
     property int tint: 0
+    // "typing…" or "Ana is typing…" under the title; "" for nobody (#37).
+    property string typing: ""
     property bool hasOlder: false
     property bool loadingOlder: false
     property bool atLatest: true
@@ -259,9 +261,14 @@ Rectangle {
 
             Text {
                 visible: text.length > 0
-                text: pane.kind === "group" ? qsTr("Group") : ""
-                color: Theme.secondary
+                text: pane.typing.length > 0 ? pane.typing : pane.kind === "group" ? qsTr("Group") : ""
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                width: parent.width
+                color: pane.typing.length > 0 ? Theme.accent : Theme.secondary
                 font.pixelSize: Theme.fontSmall
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
             }
         }
 

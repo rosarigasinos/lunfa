@@ -126,6 +126,7 @@ ApplicationWindow {
             kind: window.hub.currentChatKind
             initials: window.hub.currentChatInitials
             tint: window.hub.currentChatTint
+            typing: window.hub.currentChatTyping
             unreadBadge: window.hub.currentChatBadge
             muted: window.hub.currentChatMuted
             hasOlder: window.hub.hasOlder

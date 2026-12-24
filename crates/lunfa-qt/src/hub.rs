@@ -62,6 +62,8 @@ enum Pending {
     },
     /// An edit of one of our messages.
     Edit,
+    /// Telling a chat we type, or stopped (#37).
+    Typing,
     /// A send, shown at once as the local echo `local`.
     Send {
         local: MessageId,
@@ -109,6 +111,7 @@ mod messages;
 mod notifications;
 mod shortcuts;
 mod startup;
+mod typing;
 mod voice;
 
 use notifications::NoNotifier;
@@ -186,6 +189,10 @@ pub(crate) struct UiHub {
     restore_scroll: Option<(MessageId, i32)>,
     /// A page of newer messages is on its way (after a jump).
     loading_newer: bool,
+    /// The chat we told we are typing in (#37), if any.
+    typing_to: Option<typing::TypingTo>,
+    /// Who is typing to us, per chat.
+    typists: typing::Typists,
     /// The message the composer is editing (Up in an empty composer), in the open chat.
     editing: Option<MessageId>,
     /// The replies we jumped from to their quotes, newest last: the ↓ button walks back
@@ -229,6 +236,7 @@ pub(crate) struct UiHub {
     current_chat_tint: i32,
     current_chat_badge: String,
     current_chat_muted: bool,
+    current_chat_typing: String,
     has_older: bool,
     loading_older: bool,
     at_latest: bool,
@@ -342,6 +350,8 @@ impl UiHub {
             chat_state_loaded: HashSet::new(),
             restore_scroll: None,
             loading_newer: false,
+            typing_to: None,
+            typists: HashMap::new(),
             editing: None,
             jump_returns: Vec::new(),
             chat_filter: String::new(),
@@ -379,6 +389,7 @@ impl UiHub {
             current_chat_tint: 0,
             current_chat_badge: String::new(),
             current_chat_muted: false,
+            current_chat_typing: String::new(),
             has_older: false,
             loading_older: false,
             at_latest: true,
@@ -606,6 +617,12 @@ impl UiHub {
     qproperty!(
         "currentChatMuted",
         Member = current_chat_muted,
+        Notify = current_chat_changed
+    );
+    // Who is typing in the open chat: "typing…", "Ana is typing…"; "" for nobody (#37).
+    qproperty!(
+        "currentChatTyping",
+        Member = current_chat_typing,
         Notify = current_chat_changed
     );
     // Older messages exist above the loaded ones.

@@ -24,6 +24,7 @@ pub(super) fn set_draft(hub: &mut UiHub, text: String, cursor: i32) {
     let Some(chat) = hub.timeline.chat().cloned() else {
         return;
     };
+    let text_now = text.clone();
     let changed = if text.is_empty() {
         hub.drafts.remove(&chat).is_some()
     } else {
@@ -32,6 +33,9 @@ pub(super) fn set_draft(hub: &mut UiHub, text: String, cursor: i32) {
             true
         }
     };
+    if changed {
+        hub.composer_typed(&text_now);
+    }
     if !changed {
         // Only the cursor moved: that isn't saved across restarts.
         if let Some(entry) = hub.drafts.get_mut(&chat) {
@@ -47,6 +51,7 @@ pub(super) fn set_draft(hub: &mut UiHub, text: String, cursor: i32) {
 pub(super) fn set_viewing(hub: &mut UiHub, viewing: bool) {
     hub.viewing = viewing;
     if !viewing {
+        hub.stop_typing();
         // The window lost focus, or is closing: keep what was typed.
         hub.save_chat_state();
     }
@@ -277,6 +282,7 @@ pub(super) fn send_text(hub: &mut UiHub, text: String) -> bool {
     }
     let ops = hub.timeline.add_newest(&*hub.clock, echo);
     hub.sink.messages(ops);
+    hub.typing_ended_by_send();
     let request_id = hub.request_id();
     hub.pending.insert(request_id, Pending::Send { local });
     hub.submit(Command::SendText {
@@ -417,6 +423,7 @@ impl UiHub {
     }
 
     pub(super) fn sync_window(&mut self) {
+        self.sync_typing_chat();
         // An edit belongs to its chat: switching chats ends it.
         if self
             .editing

@@ -337,4 +337,5 @@ mod messages;
 mod notifications;
 mod shortcuts;
 mod startup;
+mod typing;
 mod voice;

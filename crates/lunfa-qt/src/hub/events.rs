@@ -111,11 +111,18 @@ impl UiHub {
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}
             // The UI doesn't react or delete yet (composer work, M2).
-            Event::Reacted { .. }
-            | Event::MessageDeleted { .. }
-            | Event::MessageRemoved { .. }
-            | Event::TypingSent { .. }
-            | Event::Typing { .. } => {}
+            Event::Reacted { .. } | Event::MessageDeleted { .. } | Event::MessageRemoved { .. } => {
+            }
+            Event::TypingSent { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
+            Event::Typing {
+                account,
+                chat,
+                person,
+                name,
+                typing,
+            } => self.someone_typing(account, chat, person, name, typing),
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {
@@ -372,6 +379,11 @@ impl UiHub {
                     }
                     Some(Pending::LoadAround { .. }) if code == ErrorCode::NotFound => {
                         String::from("That message is no longer in this chat.")
+                    }
+                    // Typing is a courtesy: never an error bar for it.
+                    Some(Pending::Typing) => {
+                        tracing::debug!(?code, "set_typing failed");
+                        return;
                     }
                     Some(Pending::Edit) if code == ErrorCode::NotAllowed => {
                         format!("Couldn't edit the message: {message}")
