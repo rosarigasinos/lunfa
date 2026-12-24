@@ -10,6 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::chat::{ChatId, ChatSummary, MessageId};
+use crate::db::{AppDb, DbError, SearchFrom};
 use crate::ids::AccountId;
 
 /// The most results one page holds.
@@ -99,6 +100,142 @@ pub struct SearchPage {
     pub next: Option<String>,
 }
 
+/// A search as the core hands it to a backend without app databases (the demo).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchRequest {
+    /// What was typed.
+    pub query: String,
+    /// Only this account, or all.
+    pub account: Option<AccountId>,
+    /// The filters.
+    pub filters: SearchFilters,
+    /// The page to start after: a backend's own `next`, passed back unread by the core.
+    pub before: Option<String>,
+    /// At most this many messages.
+    pub limit: u32,
+}
+
+/// What a search found: matching chats (first page only) and a page of messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchResults {
+    /// Chats whose title matches.
+    pub chats: Vec<SearchChat>,
+    /// The messages.
+    pub page: SearchPage,
+}
+
+impl SearchFilters {
+    /// Whether nothing narrows the search.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Runs a search over the open app databases: each is asked for a page, and the pages
+/// are merged newest first.
+///
+/// # Errors
+///
+/// [`SearchError::BadCursor`] if `before` is not one of ours; [`SearchError::Db`] if a
+/// database cannot be read.
+pub(crate) async fn in_databases(
+    databases: &[(AccountId, AppDb)],
+    request: &SearchRequest,
+    now_ms: u64,
+) -> Result<SearchResults, SearchError> {
+    let cursor = match &request.before {
+        Some(text) => Some(Cursor::decode(text).ok_or(SearchError::BadCursor)?),
+        None => None,
+    };
+    let fts = fts_query(&request.query);
+    if fts.is_none() && request.filters.is_empty() {
+        return Ok(SearchResults::default());
+    }
+    let wanted = |id: &AccountId| request.account.as_ref().is_none_or(|a| a == id);
+    let mut found = Vec::new();
+    for (account, db) in databases.iter().filter(|(id, _)| wanted(id)) {
+        // Newest first by (time, account, row): at the cursor's own time, an account that
+        // sorts below the cursor's has all its rows still to come, one above has none.
+        let from = cursor.as_ref().map(|c| SearchFrom {
+            sent_at_ms: c.sent_at_ms,
+            seq: match account.cmp(&c.account) {
+                std::cmp::Ordering::Less => i64::MAX,
+                std::cmp::Ordering::Equal => c.seq,
+                std::cmp::Ordering::Greater => i64::MIN,
+            },
+        });
+        let rows = db
+            .search_messages(
+                fts.as_deref(),
+                &request.filters,
+                from,
+                request.limit.saturating_add(1),
+                now_ms,
+            )
+            .await?;
+        found.extend(rows.into_iter().map(|row| (account, row)));
+    }
+    found.sort_by(|(a, x), (b, y)| (y.sent_at_ms, *b, y.seq).cmp(&(x.sent_at_ms, *a, x.seq)));
+    let limit = usize::try_from(request.limit).unwrap_or(usize::MAX);
+    let more = found.len() > limit;
+    found.truncate(limit);
+    let next = found.last().filter(|_| more).map(|(account, row)| {
+        Cursor {
+            sent_at_ms: row.sent_at_ms,
+            account: (*account).clone(),
+            seq: row.seq,
+        }
+        .encode()
+    });
+    let hits = found
+        .into_iter()
+        .map(|(account, row)| SearchHit {
+            account: account.clone(),
+            chat: row.chat,
+            chat_title: row.chat_title,
+            message: row.id,
+            sender_name: row.sender_name,
+            from_me: row.from_me,
+            sent_at_ms: row.sent_at_ms,
+            snippet: row.snippet,
+            highlights: row.highlights,
+        })
+        .collect();
+    let mut chats = Vec::new();
+    let query = words(&request.query);
+    if cursor.is_none() && !query.is_empty() {
+        for (account, db) in databases.iter().filter(|(id, _)| wanted(id)) {
+            for chat in db.chats().await? {
+                if chats.len() >= SEARCH_CHATS_MAX {
+                    break;
+                }
+                if title_matches(&chat.title, &query) {
+                    chats.push(SearchChat {
+                        account: account.clone(),
+                        chat,
+                    });
+                }
+            }
+        }
+    }
+    Ok(SearchResults {
+        chats,
+        page: SearchPage { hits, next },
+    })
+}
+
+/// Why a search over the app databases failed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SearchError {
+    /// `before` is not a `next` this core gave.
+    #[error("before is not a next from an earlier page")]
+    BadCursor,
+    /// A database could not be read.
+    #[error(transparent)]
+    Db(#[from] DbError),
+}
+
 /// Where a page ends: the last hit's time, account and row. Opaque to the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Cursor {
@@ -122,12 +259,6 @@ impl Cursor {
             account,
             seq,
         })
-    }
-
-    /// Whether a hit sorts before this cursor (newest first: by time, then account, then
-    /// row, all descending), so it belongs to a later page.
-    pub(crate) fn is_after(&self, sent_at_ms: u64, account: &AccountId, seq: i64) -> bool {
-        (sent_at_ms, account, seq) < (self.sent_at_ms, &self.account, self.seq)
     }
 }
 
@@ -218,6 +349,45 @@ pub(crate) fn opening(body: &str) -> String {
     }
 }
 
+/// Where the words of `text` that start with a query word are, in chars: the demo's
+/// highlights, as FTS5 marks them.
+pub(crate) fn mark_words(text: &str, query: &[String]) -> Vec<[u32; 2]> {
+    let mut marks = Vec::new();
+    let mut word = String::new();
+    let mut start = 0u32;
+    let mut at = 0u32;
+    let mut close = |word: &mut String, start: u32, at: u32| {
+        if !word.is_empty() {
+            let folded = fold(word);
+            if query.iter().any(|q| folded.starts_with(q.as_str())) {
+                marks.push([start, at.saturating_sub(start)]);
+            }
+            word.clear();
+        }
+    };
+    for c in text.chars() {
+        if c.is_alphanumeric() {
+            if word.is_empty() {
+                start = at;
+            }
+            word.push(c);
+        } else {
+            close(&mut word, start, at);
+        }
+        at = at.saturating_add(1);
+    }
+    close(&mut word, start, at);
+    marks
+}
+
+/// Whether every query word starts some word of `text` (the demo's match).
+pub(crate) fn text_matches(text: &str, query: &[String]) -> bool {
+    let text = words(text);
+    query
+        .iter()
+        .all(|q| text.iter().any(|w| w.starts_with(q.as_str())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +421,17 @@ mod tests {
     }
 
     #[test]
+    fn the_demo_marks_words_by_prefix_in_chars() {
+        let q = words("cancion AYER");
+        assert_eq!(
+            mark_words("¿La canción de ayer?", &q),
+            vec![[4, 7], [15, 4]]
+        );
+        assert!(text_matches("¿La canción de ayer?", &q));
+        assert!(!text_matches("la canción", &q));
+    }
+
+    #[test]
     fn markers_become_char_offsets() {
         let (text, marks) = unmark("…la \u{2}canción\u{3} de \u{2}ayer\u{3}", '\u{2}', '\u{3}');
         assert_eq!(text, "…la canción de ayer");
@@ -258,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn cursors_round_trip_and_order_newest_first() {
+    fn cursors_round_trip() {
         let account = AccountId::try_from("acc-2").unwrap();
         let cursor = Cursor {
             sent_at_ms: 100,
@@ -267,12 +448,6 @@ mod tests {
         };
         assert_eq!(Cursor::decode(&cursor.encode()), Some(cursor.clone()));
         assert!(Cursor::decode("x~1~acc-1").is_none());
-        let acc1 = AccountId::try_from("acc-1").unwrap();
-        assert!(cursor.is_after(99, &account, 99));
-        assert!(cursor.is_after(100, &account, 6));
-        assert!(cursor.is_after(100, &acc1, 99));
-        assert!(!cursor.is_after(100, &account, 7));
-        assert!(!cursor.is_after(101, &acc1, 0));
     }
 
     #[test]

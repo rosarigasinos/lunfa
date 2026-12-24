@@ -145,6 +145,10 @@ impl UiHub {
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
+            // The search panel (#42) is the UI thread's; until then nothing asks.
+            Event::SearchResults { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
             Event::Typing {
                 account,
                 chat,

@@ -137,6 +137,10 @@ How imports work:
 - **Filters:** chat, sender, type (media, files, links, voice), date range and account.
   Every result opens in context.
 - **No hit cap.** FTS5 with a tokenizer that handles diacritics and CJK text.
+- **Built (#42, core):** the `search` command over every account's app database, word
+  prefixes and quoted phrases, all filters, pages newest first, matching chat titles.
+  Deleted and expired messages never show. Not yet: CJK words (needs a trigram index),
+  people without a chat, and transcripts (with voice-to-text).
 
 ## Scheduled and quiet sends
 
