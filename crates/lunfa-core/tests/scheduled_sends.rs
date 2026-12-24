@@ -414,3 +414,32 @@ fn with_databases_schedules_are_kept_in_the_account_s_database() {
     assert_eq!(scheduled.len(), 1, "no demo schedules with databases");
     core.shutdown().unwrap();
 }
+
+#[test]
+fn a_deleted_chat_takes_its_schedules_with_it() {
+    let (core, mut events) = start(FakeBackend::demo_static);
+    let mut pushed = Vec::new();
+    let before = list(&core, &mut events);
+    let in_chat = before.iter().filter(|s| s.chat == chat()).count();
+    assert!(in_chat > 0, "the demo schedules something in {}", chat());
+    let answer = ask(
+        &core,
+        &mut events,
+        Command::DeleteChat {
+            request_id: RequestId(7),
+            account: account(),
+            chat: chat(),
+        },
+        &mut pushed,
+    );
+    assert!(matches!(answer, Event::ChatDeleted { .. }), "{answer:?}");
+    wait_for(
+        &mut events,
+        &mut pushed,
+        |e| matches!(e, Event::ChatRemoved { chat: c, .. } if *c == chat()),
+    );
+    let after = list(&core, &mut events);
+    assert_eq!(after.len(), before.len() - in_chat);
+    assert!(after.iter().all(|s| s.chat != chat()));
+    core.shutdown().unwrap();
+}

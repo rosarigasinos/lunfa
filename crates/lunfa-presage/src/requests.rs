@@ -40,7 +40,18 @@ use crate::{PresageBackend, now_ms};
 
 /// How many of a deleted chat's newest messages a whole-chat delete names, as Signal
 /// Desktop sends (its `MAX_MESSAGE_COUNT` for conversation deletes is 5).
-const DELETE_NAMES: u32 = 5;
+const DELETE_NAMES: usize = 5;
+/// How many of the newest messages are looked through for those to name.
+const DELETE_LOOKS_AT: u32 = 100;
+
+/// The messages a whole-chat delete names, newest first, as (author, sent time).
+#[derive(Debug, Default)]
+struct Newest {
+    /// The newest of all.
+    all: Vec<(ServiceId, u64)>,
+    /// The newest with no disappearing timer.
+    lasting: Vec<(ServiceId, u64)>,
+}
 
 /// What our other devices said about who we talk to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,29 +273,30 @@ fn response_sync(aci: Aci, kind: message_request_response::Type) -> SyncMessage 
 }
 
 /// The sync that tells our other devices we deleted the whole chat with `aci`, naming
-/// its newest messages as (author, sent time) so they find it.
-fn delete_chat_sync(aci: Aci, newest: Vec<(ServiceId, u64)>) -> SyncMessage {
+/// its newest messages so they find it.
+fn delete_chat_sync(aci: Aci, newest: Newest) -> SyncMessage {
     let conversation = ConversationIdentifier {
         identifier: Some(conversation_identifier::Identifier::ThreadServiceId(
             aci.service_id_string(),
         )),
     };
-    let named: Vec<AddressableMessage> = newest
-        .into_iter()
-        .map(|(author, sent_at_ms)| AddressableMessage {
-            author: Some(addressable_message::Author::AuthorServiceId(
-                author.service_id_string(),
-            )),
-            sent_timestamp: Some(sent_at_ms),
-        })
-        .collect();
+    let name = |list: Vec<(ServiceId, u64)>| -> Vec<AddressableMessage> {
+        list.into_iter()
+            .map(|(author, sent_at_ms)| AddressableMessage {
+                author: Some(addressable_message::Author::AuthorServiceId(
+                    author.service_id_string(),
+                )),
+                sent_timestamp: Some(sent_at_ms),
+            })
+            .collect()
+    };
     SyncMessage {
         content: Some(sync_message::Content::DeleteForMe(DeleteForMe {
             conversation_deletes: vec![delete_for_me::ConversationDelete {
                 conversation: Some(conversation),
-                most_recent_messages: named.clone(),
+                most_recent_messages: name(newest.all),
                 is_full_delete: Some(true),
-                most_recent_non_expiring_messages: named,
+                most_recent_non_expiring_messages: name(newest.lasting),
             }],
             ..Default::default()
         })),
@@ -364,21 +376,29 @@ impl PresageBackend {
                 // It was accepted, maybe only by our answers, which go with it: keep it
                 // accepted, so their next message isn't a request.
                 consent.accepted = true;
+                // The newest few, and the newest few with no timer: the phone may have
+                // seen the disappearing ones go already.
                 let page = db
-                    .messages(chat, None, DELETE_NAMES)
+                    .messages(chat, None, DELETE_LOOKS_AT)
                     .await
                     .map_err(read_failed)?;
-                let newest = page
+                let named = |m: &lunfa_core::Message| {
+                    Some((
+                        convert::message_author(&m.id)?,
+                        convert::message_time(&m.id)?,
+                    ))
+                };
+                let newest = page.messages.iter().rev().filter_map(named);
+                let lasting = page
                     .messages
                     .iter()
                     .rev()
-                    .filter_map(|m| {
-                        Some((
-                            convert::message_author(&m.id)?,
-                            convert::message_time(&m.id)?,
-                        ))
-                    })
-                    .collect();
+                    .filter(|m| m.extras.expire_timer_s.is_none())
+                    .filter_map(named);
+                let newest = Newest {
+                    all: newest.take(DELETE_NAMES).collect(),
+                    lasting: lasting.take(DELETE_NAMES).collect(),
+                };
                 delete_chat_sync(aci, newest)
             }
         };

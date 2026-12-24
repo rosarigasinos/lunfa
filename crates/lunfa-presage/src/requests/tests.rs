@@ -92,10 +92,13 @@ fn answers_from_other_devices_change_consent_as_signal_does() {
 
 #[test]
 fn a_whole_chat_delete_names_the_chat_and_its_newest_messages() {
-    let newest = vec![
-        (ServiceId::from(aci(THEM)), 20),
-        (ServiceId::from(aci(ME)), 10),
-    ];
+    let newest = Newest {
+        all: vec![
+            (ServiceId::from(aci(THEM)), 20),
+            (ServiceId::from(aci(ME)), 10),
+        ],
+        lasting: vec![(ServiceId::from(aci(ME)), 10)],
+    };
     let sent = delete_chat_sync(aci(THEM), newest);
     let Some(sync_message::Content::DeleteForMe(delete)) = sent.content else {
         panic!("{sent:?}");
@@ -118,10 +121,12 @@ fn a_whole_chat_delete_names_the_chat_and_its_newest_messages() {
         .map(|m| m.sent_timestamp)
         .collect();
     assert_eq!(times, [Some(20), Some(10)]);
-    assert_eq!(
-        chat.most_recent_non_expiring_messages,
-        chat.most_recent_messages
-    );
+    let lasting: Vec<_> = chat
+        .most_recent_non_expiring_messages
+        .iter()
+        .map(|m| m.sent_timestamp)
+        .collect();
+    assert_eq!(lasting, [Some(10)]);
 }
 
 #[test]
@@ -134,10 +139,15 @@ fn storage_records_say_who_was_accepted_or_blocked() {
             ..ContactRecord::default()
         })),
     };
+    let mut in_contacts = record([5; 16], false, false);
+    if let Some(storage_record::Record::Contact(c)) = &mut in_contacts.record {
+        c.system_nickname = "Tía Rosa".into();
+    }
     let found = crate::mutes::consents(&[
         record([2; 16], true, false),
         record([3; 16], false, true),
         record([4; 16], false, false),
+        in_contacts,
     ]);
     let chat = |b: [u8; 16]| Chat::Direct(Aci::from_uuid_bytes(b).into()).id().unwrap();
     assert_eq!(
@@ -155,6 +165,13 @@ fn storage_records_say_who_was_accepted_or_blocked() {
                 Consent {
                     accepted: false,
                     blocked: true
+                }
+            ),
+            (
+                chat([5; 16]),
+                Consent {
+                    accepted: true,
+                    blocked: false
                 }
             ),
         ]

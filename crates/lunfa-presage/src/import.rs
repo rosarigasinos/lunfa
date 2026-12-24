@@ -204,15 +204,23 @@ impl Importer<'_> {
         }
     }
 
-    /// Keeps whether the phone had accepted (shared its profile with) or blocked this
-    /// person (#208). Neither is kept as nothing: a request unless we wrote to them.
+    /// Keeps whether the phone had accepted (shared its profile with, or has in its
+    /// address book) or blocked this person (#208). Neither is kept as nothing: a request unless we wrote to them.
     async fn consent(
         &mut self,
         id: ServiceId,
         contact: &proto::Contact,
     ) -> Result<(), ImportError> {
+        // Someone in the phone's address book counts as accepted, as on Android.
+        let in_contacts = [
+            &contact.system_given_name,
+            &contact.system_family_name,
+            &contact.system_nickname,
+        ]
+        .iter()
+        .any(|name| !name.trim().is_empty());
         let consent = Consent {
-            accepted: contact.profile_sharing,
+            accepted: contact.profile_sharing || in_contacts,
             blocked: contact.blocked,
         };
         if consent == Consent::default() {

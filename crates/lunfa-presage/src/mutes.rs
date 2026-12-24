@@ -76,8 +76,8 @@ pub(crate) fn mutes(records: Vec<StorageRecord>) -> Vec<(Chat, Option<u64>)> {
         .collect()
 }
 
-/// Who each contact record says we accepted (`whitelisted`, Signal's profile sharing)
-/// or blocked (#208). Records that say neither are left out, as are ones with no ACI.
+/// Who each contact record says we accepted (`whitelisted`, Signal's profile sharing,
+/// or a name from the phone's address book) or blocked (#208). Records that say neither are left out, as are ones with no ACI.
 pub(crate) fn consents(records: &[StorageRecord]) -> Vec<(ChatId, Consent)> {
     records
         .iter()
@@ -85,8 +85,16 @@ pub(crate) fn consents(records: &[StorageRecord]) -> Vec<(ChatId, Consent)> {
             let Some(storage_record::Record::Contact(contact)) = &record.record else {
                 return None;
             };
+            // Someone in the phone's address book counts as accepted, as on Android.
+            let in_contacts = [
+                &contact.system_given_name,
+                &contact.system_family_name,
+                &contact.system_nickname,
+            ]
+            .iter()
+            .any(|name| !name.trim().is_empty());
             let consent = Consent {
-                accepted: contact.whitelisted,
+                accepted: contact.whitelisted || in_contacts,
                 blocked: contact.blocked,
             };
             if consent == Consent::default() {

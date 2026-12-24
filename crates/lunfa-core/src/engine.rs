@@ -1630,6 +1630,10 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 continue;
             }
             update = backend.next_update() => {
+                if let Update::ChatRemoved { account, chat } = &update {
+                    let store = store_for(startup.plan.is_some(), &startup.databases, account);
+                    schedule::drop_chat(&mut startup.schedules, &store, account, chat).await;
+                }
                 if !send(events, cancel, pushed(update)).await {
                     break;
                 }
