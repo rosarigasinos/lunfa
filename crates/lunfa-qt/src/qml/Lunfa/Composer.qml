@@ -256,6 +256,9 @@ Rectangle {
             // ① View once: the other person can open it once; we can't open it at all.
             Rectangle {
                 id: onceChip
+                // Clicked: the tooltip stays away until the pointer leaves (it covered the
+                // error bar's text; QA on #222).
+                property bool clicked: false
                 visible: composer.pickedOnceAllowed
                 width: onceLabel.implicitWidth + 20
                 height: 28
@@ -278,14 +281,20 @@ Rectangle {
                 MouseArea {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: composer.viewOnceToggled(!composer.pickedOnce)
+                    onClicked: {
+                        onceChip.clicked = true
+                        composer.viewOnceToggled(!composer.pickedOnce)
+                    }
                 }
-                ToolTip.visible: onceHover.hovered
+                ToolTip.visible: onceHover.hovered && !onceChip.clicked
                 ToolTip.delay: 600
                 ToolTip.text: composer.pickedOnce
                     ? qsTr("They can open it once. You can't open it after sending.")
                     : qsTr("Send it so it can be opened only once")
-                HoverHandler { id: onceHover }
+                HoverHandler {
+                    id: onceHover
+                    onHoveredChanged: if (!hovered) onceChip.clicked = false
+                }
             }
         }
     }
