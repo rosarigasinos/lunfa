@@ -158,6 +158,16 @@ ApplicationWindow {
                 editingText: window.hub.editingText
                 editLast: function () { return window.hub.editLast() }
                 onEditCancelled: window.hub.cancelEdit()
+                replyingName: window.hub.replyingName
+                replyingText: window.hub.replyingText
+                onReplyCancelled: window.hub.cancelReply()
+                actions: function (key) { return JSON.parse(window.hub.messageActions(key)) }
+                messageText: function (key) { return window.hub.messageText(key) }
+                startEdit: function (key) { return window.hub.startEdit(key) }
+                startReply: function (key) { return window.hub.startReply(key) }
+                stepReplyTo: function (older) { return window.hub.stepReply(older) }
+                onReactRequested: (key, emoji) => window.hub.react(key, emoji)
+                onDeleteRequested: (key, forEveryone) => window.hub.deleteMessage(key, forEveryone)
                 thumbnail: function (message, attachment) { return window.hub.attachmentThumbnail(message, attachment) }
                 problem: function (message, attachment) { return window.hub.attachmentProblem(message, attachment) }
                 onRetryRequested: (message, attachment) => window.hub.retryAttachment(message, attachment)
@@ -293,6 +303,16 @@ ApplicationWindow {
         onActivated: window.hub.openAdjacentChat(-1)
     }
     Shortcut {
+        enabled: window.unlocked && window.hub.currentChatId.length > 0
+        sequences: window.keysFor("reply_older")
+        onActivated: conversation.stepReply(true)
+    }
+    Shortcut {
+        enabled: window.unlocked && window.hub.currentChatId.length > 0
+        sequences: window.keysFor("reply_newer")
+        onActivated: conversation.stepReply(false)
+    }
+    Shortcut {
         enabled: window.unlocked
         sequences: window.keysFor("search")
         onActivated: chatList.startSearch("")
@@ -322,7 +342,8 @@ ApplicationWindow {
         enabled: window.unlocked && (!window.typing && !shortcutsSheet.opened && !settingsScreen.opened)
         onActivated: shortcutsSheet.open()
     }
-    // Esc closes one layer at a time: the picture viewer, the error bar, then the chat.
+    // Esc closes one layer at a time: the picture viewer, the error bar, an edit or a
+    // reply, then the chat.
     // The sheet and menus close themselves first.
     Shortcut {
         sequences: window.keysFor("close")
@@ -330,7 +351,7 @@ ApplicationWindow {
         onActivated: {
             if (viewer.open)
                 window.hub.closeViewer()
-            else if (!conversation.closeError() && !conversation.cancelEdit()
+            else if (!conversation.closeError() && !conversation.cancelEdit() && !conversation.cancelReply()
                      && !chatList.clearSearch())
                 window.hub.closeChat()
         }

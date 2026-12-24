@@ -333,6 +333,7 @@ mod accounts;
 mod attachments;
 mod basics;
 mod chats;
+mod compose;
 mod lock;
 mod messages;
 mod notifications;
