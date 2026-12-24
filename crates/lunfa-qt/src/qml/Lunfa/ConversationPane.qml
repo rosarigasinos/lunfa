@@ -90,6 +90,27 @@ Rectangle {
             pane.showMessage(row)
         composer.focusField()
     }
+    // Back to typing, after a dialog closes. Focus comes back to our window a little
+    // after the dialog's accepted/rejected, and a focus asked for before that is lost:
+    // ask again until the field has it (at most half a second).
+    function focusComposer() {
+        if (!pane.open)
+            return
+        refocusTimer.tries = 0
+        refocusTimer.restart()
+    }
+    Timer {
+        id: refocusTimer
+        property int tries: 0
+        interval: 50
+        repeat: true
+        onTriggered: {
+            composer.focusField()
+            tries += 1
+            if (composer.fieldFocused || tries >= 10)
+                stop()
+        }
+    }
     signal reactRequested(string key, string emoji)
     signal deleteRequested(string key, bool forEveryone)
     // Bubbles call these through their `media` property.

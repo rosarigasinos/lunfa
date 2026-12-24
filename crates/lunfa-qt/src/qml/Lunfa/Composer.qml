@@ -76,6 +76,7 @@ Rectangle {
         field.cursorPosition = Math.max(0, Math.min(cursor, field.length))
     }
     function focusField() { field.forceActiveFocus() }
+    readonly property bool fieldFocused: field.activeFocus
 
     function submit() {
         if (field.text.trim().length === 0 && (!composer.hasFiles || composer.editing))
