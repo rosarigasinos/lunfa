@@ -61,6 +61,8 @@ pub(crate) enum Side {
     Call(CallSignal),
     /// Another of our devices deleted these messages for us only.
     RemovedForMe(Vec<lunfa_core::MessageId>),
+    /// Another of our devices deleted these whole chats for us.
+    ChatsRemovedForMe(Vec<convert::ChatDeletedForMe>),
     /// Another of our devices opened this view-once media (#38).
     ViewedElsewhere(lunfa_core::MessageId),
     /// Someone got or read these messages of ours: the status, the sender's direct
@@ -323,7 +325,7 @@ async fn side(
         Side::Text(text) => {
             save_chat(db, live.store(), &text.chat).await?;
             save_text(db, live.store(), names, &text).await?;
-            Ok(())
+            crate::view_once::opened_on_arrival(db, live, updates, account, &text).await
         }
         Side::SendingFiles(text) => sending_files(db, live.store(), &text).await,
         Side::FilesFailed(id) => db
@@ -352,10 +354,90 @@ async fn side(
             }
             Ok(())
         }
+        Side::ChatsRemovedForMe(chats) => {
+            for chat in chats {
+                remove_chat_for_me(db, live, updates, account, chat).await?;
+            }
+            Ok(())
+        }
         Side::ViewedElsewhere(id) => {
             crate::view_once::viewed_elsewhere(db, live, updates, account, &id).await
         }
     }
+}
+
+/// What a whole-chat delete from another of our devices takes here ([`chat_delete_plan`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChatDeletePlan {
+    /// We have none of the messages it names: we can't tell where it stopped.
+    Nothing,
+    /// The whole chat goes, as when we delete it here.
+    WholeChat,
+    /// These messages go; newer ones (sent since) stay, with the chat.
+    Messages(Vec<lunfa_core::MessageId>),
+}
+
+/// Plans a whole-chat delete as Signal Desktop applies it: everything up to the newest
+/// named message we have goes; if that is everything and it was a full delete, the
+/// chat goes too.
+pub(crate) async fn chat_delete_plan(
+    db: &AppDb,
+    delete: &convert::ChatDeletedForMe,
+) -> Result<ChatDeletePlan, BackendError> {
+    let mut newest = None;
+    for id in &delete.newest {
+        if let Some(m) = db.message(id).await.map_err(db_failed)?
+            && m.chat == delete.chat
+        {
+            newest = newest.max(Some(m.sent_at_ms));
+        }
+    }
+    let Some(up_to) = newest else {
+        return Ok(ChatDeletePlan::Nothing);
+    };
+    let (ids, later) = db
+        .messages_through(&delete.chat, up_to)
+        .await
+        .map_err(db_failed)?;
+    Ok(if delete.full && !later {
+        ChatDeletePlan::WholeChat
+    } else {
+        ChatDeletePlan::Messages(ids)
+    })
+}
+
+/// Applies a whole-chat delete from another of our devices ([`chat_delete_plan`]).
+async fn remove_chat_for_me(
+    db: &AppDb,
+    live: &Handle,
+    updates: &mpsc::Sender<Update>,
+    account: &AccountId,
+    delete: convert::ChatDeletedForMe,
+) -> Result<(), BackendError> {
+    match chat_delete_plan(db, &delete).await? {
+        ChatDeletePlan::Nothing => {
+            tracing::info!(%account, "a chat deleted on another device names nothing we have");
+        }
+        ChatDeletePlan::WholeChat => {
+            if crate::requests::forget_chat(live, db, &delete.chat).await? {
+                let update = Update::ChatRemoved {
+                    account: account.clone(),
+                    chat: delete.chat,
+                };
+                if updates.try_send(update).is_err() {
+                    tracing::warn!("dropped an update: the update queue is full");
+                }
+            }
+            tracing::info!(%account, "removed a chat deleted on another device");
+        }
+        ChatDeletePlan::Messages(ids) => {
+            for id in &ids {
+                remove_for_me(db, updates, account, id).await?;
+            }
+            tracing::info!(%account, messages = ids.len(), "removed messages of a chat deleted on another device");
+        }
+    }
+    Ok(())
 }
 
 /// Removes a message another of our devices deleted for us, and tells the UI: the

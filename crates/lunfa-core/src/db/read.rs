@@ -263,6 +263,41 @@ impl AppDb {
         row.as_ref().map(chat_summary).transpose()
     }
 
+    /// Every message in `chat` sent at or before `up_to_ms`, oldest first, and whether
+    /// any was sent after it: what another device's "delete this chat" up to that message
+    /// takes.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Invalid`] if the time does not fit; [`DbError::Sql`] if the database
+    /// cannot be read.
+    pub async fn messages_through(
+        &self,
+        chat: &ChatId,
+        up_to_ms: u64,
+    ) -> Result<(Vec<MessageId>, bool), DbError> {
+        let up_to = i64::try_from(up_to_ms).map_err(|_| DbError::Invalid("up_to_ms"))?;
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM messages WHERE chat = ? AND sent_at_ms <= ? \
+             ORDER BY sent_at_ms, seq",
+        )
+        .bind(chat.as_str())
+        .bind(up_to)
+        .fetch_all(&self.pool)
+        .await?;
+        let later: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM messages WHERE chat = ? AND sent_at_ms > ? LIMIT 1")
+                .bind(chat.as_str())
+                .bind(up_to)
+                .fetch_optional(&self.pool)
+                .await?;
+        let ids = ids
+            .into_iter()
+            .map(|id| MessageId::try_from(id).map_err(|_| corrupt("messages.id")))
+            .collect::<Result<_, _>>()?;
+        Ok((ids, later.is_some()))
+    }
+
     /// The newest `limit` messages from others in `chat` sent after `after_ms` and up to
     /// `up_to_ms`, oldest first: what moving the read mark from one to the other reads.
     /// Counts what the unread count counts (no chat updates or calls).

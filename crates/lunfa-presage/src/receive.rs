@@ -306,8 +306,14 @@ async fn apply_other(
         return true;
     }
     let removed = convert::deleted_for_me(content, live.me);
-    if !removed.is_empty() {
-        hand_over(live, mirror::Side::RemovedForMe(removed));
+    let chats = convert::chats_deleted_for_me(content, live.me);
+    if !removed.is_empty() || !chats.is_empty() {
+        if !removed.is_empty() {
+            hand_over(live, mirror::Side::RemovedForMe(removed));
+        }
+        if !chats.is_empty() {
+            hand_over(live, mirror::Side::ChatsRemovedForMe(chats));
+        }
         return true;
     }
     if let Some(news) = crate::requests::news(content, live.me) {

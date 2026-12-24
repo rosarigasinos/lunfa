@@ -735,9 +735,89 @@ pub(crate) fn receipt(
     Some((status, from, ids))
 }
 
+/// A whole chat another of our devices deleted for us (a `DeleteForMe` sync's
+/// conversation delete). It names the chat's newest messages as that device saw them:
+/// everything up to the newest of those we have goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChatDeletedForMe {
+    pub(crate) chat: ChatId,
+    /// The newest messages it named, by Lunfa id.
+    pub(crate) newest: Vec<MessageId>,
+    /// The whole chat goes, not only its messages.
+    pub(crate) full: bool,
+}
+
+/// The whole chats another of our devices deleted for us. Only our own devices may send
+/// them; chats named by phone number are skipped.
+pub(crate) fn chats_deleted_for_me(content: &Content, me: Aci) -> Vec<ChatDeletedForMe> {
+    use presage::proto::conversation_identifier::Identifier;
+    let ContentBody::SynchronizeMessage(SyncMessage {
+        content: Some(sync_message::Content::DeleteForMe(delete)),
+        ..
+    }) = &content.body
+    else {
+        return Vec::new();
+    };
+    if content.metadata.sender != ServiceId::Aci(me) {
+        return Vec::new();
+    }
+    delete
+        .conversation_deletes
+        .iter()
+        .filter_map(|c| {
+            let chat = match c.conversation.as_ref()?.identifier.as_ref()? {
+                Identifier::ThreadServiceId(text) => {
+                    direct(ServiceId::parse_from_service_id_string(text)?, me)
+                }
+                Identifier::ThreadServiceIdBinary(bytes) => {
+                    direct(ServiceId::parse_from_service_id_binary(bytes)?, me)
+                }
+                Identifier::ThreadGroupId(id) => {
+                    ChatId::try_from(format!("group:{}", hex(id))).ok()
+                }
+                Identifier::ThreadE164(_) => None,
+            }?;
+            let newest = c
+                .most_recent_messages
+                .iter()
+                .chain(&c.most_recent_non_expiring_messages)
+                .filter_map(addressed)
+                .collect();
+            Some(ChatDeletedForMe {
+                chat,
+                newest,
+                full: c.is_full_delete.unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// A person's chat id, Note to Self for ourselves.
+fn direct(person: ServiceId, me: Aci) -> Option<ChatId> {
+    if person == ServiceId::Aci(me) {
+        Chat::NoteToSelf.id()
+    } else {
+        Chat::Direct(person).id()
+    }
+}
+
+/// The Lunfa id of a message named by author and sent time; `None` for phone numbers.
+fn addressed(m: &presage::proto::AddressableMessage) -> Option<MessageId> {
+    let author = match m.author.as_ref()? {
+        addressable_message::Author::AuthorServiceId(text) => {
+            ServiceId::parse_from_service_id_string(text)
+        }
+        addressable_message::Author::AuthorServiceIdBinary(bytes) => {
+            ServiceId::parse_from_service_id_binary(bytes)
+        }
+        addressable_message::Author::AuthorE164(_) => None,
+    }?;
+    message_id(m.sent_timestamp?, &author)
+}
+
 /// The messages another of our devices deleted for us only (Signal's `DeleteForMe`
-/// sync), by Lunfa id. Whole-chat deletes and attachment deletes are not read yet. Only
-/// our own devices may send it: anything else is dropped.
+/// sync), by Lunfa id. Whole chats are [`chats_deleted_for_me`]; attachment deletes are
+/// not read yet. Only our own devices may send it: anything else is dropped.
 pub(crate) fn deleted_for_me(content: &Content, me: Aci) -> Vec<MessageId> {
     let ContentBody::SynchronizeMessage(SyncMessage {
         content: Some(sync_message::Content::DeleteForMe(delete)),
@@ -753,18 +833,7 @@ pub(crate) fn deleted_for_me(content: &Content, me: Aci) -> Vec<MessageId> {
         .message_deletes
         .iter()
         .flat_map(|deletes| &deletes.messages)
-        .filter_map(|m| {
-            let author = match m.author.as_ref()? {
-                addressable_message::Author::AuthorServiceId(text) => {
-                    ServiceId::parse_from_service_id_string(text)
-                }
-                addressable_message::Author::AuthorServiceIdBinary(bytes) => {
-                    ServiceId::parse_from_service_id_binary(bytes)
-                }
-                addressable_message::Author::AuthorE164(_) => None,
-            }?;
-            message_id(m.sent_timestamp?, &author)
-        })
+        .filter_map(addressed)
         .collect()
 }
 

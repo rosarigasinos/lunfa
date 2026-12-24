@@ -131,7 +131,11 @@ pub(crate) async fn viewed_elsewhere(
     message: &MessageId,
 ) -> Result<(), BackendError> {
     let Some(found) = db.message(message).await.map_err(mirror::db_failed)? else {
-        return Ok(());
+        // The sync came first: the message arrives opened ([`opened_on_arrival`]).
+        return db
+            .note_early_view(message, crate::now_ms()?)
+            .await
+            .map_err(mirror::db_failed);
     };
     if !db.mark_viewed(message).await.map_err(mirror::db_failed)? {
         return Ok(());
@@ -147,6 +151,28 @@ pub(crate) async fn viewed_elsewhere(
         }
     }
     mirror::push_updated(db, updates, account, message).await
+}
+
+/// View-once media that just arrived but was opened on another of our devices before
+/// it came: opened here too, at once.
+pub(crate) async fn opened_on_arrival(
+    db: &AppDb,
+    live: &Handle,
+    updates: &mpsc::Sender<Update>,
+    account: &AccountId,
+    text: &convert::Text,
+) -> Result<(), BackendError> {
+    if !text.view_once || text.from_me {
+        return Ok(());
+    }
+    let Some(id) = text.id() else {
+        return Ok(());
+    };
+    if db.take_early_view(&id).await.map_err(mirror::db_failed)? {
+        tracing::info!(%account, "view-once media arrived already opened elsewhere");
+        viewed_elsewhere(db, live, updates, account, &id).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
