@@ -214,3 +214,93 @@ async fn the_storage_service_only_adds() {
     );
     db.close().await;
 }
+
+#[test]
+fn a_whole_chat_delete_reads_back_as_the_chat_and_its_newest_messages() {
+    let newest = Newest {
+        all: vec![(ServiceId::from(aci(THEM)), 20)],
+        lasting: vec![(ServiceId::from(aci(ME)), 10)],
+    };
+    let sent = sync(delete_chat_sync(aci(THEM), newest));
+    let read = convert::chats_deleted_for_me(&content(aci(ME), sent.clone()), aci(ME));
+    let id = |t, who: &str| convert::message_id(t, &aci(who).into()).unwrap();
+    assert_eq!(
+        read,
+        [convert::ChatDeletedForMe {
+            chat: them(),
+            newest: vec![id(20, THEM), id(10, ME)],
+            full: true,
+        }]
+    );
+    // Only our own devices delete for us.
+    assert!(convert::chats_deleted_for_me(&content(aci(THEM), sent), aci(ME)).is_empty());
+}
+
+#[tokio::test]
+async fn a_chat_deleted_on_the_phone_goes_up_to_the_newest_message_it_named() {
+    use crate::mirror::{ChatDeletePlan, chat_delete_plan};
+    use lunfa_core::db::{NewExtras, NewMessage, RecipientId};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = AppDb::open(&dir.path().join(APP_DB_FILE), &DbKey::from_bytes([9; 32]))
+        .await
+        .unwrap();
+    db.save_chat(&NewChat {
+        id: them(),
+        kind: ChatKind::Direct,
+        title: "Them".into(),
+    })
+    .await
+    .unwrap();
+    let id = |t: u64| convert::message_id(t, &aci(THEM).into()).unwrap();
+    for t in [10, 20, 30] {
+        db.save_message(&NewMessage {
+            id: id(t),
+            chat: them(),
+            author: RecipientId::try_from(them().as_str()).unwrap(),
+            from_me: false,
+            sent_at_ms: t,
+            received_at_ms: t,
+            body: Some("hola".into()),
+            status: None,
+            attachments: Vec::new(),
+            extras: NewExtras::default(),
+        })
+        .await
+        .unwrap();
+    }
+    let delete = |newest: Vec<u64>, full| convert::ChatDeletedForMe {
+        chat: them(),
+        newest: newest.into_iter().map(id).collect(),
+        full,
+    };
+    // Names nothing we have: nothing goes.
+    assert_eq!(
+        chat_delete_plan(&db, &delete(vec![99], true))
+            .await
+            .unwrap(),
+        ChatDeletePlan::Nothing
+    );
+    // The phone saw up to 20; 30 came since: 10 and 20 go, the chat stays.
+    assert_eq!(
+        chat_delete_plan(&db, &delete(vec![20, 10], true))
+            .await
+            .unwrap(),
+        ChatDeletePlan::Messages(vec![id(10), id(20)])
+    );
+    // It saw everything: the whole chat goes.
+    assert_eq!(
+        chat_delete_plan(&db, &delete(vec![30], true))
+            .await
+            .unwrap(),
+        ChatDeletePlan::WholeChat
+    );
+    // Not a full delete: only the messages.
+    assert_eq!(
+        chat_delete_plan(&db, &delete(vec![30], false))
+            .await
+            .unwrap(),
+        ChatDeletePlan::Messages(vec![id(10), id(20), id(30)])
+    );
+    db.close().await;
+}

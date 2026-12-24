@@ -126,6 +126,10 @@ pub(crate) async fn run(
                                             person.as_str().to_owned(),
                                         );
                                     }
+                                    let text = crate::view_once::opened_before_arrival(
+                                        &live, &account, text,
+                                    )
+                                    .await;
                                     hand_over(&live, mirror::Side::Text(text.clone()));
                                     push_text(&live, &account, &updates, text).await
                                 }
@@ -306,8 +310,14 @@ async fn apply_other(
         return true;
     }
     let removed = convert::deleted_for_me(content, live.me);
-    if !removed.is_empty() {
-        hand_over(live, mirror::Side::RemovedForMe(removed));
+    let chats = convert::chats_deleted_for_me(content, live.me);
+    if !removed.is_empty() || !chats.is_empty() {
+        if !removed.is_empty() {
+            hand_over(live, mirror::Side::RemovedForMe(removed));
+        }
+        if !chats.is_empty() {
+            hand_over(live, mirror::Side::ChatsRemovedForMe(chats));
+        }
         return true;
     }
     if let Some(news) = crate::requests::news(content, live.me) {

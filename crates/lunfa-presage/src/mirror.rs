@@ -61,6 +61,8 @@ pub(crate) enum Side {
     Call(CallSignal),
     /// Another of our devices deleted these messages for us only.
     RemovedForMe(Vec<lunfa_core::MessageId>),
+    /// Another of our devices deleted these whole chats for us.
+    ChatsRemovedForMe(Vec<convert::ChatDeletedForMe>),
     /// Another of our devices opened this view-once media (#38).
     ViewedElsewhere(lunfa_core::MessageId),
     /// Someone got or read these messages of ours: the status, the sender's direct
@@ -322,8 +324,7 @@ async fn side(
     match item {
         Side::Text(text) => {
             save_chat(db, live.store(), &text.chat).await?;
-            save_text(db, live.store(), names, &text).await?;
-            Ok(())
+            save_text(db, live.store(), names, &text).await.map(|_| ())
         }
         Side::SendingFiles(text) => sending_files(db, live.store(), &text).await,
         Side::FilesFailed(id) => db
@@ -352,10 +353,107 @@ async fn side(
             }
             Ok(())
         }
+        Side::ChatsRemovedForMe(chats) => {
+            for chat in chats {
+                remove_chat_for_me(db, live, updates, account, chat).await?;
+            }
+            Ok(())
+        }
         Side::ViewedElsewhere(id) => {
             crate::view_once::viewed_elsewhere(db, live, updates, account, &id).await
         }
     }
+}
+
+/// What a whole-chat delete from another of our devices takes here ([`chat_delete_plan`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChatDeletePlan {
+    /// We have none of the messages it names: we can't tell where it stopped.
+    Nothing,
+    /// The whole chat goes, as when we delete it here.
+    WholeChat,
+    /// These messages go; newer ones (sent since) stay, with the chat.
+    Messages(Vec<lunfa_core::MessageId>),
+}
+
+/// Plans a whole-chat delete as Signal Desktop applies it: everything up to the newest
+/// named message we have goes; if that is everything and it was a full delete, the
+/// chat goes too.
+pub(crate) async fn chat_delete_plan(
+    db: &AppDb,
+    delete: &convert::ChatDeletedForMe,
+) -> Result<ChatDeletePlan, BackendError> {
+    let mut newest = None;
+    for id in &delete.newest {
+        if let Some(m) = db.message(id).await.map_err(db_failed)?
+            && m.chat == delete.chat
+        {
+            newest = newest.max(Some(m.sent_at_ms));
+        }
+    }
+    let Some(up_to) = newest else {
+        return Ok(ChatDeletePlan::Nothing);
+    };
+    let (ids, later) = db
+        .messages_through(&delete.chat, up_to)
+        .await
+        .map_err(db_failed)?;
+    Ok(if delete.full && !later {
+        ChatDeletePlan::WholeChat
+    } else {
+        ChatDeletePlan::Messages(ids)
+    })
+}
+
+/// Applies a whole-chat delete from another of our devices ([`chat_delete_plan`]).
+async fn remove_chat_for_me(
+    db: &AppDb,
+    live: &Handle,
+    updates: &mpsc::Sender<Update>,
+    account: &AccountId,
+    delete: convert::ChatDeletedForMe,
+) -> Result<(), BackendError> {
+    match chat_delete_plan(db, &delete).await? {
+        ChatDeletePlan::Nothing => {
+            tracing::info!(%account, "a chat deleted on another device names nothing we have");
+        }
+        ChatDeletePlan::WholeChat => {
+            if crate::requests::forget_chat(live, db, &delete.chat).await? {
+                let update = Update::ChatRemoved {
+                    account: account.clone(),
+                    chat: delete.chat,
+                };
+                if updates.try_send(update).is_err() {
+                    tracing::warn!("dropped an update: the update queue is full");
+                }
+            }
+            tracing::info!(%account, "removed a chat deleted on another device");
+        }
+        ChatDeletePlan::Messages(ids) => {
+            // One transaction, then every update waits for room in the queue: past
+            // ~1000 a dropped tail would lose the chat row with its new preview (QA).
+            let removed = db.remove_messages(&ids).await.map_err(db_failed)?;
+            tracing::info!(%account, messages = removed.len(), "removed messages of a chat deleted on another device");
+            for message in removed {
+                let update = Update::MessageRemoved {
+                    account: account.clone(),
+                    chat: delete.chat.clone(),
+                    message,
+                };
+                if updates.send(update).await.is_err() {
+                    return Ok(());
+                }
+            }
+            if let Some(chat) = db.chat(&delete.chat).await.map_err(db_failed)? {
+                let update = Update::ChatUpdated {
+                    account: account.clone(),
+                    chat,
+                };
+                let _ = updates.send(update).await;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Removes a message another of our devices deleted for us, and tells the UI: the
@@ -596,8 +694,9 @@ fn new_extras(text: &Text) -> NewExtras {
         mentions: new_mentions(&text.mentions),
         expire_timer_s: text.expire_timer_s,
         view_once: text.view_once,
-        // Ours can't be opened: viewed from the start, saved with no attachments.
-        viewed: text.view_once && text.from_me,
+        // Ours can't be opened, nor one opened on another device before it came
+        // (`view_once::opened_before_arrival`): viewed from the start, no attachments.
+        viewed: text.view_once && (text.from_me || text.attachments.is_empty()),
     }
 }
 
@@ -891,6 +990,19 @@ mod tests {
     use super::*;
     use crate::PresageBackend;
     use crate::convert::tests::{ME, THEM, aci, content, content_to, data};
+
+    #[test]
+    fn view_once_media_with_nothing_to_open_is_saved_opened() {
+        // Opened on another device before it came: the receive loop drops its
+        // attachment (`view_once::opened_before_arrival`), so nothing openable is saved.
+        let mut d = data("x", 5);
+        d.is_view_once = Some(true);
+        let text =
+            convert::text(&content(aci(THEM), ContentBody::DataMessage(d)), aci(ME)).unwrap();
+        assert!(text.view_once && text.attachments.is_empty());
+        let extras = new_extras(&text);
+        assert!(extras.view_once && extras.viewed);
+    }
 
     struct Fixture {
         _dir: tempfile::TempDir,
