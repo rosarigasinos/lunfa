@@ -368,6 +368,22 @@ mod tests {
     }
 
     #[test]
+    fn another_lunfa_running_shows_before_the_first_step_and_clears_when_it_quits() {
+        let t = Instant::now();
+        let mut view = StartupView::default();
+        let reason = String::from("Lunfa is already running with this data");
+        assert!(view.enter(StartupState::Starting, 0, Some(reason.clone()), t));
+        assert!(view.failed());
+        assert!(view.blocking());
+        assert_eq!(view.errors(), [reason]);
+        // The other one quit: the core goes on from `starting`.
+        assert!(view.enter(StartupState::Starting, 0, None, at(t, 5000)));
+        assert!(!view.failed());
+        assert!(view.errors().is_empty());
+        assert!(view.enter(StartupState::Keyring, 0, None, at(t, 5000)));
+    }
+
+    #[test]
     fn skipped_steps_take_no_time_and_startup_never_goes_back() {
         let t = Instant::now();
         let mut view = StartupView::default();

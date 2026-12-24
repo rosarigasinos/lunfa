@@ -262,6 +262,12 @@ keyring → open database → show UI from the database → connect → drain qu
 - **Linux pre-flight:** check whether anything provides `org.freedesktop.secrets`, and
   whether it exposes a default collection. KeePassXC with no exposed group is the case
   that made Flare hang; say so in plain words.
+- **One Lunfa per data folder** (coordinator's call, 24/12/2026): the core takes an OS
+  file lock on the server directory (`instance.lock`) before it reads anything. A
+  second Lunfa (another window, or `lunfa-cli` with a command) stops at `starting` with
+  `already_running`, refuses every other command, and goes on by itself once the first
+  quits. The OS drops the lock when a process ends, so a crash never leaves it held.
+  `lunfa-cli --diagnose` is read-only and doesn't take it.
 - **One broken account doesn't stop the others** (coordinator's call, 24/12/2026): when
   an account's database fails for a reason of its own (its key is gone from the
   keyring, or the key doesn't open the file), startup goes on with the other accounts
