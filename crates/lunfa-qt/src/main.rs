@@ -15,6 +15,7 @@ mod history;
 mod hub;
 mod identity;
 mod links;
+mod lock;
 mod models;
 mod notify;
 mod save;

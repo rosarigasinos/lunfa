@@ -6,6 +6,9 @@
 //   it new keys: the next key press is taken (Esc cancels, Backspace turns it off). The
 //   hub turns the press into Qt's key text, moves it off any action that had it, and says
 //   so in `shortcutNote`. Changes apply at once and are saved.
+// - App lock (#44): turn it on with a passphrase typed twice, after saying plainly that a
+//   forgotten one can't be recovered; change it; turn it off; lock now. The hub checks
+//   the passphrases (lock.rs) and the core moves the keys; fields empty once sent.
 //
 // It reads and writes the hub directly: every value and every check lives there. An Item
 // over the window rather than a Popup, so screenshots of the window include it.
@@ -28,6 +31,7 @@ Item {
     function close() {
         listeningId = ""
         hub.clearShortcutNote()
+        lockForm.reset()
         visible = false
     }
     function listen(id) {
@@ -212,6 +216,176 @@ Item {
                     onToggled: (on) => settings.hub.setMutedPref("badge", on)
                 }
 
+                // ---------------------------------------------------- app lock
+                SectionTitle { text: qsTr("App lock"); topPadding: 18 }
+
+                Hint {
+                    text: settings.hub.appLockEnabled
+                        ? qsTr("On. Lunfa asks for your passphrase when it starts and after you lock it (%1). Your accounts' keys are protected by the passphrase, not the keyring.").arg(lockKeys)
+                        : qsTr("Off. With the app lock on, Lunfa asks for a passphrase when it starts and when you lock it, and the passphrase protects your accounts' keys instead of the system keyring.")
+                    readonly property string lockKeys: {
+                        const i = settings.hub.shortcutIds.indexOf("lock")
+                        return i >= 0 && settings.hub.shortcutKeys[i] !== "" ? settings.hub.shortcutKeys[i].split(", ")[0] : qsTr("no key")
+                    }
+                }
+
+                Row {
+                    visible: lockForm.mode === ""
+                    spacing: 8
+                    topPadding: 6
+                    Button {
+                        visible: !settings.hub.appLockEnabled
+                        text: qsTr("Turn on the app lock…")
+                        onClicked: lockForm.show("enable")
+                    }
+                    Button {
+                        visible: settings.hub.appLockEnabled
+                        text: qsTr("Lock now")
+                        onClicked: { settings.close(); settings.hub.lockApp() }
+                    }
+                    Button {
+                        visible: settings.hub.appLockEnabled
+                        text: qsTr("Change passphrase…")
+                        flat: true
+                        onClicked: lockForm.show("change")
+                    }
+                    Button {
+                        visible: settings.hub.appLockEnabled
+                        text: qsTr("Turn off…")
+                        flat: true
+                        onClicked: lockForm.show("disable")
+                    }
+                }
+
+                // The form for the change picked above.
+                Column {
+                    id: lockForm
+                    // "", "enable", "change" or "disable".
+                    property string mode: ""
+                    width: body.width
+                    spacing: 8
+                    topPadding: 6
+                    visible: mode !== ""
+
+                    function show(m) {
+                        reset()
+                        mode = m
+                        const first = m === "enable" ? newField : oldField
+                        first.forceActiveFocus()
+                    }
+                    function reset() {
+                        mode = ""
+                        oldField.text = ""
+                        newField.text = ""
+                        repeatField.text = ""
+                        understood.checked = false
+                        settings.hub.clearLockProblem()
+                    }
+                    function submit() {
+                        if (settings.hub.lockSettingBusy)
+                            return
+                        if (mode === "enable") {
+                            if (!understood.checked)
+                                return
+                            settings.hub.enableAppLock(newField.text, repeatField.text)
+                        } else if (mode === "change") {
+                            settings.hub.changeAppLock(oldField.text, newField.text, repeatField.text)
+                        } else if (mode === "disable") {
+                            settings.hub.disableAppLock(oldField.text)
+                        }
+                        oldField.text = ""
+                        newField.text = ""
+                        repeatField.text = ""
+                    }
+
+                    // Done: the hub has the new state and no problem.
+                    Connections {
+                        target: settings.hub
+                        function onLockChanged() {
+                            if (lockForm.mode !== "" && !settings.hub.lockSettingBusy
+                                    && settings.hub.lockSettingProblem === ""
+                                    && settings.hub.appLockEnabled === (lockForm.mode !== "disable"))
+                                lockForm.mode = ""
+                        }
+                    }
+
+                    // The warning comes first, before anything is typed.
+                    Rectangle {
+                        visible: lockForm.mode === "enable"
+                        width: parent.width
+                        height: warning.implicitHeight + 20
+                        radius: 8
+                        color: "transparent"
+                        border.color: Theme.danger
+                        Text {
+                            id: warning
+                            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 10 }
+                            wrapMode: Text.Wrap
+                            color: Theme.text
+                            font.pixelSize: Theme.fontBody
+                            text: qsTr("If you forget this passphrase, nobody can recover it, not even Lunfa. You would have to link this computer again from your phone, and the messages Lunfa kept here could not be opened.")
+                        }
+                    }
+
+                    PassField {
+                        id: oldField
+                        visible: lockForm.mode === "change" || lockForm.mode === "disable"
+                        placeholderText: lockForm.mode === "change" ? qsTr("Current passphrase") : qsTr("Passphrase")
+                    }
+                    PassField {
+                        id: newField
+                        visible: lockForm.mode === "enable" || lockForm.mode === "change"
+                        placeholderText: lockForm.mode === "change" ? qsTr("New passphrase") : qsTr("Passphrase (at least 8 characters)")
+                    }
+                    PassField {
+                        id: repeatField
+                        visible: newField.visible
+                        placeholderText: qsTr("The same passphrase again")
+                    }
+                    CheckBox {
+                        id: understood
+                        visible: lockForm.mode === "enable"
+                        width: parent.width
+                        text: qsTr("I understand that a forgotten passphrase can't be recovered")
+                        font.pixelSize: Theme.fontBody
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: settings.hub.lockSettingProblem !== ""
+                        text: settings.hub.lockSettingProblem
+                        wrapMode: Text.Wrap
+                        color: Theme.danger
+                        font.pixelSize: Theme.fontSmall
+                        Accessible.role: Accessible.AlertMessage
+                        Accessible.name: text
+                    }
+
+                    Row {
+                        spacing: 8
+                        Button {
+                            text: lockForm.mode === "enable" ? qsTr("Turn on")
+                                : (lockForm.mode === "change" ? qsTr("Change passphrase") : qsTr("Turn off"))
+                            highlighted: true
+                            enabled: !settings.hub.lockSettingBusy && (lockForm.mode !== "enable" || understood.checked)
+                            onClicked: lockForm.submit()
+                        }
+                        Button {
+                            text: qsTr("Cancel")
+                            flat: true
+                            enabled: !settings.hub.lockSettingBusy
+                            onClicked: lockForm.reset()
+                        }
+                        BusyIndicator {
+                            width: 28
+                            height: 28
+                            running: settings.hub.lockSettingBusy
+                            visible: running
+                            Accessible.name: qsTr("Working")
+                        }
+                    }
+                }
+
                 // ---------------------------------------------------- shortcuts
                 SectionTitle {
                     text: qsTr("Keyboard shortcuts")
@@ -321,6 +495,26 @@ Item {
     }
 
     // ------------------------------------------------------------ row types
+    // A passphrase field: dots, no prediction, Enter sends the form.
+    component PassField: TextField {
+        id: passField
+        width: Math.min(body.width, 360)
+        echoMode: TextInput.Password
+        passwordCharacter: "•"
+        enabled: !settings.hub.lockSettingBusy
+        inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase
+        color: Theme.text
+        topPadding: 8
+        bottomPadding: 8
+        background: Rectangle {
+            radius: 6
+            color: Theme.field
+            border.color: passField.activeFocus ? Theme.accent : Theme.divider
+        }
+        Accessible.name: placeholderText
+        onAccepted: lockForm.submit()
+    }
+
     component SectionTitle: Text {
         bottomPadding: 6
         color: Theme.accent

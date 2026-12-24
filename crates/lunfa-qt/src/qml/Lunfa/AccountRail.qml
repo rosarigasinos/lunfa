@@ -107,7 +107,8 @@ Rectangle {
                     : entry.modelData.label
 
                 Shortcut {
-                    enabled: entry.index < 9
+                    // Not while the rail is hidden: one account, or the app lock covers it.
+                    enabled: entry.index < 9 && rail.visible
                     sequence: "Ctrl+Shift+" + (entry.index + 1)
                     onActivated: rail.accountPicked(entry.modelData.id)
                 }
