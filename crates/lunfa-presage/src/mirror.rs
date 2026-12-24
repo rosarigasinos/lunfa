@@ -215,12 +215,14 @@ pub(crate) async fn run(
                 }
                 saved
             }
-            // Connection state and account names live in the backend, and an import
-            // writes the app database itself: nothing to keep.
+            // Connection state and account names live in the backend, an import writes
+            // the app database itself, and a removed message is gone from it before the
+            // update is pushed: nothing to keep.
             Job::Update(
                 Update::ConnectionState { .. }
                 | Update::HistoryImport { .. }
-                | Update::AccountUpdated { .. },
+                | Update::AccountUpdated { .. }
+                | Update::MessageRemoved { .. },
             ) => Ok(()),
         };
         if let Err(err) = saved {

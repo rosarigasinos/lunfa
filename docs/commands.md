@@ -23,8 +23,10 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `link_device` | `linked` | Link to a Signal account as a secondary device (sends link_url first). |
 | `list_chats` | `chats` | List an account's chats, most recent activity first. |
 | `load_messages` | `messages` | Load a window of a chat's messages, oldest first (`before`/`after` scroll, `around` jumps). |
-| `send_text` | `message_sent` | Send a text message; progress follows as message_updated. |
+| `send_text` | `message_sent` | Send a text message, optionally replying to one; progress follows as message_updated. |
 | `edit_text` | `message_edited` | Edit one of our sent text messages (within 24 hours of sending). |
+| `react` | `reacted` | React to a message with an emoji, or take our reaction off. |
+| `delete_message` | `message_deleted` | Delete a message for us, or one of ours for everyone (within 24 hours). |
 | `mark_read` | `marked_read` | Mark a chat read up to a message; the new unread count follows as chat_updated. |
 | `set_draft` | `chat_state_saved` | Keep a chat's unsent draft on this device (empty clears it). |
 | `set_scroll_anchor` | `chat_state_saved` | Keep where a chat's timeline was left on this device (no message clears it). |
@@ -50,8 +52,10 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"link_device","request_id":1,"device_name":"Lunfa","timeout_secs":60}
 {"type":"list_chats","request_id":1,"account":"demo-1"}
 {"type":"load_messages","request_id":1,"account":"demo-1","chat":"chat-ana","before":null,"limit":20}
-{"type":"send_text","request_id":1,"account":"demo-1","chat":"chat-ana","text":"hola"}
+{"type":"send_text","request_id":1,"account":"demo-1","chat":"chat-ana","text":"hola","quote":"chat-ana-0000"}
 {"type":"edit_text","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0299","text":"hola de nuevo"}
+{"type":"react","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0000","emoji":"👍"}
+{"type":"delete_message","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0299","for_everyone":true}
 {"type":"mark_read","request_id":1,"account":"demo-1","chat":"chat-ana","up_to":"chat-ana-0000"}
 {"type":"set_draft","request_id":1,"account":"demo-1","chat":"chat-ana","text":"nos vemos el sáb"}
 {"type":"set_scroll_anchor","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0000","offset":-24}

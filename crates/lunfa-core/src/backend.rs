@@ -140,6 +140,15 @@ pub enum Update {
         /// The message as it is now.
         message: Message,
     },
+    /// A message was deleted for us only, here or on another of our devices.
+    MessageRemoved {
+        /// Whose.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// Which message.
+        message: MessageId,
+    },
     /// A chat-list row changed.
     ChatUpdated {
         /// Whose.
@@ -271,6 +280,76 @@ pub trait Backend {
         chat: &ChatId,
         text: &str,
     ) -> Result<Message, BackendError>;
+
+    /// Sends a text message that replies to `quote`, a message in the same chat, and
+    /// returns it as stored, with [`MessageExtras::quote`](crate::MessageExtras::quote)
+    /// filled. Otherwise as [`Backend::send_text`]. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account, chat or quoted message;
+    /// others on failure.
+    async fn send_reply(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: &MessageId,
+    ) -> Result<Message, BackendError> {
+        let _ = (account, chat, text, quote);
+        Err(BackendError::unsupported(
+            "this backend can't send replies yet",
+        ))
+    }
+
+    /// Sets our reaction to a message to `emoji`, replacing any we had, or with `remove`
+    /// takes it off, and returns the message as it is now. The backend also pushes the
+    /// message as [`Update::MessageUpdated`]. The core has already checked the emoji and
+    /// the send allow-list. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account, chat or message;
+    /// [`BackendErrorKind::NotAllowed`] for a message that can't take reactions (a
+    /// deleted one, a group change); others on failure.
+    async fn react(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        emoji: &str,
+        remove: bool,
+    ) -> Result<Message, BackendError> {
+        let _ = (account, chat, message, emoji, remove);
+        Err(BackendError::unsupported(
+            "this backend can't send reactions yet",
+        ))
+    }
+
+    /// Deletes a message: for everyone (one of ours, within
+    /// [`DELETE_WINDOW_MS`](crate::DELETE_WINDOW_MS), then pushed as
+    /// [`Update::MessageUpdated`] with `deleted`), or only for us (pushed as
+    /// [`Update::MessageRemoved`]). A chat whose newest message changed also gets
+    /// [`Update::ChatUpdated`]. The core has already checked the send allow-list for a
+    /// delete for everyone. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account, chat or message;
+    /// [`BackendErrorKind::NotAllowed`] for a delete for everyone that Signal doesn't
+    /// allow; others on failure.
+    async fn delete_message(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        for_everyone: bool,
+    ) -> Result<(), BackendError> {
+        let _ = (account, chat, message, for_everyone);
+        Err(BackendError::unsupported(
+            "this backend can't delete messages yet",
+        ))
+    }
 
     /// Replaces the text of one of our sent messages and returns the message as it is
     /// now. The core has already checked the text and the send allow-list; the backend

@@ -209,6 +209,10 @@ pub enum Command {
         chat: ChatId,
         /// The text: 1 to [`TEXT_MAX_CHARS`] characters, not only whitespace.
         text: String,
+        /// The message this one replies to, in the same chat. The answer's message carries
+        /// it as `extras.quote`. A message not in the chat answers `not_found`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quote: Option<MessageId>,
     },
     /// Edit one of our sent text messages: replace its text with `text`. Signal allows it
     /// for [`EDIT_WINDOW_MS`] after sending; an older message, someone else's, or one not
@@ -226,6 +230,48 @@ pub enum Command {
         message: MessageId,
         /// The new text, with the same rules as [`Command::SendText`]'s.
         text: String,
+    },
+    /// React to a message with an emoji, or take our reaction off with `remove`. Signal
+    /// keeps one reaction per person: a new emoji replaces ours. The answer is
+    /// [`Event::Reacted`]; the message with our reaction also arrives as
+    /// [`Event::MessageUpdated`], the same way reactions from our other devices do. The send
+    /// allow-list applies as for [`Command::SendText`].
+    React {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// The message reacted to.
+        message: MessageId,
+        /// The emoji: 1 to [`REACTION_MAX_CHARS`] characters, no whitespace. With
+        /// `remove`, the emoji being taken off (Signal's removal names it).
+        emoji: String,
+        /// Take our reaction off instead of setting it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remove: bool,
+    },
+    /// Delete a message. With `for_everyone`, one of our sent messages within
+    /// [`DELETE_WINDOW_MS`] of sending is deleted for the whole chat: it stays as a
+    /// tombstone, pushed as [`Event::MessageUpdated`] with `extras.deleted`. Anyone else's,
+    /// an older one, or one not sent yet answers `not_allowed`; the send allow-list applies
+    /// as for [`Command::SendText`]. Without it, the message goes from this device (and our
+    /// other devices) only, pushed as [`Event::MessageRemoved`]. The answer is
+    /// [`Event::MessageDeleted`] either way; draw from the pushes. Deleting a chat's newest
+    /// message also pushes [`Event::ChatUpdated`].
+    DeleteMessage {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// Which message.
+        message: MessageId,
+        /// Delete it for everyone in the chat, not only on our devices.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        for_everyone: bool,
     },
     /// Mark a chat's messages as read, up to and including `up_to` (usually the newest
     /// one on screen). The answer is [`Event::MarkedRead`]; the chat's new unread count
@@ -306,6 +352,13 @@ pub const TEXT_MAX_CHARS: usize = 2000;
 /// How long after sending a message [`Command::EditText`] may still edit it: 24 hours,
 /// Signal's limit.
 pub const EDIT_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
+/// How long after sending a message [`Command::DeleteMessage`] may still delete it for
+/// everyone: 24 hours, Signal's limit.
+pub const DELETE_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
+/// The longest emoji [`Command::React`] accepts, in characters (code points). Any one
+/// emoji fits, the longest family and couple sequences with skin tones included (10 to
+/// 15); a sentence doesn't.
+pub const REACTION_MAX_CHARS: usize = 32;
 
 fn default_load_limit() -> u32 {
     LOAD_MESSAGES_DEFAULT
@@ -363,6 +416,8 @@ impl Command {
             | Self::LoadMessages { request_id, .. }
             | Self::SendText { request_id, .. }
             | Self::EditText { request_id, .. }
+            | Self::React { request_id, .. }
+            | Self::DeleteMessage { request_id, .. }
             | Self::MarkRead { request_id, .. }
             | Self::SetDraft { request_id, .. }
             | Self::SetScrollAnchor { request_id, .. }
@@ -544,6 +599,30 @@ pub enum Event {
         /// The message as it is now.
         message: Message,
     },
+    /// Answer to [`Command::React`].
+    Reacted {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// The message as it is now, with our reaction set or gone.
+        message: Message,
+    },
+    /// Answer to [`Command::DeleteMessage`]. What changed is pushed beside it:
+    /// [`Event::MessageUpdated`] for everyone, [`Event::MessageRemoved`] for us only.
+    MessageDeleted {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// From the command.
+        message: MessageId,
+        /// From the command.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        for_everyone: bool,
+    },
     /// Answer to [`Command::SetDraft`] and [`Command::SetScrollAnchor`]: saved. Nothing
     /// is pushed: the UI that set it already knows.
     ChatStateSaved {
@@ -600,6 +679,17 @@ pub enum Event {
         /// The message as it is now.
         message: Message,
     },
+    /// Pushed: a message is gone from this device: we deleted it for ourselves, here or on
+    /// another of our devices. Drop it from the timeline. (A delete for everyone is a
+    /// [`Event::MessageUpdated`] with `extras.deleted` instead.)
+    MessageRemoved {
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// Which message.
+        message: MessageId,
+    },
     /// Pushed: a chat-list row changed (new message, unread count, title).
     ChatUpdated {
         /// Whose chat.
@@ -631,6 +721,8 @@ impl Event {
             | Self::Messages { request_id, .. }
             | Self::MessageSent { request_id, .. }
             | Self::MessageEdited { request_id, .. }
+            | Self::Reacted { request_id, .. }
+            | Self::MessageDeleted { request_id, .. }
             | Self::MarkedRead { request_id, .. }
             | Self::ChatStateSaved { request_id, .. }
             | Self::AttachmentData { request_id, .. }
@@ -642,6 +734,7 @@ impl Event {
             Self::LinkUrl { .. }
             | Self::MessageAdded { .. }
             | Self::MessageUpdated { .. }
+            | Self::MessageRemoved { .. }
             | Self::ChatUpdated { .. }
             | Self::AccountUpdated { .. }
             | Self::HistoryImport { .. } => None,
@@ -915,12 +1008,20 @@ impl CommandKind {
                 EventKind::Messages,
             ),
             Self::SendText => (
-                "Send a text message; progress follows as message_updated.",
+                "Send a text message, optionally replying to one; progress follows as message_updated.",
                 EventKind::MessageSent,
             ),
             Self::EditText => (
                 "Edit one of our sent text messages (within 24 hours of sending).",
                 EventKind::MessageEdited,
+            ),
+            Self::React => (
+                "React to a message with an emoji, or take our reaction off.",
+                EventKind::Reacted,
+            ),
+            Self::DeleteMessage => (
+                "Delete a message for us, or one of ours for everyone (within 24 hours).",
+                EventKind::MessageDeleted,
             ),
             Self::MarkRead => (
                 "Mark a chat read up to a message; the new unread count follows as chat_updated.",
@@ -1010,6 +1111,7 @@ impl CommandKind {
                 account: example_account(),
                 chat: example_chat(),
                 text: "hola".to_owned(),
+                quote: Some(MessageId::new_unchecked(crate::fake::DEMO_EXAMPLE_MESSAGE)),
             },
             Self::EditText => Command::EditText {
                 request_id,
@@ -1017,6 +1119,21 @@ impl CommandKind {
                 chat: example_chat(),
                 message: MessageId::new_unchecked(crate::fake::DEMO_EDITABLE_MESSAGE),
                 text: "hola de nuevo".to_owned(),
+            },
+            Self::React => Command::React {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                message: MessageId::new_unchecked(crate::fake::DEMO_EXAMPLE_MESSAGE),
+                emoji: "👍".to_owned(),
+                remove: false,
+            },
+            Self::DeleteMessage => Command::DeleteMessage {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                message: MessageId::new_unchecked(crate::fake::DEMO_EDITABLE_MESSAGE),
+                for_everyone: true,
             },
             Self::MarkRead => Command::MarkRead {
                 request_id,
