@@ -55,8 +55,9 @@ impl PresageBackend {
             }
         };
         if !read.is_empty() {
+            let receipts = self.accepted(account, chat).await;
             // Marked read here already; a failed report is logged, not an error.
-            if let Err(err) = live.report_read(&read).await {
+            if let Err(err) = live.report_read(&read, receipts).await {
                 tracing::warn!(%account, error = %err, "could not report messages as read");
             }
         }
@@ -75,15 +76,41 @@ impl PresageBackend {
     }
 }
 
+impl PresageBackend {
+    /// Whether `chat` is accepted, so its people may get read receipts and typing: we
+    /// sent something there (Signal's message requests; Lunfa has no accept step yet).
+    /// `false` when Lunfa can't tell, such as before the app database is readable.
+    pub(crate) async fn accepted(&self, account: &AccountId, chat: &ChatId) -> bool {
+        if chat.as_str() == convert::NOTE_TO_SELF {
+            return true;
+        }
+        let Some(db) = self.readable_db(account) else {
+            return false;
+        };
+        match db.has_sent_in(chat).await {
+            Ok(sent) => sent,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not tell whether a chat is accepted");
+                false
+            }
+        }
+    }
+}
+
 impl Handle {
-    /// Tells our other devices these texts were read and, if the account's Signal
-    /// setting allows read receipts, tells their senders too.
+    /// Tells our other devices these texts were read and, if `accepted` (see
+    /// [`PresageBackend::accepted`]) and the account's Signal setting allows read
+    /// receipts, tells their senders too.
     ///
     /// presage has no public call for this (its `mark_story_viewed` does the same for
     /// stories with private helpers), so it goes through `send_message`. Sent to our own
     /// ACI, libsignal-service delivers a sync message to our devices twice; receivers
     /// treat repeated read syncs as one. A presage patch could avoid it (SPEC.md, D2).
-    pub(crate) async fn report_read(&self, read: &[(ServiceId, u64)]) -> Result<(), BackendError> {
+    pub(crate) async fn report_read(
+        &self,
+        read: &[(ServiceId, u64)],
+        accepted: bool,
+    ) -> Result<(), BackendError> {
         let failed = |err| BackendError::new(format!("sending failed: {err}"));
         let mut by_sender: std::collections::BTreeMap<Aci, Vec<u64>> = Default::default();
         for (author, sent_at_ms) in read {
@@ -114,7 +141,8 @@ impl Handle {
         }
 
         // Only once the phone's settings are known: presage's default is "on".
-        let receipts = *self.settings_known.borrow() && manager.settings().read_receipts;
+        let receipts =
+            accepted && *self.settings_known.borrow() && manager.settings().read_receipts;
         if receipts {
             for (sender, times) in &by_sender {
                 for batch in times.chunks(READ_BATCH) {
