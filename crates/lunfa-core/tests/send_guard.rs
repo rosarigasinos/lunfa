@@ -31,6 +31,7 @@ impl Backend for Recorder {
         Ok(vec![AccountSummary {
             id: account(),
             name: None,
+            problem: None,
         }])
     }
 

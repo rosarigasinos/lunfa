@@ -34,7 +34,11 @@ impl PresageBackend {
                 // Linked (only a registered store is ever encrypted); its name comes once
                 // the core hands over the key and the account loads.
                 State::Encrypted if file.key.is_none() => {
-                    accounts.push(AccountSummary { id, name: None });
+                    accounts.push(AccountSummary {
+                        id,
+                        name: None,
+                        problem: None,
+                    });
                     continue;
                 }
                 State::Plain | State::Encrypted => {}
@@ -42,7 +46,11 @@ impl PresageBackend {
             let store = Self::open_store_file(&file).await?;
             if store.is_registered().await {
                 let name = own_name(&store).await;
-                accounts.push(AccountSummary { id, name });
+                accounts.push(AccountSummary {
+                    id,
+                    name,
+                    problem: None,
+                });
             }
             // Closed here, not left to sqlx's worker threads (see `Backend::close`).
             if let Err(err) = presage::store::Store::close(&store).await {
@@ -106,6 +114,7 @@ impl PresageBackend {
                 Ok(AccountSummary {
                     id: account,
                     name: None,
+                    problem: None,
                 })
             }
             Err(err) => Err(BackendError::new(format!("linking failed: {err}"))),
