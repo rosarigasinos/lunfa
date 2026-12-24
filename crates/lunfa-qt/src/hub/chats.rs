@@ -148,6 +148,7 @@ impl UiHub {
             self.current_chat_gate = gate;
             self.current_chat_changed();
         }
+        self.sync_receipts();
     }
 
     pub(super) fn sync_chat_count(&mut self) {

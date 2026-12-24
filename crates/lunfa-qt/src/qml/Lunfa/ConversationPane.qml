@@ -59,6 +59,10 @@ Rectangle {
 
     // Disappearing messages (#38): the chat's timer in seconds (0 off) and in words, the
     // menu's choices as JSON ([{seconds, label}], hub.rs timerChoices), and a pick.
+    // Read receipts for a few people (#85): "on" or "off" while Signal's setting is off
+    // in a one-to-one chat (hub.rs currentChatReceipts), "" when the switch doesn't apply.
+    property string receipts: ""
+    signal receiptsToggled(bool on)
     property int timer: 0
     property string timerText: ""
     property string timerChoices: "[]"
@@ -425,7 +429,7 @@ Rectangle {
         }
 
         Column {
-            anchors { left: headerAvatar.right; leftMargin: 10; right: timerButton.left; rightMargin: 14; verticalCenter: parent.verticalCenter }
+            anchors { left: headerAvatar.right; leftMargin: 10; right: receiptsButton.left; rightMargin: 14; verticalCenter: parent.verticalCenter }
             spacing: 1
 
             Text {
@@ -449,6 +453,33 @@ Rectangle {
                 Accessible.role: Accessible.StaticText
                 Accessible.name: text
             }
+        }
+
+        // ✓✓: send this person read receipts though Signal's setting is off (#85).
+        Button {
+            id: receiptsButton
+            anchors { right: timerButton.left; rightMargin: 2; verticalCenter: parent.verticalCenter }
+            visible: pane.receipts !== ""
+            width: visible ? implicitContentWidth + 20 : 0
+            flat: true
+            text: "✓✓"
+            font.pixelSize: Theme.fontBody
+            palette.buttonText: pane.receipts === "on" ? Theme.accent : Theme.secondary
+            font.weight: pane.receipts === "on" ? Font.DemiBold : Font.Normal
+            Accessible.role: Accessible.CheckBox
+            Accessible.checkable: true
+            Accessible.checked: pane.receipts === "on"
+            Accessible.name: pane.receipts === "on"
+                ? qsTr("Read receipts to %1: on").arg(pane.title)
+                : qsTr("Read receipts to %1: off").arg(pane.title)
+            ToolTip.visible: hovered
+            ToolTip.delay: 600
+            ToolTip.text: pane.receipts === "on"
+                ? qsTr("%1 gets read receipts for what you read in Lunfa, and you see their read ticks. Click to stop.").arg(pane.title)
+                : qsTr("Your read receipts are off in Signal. Click to send them to %1 anyway, for what you read in Lunfa.").arg(pane.title)
+            // Not checkable: the hub's answer sets the look, so a failed change can't leave
+            // it showing the wrong state.
+            onClicked: pane.receiptsToggled(pane.receipts !== "on")
         }
 
         // Disappearing messages (#38): the timer, and a menu to change it. Not in groups
