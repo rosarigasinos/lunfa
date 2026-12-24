@@ -336,6 +336,9 @@ keyring → open database → show UI from the database → connect → drain qu
     Sync brings each chat's timer and version, and presage's store takes them before
     our first send, so those sends disappear on the other side too. Not yet: group and
     Note to Self timers.
+  - View-once media opens once, then its bytes, pointer and presage's copy are gone, on
+    every one of our devices. Not yet: view-once from Link & Sync (skipped, as Signal
+    skips it), and videos over 16 MiB (`too_large`, left unopened).
   - Message requests (#208): a chat from someone we never wrote to takes no reply,
     reaction, receipt or typing until it is accepted; block, unblock and delete, in step
     with the phone.

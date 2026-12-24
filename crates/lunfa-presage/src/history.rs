@@ -304,6 +304,9 @@ pub(crate) async fn message(
             .expire_timer_s
             .filter(|_| text.from_me)
             .map(|t| text.sent_at_ms.saturating_add(u64::from(t) * 1000)),
+        view_once: text.view_once,
+        // We can't open our own (#38).
+        viewed: text.view_once && text.from_me,
         ..MessageExtras::default()
     };
     Some(Message {
@@ -344,6 +347,10 @@ pub(crate) fn summaries(attachments: &[convert::RawAttachment]) -> Vec<Attachmen
 /// A chat-list preview for a text: its body, or what its first attachment is when it
 /// has none (the same words as the app database's previews).
 pub(crate) fn preview(text: &Text) -> String {
+    if text.view_once {
+        let kind = text.attachments.first().map(|a| a.content_type.as_str());
+        return lunfa_core::chat::view_once_preview(kind).to_owned();
+    }
     match text.attachments.first() {
         Some(a) if text.body.trim().is_empty() => if a.voice_note {
             "Voice message"

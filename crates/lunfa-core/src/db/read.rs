@@ -322,6 +322,20 @@ impl AppDb {
         Ok(messages.into_iter().next())
     }
 
+    /// Whether `message` is view-once media (#38), opened or not. False for an unknown
+    /// message.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read.
+    pub async fn is_view_once(&self, message: &MessageId) -> Result<bool, DbError> {
+        let found: Option<bool> = sqlx::query_scalar("SELECT view_once FROM messages WHERE id = ?")
+            .bind(message.as_str())
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(found.unwrap_or(false))
+    }
+
     /// One attachment of a message in `chat`, with the backend's pointer to fetch it;
     /// `None` if there is no such chat, message or attachment.
     ///

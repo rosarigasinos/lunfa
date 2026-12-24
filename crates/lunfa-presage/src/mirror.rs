@@ -61,6 +61,8 @@ pub(crate) enum Side {
     Call(CallSignal),
     /// Another of our devices deleted these messages for us only.
     RemovedForMe(Vec<lunfa_core::MessageId>),
+    /// Another of our devices opened this view-once media (#38).
+    ViewedElsewhere(lunfa_core::MessageId),
     /// Someone got or read these messages of ours: the status, the sender's direct
     /// chat, and the messages.
     Receipt(
@@ -304,6 +306,9 @@ async fn side(
             }
             Ok(())
         }
+        Side::ViewedElsewhere(id) => {
+            crate::view_once::viewed_elsewhere(db, live, updates, account, &id).await
+        }
     }
 }
 
@@ -544,8 +549,9 @@ fn new_extras(text: &Text) -> NewExtras {
         }),
         mentions: new_mentions(&text.mentions),
         expire_timer_s: text.expire_timer_s,
-        view_once: false,
-        viewed: false,
+        view_once: text.view_once,
+        // Ours can't be opened: viewed from the start, saved with no attachments.
+        viewed: text.view_once && text.from_me,
     }
 }
 

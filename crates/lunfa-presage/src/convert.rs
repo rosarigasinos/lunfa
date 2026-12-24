@@ -173,11 +173,13 @@ pub(crate) struct Text {
     pub(crate) quote: Option<RawQuote>,
     /// The @mentions in `body`.
     pub(crate) mentions: Vec<RawMention>,
-    /// Its attachments, in the sender's order (#166). Empty for view-once media, which
-    /// Lunfa doesn't show yet (#38).
+    /// Its attachments, in the sender's order (#166). View-once media keeps its one
+    /// photo or video, or none when it's ours: we can't open our own (#38).
     pub(crate) attachments: Vec<RawAttachment>,
     /// A disappearing message's timer, in seconds (#38).
     pub(crate) expire_timer_s: Option<u32>,
+    /// View-once media (#38).
+    pub(crate) view_once: bool,
 }
 
 /// An attachment as a message carries it: what the timeline shows, and where to fetch
@@ -551,6 +553,7 @@ fn call_row(chat: Chat, author: ServiceId, me: ServiceId, sent_at_ms: u64, video
         mentions: Vec::new(),
         attachments: Vec::new(),
         expire_timer_s: None,
+        view_once: false,
     }
 }
 
@@ -569,12 +572,8 @@ fn from_data(
         .group_v2
         .as_ref()
         .is_some_and(|group| group.group_change.as_ref().is_some_and(|c| !c.is_empty()));
-    // View-once media is left out until it can be shown once and then removed (#38).
-    let attachments: Vec<RawAttachment> = if data.is_view_once() {
-        Vec::new()
-    } else {
-        data.attachments.iter().filter_map(raw_attachment).collect()
-    };
+    let attachments: Vec<RawAttachment> =
+        data.attachments.iter().filter_map(raw_attachment).collect();
     let timer_change = data.flags() & EXPIRATION_TIMER_UPDATE != 0;
     let (kind, body) = if timer_change {
         // A group's timer changes with the group (a group change); only 1:1 here (#38).
@@ -609,7 +608,11 @@ fn from_data(
     } else {
         return None;
     };
+    // View-once media (#38): its one photo or video, opened once. Ours can't be opened.
+    let view_once = data.is_view_once() && kind == MessageKind::Text;
     let attachments = match kind {
+        MessageKind::Text if view_once && author == me => Vec::new(),
+        MessageKind::Text if view_once => attachments.into_iter().take(1).collect(),
         MessageKind::Text | MessageKind::StoryReply => attachments,
         // Its image, fetched and shown as a photo is (#32).
         MessageKind::Sticker => data
@@ -651,6 +654,7 @@ fn from_data(
         expire_timer_s: data
             .expire_timer
             .filter(|t| *t > 0 && kind != MessageKind::GroupUpdate && kind != MessageKind::Call),
+        view_once,
     })
 }
 
@@ -1084,10 +1088,15 @@ pub(crate) mod tests {
         assert_eq!(stored.pointer, Some(photo_pointer()));
         assert!(!format!("{text:?}").contains("[4, 4"));
 
-        // View-once media is not shown yet (#38): nothing left to show.
+        // View-once media keeps its one photo (#38); ours keeps none.
         d.is_view_once = Some(true);
-        let once = content(aci(THEM), ContentBody::DataMessage(d));
-        assert_eq!(super::text(&once, aci(ME)), None);
+        let once = content(aci(THEM), ContentBody::DataMessage(d.clone()));
+        let once = super::text(&once, aci(ME)).unwrap();
+        assert!(once.view_once);
+        assert_eq!(once.attachments.len(), 1);
+        let ours = content(aci(ME), sent_sync(Some(aci(THEM)), d));
+        let ours = super::text(&ours, aci(ME)).unwrap();
+        assert!(ours.view_once && ours.attachments.is_empty());
     }
 
     #[test]

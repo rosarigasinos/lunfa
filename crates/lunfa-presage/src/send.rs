@@ -181,6 +181,7 @@ impl PresageBackend {
             mentions: Vec::new(),
             attachments: Vec::new(),
             expire_timer_s: timer,
+            view_once: false,
         };
         // Waits for room: a full queue (during the startup backfill) must not lose it.
         if live.side.send(mirror::Side::Text(saved)).await.is_err() {
