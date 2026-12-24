@@ -122,8 +122,12 @@ impl UiHub {
                 self.pending.remove(&request_id);
             }
             Event::ChatRemoved { account, chat } => self.chat_removed(&account, &chat),
-            // Chat timers and view-once (#38): UI work still to come; chat_updated redraws.
-            Event::ChatTimerSet { .. } | Event::ViewOnceOpened { .. } => {}
+            // The header follows the chat_updated that came first.
+            Event::ChatTimerSet { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
+            // View-once (#38): UI work still to come.
+            Event::ViewOnceOpened { .. } => {}
             Event::Scheduled {
                 request_id,
                 account,
@@ -522,6 +526,7 @@ impl UiHub {
                         }
                         message
                     }
+                    Some(Pending::ChatTimer) => timer::timer_failure_text(code, &message),
                     Some(Pending::Save { name, .. }) => match code {
                         ErrorCode::TooLarge => format!(
                             "Can't save {name} yet: Lunfa saves files of up to 16 MB for now."

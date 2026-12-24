@@ -27,8 +27,8 @@ Item {
     required property string unread
 
     readonly property var more: extras.length > 0 ? JSON.parse(extras) : ({})
-    // Group changes and calls: a centred line, not a bubble.
-    readonly property bool isEvent: kind === "group_update" || kind === "call"
+    // Group changes, timer changes and calls: a centred line, not a bubble.
+    readonly property bool isEvent: kind === "group_update" || kind === "timer" || kind === "call"
     readonly property bool isDeleted: kind === "deleted"
     readonly property bool isSticker: kind === "sticker"
     readonly property var reactions: more.reactions || []
@@ -166,7 +166,7 @@ Item {
                     width: Math.min(implicitWidth, eventPill.width - 24)
                     // The core wrote this text ("Lucía added Ana"), but names come from
                     // strangers: plain text.
-                    text: (message.kind === "call" ? "📞 " : "") + message.text + "  ·  " + message.time
+                    text: (message.kind === "call" ? "📞 " : message.kind === "timer" ? "⏱ " : "") + message.text + "  ·  " + message.time
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
                     horizontalAlignment: Text.AlignHCenter
@@ -270,6 +270,7 @@ Item {
                                 time: message.time
                                 status: message.status
                                 mine: message.mine
+                                disappears: message.more.disappears === true
                                 onPicture: true
                             }
                         }
@@ -363,6 +364,7 @@ Item {
                         time: message.time
                         status: message.status
                         mine: message.mine
+                        disappears: message.more.disappears === true
                     }
                 }
             }

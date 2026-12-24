@@ -57,6 +57,12 @@ Rectangle {
     property bool muted: false
     signal jumpBackRequested()
 
+    // Disappearing messages (#38): the chat's timer in seconds (0 off) and in words, the
+    // menu's choices as JSON ([{seconds, label}], hub.rs timerChoices), and a pick.
+    property int timer: 0
+    property string timerText: ""
+    property string timerChoices: "[]"
+    signal timerChosen(int seconds)
     // A message request ("request") or a blocked chat ("blocked"): a bar with what to do
     // stands in for the composer (hub.rs, currentChatGate; #208).
     property string gate: ""
@@ -416,7 +422,7 @@ Rectangle {
         }
 
         Column {
-            anchors { left: headerAvatar.right; leftMargin: 10; right: scheduledChip.visible ? scheduledChip.left : parent.right; rightMargin: 14; verticalCenter: parent.verticalCenter }
+            anchors { left: headerAvatar.right; leftMargin: 10; right: timerButton.left; rightMargin: 14; verticalCenter: parent.verticalCenter }
             spacing: 1
 
             Text {
@@ -439,6 +445,44 @@ Rectangle {
                 font.pixelSize: Theme.fontSmall
                 Accessible.role: Accessible.StaticText
                 Accessible.name: text
+            }
+        }
+
+        // Disappearing messages (#38): the timer, and a menu to change it. Not in groups
+        // yet (the core can't change a group's timer).
+        Button {
+            id: timerButton
+            anchors { right: scheduledChip.visible ? scheduledChip.left : parent.right; rightMargin: scheduledChip.visible ? 4 : 10; verticalCenter: parent.verticalCenter }
+            visible: pane.kind !== "group"
+            width: visible ? implicitWidth : 0
+            flat: true
+            text: pane.timer > 0 ? "⏱ " + pane.timerText : "⏱"
+            // Off: a plain glyph, big enough to find.
+            font.pixelSize: pane.timer > 0 ? Theme.fontBody : Theme.fontTitle
+            palette.buttonText: pane.timer > 0 ? Theme.accent : Theme.secondary
+            Accessible.name: pane.timer > 0
+                ? qsTr("Disappearing messages: %1").arg(pane.timerText)
+                : qsTr("Disappearing messages: off")
+            // Not over the menu's first item while the menu is open.
+            ToolTip.visible: hovered && !timerMenu.visible
+            ToolTip.delay: 600
+            ToolTip.text: Accessible.name
+            onClicked: timerMenu.popup(timerButton, 0, timerButton.height)
+
+            Menu {
+                id: timerMenu
+                title: qsTr("Disappearing messages")
+
+                Repeater {
+                    model: JSON.parse(pane.timerChoices)
+                    delegate: MenuItem {
+                        required property var modelData
+                        text: modelData.seconds === 0 ? qsTr("Off") : modelData.label
+                        checkable: true
+                        checked: modelData.seconds === pane.timer
+                        onTriggered: pane.timerChosen(modelData.seconds)
+                    }
+                }
             }
         }
 

@@ -142,6 +142,10 @@ ApplicationWindow {
                 typing: window.hub.currentChatTyping
                 unreadBadge: window.hub.currentChatBadge
                 muted: window.hub.currentChatMuted
+                timer: window.hub.currentChatTimer
+                timerText: window.hub.currentChatTimerText
+                timerChoices: window.hub.timerChoices()
+                onTimerChosen: (seconds) => window.hub.setChatTimer(seconds)
                 gate: window.hub.currentChatGate
                 account: window.hub.currentAccount
                 onAcceptRequested: (account, chat) => window.hub.acceptChat(account, chat)
