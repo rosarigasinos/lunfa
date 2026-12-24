@@ -115,6 +115,17 @@ impl UiHub {
         update!(self.picked_files = json, picked_changed);
     }
 
+    /// Takes the picked files out, as paths for the core (a scheduled send, #39).
+    pub(super) fn take_picked(&mut self) -> Vec<String> {
+        let files = self
+            .picked
+            .drain(..)
+            .map(|p| p.path.to_string_lossy().into_owned())
+            .collect();
+        self.sync_picked();
+        files
+    }
+
     /// Sends the picked files with `text` as their caption, quoting `quote`. The message
     /// shows when the core answers (at once, as "sending").
     pub(super) fn send_picked(&mut self, text: &str, quote: Option<MessageId>) -> bool {

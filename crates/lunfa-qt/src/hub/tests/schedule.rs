@@ -155,3 +155,39 @@ fn a_missed_schedule_is_reported_once_and_marked() {
     assert_eq!(rows[0]["state"], "missed");
     rig.finish();
 }
+
+#[test]
+fn picked_files_are_scheduled_with_an_empty_caption_and_listed() {
+    let mut rig = open_ana();
+    let dir = std::env::temp_dir().join(format!("lunfa-schedule-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("plan.pdf");
+    std::fs::write(&path, vec![7u8; 2048]).unwrap();
+    rig.hub.add_files(format!("file://{}", path.display()));
+    assert!(
+        rig.hub
+            .schedule_send(String::new(), "2099-01-01".into(), 20, 0),
+        "files alone are enough"
+    );
+    assert_eq!(rig.hub.picked_files, "[]", "the composer is free at once");
+    rig.settle();
+    assert_eq!(rig.hub.last_error, "");
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(&rig.hub.chat_scheduled).unwrap_or_default();
+    let row = rows
+        .iter()
+        .find(|r| r["files"] != "")
+        .unwrap_or_else(|| panic!("no row with files: {rows:?}"));
+    assert_eq!(row["files"], "📎 plan.pdf · 2.0 KB");
+    assert_eq!(row["text"], "");
+    // The caption may stay empty in an edit: there are files to send.
+    let key = row["key"].as_str().unwrap().to_owned();
+    assert!(
+        rig.hub
+            .edit_scheduled(key, String::new(), "2099-01-02".into(), 9, 0)
+    );
+    rig.settle();
+    assert_eq!(rig.hub.last_error, "");
+    let _ = std::fs::remove_dir_all(dir);
+    rig.finish();
+}

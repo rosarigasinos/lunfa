@@ -102,7 +102,8 @@ fn send_at(hub: &UiHub, date: &str, hour: i32, minute: i32) -> Result<u64, Strin
     Ok(ms)
 }
 
-/// Schedules `text` for the open chat at local `date` `hour`:`minute`. Returns whether it
+/// Schedules `text` for the open chat at local `date` `hour`:`minute`, with the picked
+/// files if any (the text is then their caption, and may be empty). Returns whether it
 /// was taken (the composer then clears); says why not otherwise.
 pub(super) fn schedule_send(
     hub: &mut UiHub,
@@ -112,7 +113,7 @@ pub(super) fn schedule_send(
     minute: i32,
 ) -> bool {
     let text = text.trim().to_owned();
-    if text.is_empty() {
+    if text.is_empty() && hub.picked.is_empty() {
         return false;
     }
     let chars = text.chars().count();
@@ -133,6 +134,8 @@ pub(super) fn schedule_send(
     let (Some(account), Some(chat)) = (hub.account.clone(), hub.timeline.chat().cloned()) else {
         return false;
     };
+    // The core reads the files now and keeps them encrypted until they go.
+    let files = hub.take_picked();
     let request_id = hub.request_id();
     hub.pending.insert(request_id, Pending::Schedule);
     hub.submit(Command::ScheduleSend {
@@ -140,7 +143,7 @@ pub(super) fn schedule_send(
         account,
         chat,
         text,
-        files: Vec::new(),
+        files,
         quote: None,
         send_at_ms,
     });
@@ -173,10 +176,14 @@ pub(super) fn edit_scheduled(
     minute: i32,
 ) -> bool {
     let text = text.trim().to_owned();
-    let Some(id) = hub.find_scheduled(&key).map(|s| s.id.clone()) else {
+    let Some((id, has_files)) = hub
+        .find_scheduled(&key)
+        .map(|s| (s.id.clone(), !s.files.is_empty()))
+    else {
         return false;
     };
-    if text.is_empty() {
+    // With files the caption may go; without, there'd be nothing to send.
+    if text.is_empty() && !has_files {
         return false;
     }
     let send_at_ms = match send_at(hub, &date, hour, minute) {
@@ -246,6 +253,21 @@ struct Row<'a> {
     state: &'static str,
     /// Why it wasn't sent, for people; "" while waiting.
     problem: String,
+    /// The files that go with it: "📎 plan.pdf · 2.0 KB", "📎 2 files · 3.1 MB"; "" for none.
+    files: String,
+    /// Their names, one per line, for the tooltip.
+    file_names: String,
+}
+
+/// The list's line for a schedule's files.
+fn files_line(files: &[lunfa_core::ScheduledFile]) -> String {
+    let size: u64 = files.iter().map(|f| f.size_bytes).sum();
+    let size = crate::attachments::size_text(size);
+    match files {
+        [] => String::new(),
+        [one] => format!("📎 {} · {size}", one.name),
+        many => format!("📎 {} files · {size}", many.len()),
+    }
 }
 
 impl UiHub {
@@ -350,6 +372,13 @@ impl UiHub {
                     ScheduleState::Missed => String::from("Missed: Lunfa was closed at its time"),
                     ScheduleState::Failed { error } => format!("Not sent: {error}"),
                 },
+                files: files_line(&s.files),
+                file_names: s
+                    .files
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
             })
             .collect();
         let needs = i32::try_from(
