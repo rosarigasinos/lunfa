@@ -16,6 +16,12 @@ Rectangle {
     property string kind: ""
     property string initials: ""
     property int tint: 0
+    // Sending files (#35): the picked ones, parsed (hub.rs, pickedFiles).
+    property var pickedFiles: []
+    signal attachRequested()
+    signal fileRemoved(int index)
+    // file: URLs dropped on the chat, one per line.
+    signal filesDropped(string urls)
     property bool hasOlder: false
     property bool loadingOlder: false
     property bool atLatest: true
@@ -595,6 +601,9 @@ Rectangle {
         height: pane.open ? implicitHeight : 0
         onDraftEdited: (text, cursor) => pane.draftEdited(text, cursor)
         editingText: pane.editingText
+        pickedFiles: pane.pickedFiles
+        onAttachRequested: pane.attachRequested()
+        onFileRemoved: (index) => pane.fileRemoved(index)
         editLast: pane.editLast
         onEditCancelled: pane.editCancelled()
         // After a send, show the bottom, where the message appears.
@@ -603,6 +612,33 @@ Rectangle {
             if (taken)
                 Qt.callLater(timeline.positionViewAtBeginning)
             return taken
+        }
+    }
+
+    // Files dropped anywhere on an open chat are picked for the next send.
+    DropArea {
+        anchors.fill: parent
+        enabled: pane.open
+        onEntered: (drag) => { drag.accepted = drag.hasUrls }
+        onDropped: (drop) => {
+            if (!drop.hasUrls)
+                return
+            pane.filesDropped(drop.urls.map(u => u.toString()).join("\n"))
+            drop.acceptProposedAction()
+            composer.focusField()
+        }
+        Rectangle {
+            anchors.fill: parent
+            visible: parent.containsDrag
+            color: Qt.alpha(Theme.accent, 0.12)
+            border.color: Theme.accent
+            border.width: 2
+            Text {
+                anchors.centerIn: parent
+                text: qsTr("Drop files to send them")
+                color: Theme.accent
+                font.pixelSize: Theme.fontTitle
+            }
         }
     }
 

@@ -271,14 +271,17 @@ impl UiHub {
                 request_id,
                 account,
                 message,
-            } => {
-                if let Some(Pending::Send { local }) = self.pending.remove(&request_id)
-                    && self.account.as_ref() == Some(&account)
-                {
+            } => match self.pending.remove(&request_id) {
+                Some(Pending::Send { local }) if self.account.as_ref() == Some(&account) => {
                     let ops = self.timeline.replace(&*self.clock, &local, message);
                     self.sink.messages(ops);
                 }
-            }
+                Some(Pending::SendFiles) if self.account.as_ref() == Some(&account) => {
+                    let ops = self.timeline.add_newest(&*self.clock, message);
+                    self.sink.messages(ops);
+                }
+                _ => {}
+            },
             Event::MessageAdded { account, message } => {
                 if self.account.as_ref() != Some(&account) {
                     // Another account: a notification, if it's someone else's message.
@@ -376,6 +379,7 @@ impl UiHub {
                     Some(Pending::Edit) if code == ErrorCode::NotAllowed => {
                         format!("Couldn't edit the message: {message}")
                     }
+                    Some(Pending::SendFiles) => send_failure_text(code, message),
                     Some(Pending::Send { local }) => {
                         let ops = self.timeline.fail(&*self.clock, &local);
                         self.sink.messages(ops);

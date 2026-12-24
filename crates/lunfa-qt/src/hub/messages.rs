@@ -240,7 +240,7 @@ pub(super) fn cancel_edit(hub: &mut UiHub) {
 
 pub(super) fn send_text(hub: &mut UiHub, text: String) -> bool {
     let text = text.trim();
-    if text.is_empty() {
+    if text.is_empty() && (hub.picked.is_empty() || hub.editing.is_some()) {
         return false;
     }
     if let Some(message) = hub.editing.clone() {
@@ -253,6 +253,9 @@ pub(super) fn send_text(hub: &mut UiHub, text: String) -> bool {
             format!("The message is too long: {chars} characters, the most is {TEXT_MAX_CHARS}."),
         );
         return false;
+    }
+    if !hub.picked.is_empty() {
+        return hub.send_picked(text, None);
     }
     let (Some(account), Some(chat)) = (hub.account.clone(), hub.timeline.chat().cloned()) else {
         return false;
@@ -417,6 +420,11 @@ impl UiHub {
     }
 
     pub(super) fn sync_window(&mut self) {
+        // Picked files belong to their chat.
+        if self.picked_chat.as_ref() != self.timeline.chat() {
+            self.picked_chat = self.timeline.chat().cloned();
+            self.clear_picked();
+        }
         // An edit belongs to its chat: switching chats ends it.
         if self
             .editing

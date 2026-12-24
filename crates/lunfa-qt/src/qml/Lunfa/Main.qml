@@ -143,6 +143,10 @@ ApplicationWindow {
             canJumpBack: window.hub.canJumpBack
             onJumpBackRequested: window.hub.jumpBack()
             editingText: window.hub.editingText
+            pickedFiles: JSON.parse(window.hub.pickedFiles)
+            onAttachRequested: attachDialog.open()
+            onFileRemoved: (index) => window.hub.removeFile(index)
+            onFilesDropped: (urls) => window.hub.addFiles(urls)
             editLast: function () { return window.hub.editLast() }
             onEditCancelled: window.hub.cancelEdit()
             thumbnail: function (message, attachment) { return window.hub.attachmentThumbnail(message, attachment) }
@@ -209,6 +213,14 @@ ApplicationWindow {
 
             onAccepted: window.hub.saveAttachment(saveDialog.messageKey, saveDialog.attachmentKey,
                                                   saveDialog.selectedFile.toString())
+        }
+
+        // 📎: pick files to send in the open chat (#35).
+        FileDialog {
+            id: attachDialog
+            title: qsTr("Send files")
+            fileMode: FileDialog.OpenFiles
+            onAccepted: window.hub.addFiles(attachDialog.selectedFiles.map(u => u.toString()).join("\n"))
         }
 
         SettingsScreen {

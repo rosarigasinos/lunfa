@@ -39,6 +39,13 @@ Rectangle {
     }
 
     function clear() { field.clear() }
+
+    // The files picked for the next send ([{name, size}], hub.rs pickedFiles); the field's
+    // text is their caption. 📎 asks Main.qml for a file dialog.
+    property var pickedFiles: []
+    readonly property bool hasFiles: pickedFiles.length > 0
+    signal attachRequested()
+    signal fileRemoved(int index)
     // Shows a chat's saved draft.
     function restore(text, cursor) {
         field.text = text
@@ -47,13 +54,13 @@ Rectangle {
     function focusField() { field.forceActiveFocus() }
 
     function submit() {
-        if (field.text.trim().length === 0)
+        if (field.text.trim().length === 0 && (!composer.hasFiles || composer.editing))
             return
         if (composer.send(field.text))
             field.clear()
     }
 
-    implicitHeight: Math.min(scroll.contentHeight, 140) + 20 + editBar.height
+    implicitHeight: Math.min(scroll.contentHeight, 140) + 20 + editBar.height + filesBar.height
     color: Theme.header
 
     // "Edit message" and the text as it was, above the field while editing.
@@ -135,18 +142,103 @@ Rectangle {
         color: Theme.divider
     }
 
+    // The picked files, one chip each with its size and a ✕.
+    Item {
+        id: filesBar
+        anchors { left: parent.left; right: parent.right; top: editBar.bottom }
+        height: composer.hasFiles && !composer.editing ? filesFlow.implicitHeight + 12 : 0
+        visible: height > 0
+        clip: true
+
+        Flow {
+            id: filesFlow
+            anchors { left: parent.left; leftMargin: 12; right: parent.right; rightMargin: 12; top: parent.top; topMargin: 10 }
+            spacing: 6
+
+            Repeater {
+                model: composer.pickedFiles
+
+                delegate: Rectangle {
+                    id: chip
+                    required property var modelData
+                    required property int index
+                    width: Math.min(chipRow.implicitWidth + 16, filesFlow.width)
+                    height: 28
+                    radius: 14
+                    color: Theme.field
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: chip.modelData.name + ", " + chip.modelData.size
+
+                    Row {
+                        id: chipRow
+                        anchors { left: parent.left; leftMargin: 10; verticalCenter: parent.verticalCenter }
+                        spacing: 6
+                        Text {
+                            width: Math.min(implicitWidth, filesFlow.width - 120)
+                            text: chip.modelData.name
+                            textFormat: Text.PlainText
+                            elide: Text.ElideMiddle
+                            color: Theme.text
+                            font.pixelSize: Theme.fontSmall
+                        }
+                        Text {
+                            text: chip.modelData.size
+                            color: Theme.secondary
+                            font.pixelSize: Theme.fontSmall
+                        }
+                        Text {
+                            text: "✕"
+                            color: Theme.secondary
+                            font.pixelSize: Theme.fontSmall
+                            Accessible.role: Accessible.Button
+                            Accessible.name: qsTr("Remove %1").arg(chip.modelData.name)
+                            Accessible.onPressAction: composer.fileRemoved(chip.index)
+                            MouseArea {
+                                anchors.fill: parent
+                                anchors.margins: -6
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: composer.fileRemoved(chip.index)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 📎: pick files to send. Not while editing (an edit changes only text).
+    Text {
+        id: attachButton
+        anchors { left: parent.left; leftMargin: 14; bottom: parent.bottom; bottomMargin: 17 }
+        visible: !composer.editing
+        width: visible ? 24 : 0
+        horizontalAlignment: Text.AlignHCenter
+        text: "📎"
+        color: Theme.secondary
+        font.pixelSize: 20
+        Accessible.role: Accessible.Button
+        Accessible.name: qsTr("Attach files")
+        Accessible.onPressAction: composer.attachRequested()
+        MouseArea {
+            anchors.fill: parent
+            anchors.margins: -6
+            cursorShape: Qt.PointingHandCursor
+            onClicked: composer.attachRequested()
+        }
+    }
+
     ScrollView {
         id: scroll
         anchors {
-            left: parent.left; leftMargin: 12
+            left: attachButton.right; leftMargin: attachButton.visible ? 10 : 12
             right: sendButton.left; rightMargin: 8
-            top: editBar.bottom; topMargin: 10
+            top: filesBar.bottom; topMargin: 10
             bottom: parent.bottom; bottomMargin: 10
         }
 
         TextArea {
             id: field
-            placeholderText: qsTr("Message")
+            placeholderText: composer.hasFiles && !composer.editing ? qsTr("Add a caption") : qsTr("Message")
             Accessible.name: composer.editing ? qsTr("Edit message") : qsTr("Message")
             placeholderTextColor: Theme.secondary
             color: Theme.text
@@ -187,7 +279,7 @@ Rectangle {
         height: 36
         radius: 18
         color: Theme.accentFill
-        opacity: field.text.trim().length > 0 ? 1 : 0
+        opacity: field.text.trim().length > 0 || (composer.hasFiles && !composer.editing) ? 1 : 0
         visible: opacity > 0
         Behavior on opacity { NumberAnimation { duration: 120 } }
         // Not a Tab stop: Enter in the field sends.

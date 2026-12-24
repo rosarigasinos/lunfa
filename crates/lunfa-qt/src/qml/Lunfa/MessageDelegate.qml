@@ -220,6 +220,18 @@ Item {
                         media: message.media
                         fallback: message.stickerImage ? message.text : ""
 
+                        // Our pictures uploading (#35): Signal reports no progress, so a
+                        // spinner until the message is sent.
+                        BusyIndicator {
+                            z: 2
+                            anchors.centerIn: parent
+                            width: 44
+                            height: 44
+                            running: visible
+                            visible: message.mine && message.status === "sending"
+                            Accessible.name: qsTr("Sending")
+                        }
+
                         // Time and ticks on the picture when there is nothing under it.
                         Rectangle {
                             z: 1

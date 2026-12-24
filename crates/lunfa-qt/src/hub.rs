@@ -62,6 +62,8 @@ enum Pending {
     },
     /// An edit of one of our messages.
     Edit,
+    /// Files sent in one message; it shows when the core answers.
+    SendFiles,
     /// A send, shown at once as the local echo `local`.
     Send {
         local: MessageId,
@@ -105,6 +107,7 @@ mod accounts;
 mod attachments;
 mod chats;
 mod events;
+mod files;
 mod messages;
 mod notifications;
 mod shortcuts;
@@ -186,6 +189,10 @@ pub(crate) struct UiHub {
     restore_scroll: Option<(MessageId, i32)>,
     /// A page of newer messages is on its way (after a jump).
     loading_newer: bool,
+    /// The files picked for the next send in the open chat (#35).
+    picked: Vec<files::Picked>,
+    /// The chat the picked files are for.
+    picked_chat: Option<ChatId>,
     /// The message the composer is editing (Up in an empty composer), in the open chat.
     editing: Option<MessageId>,
     /// The replies we jumped from to their quotes, newest last: the ↓ button walks back
@@ -233,6 +240,7 @@ pub(crate) struct UiHub {
     loading_older: bool,
     at_latest: bool,
     editing_text: String,
+    picked_files: String,
     can_jump_back: bool,
     unread_total: i32,
     tray_icon: String,
@@ -342,6 +350,8 @@ impl UiHub {
             chat_state_loaded: HashSet::new(),
             restore_scroll: None,
             loading_newer: false,
+            picked: Vec::new(),
+            picked_chat: None,
             editing: None,
             jump_returns: Vec::new(),
             chat_filter: String::new(),
@@ -383,6 +393,7 @@ impl UiHub {
             loading_older: false,
             at_latest: true,
             editing_text: String::new(),
+            picked_files: String::from("[]"),
             can_jump_back: false,
             unread_total: 0,
             tray_icon: crate::tray::icon_file(0),
@@ -608,6 +619,12 @@ impl UiHub {
         Member = current_chat_muted,
         Notify = current_chat_changed
     );
+    // The files picked for the next send, as JSON: [{name, size}] (#35).
+    qproperty!(
+        "pickedFiles",
+        Member = picked_files,
+        Notify = picked_changed
+    );
     // Older messages exist above the loaded ones.
     qproperty!("hasOlder", Member = has_older, Notify = has_older_changed);
     qproperty!(
@@ -780,6 +797,8 @@ impl UiHub {
     fn at_latest_changed(&mut self);
     #[qsignal]
     fn editing_changed(&mut self);
+    #[qsignal]
+    fn picked_changed(&mut self);
     #[qsignal]
     fn can_jump_back_changed(&mut self);
     /// Show row `index` (newest is 0) in the middle of the view and flash it: the message
@@ -1027,6 +1046,19 @@ impl UiHub {
     #[qslot]
     fn edit_last(&mut self) -> String {
         messages::edit_last(self)
+    }
+
+    /// Picks files for the next send: `file:` URLs, one per line (the 📎 button's dialog,
+    /// or files dropped on the chat). Says why when some can't be sent.
+    #[qslot]
+    fn add_files(&mut self, urls: String) {
+        files::add_files(self, urls);
+    }
+
+    /// Takes picked file `index` back out (its ✕).
+    #[qslot]
+    fn remove_file(&mut self, index: i32) {
+        files::remove_file(self, index);
     }
 
     /// Stops editing without changing the message (Esc, or the edit bar's ✕).
