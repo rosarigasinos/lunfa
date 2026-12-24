@@ -115,6 +115,23 @@ impl Cache {
 }
 
 impl PresageBackend {
+    /// Keeps the bytes of a file we are sending, so it shows without a download. Too
+    /// large ones are left to the download, as received ones are.
+    pub(crate) fn keep_sent(
+        &self,
+        account: &AccountId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+        bytes: Rc<[u8]>,
+    ) {
+        if u64::try_from(bytes.len()).is_ok_and(|n| n <= ATTACHMENT_DATA_MAX_BYTES) {
+            self.attachment_cache.borrow_mut().insert(
+                (account.clone(), message.clone(), attachment.clone()),
+                bytes,
+            );
+        }
+    }
+
     /// An attachment's bytes ([`lunfa_core::Backend::load_attachment`]).
     pub(crate) async fn attachment_bytes(
         &self,
