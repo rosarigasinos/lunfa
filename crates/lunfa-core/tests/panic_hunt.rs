@@ -74,13 +74,18 @@ proptest! {
         prop_assert!(
             event.kind() == expected
                 || matches!(event, Event::Error { code: ErrorCode::Backend, .. })
-                // Schedules are kept by the running core, not by dispatch alone.
+                // Schedules and staged Telegram imports are kept by the running core,
+                // not by dispatch alone.
                 || ([
                     CommandKind::ScheduleSend,
                     CommandKind::ListScheduled,
                     CommandKind::EditScheduled,
                     CommandKind::SendScheduledNow,
                     CommandKind::CancelScheduled,
+                    CommandKind::StageTelegramImport,
+                    CommandKind::GetTelegramStaged,
+                    CommandKind::SetTelegramMatch,
+                    CommandKind::DiscardTelegramImport,
                 ]
                 .contains(&kind)
                     && matches!(event, Event::Error { code: ErrorCode::Unavailable, .. })),

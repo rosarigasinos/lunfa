@@ -129,6 +129,13 @@ How imports work:
     official apps can restore it.
   - Like Signal, leave out disappearing messages with timers of 24 hours or less.
 
+**Telegram history (#81)** has its own importer, from Telegram Desktop's JSON export.
+It is staged first (encrypted, in the app database) and lands in no chat until the user
+confirms where each Telegram chat goes. A phone-number match and Saved Messages → Note
+to Self are pre-selected; a name-only match is only suggested; anything else goes to a
+local read-only chat (coordinator's call, 24/12, to confirm with Nico). Each import is a
+batch that can be removed whole.
+
 ## Search (first class)
 
 - **One box** for chats, messages, people, files, links and voice-note transcripts.

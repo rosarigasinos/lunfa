@@ -11,10 +11,15 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::{TelegramChat, TelegramChatKind, TelegramExport, TelegramMessage, TelegramPerson};
+use super::{
+    TELEGRAM_EXPORT_MAX_BYTES, TelegramChat, TelegramChatKind, TelegramError, TelegramExport,
+    TelegramMessage, TelegramPerson, parse_export,
+};
+use crate::api::{Command, ErrorCode, Event};
+use crate::backend::Backend;
 use crate::chat::{ChatId, ChatKind, ChatSummary};
 use crate::db::{AppDb, DbError};
-use crate::ids::AccountId;
+use crate::ids::{AccountId, RequestId};
 
 /// The path that stages the built-in made-up export, in the demo only.
 pub const DEMO_TELEGRAM_PATH: &str = "demo:telegram";
@@ -331,6 +336,205 @@ impl StagingStore<'_> {
             }
         }
     }
+}
+
+/// The batch id of the demo's staged import (memory only), so the API examples can
+/// name it.
+pub const DEMO_TELEGRAM_BATCH: &str = "tg-demo";
+/// How often reading an export pushes [`Event::TelegramStaging`].
+const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+/// How much of `result.json` is read at a time.
+const READ_CHUNK: usize = 1024 * 1024;
+
+/// Answers the Telegram staging commands, for `store`'s account. `progress` gets the
+/// pushed [`Event::TelegramStaging`].
+pub(crate) async fn handle<B: Backend>(
+    backend: &B,
+    mut store: StagingStore<'_>,
+    command: Command,
+    progress: &mut dyn FnMut(Event),
+) -> Event {
+    let request_id = command.request_id();
+    let error = |code, message: String| Event::Error {
+        request_id: Some(request_id),
+        code,
+        message,
+    };
+    let db_error = |err: DbError| {
+        tracing::warn!(error = %err, "Telegram staging: app database failed");
+        error(
+            ErrorCode::Backend,
+            "could not use the app database".to_owned(),
+        )
+    };
+    match command {
+        Command::StageTelegramImport { account, path, .. } => {
+            let (json, folder) = if path == DEMO_TELEGRAM_PATH && backend.server().is_none() {
+                (DEMO_TELEGRAM_EXPORT.as_bytes().to_vec(), PathBuf::new())
+            } else {
+                let folder = PathBuf::from(&path);
+                match read_with_progress(&account, &folder, progress).await {
+                    Ok(json) => (json, folder),
+                    Err(err) => return refused(request_id, &err),
+                }
+            };
+            let export = match tokio::task::spawn_blocking(move || parse_export(&json)).await {
+                Ok(Ok(export)) => export,
+                Ok(Err(err)) => return refused(request_id, &err),
+                Err(_) => return error(ErrorCode::Backend, "reading the export failed".to_owned()),
+            };
+            let signal = match backend.chats(&account).await {
+                Ok(chats) => chats,
+                Err(err) => return error(ErrorCode::Backend, err.message),
+            };
+            let phones = backend
+                .contact_phones(&account)
+                .await
+                .unwrap_or_else(|err| {
+                    tracing::warn!(%account, error = %err.message, "no phone numbers to match by");
+                    Vec::new()
+                });
+            let batch = if matches!(store, StagingStore::Memory(_)) {
+                DEMO_TELEGRAM_BATCH.to_owned()
+            } else {
+                format!("tg-{}", crate::schedule::now_ms())
+            };
+            let (staged, data) = stage(batch, folder, export, &signal, &phones);
+            tracing::info!(%account, chats = staged.chats.len(), "Telegram export staged");
+            if let Err(err) = store.replace(&account, staged.clone(), data).await {
+                return db_error(err);
+            }
+            staged_event(request_id, account, staged)
+        }
+        Command::GetTelegramStaged { account, .. } => match store.get(&account).await {
+            Ok(Some(staged)) => staged_event(request_id, account, staged),
+            Ok(None) => error(
+                ErrorCode::NotFound,
+                "no Telegram import is staged".to_owned(),
+            ),
+            Err(err) => db_error(err),
+        },
+        Command::SetTelegramMatch {
+            account,
+            batch,
+            chat,
+            choice,
+            ..
+        } => {
+            if let TelegramChoice::Signal { chat: target } = &choice {
+                match backend.chats(&account).await {
+                    Ok(chats) if chats.iter().any(|c| c.id == *target) => {}
+                    Ok(_) => return error(ErrorCode::NotFound, format!("no chat {target}")),
+                    Err(err) => return error(ErrorCode::Backend, err.message),
+                }
+            }
+            match store.set_choice(&account, &batch, &chat, &choice).await {
+                Ok(Some(row)) => Event::TelegramMatchSet {
+                    request_id,
+                    account,
+                    batch,
+                    chat: row,
+                },
+                Ok(None) => error(
+                    ErrorCode::NotFound,
+                    "no such staged Telegram chat".to_owned(),
+                ),
+                Err(err) => db_error(err),
+            }
+        }
+        Command::DiscardTelegramImport { account, batch, .. } => {
+            match store.discard(&account, &batch).await {
+                Ok(()) => Event::TelegramImportDiscarded {
+                    request_id,
+                    account,
+                    batch,
+                },
+                Err(err) => db_error(err),
+            }
+        }
+        _ => error(
+            ErrorCode::InvalidCommand,
+            "not a Telegram command".to_owned(),
+        ),
+    }
+}
+
+/// The account a Telegram staging command is for, if it is one.
+pub(crate) fn account_of(command: &Command) -> Option<&AccountId> {
+    match command {
+        Command::StageTelegramImport { account, .. }
+        | Command::GetTelegramStaged { account, .. }
+        | Command::SetTelegramMatch { account, .. }
+        | Command::DiscardTelegramImport { account, .. } => Some(account),
+        _ => None,
+    }
+}
+
+fn staged_event(request_id: RequestId, account: AccountId, staged: StagedImport) -> Event {
+    Event::TelegramStaged {
+        request_id,
+        account,
+        batch: staged.batch,
+        chats: staged.chats,
+        skipped_messages: staged.skipped_messages,
+        skipped_chats: staged.skipped_chats,
+    }
+}
+
+fn refused(request_id: RequestId, err: &TelegramError) -> Event {
+    let code = match err {
+        TelegramError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => ErrorCode::NotFound,
+        TelegramError::Io(_) => ErrorCode::Backend,
+        TelegramError::TooLarge => ErrorCode::TooLarge,
+        TelegramError::NotAnExport => ErrorCode::InvalidCommand,
+    };
+    Event::Error {
+        request_id: Some(request_id),
+        code,
+        message: err.to_string(),
+    }
+}
+
+/// Reads `folder/result.json` with progress, under the size cap.
+async fn read_with_progress(
+    account: &AccountId,
+    folder: &std::path::Path,
+    progress: &mut dyn FnMut(Event),
+) -> Result<Vec<u8>, TelegramError> {
+    use tokio::io::AsyncReadExt as _;
+    let mut file = tokio::fs::File::open(folder.join(super::TELEGRAM_EXPORT_FILE)).await?;
+    let total = file.metadata().await?.len();
+    if total > TELEGRAM_EXPORT_MAX_BYTES {
+        return Err(TelegramError::TooLarge);
+    }
+    let mut json = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
+    let mut chunk = vec![0u8; READ_CHUNK];
+    let mut last = tokio::time::Instant::now();
+    loop {
+        let n = file.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        json.extend_from_slice(chunk.get(..n).unwrap_or_default());
+        let done = u64::try_from(json.len()).unwrap_or(u64::MAX);
+        if done > TELEGRAM_EXPORT_MAX_BYTES {
+            return Err(TelegramError::TooLarge);
+        }
+        if last.elapsed() >= PROGRESS_EVERY {
+            last = tokio::time::Instant::now();
+            progress(Event::TelegramStaging {
+                account: account.clone(),
+                done_bytes: done,
+                total_bytes: total,
+            });
+        }
+    }
+    progress(Event::TelegramStaging {
+        account: account.clone(),
+        done_bytes: u64::try_from(json.len()).unwrap_or(u64::MAX),
+        total_bytes: total,
+    });
+    Ok(json)
 }
 
 /// A made-up export for the demo and its tests: one chat matched by phone, one by name

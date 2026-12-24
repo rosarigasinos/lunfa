@@ -1338,6 +1338,18 @@ impl Backend for FakeBackend {
         Ok(())
     }
 
+    /// The demo's Sofía has the number of the demo Telegram export's Sofía (#81).
+    async fn contact_phones(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<(ChatId, String)>, BackendError> {
+        Ok(if account.as_str() == DEMO_ACCOUNT {
+            crate::telegram::stage::demo_phones()
+        } else {
+            Vec::new()
+        })
+    }
+
     async fn set_typing(
         &self,
         account: &AccountId,

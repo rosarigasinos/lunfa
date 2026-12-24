@@ -145,6 +145,13 @@ impl UiHub {
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
+            // The Telegram import screen (#87) is the UI thread's; until then nothing asks.
+            Event::TelegramStaged { request_id, .. }
+            | Event::TelegramMatchSet { request_id, .. }
+            | Event::TelegramImportDiscarded { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
+            Event::TelegramStaging { .. } => {}
             Event::Typing {
                 account,
                 chat,

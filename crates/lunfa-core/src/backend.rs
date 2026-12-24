@@ -416,6 +416,21 @@ pub trait Backend {
         ))
     }
 
+    /// The phone numbers of the account's contacts, by their direct chat, to match a
+    /// Telegram import's chats (#81). Never logged or sent anywhere. The default has
+    /// none, so matching falls back to names.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account; others on failure.
+    async fn contact_phones(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<(ChatId, String)>, BackendError> {
+        let _ = account;
+        Ok(Vec::new())
+    }
+
     /// Says whether we are typing in `chat`; the backend throttles repeats
     /// ([`TYPING_REFRESH_MS`](crate::TYPING_REFRESH_MS)) and honours the account's typing
     /// indicator setting. The core has already checked the send allow-list. The default
