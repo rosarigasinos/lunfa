@@ -14,15 +14,17 @@
 //! | A person, by PNI | `pni:<uuid>` |
 //! | A group | `group:<64 hex digits>`: the public group identifier |
 
-use lunfa_core::{ChatId, ChatKind, MessageId, MessageKind};
+use lunfa_core::{ChatId, ChatKind, MessageId, MessageKind, MessageStatus};
 use presage::libsignal_service::content::{Content, ContentBody};
 use presage::libsignal_service::protocol::{Aci, Pni, ServiceId};
 use presage::libsignal_service::utils::parse_aci_with_fallback;
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
 use presage::libsignal_service::zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 use presage::proto::body_range::AssociatedValue;
-use presage::proto::{AttachmentPointer, BodyRange, DataMessage, GroupContextV2};
-use presage::proto::{call_message, sync_message};
+use presage::proto::{AttachmentPointer, BodyRange, DataMessage, GroupContextV2, SyncMessage};
+use presage::proto::{
+    addressable_message, call_message, receipt_message, sync_message, typing_message,
+};
 use presage::store::Thread;
 
 /// The id of Note to Self in every account.
@@ -174,6 +176,8 @@ pub(crate) struct Text {
     /// Its attachments, in the sender's order (#166). Empty for view-once media, which
     /// Lunfa doesn't show yet (#38).
     pub(crate) attachments: Vec<RawAttachment>,
+    /// A disappearing message's timer, in seconds (#38).
+    pub(crate) expire_timer_s: Option<u32>,
 }
 
 /// An attachment as a message carries it: what the timeline shows, and where to fetch
@@ -543,6 +547,7 @@ fn call_row(chat: Chat, author: ServiceId, me: ServiceId, sent_at_ms: u64, video
         quote: None,
         mentions: Vec::new(),
         attachments: Vec::new(),
+        expire_timer_s: None,
     }
 }
 
@@ -627,6 +632,10 @@ fn from_data(
         quote,
         mentions,
         attachments,
+        // Group-change notices carry the group's timer too, but Signal keeps them.
+        expire_timer_s: data
+            .expire_timer
+            .filter(|t| *t > 0 && kind != MessageKind::GroupUpdate && kind != MessageKind::Call),
     })
 }
 
@@ -652,6 +661,92 @@ fn mentions(ranges: &[BodyRange], me: ServiceId) -> Vec<RawMention> {
         .collect();
     found.sort_by_key(|mention| mention.start);
     found
+}
+
+/// Someone's typing indicator: in which chat, who, and whether they started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Typing {
+    pub(crate) chat: ChatId,
+    pub(crate) person: ServiceId,
+    pub(crate) started: bool,
+}
+
+/// The typing indicator in `content`, if it holds one from someone else. In a group,
+/// Signal names the group by its identifier: the same one the group's chat id holds.
+pub(crate) fn typing(content: &Content, me: Aci) -> Option<Typing> {
+    let ContentBody::TypingMessage(typing) = &content.body else {
+        return None;
+    };
+    let person = content.metadata.sender;
+    if person == ServiceId::Aci(me) {
+        return None;
+    }
+    let chat = match &typing.group_id {
+        Some(group) => ChatId::try_from(format!("group:{}", hex(group))).ok()?,
+        None => Chat::Direct(person).id()?,
+    };
+    Some(Typing {
+        chat,
+        person,
+        started: typing.action() == typing_message::Action::Started,
+    })
+}
+
+/// What a receipt says about our messages: delivered or read (a "viewed" receipt, for a
+/// voice note say, counts as read), who sent it (their direct chat), and which messages,
+/// by Lunfa id. Signal names them by their sent time only, so the mirror applies it only
+/// to messages in the sender's chat: a receipt from Bob never ticks a message to Ana.
+pub(crate) fn receipt(
+    content: &Content,
+    me: Aci,
+) -> Option<(MessageStatus, ChatId, Vec<MessageId>)> {
+    let ContentBody::ReceiptMessage(receipt) = &content.body else {
+        return None;
+    };
+    let status = match receipt.r#type() {
+        receipt_message::Type::Delivery => MessageStatus::Delivered,
+        receipt_message::Type::Read | receipt_message::Type::Viewed => MessageStatus::Read,
+    };
+    let from = Chat::Direct(content.metadata.sender).id()?;
+    let ids = receipt
+        .timestamp
+        .iter()
+        .filter_map(|&sent_at_ms| message_id(sent_at_ms, &me.into()))
+        .collect();
+    Some((status, from, ids))
+}
+
+/// The messages another of our devices deleted for us only (Signal's `DeleteForMe`
+/// sync), by Lunfa id. Whole-chat deletes and attachment deletes are not read yet. Only
+/// our own devices may send it: anything else is dropped.
+pub(crate) fn deleted_for_me(content: &Content, me: Aci) -> Vec<MessageId> {
+    let ContentBody::SynchronizeMessage(SyncMessage {
+        content: Some(sync_message::Content::DeleteForMe(delete)),
+        ..
+    }) = &content.body
+    else {
+        return Vec::new();
+    };
+    if content.metadata.sender != ServiceId::Aci(me) {
+        return Vec::new();
+    }
+    delete
+        .message_deletes
+        .iter()
+        .flat_map(|deletes| &deletes.messages)
+        .filter_map(|m| {
+            let author = match m.author.as_ref()? {
+                addressable_message::Author::AuthorServiceId(text) => {
+                    ServiceId::parse_from_service_id_string(text)
+                }
+                addressable_message::Author::AuthorServiceIdBinary(bytes) => {
+                    ServiceId::parse_from_service_id_binary(bytes)
+                }
+                addressable_message::Author::AuthorE164(_) => None,
+            }?;
+            message_id(m.sent_timestamp?, &author)
+        })
+        .collect()
 }
 
 /// A change to a message already sent: a reaction, an edit or a delete for everyone
@@ -899,6 +994,36 @@ pub(crate) mod tests {
         assert_eq!(text.id().unwrap().as_str(), format!("5:{THEM}"));
     }
 
+    #[test]
+    fn a_disappearing_text_carries_its_timer() {
+        let mut d = data("se borra", 5);
+        d.expire_timer = Some(3600);
+        let c = content(aci(THEM), ContentBody::DataMessage(d.clone()));
+        assert_eq!(text(&c, aci(ME)).unwrap().expire_timer_s, Some(3600));
+        // Zero means the chat's timer is off.
+        d.expire_timer = Some(0);
+        let c = content(aci(THEM), ContentBody::DataMessage(d));
+        assert_eq!(text(&c, aci(ME)).unwrap().expire_timer_s, None);
+        let plain = content(aci(THEM), ContentBody::DataMessage(data("hola", 6)));
+        assert_eq!(text(&plain, aci(ME)).unwrap().expire_timer_s, None);
+        // A group change carries the group's timer, but its notice stays, as in Signal.
+        let mut change = data("", 7);
+        change.body = None;
+        change.expire_timer = Some(3600);
+        change.group_v2 = Some(GroupContextV2 {
+            master_key: Some(vec![7; 32]),
+            revision: Some(2),
+            group_change: Some(vec![1, 2, 3]),
+        });
+        let notice = text(
+            &content(aci(THEM), ContentBody::DataMessage(change)),
+            aci(ME),
+        )
+        .unwrap();
+        assert_eq!(notice.kind, MessageKind::GroupUpdate);
+        assert_eq!(notice.expire_timer_s, None);
+    }
+
     pub(crate) fn photo_pointer() -> AttachmentPointer {
         AttachmentPointer {
             attachment_identifier: Some(
@@ -1113,6 +1238,113 @@ pub(crate) mod tests {
             panic!("expected the sticker's image, got {:?}", t.attachments);
         };
         assert_eq!(image.content_type, "image/webp");
+    }
+
+    #[test]
+    fn typing_names_the_chat_and_the_person() {
+        use presage::proto::TypingMessage;
+        let typing = |action: typing_message::Action, group_id: Option<Vec<u8>>| {
+            ContentBody::TypingMessage(TypingMessage {
+                timestamp: Some(5),
+                action: Some(action.into()),
+                group_id,
+            })
+        };
+        let started = typing_message::Action::Started;
+        let direct = super::typing(&content(aci(THEM), typing(started, None)), aci(ME)).unwrap();
+        assert_eq!(direct.chat, Chat::Direct(aci(THEM).into()).id().unwrap());
+        assert_eq!(direct.person, ServiceId::Aci(aci(THEM)));
+        assert!(direct.started);
+
+        let group = super::typing(
+            &content(
+                aci(THEM),
+                typing(typing_message::Action::Stopped, Some(vec![0xab; 32])),
+            ),
+            aci(ME),
+        )
+        .unwrap();
+        assert_eq!(group.chat.as_str(), format!("group:{}", "ab".repeat(32)));
+        assert!(!group.started);
+
+        assert_eq!(
+            super::typing(&content(aci(ME), typing(started, None)), aci(ME)),
+            None,
+            "our own devices"
+        );
+    }
+
+    #[test]
+    fn receipts_name_our_messages_by_sent_time() {
+        use presage::proto::ReceiptMessage;
+        let from_them = |kind: receipt_message::Type| {
+            let body = ContentBody::ReceiptMessage(ReceiptMessage {
+                r#type: Some(kind.into()),
+                timestamp: vec![10, 20],
+            });
+            receipt(&content(aci(THEM), body), aci(ME))
+        };
+        let ours = |status| {
+            let id = |t| message_id(t, &aci(ME).into()).unwrap();
+            let from = Chat::Direct(aci(THEM).into()).id().unwrap();
+            Some((status, from, vec![id(10), id(20)]))
+        };
+        let delivered = from_them(receipt_message::Type::Delivery);
+        assert_eq!(delivered, ours(MessageStatus::Delivered));
+        let read = from_them(receipt_message::Type::Read);
+        assert_eq!(read, ours(MessageStatus::Read));
+        let viewed = from_them(receipt_message::Type::Viewed);
+        assert_eq!(viewed, ours(MessageStatus::Read), "viewed counts as read");
+        let text = ContentBody::DataMessage(data("hola", 5));
+        assert_eq!(receipt(&content(aci(THEM), text), aci(ME)), None);
+    }
+
+    #[test]
+    fn deletes_for_us_come_only_from_our_own_devices() {
+        use presage::proto::sync_message::{DeleteForMe, delete_for_me};
+        use presage::proto::{AddressableMessage, addressable_message};
+        let sync = ContentBody::SynchronizeMessage(SyncMessage {
+            content: Some(sync_message::Content::DeleteForMe(DeleteForMe {
+                message_deletes: vec![delete_for_me::MessageDeletes {
+                    conversation: None,
+                    messages: vec![
+                        AddressableMessage {
+                            author: Some(addressable_message::Author::AuthorServiceId(
+                                aci(THEM).service_id_string(),
+                            )),
+                            sent_timestamp: Some(10),
+                        },
+                        AddressableMessage {
+                            author: Some(addressable_message::Author::AuthorServiceIdBinary(
+                                aci(ME).service_id_binary(),
+                            )),
+                            sent_timestamp: Some(20),
+                        },
+                        AddressableMessage {
+                            author: Some(addressable_message::Author::AuthorE164(
+                                "+31600000000".into(),
+                            )),
+                            sent_timestamp: Some(30),
+                        },
+                    ],
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let ids: Vec<String> = deleted_for_me(&content(aci(ME), sync.clone()), aci(ME))
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        assert_eq!(
+            ids,
+            [format!("10:{THEM}"), format!("20:{ME}")],
+            "no phone numbers"
+        );
+        assert!(
+            deleted_for_me(&content(aci(THEM), sync), aci(ME)).is_empty(),
+            "forged"
+        );
     }
 
     #[test]

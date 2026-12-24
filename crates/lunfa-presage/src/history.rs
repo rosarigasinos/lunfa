@@ -278,6 +278,13 @@ pub(crate) async fn message(
         kind: text.kind,
         quote,
         mentions,
+        expire_timer_s: text.expire_timer_s,
+        // Ours run from when we sent them; someone else's start once read, which the app
+        // database tracks (`AppDb::mark_read`).
+        expires_at_ms: text
+            .expire_timer_s
+            .filter(|_| text.from_me)
+            .map(|t| text.sent_at_ms.saturating_add(u64::from(t) * 1000)),
         ..MessageExtras::default()
     };
     Some(Message {
@@ -317,7 +324,7 @@ pub(crate) fn summaries(attachments: &[convert::RawAttachment]) -> Vec<Attachmen
 
 /// A chat-list preview for a text: its body, or what its first attachment is when it
 /// has none (the same words as the app database's previews).
-fn preview(text: &Text) -> String {
+pub(crate) fn preview(text: &Text) -> String {
     match text.attachments.first() {
         Some(a) if text.body.trim().is_empty() => if a.voice_note {
             "Voice message"

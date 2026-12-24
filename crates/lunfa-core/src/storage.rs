@@ -251,6 +251,44 @@ impl AccountLock {
     }
 }
 
+/// The file [`InstanceLock`] locks, in the server directory.
+pub const INSTANCE_LOCK: &str = "instance.lock";
+
+/// The hold one running Lunfa (the app, or `lunfa-cli` with a command) has on a server
+/// directory, so a second one started on the same data waits instead of touching it:
+/// two would each receive and write the same accounts' Signal sessions, and one could
+/// move a store from under the other (encrypting it in place, say). An OS file lock on
+/// [`INSTANCE_LOCK`], so a crash never leaves it held: the OS lets go when the process
+/// ends, however it ends. Read-only `lunfa-cli --diagnose` doesn't take it.
+#[derive(Debug)]
+#[must_use = "the lock is released when this is dropped"]
+pub struct InstanceLock {
+    _file: File,
+}
+
+impl InstanceLock {
+    /// Takes the lock on `server_dir`, or `None` if another process holds it.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Io`] if the lock file cannot be made or locked (a file system
+    /// without locks, say).
+    pub fn try_acquire(server_dir: &Path) -> Result<Option<Self>, StorageError> {
+        let path = server_dir.join(INSTANCE_LOCK);
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(io(&path))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(err)) => Err(io(&path)(err)),
+        }
+    }
+}
+
 /// Locks given up on by [`AccountLock::keep_until_exit`], released by the OS at exit.
 static KEPT_LOCKS: std::sync::Mutex<Vec<AccountLock>> = std::sync::Mutex::new(Vec::new());
 
@@ -359,5 +397,18 @@ mod tests {
     fn an_explicit_root_wins() {
         let root = root();
         assert_eq!(data_root(Some(root.path())).unwrap(), root.path());
+    }
+
+    #[test]
+    fn one_process_holds_a_server_directory_and_lets_go_when_done() {
+        let root = root();
+        let dir = open_server_dir(root.path(), Server::Staging).unwrap();
+        let held = InstanceLock::try_acquire(&dir).unwrap().unwrap();
+        assert!(InstanceLock::try_acquire(&dir).unwrap().is_none(), "held");
+        // The other server's directory is not held.
+        let other = open_server_dir(root.path(), Server::Production).unwrap();
+        assert!(InstanceLock::try_acquire(&other).unwrap().is_some());
+        drop(held);
+        assert!(InstanceLock::try_acquire(&dir).unwrap().is_some(), "let go");
     }
 }

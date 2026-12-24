@@ -126,6 +126,9 @@ pub struct NewExtras {
     pub quote: Option<NewQuote>,
     /// The @mentions in its body.
     pub mentions: Vec<NewMention>,
+    /// A disappearing message's timer, in seconds (#38). Ours start at once; someone
+    /// else's when the chat is read up to them ([`AppDb::mark_read`]).
+    pub expire_timer_s: Option<u32>,
 }
 
 /// The message a [`NewMessage`] replies to, as the reply describes it.
@@ -171,6 +174,7 @@ impl fmt::Debug for NewExtras {
             .field("kind", &self.kind)
             .field("quote", &self.quote.is_some())
             .field("mentions", &self.mentions.len())
+            .field("expire_timer_s", &self.expire_timer_s)
             .finish()
     }
 }
@@ -398,6 +402,26 @@ impl AppDb {
         Ok(())
     }
 
+    /// Marks our messages still `sending` from before `before_ms` as `failed`: a send
+    /// that was cut off (Lunfa quit or crashed mid-upload) never finishes by itself.
+    /// Returns how many.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Invalid`] if the time does not fit; [`DbError::Sql`] if the database
+    /// cannot be written.
+    pub async fn fail_unfinished_sends(&self, before_ms: u64) -> Result<u64, DbError> {
+        let before = to_i64(before_ms, "before_ms")?;
+        let done = sqlx::query(
+            "UPDATE messages SET status = 'failed' \
+             WHERE from_me = 1 AND status = 'sending' AND sent_at_ms < ?",
+        )
+        .bind(before)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected())
+    }
+
     /// Marks a chat read up to `up_to_ms` (a message's sent time). Never moves back.
     /// Returns whether the mark moved.
     ///
@@ -407,14 +431,131 @@ impl AppDb {
     /// cannot be written.
     pub async fn mark_read(&self, chat: &ChatId, up_to_ms: u64) -> Result<bool, DbError> {
         let up_to = to_i64(up_to_ms, "up_to_ms")?;
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
         let done =
             sqlx::query("UPDATE chats SET read_up_to_ms = ? WHERE id = ? AND read_up_to_ms < ?")
                 .bind(up_to)
                 .bind(chat.as_str())
                 .bind(up_to)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
+        // Disappearing messages from others start their timers once read (#38).
+        sqlx::query(
+            "UPDATE messages SET expires_at_ms = ? + expire_timer_s * 1000 \
+             WHERE chat = ? AND from_me = 0 AND sent_at_ms <= ? \
+               AND expire_timer_s IS NOT NULL AND expires_at_ms IS NULL",
+        )
+        .bind(now)
+        .bind(chat.as_str())
+        .bind(up_to)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    /// Gives a saved message its disappearing timer, if it has none yet, and starts it if
+    /// it is ours or already read ([`AppDb::mark_read`] starts the others). For messages
+    /// saved before timers were kept. Returns false if there is no such message.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written.
+    pub async fn set_expire_timer(
+        &self,
+        message: &MessageId,
+        timer_s: u32,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let seq: Option<i64> = sqlx::query_scalar("SELECT seq FROM messages WHERE id = ?")
+            .bind(message.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(seq) = seq else {
+            return Ok(false);
+        };
+        set_timer(&mut tx, seq, timer_s).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// When the next disappearing message goes, if any has its timer running.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read.
+    pub async fn next_expiry(&self) -> Result<Option<u64>, DbError> {
+        let next: Option<i64> = sqlx::query_scalar("SELECT min(expires_at_ms) FROM messages")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(next.map(|t| u64::try_from(t).unwrap_or(0)))
+    }
+
+    /// Deletes every message whose timer ran out by `now_ms` (#38), with its attachments,
+    /// reactions, mentions and search entry, and the changes that waited for it. Replies
+    /// that quote one lose the quoted text. Returns the deleted messages, by chat, and
+    /// the replies whose quote was cleared (to show again).
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written. Nothing is deleted then.
+    pub async fn remove_expired(&self, now_ms: u64) -> Result<Expired, DbError> {
+        let now = to_i64(now_ms, "now_ms")?;
+        let mut tx = self.pool.begin().await?;
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT chat, id FROM messages WHERE expires_at_ms <= ? ORDER BY expires_at_ms",
+        )
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+        if rows.is_empty() {
+            return Ok(Expired::default());
+        }
+        let requoted: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM messages WHERE (expires_at_ms IS NULL OR expires_at_ms > ?1) \
+               AND quote_text IS NOT NULL \
+               AND EXISTS (SELECT 1 FROM messages q WHERE q.expires_at_ms <= ?1 \
+                 AND q.author = messages.quote_author \
+                 AND q.sent_at_ms = messages.quote_sent_at_ms AND q.chat = messages.chat)",
+        )
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE messages SET quote_text = NULL, quote_has_attachments = 0 \
+             WHERE EXISTS (SELECT 1 FROM messages q WHERE q.expires_at_ms <= ?1 \
+                 AND q.author = messages.quote_author \
+                 AND q.sent_at_ms = messages.quote_sent_at_ms AND q.chat = messages.chat)",
+        )
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM pending_changes WHERE target IN \
+                 (SELECT id FROM messages WHERE expires_at_ms <= ?)",
+        )
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM messages WHERE expires_at_ms <= ?")
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        let removed = rows
+            .into_iter()
+            .map(|(chat, id)| {
+                let chat = ChatId::try_from(chat).map_err(|_| DbError::Invalid("messages.chat"))?;
+                let id = MessageId::try_from(id).map_err(|_| DbError::Invalid("messages.id"))?;
+                Ok((chat, id))
+            })
+            .collect::<Result<_, DbError>>()?;
+        let requoted = requoted
+            .into_iter()
+            .map(|id| MessageId::try_from(id).map_err(|_| DbError::Invalid("messages.id")))
+            .collect::<Result<_, DbError>>()?;
+        Ok(Expired { removed, requoted })
     }
 
     /// Saves `author`'s reaction to a message, replacing theirs if this one is newer (one
@@ -594,6 +735,30 @@ impl AppDb {
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected())
+    }
+
+    /// Removes `message` from this device for good: we deleted it for ourselves, here or on
+    /// another of our devices. Its attachments, reactions and mentions go with it, and so
+    /// do changes still waiting for it. Returns whether it was there.
+    ///
+    /// A later Link & Sync import of history that still holds it would bring it back (no
+    /// record of the removal is kept).
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written.
+    pub async fn remove_message(&self, message: &MessageId) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let done = sqlx::query("DELETE FROM messages WHERE id = ?")
+            .bind(message.as_str())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM pending_changes WHERE target = ?")
+            .bind(message.as_str())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() > 0)
     }
 
     /// Rewrites a call's line once its outcome is known, as "Missed voice call" (#32).
@@ -1115,7 +1280,43 @@ async fn write_extras(
     if let Some(quote) = &extras.quote {
         set_quote(tx, seq, quote).await?;
     }
+    if let Some(timer) = extras.expire_timer_s {
+        set_timer(tx, seq, timer).await?;
+    }
     insert_mentions(tx, seq, &extras.mentions).await
+}
+
+/// What [`AppDb::remove_expired`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Expired {
+    /// The deleted messages, by chat.
+    pub removed: Vec<(ChatId, MessageId)>,
+    /// Replies that quoted one and lost the quoted text.
+    pub requoted: Vec<MessageId>,
+}
+
+/// Gives a message its disappearing timer and, if it is ours or already read, starts it:
+/// ours from when we sent it, someone else's from now.
+async fn set_timer(
+    tx: &mut Transaction<'_, Sqlite>,
+    seq: i64,
+    timer_s: u32,
+) -> Result<(), DbError> {
+    let now = now_ms();
+    sqlx::query(
+        "UPDATE messages SET expire_timer_s = ?1, expires_at_ms = CASE \
+             WHEN from_me = 1 THEN sent_at_ms + ?1 * 1000 \
+             WHEN sent_at_ms <= (SELECT read_up_to_ms FROM chats WHERE id = messages.chat) \
+                 THEN ?2 + ?1 * 1000 \
+             END \
+         WHERE seq = ?3 AND expire_timer_s IS NULL",
+    )
+    .bind(i64::from(timer_s))
+    .bind(now)
+    .bind(seq)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Fills what a saved message lacks from the same message seen again: a quote, mentions,
@@ -1149,6 +1350,11 @@ async fn fill_extras(
     }
     if !mentioned {
         insert_mentions(tx, seq, &extras.mentions).await?;
+    }
+    // A timer is a gap like the others: the same message seen again with its timer (the
+    // repair after #38, say) gets it, and it starts as if just saved.
+    if let Some(timer) = extras.expire_timer_s {
+        set_timer(tx, seq, timer).await?;
     }
     Ok(())
 }

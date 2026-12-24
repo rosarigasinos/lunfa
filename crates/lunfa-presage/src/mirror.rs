@@ -46,10 +46,28 @@ pub(crate) enum Job {
 pub(crate) enum Side {
     /// A text as received, with its quote and mentions by person, not by name.
     Text(Text),
+    /// Files we are about to upload: saved as `sending`, with no pointers yet, so a
+    /// quit or crash mid-upload leaves a message that turns `failed` at the next start
+    /// rather than vanishing.
+    SendingFiles(Text),
+    /// Files whose send failed: marked `failed`.
+    FilesFailed(lunfa_core::MessageId),
+    /// Files we just sent, uploaded: saved with their pointers, then pushed as `sent`.
+    /// Their bytes are in memory already, so they are saved as here.
+    SentFiles(Text),
     /// A reaction, edit or delete for another message.
     Change(Changed),
     /// A call to us rang or ended.
     Call(CallSignal),
+    /// Another of our devices deleted these messages for us only.
+    RemovedForMe(Vec<lunfa_core::MessageId>),
+    /// Someone got or read these messages of ours: the status, the sender's direct
+    /// chat, and the messages.
+    Receipt(
+        MessageStatus,
+        lunfa_core::ChatId,
+        Vec<lunfa_core::MessageId>,
+    ),
 }
 
 /// Calls to us that rang and haven't ended, newest last, so the caller's hangup or our
@@ -110,6 +128,13 @@ pub(crate) async fn run(
     {
         tracing::warn!(error = %err, "could not record whose account the database is");
     }
+    // Files sends cut off by a quit or a crash, before this run: failed, as the UI
+    // would have shown them.
+    match db.fail_unfinished_sends(crate::started_ms()).await {
+        Ok(0) => {}
+        Ok(failed) => tracing::info!(failed, "marked sends cut off last time as failed"),
+        Err(err) => tracing::warn!(error = %err, "could not mark sends cut off last time"),
+    }
     let full = !marker.exists();
     match backfill(
         live.store(),
@@ -133,6 +158,30 @@ pub(crate) async fn run(
             }
         }
         Err(err) => tracing::warn!(error = %err, "could not copy history into the app database"),
+    }
+    // Disappearing messages saved before their timers were kept (#38): once per account.
+    // A full backfill just gave every message it saw its timer.
+    let timers = marker.with_file_name(crate::tasks::TIMERS_MARKER);
+    if marker.exists() && !timers.exists() {
+        let repaired = if full {
+            Ok(0)
+        } else {
+            crate::expire::repair_timers(live.store(), &live.store_path, live.me, &live.marks, &db)
+                .await
+        };
+        match repaired {
+            Ok(timed) => {
+                if timed > 0 {
+                    tracing::info!(timed, "gave older disappearing messages their timers");
+                }
+                if let Err(err) = std::fs::write(&timers, b"") {
+                    tracing::warn!(error = %err, "could not record the timer repair");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not give older disappearing messages their timers")
+            }
+        }
     }
     // Reactions, edits and deletes that waited too long for their message: once per run.
     match crate::now_ms() {
@@ -162,6 +211,13 @@ pub(crate) async fn run(
             }
         };
         let saved = match job {
+            // A send that failed is not kept, as a text whose send failed is not: it
+            // shows until the next start.
+            Job::Update(Update::MessageUpdated { message, .. })
+                if message.from_me && message.status == Some(MessageStatus::Failed) =>
+            {
+                Ok(())
+            }
             Job::Update(
                 Update::MessageAdded { message, .. } | Update::MessageUpdated { message, .. },
             )
@@ -193,7 +249,8 @@ pub(crate) async fn run(
                 Update::ConnectionState { .. }
                 | Update::HistoryImport { .. }
                 | Update::AccountUpdated { .. }
-                | Update::MessageRemoved { .. },
+                | Update::MessageRemoved { .. }
+                | Update::Typing { .. },
             ) => Ok(()),
         };
         if let Err(err) = saved {
@@ -219,6 +276,13 @@ async fn side(
             save_text(db, live.store(), names, &text).await?;
             Ok(())
         }
+        Side::SendingFiles(text) => sending_files(db, live.store(), &text).await,
+        Side::FilesFailed(id) => db
+            .set_status(&id, MessageStatus::Failed)
+            .await
+            .map(|_| ())
+            .map_err(db_failed),
+        Side::SentFiles(text) => sent_files(db, live.store(), names, updates, account, &text).await,
         Side::Change(change) => {
             let Some(target) = change.target() else {
                 return Ok(());
@@ -232,11 +296,52 @@ async fn side(
             Some(row) => push_updated(db, updates, account, &row).await,
             None => Ok(()),
         },
+        Side::Receipt(status, from, ids) => receipt(db, updates, account, status, &from, ids).await,
+        Side::RemovedForMe(ids) => {
+            for id in ids {
+                remove_for_me(db, updates, account, &id).await?;
+            }
+            Ok(())
+        }
     }
 }
 
+/// Removes a message another of our devices deleted for us, and tells the UI: the
+/// message is gone, and its chat's row may have changed. One not saved here is ignored.
+async fn remove_for_me(
+    db: &AppDb,
+    updates: &mpsc::Sender<Update>,
+    account: &AccountId,
+    id: &lunfa_core::MessageId,
+) -> Result<(), BackendError> {
+    let Some(message) = db.message(id).await.map_err(db_failed)? else {
+        return Ok(());
+    };
+    if !db.remove_message(id).await.map_err(db_failed)? {
+        return Ok(());
+    }
+    let row = db.chat(&message.chat).await.map_err(db_failed)?;
+    let removed = Update::MessageRemoved {
+        account: account.clone(),
+        chat: message.chat,
+        message: id.clone(),
+    };
+    let row = row.map(|chat| Update::ChatUpdated {
+        account: account.clone(),
+        chat,
+    });
+    // Best effort, as for other changes: the timeline reads the database again when it
+    // reopens.
+    for update in std::iter::once(removed).chain(row) {
+        if updates.try_send(update).is_err() {
+            tracing::warn!("dropped an update: the update queue is full");
+        }
+    }
+    Ok(())
+}
+
 /// Reads `target` back and pushes its new state to the UI.
-async fn push_updated(
+pub(crate) async fn push_updated(
     db: &AppDb,
     updates: &mpsc::Sender<Update>,
     account: &AccountId,
@@ -252,6 +357,84 @@ async fn push_updated(
         .is_err()
     {
         tracing::warn!("dropped a message update: the update queue is full");
+    }
+    Ok(())
+}
+
+/// Saves files we are sending ([`Side::SendingFiles`]): `sending`, no pointers yet.
+async fn sending_files(db: &AppDb, store: &SqliteStore, text: &Text) -> Result<(), BackendError> {
+    let (Some(id), Some(chat), Some(author)) =
+        (text.id(), text.chat.id(), recipient_id(text.author))
+    else {
+        return Ok(());
+    };
+    save_chat(db, store, &text.chat).await?;
+    db.save_message(&NewMessage {
+        id,
+        chat,
+        author,
+        from_me: true,
+        sent_at_ms: text.sent_at_ms,
+        received_at_ms: text.sent_at_ms,
+        body: Some(text.body.clone()).filter(|b| !b.is_empty()),
+        status: Some(MessageStatus::Sending),
+        attachments: text
+            .attachments
+            .iter()
+            .map(|a| NewAttachment {
+                pointer: None,
+                ..new_attachment(a)
+            })
+            .collect(),
+        extras: new_extras(text),
+    })
+    .await
+    .map_err(db_failed)?;
+    Ok(())
+}
+
+/// Saves files we sent ([`Side::SentFiles`]) and pushes their message, now `sent`.
+async fn sent_files(
+    db: &AppDb,
+    store: &SqliteStore,
+    names: &mut history::Names,
+    updates: &mpsc::Sender<Update>,
+    account: &AccountId,
+    text: &Text,
+) -> Result<(), BackendError> {
+    save_chat(db, store, &text.chat).await?;
+    save_text(db, store, names, text).await?;
+    let Some(id) = text.id() else { return Ok(()) };
+    for position in 0..text.attachments.len() {
+        let position = u32::try_from(position).unwrap_or(u32::MAX);
+        db.set_attachment_state(&id, position, AttachmentState::Ready)
+            .await
+            .map_err(db_failed)?;
+    }
+    push_updated(db, updates, account, &id).await
+}
+
+/// Moves our messages' status forward for a receipt from `from`'s person. Only messages
+/// in their chat: a receipt names messages by sent time alone, so one from someone else
+/// must not tick ours to another person. (Groups: once we send to them.)
+async fn receipt(
+    db: &AppDb,
+    updates: &mpsc::Sender<Update>,
+    account: &AccountId,
+    status: MessageStatus,
+    from: &lunfa_core::ChatId,
+    ids: Vec<lunfa_core::MessageId>,
+) -> Result<(), BackendError> {
+    for id in ids {
+        let theirs = db
+            .message(&id)
+            .await
+            .map_err(db_failed)?
+            .is_some_and(|m| &m.chat == from);
+        // Only forward: a late delivery receipt never undoes a read one.
+        if theirs && db.set_status(&id, status).await.map_err(db_failed)? {
+            push_updated(db, updates, account, &id).await?;
+        }
     }
     Ok(())
 }
@@ -286,7 +469,7 @@ async fn call_news(
 
 /// Applies a reaction, edit or delete to `target`. Returns whether it changed now (not
 /// when it waits for its message).
-async fn apply_change(
+pub(crate) async fn apply_change(
     db: &AppDb,
     target: &lunfa_core::MessageId,
     change: &Changed,
@@ -359,6 +542,7 @@ fn new_extras(text: &Text) -> NewExtras {
             has_attachments: quote.has_attachments,
         }),
         mentions: new_mentions(&text.mentions),
+        expire_timer_s: text.expire_timer_s,
     }
 }
 
@@ -542,6 +726,7 @@ async fn save_message(db: &AppDb, me: Aci, message: &Message) -> Result<(), Back
             // message names people, not their ids.
             extras: NewExtras {
                 kind: message.extras.kind,
+                expire_timer_s: message.extras.expire_timer_s,
                 ..NewExtras::default()
             },
         })
@@ -595,7 +780,7 @@ async fn save_text(
 }
 
 /// The app database's id for a person: the same text as their chat id.
-fn recipient_id(id: ServiceId) -> Option<RecipientId> {
+pub(crate) fn recipient_id(id: ServiceId) -> Option<RecipientId> {
     let chat = Chat::Direct(id).id()?;
     RecipientId::try_from(chat.as_str()).ok()
 }
@@ -608,7 +793,7 @@ fn now_or(fallback: u64) -> u64 {
         .unwrap_or(fallback)
 }
 
-fn db_failed(err: lunfa_core::db::DbError) -> BackendError {
+pub(crate) fn db_failed(err: lunfa_core::db::DbError) -> BackendError {
     BackendError::new(format!("could not save to the app database: {err}"))
 }
 
@@ -684,6 +869,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_receipt_ticks_only_messages_to_its_sender() {
+        let f = fixture().await;
+        save_texts(&f.store, 1..=3).await;
+        backfill(
+            &f.store,
+            &StoreFile::plain(f.path.clone()),
+            aci(ME),
+            &f.marks,
+            &f.db,
+            true,
+        )
+        .await
+        .unwrap();
+        let account = AccountId::try_from("acc-1").unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        // Message 3 is ours, to THEM.
+        let ours = convert::message_id(3, &aci(ME).into()).unwrap();
+        let stranger = Chat::Direct(aci("0e4a3a7c-5b1d-4f2e-8c9a-1d2e3f4a5b6c").into())
+            .id()
+            .unwrap();
+
+        receipt(
+            &f.db,
+            &tx,
+            &account,
+            MessageStatus::Read,
+            &stranger,
+            vec![ours.clone()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            f.db.message(&ours).await.unwrap().unwrap().status,
+            Some(MessageStatus::Sent),
+            "someone else's receipt changes nothing"
+        );
+        assert!(rx.try_recv().is_err());
+
+        receipt(
+            &f.db,
+            &tx,
+            &account,
+            MessageStatus::Read,
+            &them_chat(),
+            vec![ours.clone()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            f.db.message(&ours).await.unwrap().unwrap().status,
+            Some(MessageStatus::Read)
+        );
+        assert!(matches!(rx.try_recv(), Ok(Update::MessageUpdated { .. })));
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_delete_for_us_from_our_phone_removes_the_message_and_says_so() {
+        let f = fixture().await;
+        save_texts(&f.store, 1..=3).await;
+        backfill(
+            &f.store,
+            &StoreFile::plain(f.path.clone()),
+            aci(ME),
+            &f.marks,
+            &f.db,
+            true,
+        )
+        .await
+        .unwrap();
+        let account = AccountId::try_from("acc-1").unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let theirs = convert::message_id(2, &aci(THEM).into()).unwrap();
+
+        remove_for_me(&f.db, &tx, &account, &theirs).await.unwrap();
+        assert!(f.db.message(&theirs).await.unwrap().is_none());
+        assert_eq!(all(&f.db).await.len(), 2);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Update::MessageRemoved {
+                account: account.clone(),
+                chat: them_chat(),
+                message: theirs.clone(),
+            }
+        );
+        assert!(matches!(rx.try_recv(), Ok(Update::ChatUpdated { .. })));
+
+        // Again, or for a message never saved here: nothing to say.
+        remove_for_me(&f.db, &tx, &account, &theirs).await.unwrap();
+        assert!(rx.try_recv().is_err());
+        f.close().await;
+    }
+
+    #[tokio::test]
     async fn backfill_copies_everything_then_only_what_is_new() {
         let f = fixture().await;
         save_texts(&f.store, 1..=450).await;
@@ -741,6 +1020,61 @@ mod tests {
         .unwrap();
         assert_eq!(newer.inserted, 3);
         assert_eq!(all(&f.db).await.len(), 453);
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn messages_saved_before_timers_get_them_from_presages_store() {
+        let f = fixture().await;
+        let them = Thread::Contact(aci(THEM).into());
+        // 1..=9 were saved before Lunfa kept timers: plain in the app database.
+        save_texts(&f.store, 1..=9).await;
+        f.marks.raise(&them_chat(), 4).await.unwrap();
+        let path = StoreFile::plain(f.path.clone());
+        backfill(&f.store, &path, aci(ME), &f.marks, &f.db, true)
+            .await
+            .unwrap();
+        // presage's store has their timers: 3 is ours, 4 theirs and read, 5 unread.
+        let timed = |c: presage::libsignal_service::content::Content| {
+            let mut c = c;
+            if let ContentBody::DataMessage(d) = &mut c.body {
+                d.expire_timer = Some(60);
+            }
+            c
+        };
+        let mut out = data("out", 3);
+        out.expire_timer = Some(60);
+        f.store
+            .save_message(
+                &them,
+                content_to(aci(ME), aci(THEM), ContentBody::DataMessage(out)),
+            )
+            .await
+            .unwrap();
+        for i in [4, 5] {
+            let c = timed(content(aci(THEM), ContentBody::DataMessage(data("in", i))));
+            f.store.save_message(&them, c).await.unwrap();
+        }
+        // Deleted here (or never copied): the repair doesn't bring it back.
+        let c = timed(content(aci(THEM), ContentBody::DataMessage(data("in", 10))));
+        f.store.save_message(&them, c).await.unwrap();
+
+        let timed = crate::expire::repair_timers(&f.store, &path, aci(ME), &f.marks, &f.db)
+            .await
+            .unwrap();
+        assert_eq!(timed, 3);
+        let messages = all(&f.db).await;
+        assert_eq!(messages.len(), 9, "nothing new copied");
+        let at = |t: u64| messages.iter().find(|m| m.sent_at_ms == t).unwrap();
+        assert_eq!(
+            at(3).extras.expires_at_ms,
+            Some(60_003),
+            "ours: from when sent"
+        );
+        assert!(at(4).extras.expires_at_ms.is_some(), "read: started");
+        assert_eq!(at(5).extras.expire_timer_s, Some(60));
+        assert_eq!(at(5).extras.expires_at_ms, None, "unread: waits");
+        assert_eq!(at(6).extras.expire_timer_s, None);
         f.close().await;
     }
 
@@ -810,6 +1144,104 @@ mod tests {
         assert_eq!(stored.pointer, Some(photo.attachments[0].pointer.clone()));
         let row = f.db.chat(&them_chat()).await.unwrap().unwrap();
         assert_eq!(row.last_message_preview.as_deref(), Some("Photo"));
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn sent_files_are_saved_ready_with_their_pointers_and_pushed_as_sent() {
+        let f = fixture().await;
+        let mut names = history::Names::default();
+        let mut d = data("asado", 2000);
+        d.attachments = vec![crate::convert::tests::photo_pointer()];
+        let sent = convert::text(
+            &content_to(aci(ME), aci(THEM), ContentBody::DataMessage(d)),
+            aci(ME),
+        )
+        .unwrap();
+        assert!(sent.from_me);
+        let (tx, mut rx) = mpsc::channel(4);
+        let account = AccountId::try_from("acc-1").unwrap();
+        sent_files(&f.db, &f.store, &mut names, &tx, &account, &sent)
+            .await
+            .unwrap();
+
+        let Some(Update::MessageUpdated { message, .. }) = rx.recv().await else {
+            panic!("pushed");
+        };
+        assert_eq!(message.status, Some(MessageStatus::Sent));
+        assert_eq!(message.text, "asado");
+        assert_eq!(message.attachments.len(), 1);
+        assert_eq!(message.attachments[0].state, AttachmentState::Ready);
+        let stored =
+            f.db.attachment(&them_chat(), &message.id, &message.attachments[0].id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(stored.pointer, Some(sent.attachments[0].pointer.clone()));
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn files_being_sent_are_kept_and_cut_off_ones_turn_failed() {
+        let f = fixture().await;
+        let mut names = history::Names::default();
+        let mut d = data("asado", 2000);
+        d.attachments = vec![crate::convert::tests::photo_pointer()];
+        let sent = convert::text(
+            &content_to(aci(ME), aci(THEM), ContentBody::DataMessage(d)),
+            aci(ME),
+        )
+        .unwrap();
+        let id = sent.id().unwrap();
+        let mut sending = sent.clone();
+        for a in &mut sending.attachments {
+            a.pointer = Vec::new();
+        }
+        // Saved before the upload: sending, the attachment known, no pointer yet.
+        sending_files(&f.db, &f.store, &sending).await.unwrap();
+        let page = all(&f.db).await;
+        assert_eq!(page[0].status, Some(MessageStatus::Sending));
+        assert_eq!(page[0].attachments.len(), 1);
+        let att = page[0].attachments[0].id.clone();
+        let stored =
+            f.db.attachment(&them_chat(), &id, &att)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(stored.pointer, None);
+
+        // It went: the same row gets its pointer and turns sent.
+        let (tx, mut rx) = mpsc::channel(4);
+        let account = AccountId::try_from("acc-1").unwrap();
+        sent_files(&f.db, &f.store, &mut names, &tx, &account, &sent)
+            .await
+            .unwrap();
+        let Some(Update::MessageUpdated { message, .. }) = rx.recv().await else {
+            panic!("pushed");
+        };
+        assert_eq!(message.status, Some(MessageStatus::Sent));
+        assert_eq!(message.attachments.len(), 1);
+        let stored =
+            f.db.attachment(&them_chat(), &id, &att)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(stored.pointer, Some(sent.attachments[0].pointer.clone()));
+
+        // Another one was cut off by a quit: at the next start it reads failed.
+        let mut other = sending.clone();
+        other.sent_at_ms = 3000;
+        sending_files(&f.db, &f.store, &other).await.unwrap();
+        assert_eq!(f.db.fail_unfinished_sends(4000).await.unwrap(), 1);
+        let page = all(&f.db).await;
+        let at = |t: u64| page.iter().find(|m| m.sent_at_ms == t).unwrap().status;
+        assert_eq!(at(3000), Some(MessageStatus::Failed));
+        assert_eq!(at(2000), Some(MessageStatus::Sent), "a sent one stays sent");
+        // Sends of this run are left alone.
+        let mut newer = sending;
+        newer.sent_at_ms = 5000;
+        sending_files(&f.db, &f.store, &newer).await.unwrap();
+        assert_eq!(f.db.fail_unfinished_sends(4000).await.unwrap(), 0);
         f.close().await;
     }
 

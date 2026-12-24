@@ -12,7 +12,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use lunfa_core::session::{decode_command, encode_event};
 use lunfa_core::{
     AccountId, ChatId, Command, CommandSender, Core, Event, FakeBackend, LINK_TIMEOUT_DEFAULT_SECS,
-    MessageId, RequestId, SEND_ALLOW_LIST_ENV, SendAllowList, Server, StartupState, registry,
+    MessageId, MessageStatus, RequestId, SEND_ALLOW_LIST_ENV, SendAllowList, Server, StartupState,
+    registry,
 };
 use lunfa_presage::{ArchiveSummary, HistoryReport, HistoryTransfer, ImportReport, PresageBackend};
 use tokio::sync::mpsc;
@@ -110,6 +111,10 @@ enum Cmd {
         /// Reply to this message (an id from `session`'s `load_messages`), in the same chat.
         #[arg(long, value_parser = parse_message)]
         reply_to: Option<MessageId>,
+        /// Attach this file; repeat for several. The text becomes the caption, and may be
+        /// empty. Waits until the upload is done or failed.
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<std::path::PathBuf>,
         /// The text.
         text: String,
     },
@@ -156,8 +161,9 @@ fn main() -> Result<()> {
             chat,
             account,
             reply_to,
+            files,
             text,
-        } => send(&cli.opts, &mut out, chat, account, reply_to, text),
+        } => send(&cli.opts, &mut out, chat, account, reply_to, &files, text),
         Cmd::Session => session(&cli.opts, io::stdin().lock(), &mut out),
     }
 }
@@ -552,6 +558,7 @@ fn send(
     chat: ChatId,
     account: Option<AccountId>,
     quote: Option<MessageId>,
+    files: &[std::path::PathBuf],
     text: String,
 ) -> Result<()> {
     let mut client = Client::start(opts)?;
@@ -560,25 +567,60 @@ fn send(
         Some(account) => account,
         None => only_account(&mut client)?,
     };
-    let answer = client.request(
+    let command = if files.is_empty() {
         Command::SendText {
             request_id: RequestId(2),
             account,
             chat,
             text,
             quote,
-        },
-        |_| Ok(()),
-    )?;
-    client.finish()?;
-    match answer {
-        Event::MessageSent { message, .. } => {
-            writeln!(out, "sent: {}", message.id)?;
-            Ok(())
         }
-        Event::Error { code, message, .. } => bail!("{message} ({})", <&str>::from(code)),
-        other => bail!("the core answered send_text with {:?}", other.kind()),
+    } else {
+        // The core wants absolute paths: it may run with another working directory.
+        let files = files
+            .iter()
+            .map(|f| {
+                std::path::absolute(f)
+                    .map(|f| f.display().to_string())
+                    .with_context(|| format!("can't resolve {}", f.display()))
+            })
+            .collect::<Result<_>>()?;
+        Command::SendFiles {
+            request_id: RequestId(2),
+            account,
+            chat,
+            files,
+            text,
+            quote,
+        }
+    };
+    let answer = client.request(command, |_| Ok(()))?;
+    let sent = match answer {
+        Event::MessageSent { message, .. } => message,
+        Event::Error { code, message, .. } => {
+            client.finish()?;
+            bail!("{message} ({})", <&str>::from(code))
+        }
+        other => {
+            client.finish()?;
+            bail!("the core answered the send with {:?}", other.kind())
+        }
+    };
+    // Files upload after the answer: wait until the message is sent or failed.
+    let mut status = sent.status;
+    while status == Some(MessageStatus::Sending) {
+        if let Event::MessageUpdated { message, .. } = client.next_event()?
+            && message.id == sent.id
+        {
+            status = message.status;
+        }
     }
+    client.finish()?;
+    if status == Some(MessageStatus::Failed) {
+        bail!("could not send {}: the upload failed", sent.id);
+    }
+    writeln!(out, "sent: {}", sent.id)?;
+    Ok(())
 }
 
 /// The one linked account, or an error saying to pick one.

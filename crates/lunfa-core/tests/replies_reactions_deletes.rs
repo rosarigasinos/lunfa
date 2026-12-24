@@ -1,5 +1,5 @@
-//! Replies, reactions and deletes through the core on the demo backend (#36): the
-//! contract the UI builds on before the presage backend sends them.
+//! Replies, reactions and deletes (#36), and typing (#37), through the core on the demo
+//! backend: the contract the UI builds on.
 
 #![cfg(test)]
 
@@ -214,12 +214,13 @@ fn an_emoji_must_be_short_and_without_spaces() {
         let event = run(&backend, react(&any.id, emoji, false));
         assert_eq!(code(&event), Some(ErrorCode::InvalidCommand), "{emoji:?}");
     }
-    // A flag of skin tone and joiners fits.
-    let family = "👩🏽‍💻";
-    assert!(matches!(
-        run(&backend, react(&any.id, family, false)),
-        Event::Reacted { .. }
-    ));
+    // Any one emoji fits, however many code points: skin tones and joiners included.
+    let kiss = "👩🏽\u{200d}❤\u{fe0f}\u{200d}💋\u{200d}👨🏻";
+    assert!(kiss.chars().count() >= 10, "{}", kiss.chars().count());
+    for emoji in ["👍", "👩🏽\u{200d}💻", kiss] {
+        let event = run(&backend, react(&any.id, emoji, false));
+        assert!(matches!(event, Event::Reacted { .. }), "{emoji}: {event:?}");
+    }
 }
 
 #[test]
@@ -333,9 +334,25 @@ fn the_example_commands_run_on_the_demo() {
         lunfa_core::CommandKind::SendText,
         lunfa_core::CommandKind::React,
         lunfa_core::CommandKind::DeleteMessage,
+        lunfa_core::CommandKind::SetTyping,
     ] {
         let info = kind.info();
         let event = run(&backend, kind.example(RequestId(9)));
         assert_eq!(event.kind(), info.reply, "{event:?}");
     }
+}
+
+#[test]
+fn typing_in_an_unknown_chat_is_not_found() {
+    let backend = FakeBackend::demo_static();
+    let event = run(
+        &backend,
+        Command::SetTyping {
+            request_id: RequestId(6),
+            account: account(),
+            chat: ChatId::try_from("chat-nobody").unwrap(),
+            typing: true,
+        },
+    );
+    assert_eq!(code(&event), Some(ErrorCode::NotFound), "{event:?}");
 }
