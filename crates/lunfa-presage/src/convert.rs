@@ -686,9 +686,13 @@ pub(crate) fn typing(content: &Content, me: Aci) -> Option<Typing> {
 }
 
 /// What a receipt says about our messages: delivered or read (a "viewed" receipt, for a
-/// voice note say, counts as read), and which ones, by Lunfa id. Signal names them by
-/// their sent time only: the receipt comes from the person they were sent to.
-pub(crate) fn receipt(content: &Content, me: Aci) -> Option<(MessageStatus, Vec<MessageId>)> {
+/// voice note say, counts as read), who sent it (their direct chat), and which messages,
+/// by Lunfa id. Signal names them by their sent time only, so the mirror applies it only
+/// to messages in the sender's chat: a receipt from Bob never ticks a message to Ana.
+pub(crate) fn receipt(
+    content: &Content,
+    me: Aci,
+) -> Option<(MessageStatus, ChatId, Vec<MessageId>)> {
     let ContentBody::ReceiptMessage(receipt) = &content.body else {
         return None;
     };
@@ -696,12 +700,13 @@ pub(crate) fn receipt(content: &Content, me: Aci) -> Option<(MessageStatus, Vec<
         receipt_message::Type::Delivery => MessageStatus::Delivered,
         receipt_message::Type::Read | receipt_message::Type::Viewed => MessageStatus::Read,
     };
+    let from = Chat::Direct(content.metadata.sender).id()?;
     let ids = receipt
         .timestamp
         .iter()
         .filter_map(|&sent_at_ms| message_id(sent_at_ms, &me.into()))
         .collect();
-    Some((status, ids))
+    Some((status, from, ids))
 }
 
 /// The messages another of our devices deleted for us only (Signal's `DeleteForMe`
@@ -1244,7 +1249,8 @@ pub(crate) mod tests {
         };
         let ours = |status| {
             let id = |t| message_id(t, &aci(ME).into()).unwrap();
-            Some((status, vec![id(10), id(20)]))
+            let from = Chat::Direct(aci(THEM).into()).id().unwrap();
+            Some((status, from, vec![id(10), id(20)]))
         };
         let delivered = from_them(receipt_message::Type::Delivery);
         assert_eq!(delivered, ours(MessageStatus::Delivered));

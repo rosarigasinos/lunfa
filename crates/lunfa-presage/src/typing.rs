@@ -50,7 +50,11 @@ impl PresageBackend {
             Err(err) if err.kind == BackendErrorKind::Unsupported => return Ok(()),
             Err(err) => return Err(err),
         };
-        if recipient.chat == Chat::NoteToSelf || !live.manager.settings().typing_indicators {
+        // Only once the phone's settings are known: presage's default is "on".
+        if recipient.chat == Chat::NoteToSelf
+            || !*live.settings_known.borrow()
+            || !live.manager.settings().typing_indicators
+        {
             return Ok(());
         }
         let key = (account.clone(), chat.clone());

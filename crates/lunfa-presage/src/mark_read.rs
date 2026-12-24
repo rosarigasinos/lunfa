@@ -113,7 +113,9 @@ impl Handle {
                 .map_err(failed)?;
         }
 
-        if manager.settings().read_receipts {
+        // Only once the phone's settings are known: presage's default is "on".
+        let receipts = *self.settings_known.borrow() && manager.settings().read_receipts;
+        if receipts {
             for (sender, times) in &by_sender {
                 for batch in times.chunks(READ_BATCH) {
                     let receipt = ReceiptMessage {
@@ -129,7 +131,7 @@ impl Handle {
         tracing::info!(
             messages = read.len(),
             senders = by_sender.len(),
-            receipts = manager.settings().read_receipts,
+            receipts,
             "reported messages as read"
         );
         Ok(())
