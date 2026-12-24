@@ -419,6 +419,8 @@ impl Importer<'_> {
                     kind,
                     quote,
                     mentions: mentions.clone(),
+                    // Disappearing messages are left out of imports (as Signal does).
+                    expire_timer_s: None,
                 },
             })
             .await?;

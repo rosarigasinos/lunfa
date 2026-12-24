@@ -31,14 +31,15 @@ use crate::api::{
     AccountSummary, ConnectionState, DELETE_WINDOW_MS, EDIT_WINDOW_MS, HistoryImport,
 };
 use crate::backend::{
-    AttachmentBytes, Backend, BackendError, CatchUp, MessagePage, NewerPage, Update,
+    AttachmentBytes, Backend, BackendError, CatchUp, MessagePage, NewerPage, OutgoingFile, Update,
 };
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant, ChatId, ChatKind,
     ChatSummary, Mention, Message, MessageExtras, MessageId, MessageKind, MessageStatus, Quote,
-    Reaction,
+    Reaction, ScheduleId,
 };
 use crate::ids::AccountId;
+use crate::schedule::{ScheduleState, ScheduledSend};
 use crate::server::Server;
 
 /// The URL the fake hands out. It is not a real link: nothing can scan it.
@@ -58,6 +59,10 @@ pub const DEMO_EXAMPLE_MESSAGE: &str = "chat-ana-0000";
 /// One of our own messages in [`DEMO_EXAMPLE_CHAT`], sent 10 minutes before the demo
 /// starts: recent enough to edit.
 pub const DEMO_EDITABLE_MESSAGE: &str = "chat-ana-0299";
+/// A scheduled send the demo starts with, to Ana, a day ahead.
+pub const DEMO_SCHEDULED: &str = "demo-scheduled-1";
+/// A second one, two days ahead.
+pub const DEMO_SCHEDULED_SECOND: &str = "demo-scheduled-2";
 /// The demo chat with attachments.
 pub const DEMO_ATTACHMENT_CHAT: &str = "chat-sofia";
 /// A demo message with a picture: the first of Sofía's.
@@ -68,6 +73,10 @@ pub const DEMO_ATTACHMENT: &str = "sofia-sunset";
 pub const DEMO_FETCH_DELAY: Duration = Duration::from_millis(400);
 /// How long the demo takes to load an attachment already "downloaded".
 const DEMO_LOAD_DELAY: Duration = Duration::from_millis(30);
+/// How long the demo takes to "upload" the files we send.
+pub const DEMO_UPLOAD_DELAY: Duration = Duration::from_millis(1_500);
+/// Every this many file sends, the demo's upload fails, so the failed state shows.
+pub const DEMO_UPLOAD_FAILS_EVERY: u64 = 5;
 /// The demo attachment whose first fetch fails.
 const DEMO_FAILS_ONCE: &str = "sofia-panorama";
 /// The demo picture sent without its pixel size.
@@ -189,6 +198,13 @@ pub struct FakeBackend {
     catch_up_started: Cell<bool>,
     /// Whether the next startup connection fails (the demo's failed connection).
     connect_fails: Cell<bool>,
+    /// The bytes of files we sent, by attachment id, so they load like received ones.
+    sent_files: RefCell<BTreeMap<AttachmentId, AttachmentBytes>>,
+    /// How many file sends there were, to fail every [`DEMO_UPLOAD_FAILS_EVERY`]th.
+    uploads: Cell<u64>,
+    /// The demo account's starting scheduled sends, in place of the demo's two
+    /// ([`FakeBackend::with_scheduled`]).
+    scheduled: Option<Vec<ScheduledSend>>,
 }
 
 /// How a [`FakeBackend`] catches up at startup.
@@ -373,6 +389,14 @@ impl FakeBackend {
             .get(account)
             .copied()
             .unwrap_or(ConnectionState::Connected)
+    }
+
+    /// This backend, with `sends` as the demo account's scheduled sends instead of the
+    /// demo's two (for tests: they may be due already, or soon).
+    #[must_use]
+    pub fn with_scheduled(mut self, sends: Vec<ScheduledSend>) -> Self {
+        self.scheduled = Some(sends);
+        self
     }
 
     /// The demo chats at fixed times ([`DEMO_STATIC_NOW_MS`]), with nothing arriving and
@@ -697,16 +721,63 @@ impl FakeBackend {
         text: &str,
         quote: Option<Quote>,
     ) -> Result<Message, BackendError> {
+        self.send_with(account, chat, text, quote, Vec::new())
+    }
+
+    /// Sends `text` and `files` to `chat`, quoting `quote`. With files, the message stays
+    /// `sending` for [`DEMO_UPLOAD_DELAY`], then is `sent`, or `failed` every
+    /// [`DEMO_UPLOAD_FAILS_EVERY`]th time.
+    fn send_with(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<Quote>,
+        files: Vec<OutgoingFile>,
+    ) -> Result<Message, BackendError> {
         self.check_account(account)?;
+        let id = self.new_message_id();
+        let uploading = !files.is_empty();
+        let mut attachments = Vec::with_capacity(files.len());
+        for (n, file) in files.into_iter().enumerate() {
+            let attachment = AttachmentId::try_from(format!("{id}-{n}"))
+                .map_err(|_| BackendError::new("could not build an attachment id (a bug)"))?;
+            let summary = AttachmentSummary {
+                id: attachment.clone(),
+                size_bytes: u64::try_from(file.data.len()).unwrap_or(u64::MAX),
+                width: picture_size(&file.data).map(|(w, _)| w),
+                height: picture_size(&file.data).map(|(_, h)| h),
+                blurhash: None,
+                // As Signal: never for pictures, videos or voice notes.
+                file_name: (!file.content_type.starts_with("image/")
+                    && !file.content_type.starts_with("video/"))
+                .then_some(file.file_name),
+                voice_note: false,
+                state: AttachmentState::Ready,
+                content_type: file.content_type.clone(),
+            };
+            self.sent_files.borrow_mut().insert(
+                attachment,
+                AttachmentBytes {
+                    content_type: file.content_type,
+                    data: file.data,
+                },
+            );
+            attachments.push(summary);
+        }
         let message = Message {
-            id: self.new_message_id(),
+            id,
             chat: chat.clone(),
             from_me: true,
             sender_name: None,
             text: text.to_owned(),
             sent_at_ms: self.now_ms(),
-            status: Some(MessageStatus::Sent),
-            attachments: Vec::new(),
+            status: Some(if uploading {
+                MessageStatus::Sending
+            } else {
+                MessageStatus::Sent
+            }),
+            attachments,
             extras: MessageExtras {
                 quote,
                 ..MessageExtras::default()
@@ -731,13 +802,38 @@ impl FakeBackend {
                 chat: row,
             })),
         );
+        if uploading {
+            self.uploads.set(self.uploads.get().wrapping_add(1));
+            let fails = self.uploads.get().is_multiple_of(DEMO_UPLOAD_FAILS_EVERY);
+            self.schedule(
+                DEMO_UPLOAD_DELAY,
+                Pending::Status {
+                    chat: chat.clone(),
+                    message: message.id.clone(),
+                    status: if fails {
+                        MessageStatus::Failed
+                    } else {
+                        MessageStatus::Sent
+                    },
+                },
+            );
+            if fails {
+                return Ok(message);
+            }
+        }
+        // Ticks and the reply come after the upload.
+        let upload = if uploading {
+            DEMO_UPLOAD_DELAY
+        } else {
+            Duration::ZERO
+        };
         if self.live && kind != ChatKind::NoteToSelf {
             for (after, status) in [
                 (DELIVERED_AFTER, MessageStatus::Delivered),
                 (READ_AFTER, MessageStatus::Read),
             ] {
                 self.schedule(
-                    after,
+                    upload + after,
                     Pending::Status {
                         chat: chat.clone(),
                         message: message.id.clone(),
@@ -750,7 +846,7 @@ impl FakeBackend {
                 // They type the reply, then send it: the stop comes just before it.
                 for (after, typing) in [(TYPING_AFTER, true), (REPLY_AFTER, false)] {
                     self.schedule(
-                        after,
+                        upload + after,
                         Pending::Ready(Box::new(Update::Typing {
                             account: account.clone(),
                             chat: chat.clone(),
@@ -761,7 +857,7 @@ impl FakeBackend {
                     );
                 }
                 self.schedule(
-                    REACT_AFTER,
+                    upload + REACT_AFTER,
                     Pending::Reaction {
                         chat: chat.clone(),
                         message: message.id.clone(),
@@ -771,7 +867,7 @@ impl FakeBackend {
                 );
                 let text = pick(REPLY_LINES, n).copied().unwrap_or("dale");
                 self.schedule(
-                    REPLY_AFTER,
+                    upload + REPLY_AFTER,
                     Pending::Incoming {
                         chat: chat.clone(),
                         sender,
@@ -1079,6 +1175,54 @@ impl Backend for FakeBackend {
         self.send(account, chat, text, Some(quoted))
     }
 
+    fn demo_scheduled(&self) -> Vec<(AccountId, ScheduledSend)> {
+        let account = AccountId::new_unchecked(DEMO_ACCOUNT);
+        if !self.accounts.borrow().iter().any(|a| a.id == account) {
+            return Vec::new();
+        }
+        if let Some(sends) = &self.scheduled {
+            return sends.iter().map(|s| (account.clone(), s.clone())).collect();
+        }
+        const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+        let now = crate::schedule::now_ms();
+        [
+            (DEMO_SCHEDULED, "Feliz cumple, Ana 🎂", 1),
+            (DEMO_SCHEDULED_SECOND, "¿Asado el domingo?", 2),
+        ]
+        .into_iter()
+        .map(|(id, text, days)| {
+            let send = ScheduledSend {
+                id: ScheduleId::new_unchecked(id),
+                chat: ChatId::new_unchecked(DEMO_EXAMPLE_CHAT),
+                text: text.to_owned(),
+                quote: None,
+                send_at_ms: now.saturating_add(days * DAY_MS),
+                state: ScheduleState::Waiting,
+            };
+            (account.clone(), send)
+        })
+        .collect()
+    }
+
+    async fn send_files(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        files: Vec<OutgoingFile>,
+        quote: Option<&MessageId>,
+    ) -> Result<Message, BackendError> {
+        self.check_account(account)?;
+        let quoted = match quote {
+            Some(quote) => {
+                let mut chats = self.chats.borrow_mut();
+                Some(quote_of(find_message(&mut chats, account, chat, quote)?))
+            }
+            None => None,
+        };
+        self.send_with(account, chat, text, quoted, files)
+    }
+
     async fn react(
         &self,
         account: &AccountId,
@@ -1357,6 +1501,17 @@ impl Backend for FakeBackend {
     ) -> Result<AttachmentBytes, BackendError> {
         self.check_account(account)?;
         let summary = self.attachment(account, chat, message, attachment)?;
+        let sent = self.sent_files.borrow().get(attachment).cloned();
+        if let Some(bytes) = sent {
+            // A file we sent: its thumbnail is the picture itself, as the UI scales it.
+            if variant == AttachmentVariant::Thumbnail && !summary.is_image() {
+                return Err(BackendError::unsupported(format!(
+                    "{attachment} is not an image, so it has no thumbnail"
+                )));
+            }
+            tokio::time::sleep(DEMO_LOAD_DELAY).await;
+            return Ok(bytes);
+        }
         let media = demo_media(attachment.as_str())
             .ok_or_else(|| BackendError::not_found(format!("no demo bytes for {attachment}")))?;
         if variant == AttachmentVariant::Thumbnail && !summary.is_image() {
@@ -1898,8 +2053,62 @@ impl Media {
     }
 }
 
+/// A PNG's, GIF's or JPEG's size in pixels, read from its header, so pictures sent in
+/// the demo keep their shape (the real backend decodes them). `None` for anything else.
+fn picture_size(data: &[u8]) -> Option<(u32, u32)> {
+    let be16 = |at: usize| {
+        Some(u32::from(u16::from_be_bytes([
+            *data.get(at)?,
+            *data.get(at + 1)?,
+        ])))
+    };
+    let be32 = |at: usize| Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some((be32(16)?, be32(20)?));
+    }
+    if data.starts_with(b"GIF8") {
+        let le16 = |at: usize| {
+            Some(u32::from(u16::from_le_bytes([
+                *data.get(at)?,
+                *data.get(at + 1)?,
+            ])))
+        };
+        return Some((le16(6)?, le16(8)?));
+    }
+    if !data.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    // JPEG: walk the segments to the first start-of-frame.
+    let mut at = 2;
+    while *data.get(at)? == 0xff {
+        let marker = *data.get(at + 1)?;
+        let len = usize::try_from(be16(at + 2)?).ok()?;
+        if matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            return Some((be16(at + 7)?, be16(at + 5)?));
+        }
+        at = at.checked_add(2)?.checked_add(len)?;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_picture_s_size_is_read_from_its_header() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&320_u32.to_be_bytes());
+        png.extend_from_slice(&200_u32.to_be_bytes());
+        assert_eq!(super::picture_size(&png), Some((320, 200)));
+        let gif = b"GIF89a\x40\x01\xc8\x00";
+        assert_eq!(super::picture_size(gif), Some((320, 200)));
+        // SOI, an APP0 of 2 bytes, then SOF0: precision, height 200, width 320.
+        let jpeg = [
+            0xff, 0xd8, 0xff, 0xe0, 0, 2, 0xff, 0xc0, 0, 17, 8, 0, 200, 1, 64, 3,
+        ];
+        assert_eq!(super::picture_size(&jpeg), Some((320, 200)));
+        assert_eq!(super::picture_size(b"hola"), None);
+    }
+
     use super::*;
 
     fn rt() -> tokio::runtime::Runtime {

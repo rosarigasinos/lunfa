@@ -194,8 +194,6 @@ impl Reporter<'_> {
     }
 }
 
-/// Gives the mirror what an update can't carry. Never waits: when the mirror is behind
-/// (or not running, with no app database), the item is dropped and logged.
 /// Reads the Storage Service's mutes beside the loop: it takes a few requests, and
 /// messages keep arriving meanwhile.
 fn read_mutes(live: &Handle, account: &AccountId, updates: &mpsc::Sender<Update>) {
@@ -206,6 +204,8 @@ fn read_mutes(live: &Handle, account: &AccountId, updates: &mpsc::Sender<Update>
     ));
 }
 
+/// Gives the mirror what an update can't carry. Never waits: when the mirror is behind
+/// (or not running, with no app database), the item is dropped and logged.
 fn hand_over(live: &Handle, item: mirror::Side) {
     if live.side.try_send(item).is_err() {
         tracing::debug!("the app database mirror is not taking changes; one was dropped");
@@ -216,12 +216,6 @@ pub(crate) fn next_backoff(current: Duration) -> Duration {
     current.saturating_mul(2).min(BACKOFF.1)
 }
 
-/// If `content` is a read sync from one of our devices, moves the read marks of the
-/// chats it covers and pushes their rows. `false` once nobody listens.
-///
-/// A read sync names a message by sender and time, not by chat: the message is looked
-/// up in the direct chat with its sender, then in the groups. A message not stored yet
-/// is skipped (Signal Desktop keeps such syncs until the message comes; not yet here).
 /// Someone started or stopped typing: tracked in `typists`, pushed with their name. Only
 /// shown when the account's typing indicators are on, as in Signal.
 async fn typing_changed(
@@ -257,10 +251,10 @@ async fn apply_other(
     updates: &mpsc::Sender<Update>,
     content: &Content,
 ) -> bool {
-    if let Some((status, ids)) = convert::receipt(content, live.me) {
+    if let Some((status, from, ids)) = convert::receipt(content, live.me) {
         // As in Signal: with read receipts off, we don't see anyone else's either.
         if status != MessageStatus::Read || live.manager.settings().read_receipts {
-            hand_over(live, mirror::Side::Receipt(status, ids));
+            hand_over(live, mirror::Side::Receipt(status, from, ids));
         }
         return true;
     }
@@ -272,6 +266,12 @@ async fn apply_other(
     apply_read_sync(live, account, updates, content).await
 }
 
+/// If `content` is a read sync from one of our devices, moves the read marks of the
+/// chats it covers and pushes their rows. `false` once nobody listens.
+///
+/// A read sync names a message by sender and time, not by chat: the message is looked
+/// up in the direct chat with its sender, then in the groups. A message not stored yet
+/// is skipped (Signal Desktop keeps such syncs until the message comes; not yet here).
 async fn apply_read_sync(
     live: &Handle,
     account: &AccountId,

@@ -94,6 +94,19 @@ impl Cache {
         Some(bytes)
     }
 
+    /// Drops one account's entries for the messages `gone` picks.
+    pub(crate) fn forget(&mut self, account: &AccountId, gone: impl Fn(&MessageId) -> bool) {
+        let mut freed = 0;
+        self.entries.retain(|((a, message, _), bytes)| {
+            let keep = a != account || !gone(message);
+            if !keep {
+                freed += bytes.len();
+            }
+            keep
+        });
+        self.bytes -= freed;
+    }
+
     fn insert(&mut self, key: CacheKey, bytes: Rc<[u8]>) {
         if bytes.len() > CACHE_BYTES {
             return;
@@ -115,6 +128,23 @@ impl Cache {
 }
 
 impl PresageBackend {
+    /// Keeps the bytes of a file we are sending, so it shows without a download. Too
+    /// large ones are left to the download, as received ones are.
+    pub(crate) fn keep_sent(
+        &self,
+        account: &AccountId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+        bytes: Rc<[u8]>,
+    ) {
+        if u64::try_from(bytes.len()).is_ok_and(|n| n <= ATTACHMENT_DATA_MAX_BYTES) {
+            self.attachment_cache.borrow_mut().insert(
+                (account.clone(), message.clone(), attachment.clone()),
+                bytes,
+            );
+        }
+    }
+
     /// An attachment's bytes ([`lunfa_core::Backend::load_attachment`]).
     pub(crate) async fn attachment_bytes(
         &self,
@@ -474,6 +504,31 @@ mod tests {
         // Too big to keep at all.
         cache.insert(key(5), Rc::from(vec![0_u8; CACHE_BYTES + 1]));
         assert!(cache.get(&key(5)).is_none());
+    }
+
+    #[test]
+    fn forgetting_a_message_drops_only_its_bytes() {
+        let key = |account: &str, n: u32| {
+            (
+                AccountId::try_from(account).unwrap(),
+                MessageId::try_from(format!("{n}:aci:ana")).unwrap(),
+                AttachmentId::try_from("0").unwrap(),
+            )
+        };
+        let bytes = || Rc::<[u8]>::from(vec![1_u8; 10]);
+        let mut cache = Cache::default();
+        cache.insert(key("acc-1", 1), bytes());
+        cache.insert(key("acc-1", 2), bytes());
+        cache.insert(key("acc-2", 1), bytes());
+        let gone = MessageId::try_from("1:aci:ana").unwrap();
+        cache.forget(&AccountId::try_from("acc-1").unwrap(), |id| *id == gone);
+        assert!(cache.get(&key("acc-1", 1)).is_none());
+        assert!(cache.get(&key("acc-1", 2)).is_some());
+        assert!(
+            cache.get(&key("acc-2", 1)).is_some(),
+            "another account's is kept"
+        );
+        assert_eq!(cache.bytes, 20);
     }
 
     #[test]

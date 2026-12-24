@@ -1170,6 +1170,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_removed_message_leaves_the_timeline() {
+        let (mut t, mut model) = opened(false);
+        play(&mut model, t.show_latest(&CLOCK, history(3), false));
+        let before = model.len();
+        play(
+            &mut model,
+            t.remove(&CLOCK, &MessageId::try_from("m1").unwrap()),
+        );
+        assert_eq!(model.len(), before - 1);
+        assert!(!ids(&model).contains(&"m1"));
+        assert!(t.find(&MessageId::try_from("m1").unwrap()).is_none());
+        // Gone already: nothing to do.
+        assert!(
+            t.remove(&CLOCK, &MessageId::try_from("m1").unwrap())
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn newest_stored_skips_local_echoes_and_needs_the_newest_page() {
         let mut timeline = Timeline::default();
         let _ = timeline.open(Some(ChatId::try_from("chat-1").unwrap()), false, 0);
