@@ -45,6 +45,8 @@ use crate::timeline::{LOCAL_ID_PREFIX, Timeline};
 enum Pending {
     Ping(Instant),
     ListChats,
+    /// Accept, block, unblock or delete the open chat (#208).
+    ChatAction(requests::ChatAction),
     /// The shown account's connection state.
     ConnectionState,
     /// Show log.
@@ -107,6 +109,7 @@ mod chats;
 mod events;
 mod messages;
 mod notifications;
+mod requests;
 mod shortcuts;
 mod startup;
 mod voice;
@@ -229,6 +232,8 @@ pub(crate) struct UiHub {
     current_chat_tint: i32,
     current_chat_badge: String,
     current_chat_muted: bool,
+    /// What stands in for the composer in the open chat: "request", "blocked" or "".
+    current_chat_gate: String,
     has_older: bool,
     loading_older: bool,
     at_latest: bool,
@@ -383,6 +388,7 @@ impl UiHub {
             current_chat_tint: 0,
             current_chat_badge: String::new(),
             current_chat_muted: false,
+            current_chat_gate: String::new(),
             has_older: false,
             loading_older: false,
             at_latest: true,
@@ -611,6 +617,13 @@ impl UiHub {
     qproperty!(
         "currentChatMuted",
         Member = current_chat_muted,
+        Notify = current_chat_changed
+    );
+    // A message request ("request") or a blocked chat ("blocked"): a bar with what to do
+    // stands in for the composer (#208). "" otherwise.
+    qproperty!(
+        "currentChatGate",
+        Member = current_chat_gate,
         Notify = current_chat_changed
     );
     // Older messages exist above the loaded ones.
@@ -937,6 +950,30 @@ impl UiHub {
     #[qslot]
     fn close_chat(&mut self) {
         chats::close_chat(self);
+    }
+
+    /// Accepts the open chat's message request: we can reply, and they see receipts.
+    #[qslot]
+    fn accept_chat(&mut self) {
+        requests::act(self, requests::ChatAction::Accept);
+    }
+
+    /// Blocks the open chat's person; the chat stays, with Unblock.
+    #[qslot]
+    fn block_chat(&mut self) {
+        requests::act(self, requests::ChatAction::Block);
+    }
+
+    /// Unblocks the open chat's person.
+    #[qslot]
+    fn unblock_chat(&mut self) {
+        requests::act(self, requests::ChatAction::Unblock);
+    }
+
+    /// Deletes the open chat and its messages from this device (a request, from all ours).
+    #[qslot]
+    fn delete_chat(&mut self) {
+        requests::act(self, requests::ChatAction::Delete);
     }
 
     /// Shows only the chats whose name contains `text` (type-to-search); "" shows all.

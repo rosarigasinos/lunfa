@@ -128,6 +128,11 @@ ApplicationWindow {
             tint: window.hub.currentChatTint
             unreadBadge: window.hub.currentChatBadge
             muted: window.hub.currentChatMuted
+            gate: window.hub.currentChatGate
+            onAcceptRequested: window.hub.acceptChat()
+            onBlockRequested: window.hub.blockChat()
+            onUnblockRequested: window.hub.unblockChat()
+            onDeleteChatRequested: window.hub.deleteChat()
             hasOlder: window.hub.hasOlder
             loadingOlder: window.hub.loadingOlder
             atLatest: window.hub.atLatest

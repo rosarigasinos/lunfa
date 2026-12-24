@@ -120,14 +120,16 @@ impl UiHub {
             | Event::ScheduledSends { .. }
             | Event::ScheduleCancelled { .. }
             | Event::ScheduledSent { .. }
-            | Event::ScheduledUpdated { .. }
-            // Message requests (#208): the request bar is UI work still to come. The
-            // chat_updated push redraws the row.
-            | Event::ChatAccepted { .. }
-            | Event::ChatBlocked { .. }
-            | Event::ChatUnblocked { .. }
-            | Event::ChatDeleted { .. }
-            | Event::ChatRemoved { .. } => {}
+            | Event::ScheduledUpdated { .. } => {}
+            // Message requests (#208): the chat_updated or chat_removed push before each
+            // answer redraws the chat.
+            Event::ChatAccepted { request_id, .. }
+            | Event::ChatBlocked { request_id, .. }
+            | Event::ChatUnblocked { request_id, .. }
+            | Event::ChatDeleted { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
+            Event::ChatRemoved { account, chat } => self.chat_removed(&account, &chat),
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {
@@ -409,6 +411,7 @@ impl UiHub {
                     Some(Pending::LoadAround { .. }) if code == ErrorCode::NotFound => {
                         String::from("That message is no longer in this chat.")
                     }
+                    Some(Pending::ChatAction(action)) => action.failed(&message),
                     Some(Pending::Edit) if code == ErrorCode::NotAllowed => {
                         format!("Couldn't edit the message: {message}")
                     }

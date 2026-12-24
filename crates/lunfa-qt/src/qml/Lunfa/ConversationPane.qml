@@ -39,6 +39,14 @@ Rectangle {
     property bool muted: false
     signal jumpBackRequested()
 
+    // A message request ("request") or a blocked chat ("blocked"): a bar with what to do
+    // stands in for the composer (hub.rs, currentChatGate; #208).
+    property string gate: ""
+    signal acceptRequested()
+    signal blockRequested()
+    signal unblockRequested()
+    signal deleteChatRequested()
+
     // Editing (Up in an empty composer): the edited message's text as it was, "" when not
     // editing. function() -> the text to edit, or "" (hub.rs, editLast).
     property string editingText: ""
@@ -512,7 +520,7 @@ Rectangle {
         // A notice (something worked) rather than an error.
         property bool notice: false
         readonly property bool shown: message.length > 0
-        anchors { left: parent.left; right: parent.right; bottom: composer.top }
+        anchors { left: parent.left; right: parent.right; bottom: requestBar.visible ? requestBar.top : composer.top }
         height: shown ? errorRow.implicitHeight + 16 : 0
         clip: true
         visible: height > 0
@@ -588,11 +596,60 @@ Rectangle {
         }
     }
 
+    RequestBar {
+        id: requestBar
+        visible: pane.open && pane.gate !== ""
+        anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+        height: visible ? implicitHeight : 0
+        gate: pane.gate
+        name: pane.title
+        onAcceptRequested: pane.acceptRequested()
+        onBlockRequested: pane.blockRequested()
+        onUnblockRequested: pane.unblockRequested()
+        onDeleteRequested: deleteChatDialog.open()
+    }
+
+    // Delete chat: it can't be undone, so ask first (Signal Desktop asks too).
+    Dialog {
+        id: deleteChatDialog
+        anchors.centerIn: parent
+        modal: true
+        width: 440
+        padding: 20
+        topPadding: 8
+        title: qsTr("Delete this chat?")
+        background: Rectangle {
+            color: Theme.header
+            radius: 8
+            border.color: Theme.divider
+        }
+        Label {
+            width: deleteChatDialog.availableWidth
+            wrapMode: Text.Wrap
+            color: Theme.text
+            font.pixelSize: Theme.fontBody
+            text: pane.gate === "request"
+                ? qsTr("The request and its messages go from all your devices. %1 isn't told.").arg(pane.title)
+                : qsTr("The chat and its messages go from this device.")
+        }
+        footer: DialogButtonBox {
+            Button {
+                text: qsTr("Cancel")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            Button {
+                text: qsTr("Delete")
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                onClicked: pane.deleteChatRequested()
+            }
+        }
+    }
+
     Composer {
         id: composer
-        visible: pane.open
+        visible: pane.open && pane.gate === ""
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
-        height: pane.open ? implicitHeight : 0
+        height: visible ? implicitHeight : 0
         onDraftEdited: (text, cursor) => pane.draftEdited(text, cursor)
         editingText: pane.editingText
         editLast: pane.editLast
@@ -616,6 +673,7 @@ Rectangle {
         timeline.pendingJump = -1
         pane.flashKey = ""
         composer.clear()
+        deleteChatDialog.close()
         if (pane.open)
             composer.focusField()
     }

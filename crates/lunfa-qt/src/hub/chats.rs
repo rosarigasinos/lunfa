@@ -115,13 +115,15 @@ impl UiHub {
         let summary = self.timeline.chat().and_then(|chat| self.chats.get(chat));
         let badge = summary.map_or_else(String::new, |s| format::unread_badge(s.unread_count));
         let muted = summary.is_some_and(|s| s.is_muted(self.clock.now_ms()));
+        let gate = requests::gate(summary).to_owned();
         let changed = self.current_chat_id != id
             || self.current_chat_title != title
             || self.current_chat_kind != kind
             || self.current_chat_initials != initials
             || self.current_chat_tint != tint
             || self.current_chat_badge != badge
-            || self.current_chat_muted != muted;
+            || self.current_chat_muted != muted
+            || self.current_chat_gate != gate;
         if changed {
             self.current_chat_id = id;
             self.current_chat_title = title;
@@ -130,6 +132,7 @@ impl UiHub {
             self.current_chat_tint = tint;
             self.current_chat_badge = badge;
             self.current_chat_muted = muted;
+            self.current_chat_gate = gate;
             self.current_chat_changed();
         }
     }
