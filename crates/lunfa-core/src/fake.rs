@@ -745,8 +745,8 @@ impl FakeBackend {
             let summary = AttachmentSummary {
                 id: attachment.clone(),
                 size_bytes: u64::try_from(file.data.len()).unwrap_or(u64::MAX),
-                width: None,
-                height: None,
+                width: picture_size(&file.data).map(|(w, _)| w),
+                height: picture_size(&file.data).map(|(_, h)| h),
                 blurhash: None,
                 // As Signal: never for pictures, videos or voice notes.
                 file_name: (!file.content_type.starts_with("image/")
@@ -2053,8 +2053,62 @@ impl Media {
     }
 }
 
+/// A PNG's, GIF's or JPEG's size in pixels, read from its header, so pictures sent in
+/// the demo keep their shape (the real backend decodes them). `None` for anything else.
+fn picture_size(data: &[u8]) -> Option<(u32, u32)> {
+    let be16 = |at: usize| {
+        Some(u32::from(u16::from_be_bytes([
+            *data.get(at)?,
+            *data.get(at + 1)?,
+        ])))
+    };
+    let be32 = |at: usize| Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some((be32(16)?, be32(20)?));
+    }
+    if data.starts_with(b"GIF8") {
+        let le16 = |at: usize| {
+            Some(u32::from(u16::from_le_bytes([
+                *data.get(at)?,
+                *data.get(at + 1)?,
+            ])))
+        };
+        return Some((le16(6)?, le16(8)?));
+    }
+    if !data.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    // JPEG: walk the segments to the first start-of-frame.
+    let mut at = 2;
+    while *data.get(at)? == 0xff {
+        let marker = *data.get(at + 1)?;
+        let len = usize::try_from(be16(at + 2)?).ok()?;
+        if matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            return Some((be16(at + 7)?, be16(at + 5)?));
+        }
+        at = at.checked_add(2)?.checked_add(len)?;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_picture_s_size_is_read_from_its_header() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&320_u32.to_be_bytes());
+        png.extend_from_slice(&200_u32.to_be_bytes());
+        assert_eq!(super::picture_size(&png), Some((320, 200)));
+        let gif = b"GIF89a\x40\x01\xc8\x00";
+        assert_eq!(super::picture_size(gif), Some((320, 200)));
+        // SOI, an APP0 of 2 bytes, then SOF0: precision, height 200, width 320.
+        let jpeg = [
+            0xff, 0xd8, 0xff, 0xe0, 0, 2, 0xff, 0xc0, 0, 17, 8, 0, 200, 1, 64, 3,
+        ];
+        assert_eq!(super::picture_size(&jpeg), Some((320, 200)));
+        assert_eq!(super::picture_size(b"hola"), None);
+    }
+
     use super::*;
 
     fn rt() -> tokio::runtime::Runtime {
