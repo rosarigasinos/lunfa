@@ -58,6 +58,17 @@ Item {
 
     implicitHeight: column.implicitHeight + topGap
 
+    // The message menu (#36), at the bubble's corner when the keyboard asks, or at the
+    // mouse after a right click.
+    function openMenu(x, y) {
+        if (message.media === null || message.isEvent)
+            return
+        if (x === undefined)
+            message.media.openMenu(message.key, bubble, message.mine ? 0 : bubble.width, bubble.height / 2)
+        else
+            message.media.openMenu(message.key, null)
+    }
+
     // What a screen reader says: who, what, when; "You" for ours, with how far it got.
     Accessible.role: Accessible.ListItem
     Accessible.name: (isEvent ? "" : (mine ? qsTr("You") : (sender.length > 0 ? sender : qsTr("Them"))) + ": ")
@@ -173,6 +184,17 @@ Item {
 
             Rectangle {
                 id: bubble
+
+                // Right click: the message menu. Double click: reply (Telegram's way).
+                // Taps leave links, quotes and pictures to their own handlers.
+                TapHandler {
+                    acceptedButtons: Qt.RightButton
+                    onTapped: message.openMenu(0, 0)
+                }
+                TapHandler {
+                    acceptedButtons: Qt.LeftButton
+                    onDoubleTapped: if (message.media !== null) message.media.reply(message.key)
+                }
 
                 x: message.mine ? parent.width - width : 0
                 width: message.album !== null
@@ -330,6 +352,7 @@ Item {
                         x: Theme.bubblePadding
                         width: bubble.width - 2 * Theme.bubblePadding
                         reactions: message.reactions
+                        onPicked: (emoji) => { if (message.media !== null) message.media.react(message.key, emoji) }
                     }
 
                     // Time and ticks
