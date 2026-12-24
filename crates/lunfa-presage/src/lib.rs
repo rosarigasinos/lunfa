@@ -118,6 +118,10 @@ pub struct PresageBackend {
     live: RefCell<HashMap<AccountId, Live>>,
     /// Whether every linked account has been loaded and is receiving.
     all_started: std::cell::Cell<bool>,
+    /// Linked accounts that could not load when the rest did (an encrypted store whose
+    /// key the core hasn't handed over: its app database didn't open). Tried again once
+    /// the key comes ([`PresageBackend::start_all`]).
+    not_started: RefCell<HashSet<AccountId>>,
     /// The receive loop's end of the update queue (cloned into each loop).
     updates_tx: mpsc::Sender<Update>,
     /// The core's end. A tokio mutex, so [`Backend::next_update`] stays cancellation
@@ -166,6 +170,7 @@ impl PresageBackend {
             server_dir,
             live: RefCell::new(HashMap::new()),
             all_started: std::cell::Cell::new(false),
+            not_started: RefCell::new(HashSet::new()),
             updates_tx,
             updates_rx: Mutex::new(updates_rx),
             history: None,
