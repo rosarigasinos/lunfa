@@ -91,6 +91,12 @@ opaque_id!(
     MessageId
 );
 opaque_id!(
+    /// One scheduled send within one account
+    /// ([`Command::ScheduleSend`](crate::Command::ScheduleSend)). Opaque; the UI only
+    /// echoes it back.
+    ScheduleId
+);
+opaque_id!(
     /// One attachment within one message. Opaque and stable; the UI only echoes it back
     /// in [`Command::LoadAttachment`](crate::Command::LoadAttachment).
     AttachmentId

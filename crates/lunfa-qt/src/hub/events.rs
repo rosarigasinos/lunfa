@@ -115,7 +115,13 @@ impl UiHub {
             | Event::MessageDeleted { .. }
             | Event::MessageRemoved { .. }
             | Event::TypingSent { .. }
-            | Event::Typing { .. } => {}
+            | Event::Typing { .. }
+            // Scheduled sends: the UI for them comes later (#39).
+            | Event::Scheduled { .. }
+            | Event::ScheduledSends { .. }
+            | Event::ScheduleCancelled { .. }
+            | Event::ScheduledSent { .. }
+            | Event::ScheduledUpdated { .. } => {}
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {

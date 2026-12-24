@@ -337,6 +337,12 @@ pub trait Backend {
         ))
     }
 
+    /// Scheduled sends to start with, for a backend without app databases, where the core
+    /// would otherwise read them (#39): the demo's. The default has none.
+    fn demo_scheduled(&self) -> Vec<(AccountId, crate::schedule::ScheduledSend)> {
+        Vec::new()
+    }
+
     /// Sends `files` as one message with `text` as its caption (maybe empty), replying to
     /// `quote` if given. Answers at once with the message as stored, status `sending`;
     /// the upload runs after, and [`Update::MessageUpdated`] brings `sent` or `failed`.

@@ -669,7 +669,7 @@ fn to_u64(value: i64, what: &'static str) -> Result<u64, DbError> {
 }
 
 /// A value schema 1's checks should have kept out. Names the column, never the value.
-fn corrupt(column: &'static str) -> DbError {
+pub(super) fn corrupt(column: &'static str) -> DbError {
     DbError::Sql(sqlx::Error::ColumnDecode {
         index: column.to_owned(),
         source: "a value schema 1 does not allow".into(),

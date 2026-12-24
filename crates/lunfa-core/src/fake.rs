@@ -36,9 +36,10 @@ use crate::backend::{
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant, ChatId, ChatKind,
     ChatSummary, Mention, Message, MessageExtras, MessageId, MessageKind, MessageStatus, Quote,
-    Reaction,
+    Reaction, ScheduleId,
 };
 use crate::ids::AccountId;
+use crate::schedule::{ScheduleState, ScheduledSend};
 use crate::server::Server;
 
 /// The URL the fake hands out. It is not a real link: nothing can scan it.
@@ -58,6 +59,10 @@ pub const DEMO_EXAMPLE_MESSAGE: &str = "chat-ana-0000";
 /// One of our own messages in [`DEMO_EXAMPLE_CHAT`], sent 10 minutes before the demo
 /// starts: recent enough to edit.
 pub const DEMO_EDITABLE_MESSAGE: &str = "chat-ana-0299";
+/// A scheduled send the demo starts with, to Ana, a day ahead.
+pub const DEMO_SCHEDULED: &str = "demo-scheduled-1";
+/// A second one, two days ahead.
+pub const DEMO_SCHEDULED_SECOND: &str = "demo-scheduled-2";
 /// The demo chat with attachments.
 pub const DEMO_ATTACHMENT_CHAT: &str = "chat-sofia";
 /// A demo message with a picture: the first of Sofía's.
@@ -197,6 +202,9 @@ pub struct FakeBackend {
     sent_files: RefCell<BTreeMap<AttachmentId, AttachmentBytes>>,
     /// How many file sends there were, to fail every [`DEMO_UPLOAD_FAILS_EVERY`]th.
     uploads: Cell<u64>,
+    /// The demo account's starting scheduled sends, in place of the demo's two
+    /// ([`FakeBackend::with_scheduled`]).
+    scheduled: Option<Vec<ScheduledSend>>,
 }
 
 /// How a [`FakeBackend`] catches up at startup.
@@ -381,6 +389,14 @@ impl FakeBackend {
             .get(account)
             .copied()
             .unwrap_or(ConnectionState::Connected)
+    }
+
+    /// This backend, with `sends` as the demo account's scheduled sends instead of the
+    /// demo's two (for tests: they may be due already, or soon).
+    #[must_use]
+    pub fn with_scheduled(mut self, sends: Vec<ScheduledSend>) -> Self {
+        self.scheduled = Some(sends);
+        self
     }
 
     /// The demo chats at fixed times ([`DEMO_STATIC_NOW_MS`]), with nothing arriving and
@@ -1157,6 +1173,35 @@ impl Backend for FakeBackend {
             quote_of(find_message(&mut chats, account, chat, quote)?)
         };
         self.send(account, chat, text, Some(quoted))
+    }
+
+    fn demo_scheduled(&self) -> Vec<(AccountId, ScheduledSend)> {
+        let account = AccountId::new_unchecked(DEMO_ACCOUNT);
+        if !self.accounts.borrow().iter().any(|a| a.id == account) {
+            return Vec::new();
+        }
+        if let Some(sends) = &self.scheduled {
+            return sends.iter().map(|s| (account.clone(), s.clone())).collect();
+        }
+        const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+        let now = crate::schedule::now_ms();
+        [
+            (DEMO_SCHEDULED, "Feliz cumple, Ana 🎂", 1),
+            (DEMO_SCHEDULED_SECOND, "¿Asado el domingo?", 2),
+        ]
+        .into_iter()
+        .map(|(id, text, days)| {
+            let send = ScheduledSend {
+                id: ScheduleId::new_unchecked(id),
+                chat: ChatId::new_unchecked(DEMO_EXAMPLE_CHAT),
+                text: text.to_owned(),
+                quote: None,
+                send_at_ms: now.saturating_add(days * DAY_MS),
+                state: ScheduleState::Waiting,
+            };
+            (account.clone(), send)
+        })
+        .collect()
     }
 
     async fn send_files(
