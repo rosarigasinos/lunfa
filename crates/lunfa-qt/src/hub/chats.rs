@@ -124,6 +124,7 @@ impl UiHub {
         } else {
             format::timer_words(timer_s)
         };
+        let gate = requests::gate(summary).to_owned();
         let changed = self.current_chat_id != id
             || self.current_chat_title != title
             || self.current_chat_kind != kind
@@ -132,7 +133,8 @@ impl UiHub {
             || self.current_chat_badge != badge
             || self.current_chat_muted != muted
             || self.current_chat_timer != timer
-            || self.current_chat_timer_text != timer_text;
+            || self.current_chat_timer_text != timer_text
+            || self.current_chat_gate != gate;
         if changed {
             self.current_chat_id = id;
             self.current_chat_title = title;
@@ -143,6 +145,7 @@ impl UiHub {
             self.current_chat_muted = muted;
             self.current_chat_timer = timer;
             self.current_chat_timer_text = timer_text;
+            self.current_chat_gate = gate;
             self.current_chat_changed();
         }
     }
