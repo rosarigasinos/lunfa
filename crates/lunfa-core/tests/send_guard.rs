@@ -193,12 +193,23 @@ fn error_code(event: &Event) -> Option<ErrorCode> {
 }
 
 #[test]
-fn replies_reactions_and_deletes_for_everyone_go_through_the_list() {
+fn files_replies_reactions_and_deletes_for_everyone_go_through_the_list() {
     let backend = Recorder::default();
     let allow = SendAllowList::parse("note-to-self").unwrap();
     let message = MessageId::try_from("m1").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("photo.png");
+    std::fs::write(&photo, b"png").unwrap();
     let commands = |to: &str| {
         [
+            Command::SendFiles {
+                request_id: RequestId(5),
+                account: account(),
+                chat: chat(to),
+                files: vec![photo.display().to_string()],
+                text: String::new(),
+                quote: None,
+            },
             Command::SendText {
                 request_id: RequestId(1),
                 account: account(),

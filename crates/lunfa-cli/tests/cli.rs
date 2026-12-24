@@ -194,7 +194,20 @@ fn commands_json_examples_are_accepted_by_session() {
     assert!(!list.is_empty());
 
     // Feed every example back through a session: each must be answered by its reply.
-    let input: String = list.iter().map(|c| format!("{}\n", c["example"])).collect();
+    // send_files reads real files: point its example at one that exists.
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("asado.jpg");
+    std::fs::write(&photo, b"jpeg").unwrap();
+    let input: String = list
+        .iter()
+        .map(|c| {
+            let mut example = c["example"].clone();
+            if c["name"] == "send_files" {
+                example["files"] = serde_json::json!([photo.display().to_string()]);
+            }
+            format!("{example}\n")
+        })
+        .collect();
     // The examples use the demo account and chats.
     let output = run(&["session", "--backend", "demo"], &input);
     let all: Vec<serde_json::Value> = output
@@ -388,6 +401,28 @@ fn logs_never_contain_message_text() {
 fn send_on_demo_prints_the_new_message_id() {
     let out = run(
         &["--backend", "demo", "send", "--chat", "chat-ana", "hola"],
+        "",
+    );
+    assert!(out.starts_with("sent: "), "{out}");
+}
+
+#[test]
+fn send_with_a_file_waits_for_the_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("asado.jpg");
+    std::fs::write(&photo, b"jpeg").unwrap();
+    let photo = photo.display().to_string();
+    let out = run(
+        &[
+            "--backend",
+            "demo",
+            "send",
+            "--chat",
+            "chat-ana",
+            "--file",
+            &photo,
+            "",
+        ],
         "",
     );
     assert!(out.starts_with("sent: "), "{out}");

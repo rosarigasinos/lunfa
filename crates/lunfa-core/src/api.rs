@@ -214,6 +214,30 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quote: Option<MessageId>,
     },
+    /// Send files the person picked, as one message with an optional caption, like
+    /// Signal (several pictures make an album). The answer is [`Event::MessageSent`] at
+    /// once, with status `sending` and the attachments described; the upload runs after,
+    /// and [`Event::MessageUpdated`] brings `sent` or `failed`. The core reads the files
+    /// named and nothing else, and never writes them anywhere. The send allow-list applies
+    /// as for [`Command::SendText`].
+    SendFiles {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// From which account.
+        account: AccountId,
+        /// To which chat.
+        chat: ChatId,
+        /// Absolute paths: 1 to [`SEND_FILES_MAX`] files, each at most
+        /// [`SEND_FILE_MAX_BYTES`], together at most [`SEND_FILES_TOTAL_MAX_BYTES`]
+        /// (`too_large` otherwise). A file that can't be read answers `not_found`.
+        files: Vec<String>,
+        /// The caption: [`Command::SendText`]'s rules, except that it may be empty.
+        #[serde(default)]
+        text: String,
+        /// The message this one replies to, as for [`Command::SendText`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quote: Option<MessageId>,
+    },
     /// Edit one of our sent text messages: replace its text with `text`. Signal allows it
     /// for [`EDIT_WINDOW_MS`] after sending; an older message, someone else's, or one not
     /// sent yet answers `not_allowed`. The answer carries the message as it is now; our
@@ -375,6 +399,13 @@ pub const DELETE_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 /// emoji fits, the longest family and couple sequences with skin tones included (10 to
 /// 15); a sentence doesn't.
 pub const REACTION_MAX_CHARS: usize = 32;
+/// The most files one [`Command::SendFiles`] sends: Signal's limit per message.
+pub const SEND_FILES_MAX: usize = 32;
+/// The largest file [`Command::SendFiles`] sends: 100 MiB, Signal's limit.
+pub const SEND_FILE_MAX_BYTES: u64 = 100 * 1024 * 1024;
+/// The most bytes one [`Command::SendFiles`] sends in all. The files are held in memory
+/// until they are uploaded, so this keeps one send from taking gigabytes.
+pub const SEND_FILES_TOTAL_MAX_BYTES: u64 = 300 * 1024 * 1024;
 /// How often [`Command::SetTyping`] repeats Signal's "started" while we keep typing.
 pub const TYPING_REFRESH_MS: u64 = 10_000;
 /// How long an [`Event::Typing`] with `typing: true` lasts without a refresh; then the
@@ -436,6 +467,7 @@ impl Command {
             | Self::ListChats { request_id, .. }
             | Self::LoadMessages { request_id, .. }
             | Self::SendText { request_id, .. }
+            | Self::SendFiles { request_id, .. }
             | Self::EditText { request_id, .. }
             | Self::React { request_id, .. }
             | Self::DeleteMessage { request_id, .. }
@@ -603,7 +635,7 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "is_false")]
         has_newer: bool,
     },
-    /// Answer to [`Command::SendText`]: the message as stored.
+    /// Answer to [`Command::SendText`] and [`Command::SendFiles`]: the message as stored.
     MessageSent {
         /// From the command.
         request_id: RequestId,
@@ -1061,6 +1093,10 @@ impl CommandKind {
                 "Send a text message, optionally replying to one; progress follows as message_updated.",
                 EventKind::MessageSent,
             ),
+            Self::SendFiles => (
+                "Send files as one message with an optional caption; the upload follows as message_updated.",
+                EventKind::MessageSent,
+            ),
             Self::EditText => (
                 "Edit one of our sent text messages (within 24 hours of sending).",
                 EventKind::MessageEdited,
@@ -1166,6 +1202,14 @@ impl CommandKind {
                 chat: example_chat(),
                 text: "hola".to_owned(),
                 quote: Some(MessageId::new_unchecked(crate::fake::DEMO_EXAMPLE_MESSAGE)),
+            },
+            Self::SendFiles => Command::SendFiles {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                files: vec!["/home/ana/Pictures/asado.jpg".to_owned()],
+                text: "el asado del sábado".to_owned(),
+                quote: None,
             },
             Self::EditText => Command::EditText {
                 request_id,
