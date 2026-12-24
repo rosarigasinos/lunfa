@@ -844,8 +844,11 @@ Rectangle {
         messageMenu.close()
         deleteDialog.close()
         composer.clear()
-        if (pane.open)
-            composer.focusField()
+        // Later: when the first chat opens, `open` and the composer's `visible` still read
+        // false here, and a hidden field can't take the focus (#187 QA: the keys went to
+        // the chat search after a click on a chat).
+        if (chatId.length > 0)
+            Qt.callLater(composer.focusField)
     }
 
     // ---------------------------------------------------------------- no chat open

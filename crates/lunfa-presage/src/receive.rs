@@ -207,8 +207,18 @@ fn read_mutes(live: &Handle, account: &AccountId, updates: &mpsc::Sender<Update>
 /// Gives the mirror what an update can't carry. Never waits: when the mirror is behind
 /// (or not running, with no app database), the item is dropped and logged.
 fn hand_over(live: &Handle, item: mirror::Side) {
-    if live.side.try_send(item).is_err() {
-        tracing::debug!("the app database mirror is not taking changes; one was dropped");
+    match live.side.try_send(item) {
+        Ok(()) => {}
+        // No app database for this account (it didn't open): nothing to keep in step.
+        Err(_) if live.app_db.borrow().is_none() => {
+            tracing::debug!("no app database mirror; a change was not kept");
+        }
+        Err(_) => {
+            tracing::warn!(
+                "the app database mirror is behind; a change was dropped (texts come back \
+                 with the next start's copy, reactions, edits and deletes don't)"
+            );
+        }
     }
 }
 
