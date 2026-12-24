@@ -13,9 +13,12 @@
 use serde::{Deserialize, Serialize};
 use strum::{EnumDiscriminants, EnumIter, IntoEnumIterator, IntoStaticStr};
 
-use crate::chat::{AttachmentId, AttachmentVariant, ChatId, ChatSummary, Message, MessageId};
+use crate::chat::{
+    AttachmentId, AttachmentVariant, ChatId, ChatSummary, Message, MessageId, ScheduleId,
+};
 use crate::ids::{AccountId, RequestId};
 use crate::passphrase::Passphrase;
+use crate::schedule::ScheduledSend;
 use crate::server::Server;
 
 /// Version of the JSON command protocol. Bump it when a change would break a script or an
@@ -152,10 +155,14 @@ pub enum Command {
         /// Echoed back in the answer.
         request_id: RequestId,
     },
-    /// Link Lunfa to a Signal account as a secondary device.
+    /// Link Lunfa to a Signal account as a secondary device (#213).
     ///
     /// The core first sends [`Event::LinkUrl`] with the URL to show as a QR code, then
-    /// waits for the phone to scan it. While it waits, the core answers no other command.
+    /// waits for the phone to scan it, beside the other commands: the app stays usable
+    /// while it waits. One link at a time: a second answers `busy`. Stop it with
+    /// [`Command::CancelLink`]. The answer is [`Event::Linked`], or `timeout`,
+    /// `cancelled`, `not_allowed` (production servers, for now) or `backend`. A link that
+    /// did not finish leaves no account behind.
     LinkDevice {
         /// Echoed back in the answer.
         request_id: RequestId,
@@ -164,6 +171,20 @@ pub enum Command {
         /// Give up after this many seconds, at most [`LINK_TIMEOUT_MAX_SECS`].
         #[serde(default = "default_link_timeout")]
         timeout_secs: u32,
+        /// Ask the phone for its message history (Link & Sync). The phone still asks the
+        /// person; its progress comes as [`Event::HistoryImport`]. `false` links with no
+        /// history.
+        #[serde(default = "default_true")]
+        history: bool,
+    },
+    /// Stop a running [`Command::LinkDevice`]: it answers `cancelled`, and nothing of it
+    /// is kept. The answer is [`Event::LinkCancelled`]; `not_found` if that link is not
+    /// running (it already ended).
+    CancelLink {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The `request_id` of the link to stop.
+        link: RequestId,
     },
     /// List an account's chats, most recent activity first.
     ListChats {
@@ -313,6 +334,70 @@ pub enum Command {
         /// Typing now, or stopped.
         typing: bool,
     },
+    /// Schedule a text for later (#39). Lunfa sends it itself at `send_at_ms`, while it
+    /// runs: Signal's servers can't hold it. The answer is [`Event::Scheduled`]; when it
+    /// goes out, [`Event::ScheduledSent`] is pushed with the message. A send that comes due
+    /// while Lunfa can't send it (closed, or more than
+    /// [`SCHEDULE_MISSED_AFTER_MS`](crate::SCHEDULE_MISSED_AFTER_MS) late) is not sent on
+    /// its own: it is pushed as [`Event::ScheduledUpdated`], `missed`, for the UI to ask.
+    ScheduleSend {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// From which account.
+        account: AccountId,
+        /// Where it goes.
+        chat: ChatId,
+        /// The text: as [`Command::SendText`]'s.
+        text: String,
+        /// Reply to this message, as [`Command::SendText`]'s `quote`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quote: Option<MessageId>,
+        /// When, in Unix milliseconds: at least
+        /// [`SCHEDULE_MIN_AHEAD_MS`](crate::SCHEDULE_MIN_AHEAD_MS) from now.
+        send_at_ms: u64,
+    },
+    /// List an account's scheduled sends, soonest first: [`Event::ScheduledSends`].
+    ListScheduled {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+    },
+    /// Change a scheduled send's text and time; a missed or failed one waits again. The
+    /// answer is [`Event::Scheduled`].
+    EditScheduled {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+        /// Which.
+        id: ScheduleId,
+        /// The new text.
+        text: String,
+        /// The new time, as in [`Command::ScheduleSend`].
+        send_at_ms: u64,
+    },
+    /// Send a scheduled message now (a missed or failed one, say). The answer is
+    /// [`Event::MessageSent`], as for [`Command::SendText`], and the message is pushed as
+    /// [`Event::MessageAdded`]; the schedule is gone then. If sending fails the schedule
+    /// stays, `failed`.
+    SendScheduledNow {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+        /// Which.
+        id: ScheduleId,
+    },
+    /// Drop a scheduled send: [`Event::ScheduleCancelled`].
+    CancelScheduled {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+        /// Which.
+        id: ScheduleId,
+    },
     /// Mark a chat's messages as read, up to and including `up_to` (usually the newest
     /// one on screen). The answer is [`Event::MarkedRead`]; the chat's new unread count
     /// follows as [`Event::ChatUpdated`]. On Signal this also tells our other devices,
@@ -444,6 +529,10 @@ fn default_link_timeout() -> u32 {
     LINK_TIMEOUT_DEFAULT_SECS
 }
 
+fn default_true() -> bool {
+    true
+}
+
 impl Command {
     /// The id the answer will carry.
     #[must_use]
@@ -464,6 +553,7 @@ impl Command {
             | Self::GetConnectionState { request_id, .. }
             | Self::ListAccounts { request_id }
             | Self::LinkDevice { request_id, .. }
+            | Self::CancelLink { request_id, .. }
             | Self::ListChats { request_id, .. }
             | Self::LoadMessages { request_id, .. }
             | Self::SendText { request_id, .. }
@@ -472,6 +562,11 @@ impl Command {
             | Self::React { request_id, .. }
             | Self::DeleteMessage { request_id, .. }
             | Self::SetTyping { request_id, .. }
+            | Self::ScheduleSend { request_id, .. }
+            | Self::ListScheduled { request_id, .. }
+            | Self::EditScheduled { request_id, .. }
+            | Self::SendScheduledNow { request_id, .. }
+            | Self::CancelScheduled { request_id, .. }
             | Self::MarkRead { request_id, .. }
             | Self::SetDraft { request_id, .. }
             | Self::SetScrollAnchor { request_id, .. }
@@ -602,6 +697,11 @@ pub enum Event {
         /// A `sgnl://linkdevice` URL. It holds a one-time public key, no secret.
         url: String,
     },
+    /// Answer to [`Command::CancelLink`]: the link stopped, and answered `cancelled`.
+    LinkCancelled {
+        /// From the command.
+        request_id: RequestId,
+    },
     /// Answer to [`Command::LinkDevice`]: the phone accepted the link.
     Linked {
         /// From the command.
@@ -686,6 +786,52 @@ pub enum Event {
         /// From the command.
         chat: ChatId,
     },
+    /// Answer to [`Command::ScheduleSend`] and [`Command::EditScheduled`]: the send as
+    /// kept.
+    Scheduled {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// The send.
+        scheduled: ScheduledSend,
+    },
+    /// Answer to [`Command::ListScheduled`].
+    ScheduledSends {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// Soonest first.
+        scheduled: Vec<ScheduledSend>,
+    },
+    /// Answer to [`Command::CancelScheduled`]: it's gone.
+    ScheduleCancelled {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        id: ScheduleId,
+    },
+    /// Pushed: a scheduled send went out at its time; the schedule is gone. The message
+    /// is pushed as [`Event::MessageAdded`] first, so timelines show it as any other.
+    ScheduledSent {
+        /// Whose.
+        account: AccountId,
+        /// Which schedule it was.
+        id: ScheduleId,
+        /// The message sent.
+        message: Message,
+    },
+    /// Pushed: a scheduled send was missed or failed, and waits for the user: send now
+    /// ([`Command::SendScheduledNow`]), edit or drop.
+    ScheduledUpdated {
+        /// Whose.
+        account: AccountId,
+        /// The send, with its new state.
+        scheduled: ScheduledSend,
+    },
     /// Answer to [`Command::SetDraft`] and [`Command::SetScrollAnchor`]: saved. Nothing
     /// is pushed: the UI that set it already knows.
     ChatStateSaved {
@@ -743,8 +889,9 @@ pub enum Event {
         message: Message,
     },
     /// Pushed: a message is gone from this device: we deleted it for ourselves, here or on
-    /// another of our devices. Drop it from the timeline. (A delete for everyone is a
-    /// [`Event::MessageUpdated`] with `extras.deleted` instead.)
+    /// another of our devices, or its disappearing timer ran out. Drop it from the
+    /// timeline. (A delete for everyone is a [`Event::MessageUpdated`] with
+    /// `extras.deleted` instead.)
     MessageRemoved {
         /// Whose chat.
         account: AccountId,
@@ -797,6 +944,7 @@ impl Event {
             | Self::Info { request_id, .. }
             | Self::Accounts { request_id, .. }
             | Self::Linked { request_id, .. }
+            | Self::LinkCancelled { request_id }
             | Self::Chats { request_id, .. }
             | Self::Messages { request_id, .. }
             | Self::MessageSent { request_id, .. }
@@ -804,6 +952,9 @@ impl Event {
             | Self::Reacted { request_id, .. }
             | Self::MessageDeleted { request_id, .. }
             | Self::TypingSent { request_id, .. }
+            | Self::Scheduled { request_id, .. }
+            | Self::ScheduledSends { request_id, .. }
+            | Self::ScheduleCancelled { request_id, .. }
             | Self::MarkedRead { request_id, .. }
             | Self::ChatStateSaved { request_id, .. }
             | Self::AttachmentData { request_id, .. }
@@ -817,6 +968,8 @@ impl Event {
             | Self::MessageUpdated { .. }
             | Self::MessageRemoved { .. }
             | Self::Typing { .. }
+            | Self::ScheduledSent { .. }
+            | Self::ScheduledUpdated { .. }
             | Self::ChatUpdated { .. }
             | Self::AccountUpdated { .. }
             | Self::HistoryImport { .. } => None,
@@ -1006,6 +1159,8 @@ pub enum ErrorCode {
     /// Another Lunfa is running on the same data: startup waits, and goes on by itself
     /// once that one quits.
     AlreadyRunning,
+    /// Stopped on request: a link stopped by [`Command::CancelLink`].
+    Cancelled,
 }
 
 /// What the registry says about one command.
@@ -1084,6 +1239,10 @@ impl CommandKind {
                 "Link to a Signal account as a secondary device (sends link_url first).",
                 EventKind::Linked,
             ),
+            Self::CancelLink => (
+                "Stop a running link; it answers cancelled and leaves nothing behind.",
+                EventKind::LinkCancelled,
+            ),
             Self::ListChats => (
                 "List an account's chats, most recent activity first.",
                 EventKind::Chats,
@@ -1116,6 +1275,23 @@ impl CommandKind {
                 "Say whether we are typing in a chat (the core throttles it).",
                 EventKind::TypingSent,
             ),
+            Self::ScheduleSend => (
+                "Schedule a text for later; Lunfa sends it while running (scheduled_sent is pushed then).",
+                EventKind::Scheduled,
+            ),
+            Self::ListScheduled => (
+                "List an account's scheduled sends, soonest first.",
+                EventKind::ScheduledSends,
+            ),
+            Self::EditScheduled => (
+                "Change a scheduled send's text and time; a missed or failed one waits again.",
+                EventKind::Scheduled,
+            ),
+            Self::SendScheduledNow => (
+                "Send a scheduled message now (a missed or failed one, say).",
+                EventKind::MessageSent,
+            ),
+            Self::CancelScheduled => ("Drop a scheduled send.", EventKind::ScheduleCancelled),
             Self::MarkRead => (
                 "Mark a chat read up to a message; the new unread count follows as chat_updated.",
                 EventKind::MarkedRead,
@@ -1185,6 +1361,11 @@ impl CommandKind {
                 request_id,
                 device_name: "Lunfa".to_owned(),
                 timeout_secs: 60,
+                history: true,
+            },
+            Self::CancelLink => Command::CancelLink {
+                request_id,
+                link: RequestId(request_id.0.saturating_sub(1)),
             },
             Self::ListChats => Command::ListChats {
                 request_id,
@@ -1242,6 +1423,35 @@ impl CommandKind {
                 chat: example_chat(),
                 typing: true,
             },
+            Self::ScheduleSend => Command::ScheduleSend {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                text: "feliz cumple 🎂".to_owned(),
+                quote: None,
+                send_at_ms: EXAMPLE_SEND_AT_MS,
+            },
+            Self::ListScheduled => Command::ListScheduled {
+                request_id,
+                account: example_account(),
+            },
+            Self::EditScheduled => Command::EditScheduled {
+                request_id,
+                account: example_account(),
+                id: ScheduleId::new_unchecked(crate::fake::DEMO_SCHEDULED),
+                text: "¡feliz cumple! 🎂".to_owned(),
+                send_at_ms: EXAMPLE_SEND_AT_MS,
+            },
+            Self::SendScheduledNow => Command::SendScheduledNow {
+                request_id,
+                account: example_account(),
+                id: ScheduleId::new_unchecked(crate::fake::DEMO_SCHEDULED_SECOND),
+            },
+            Self::CancelScheduled => Command::CancelScheduled {
+                request_id,
+                account: example_account(),
+                id: ScheduleId::new_unchecked(crate::fake::DEMO_SCHEDULED),
+            },
             Self::MarkRead => Command::MarkRead {
                 request_id,
                 account: example_account(),
@@ -1274,6 +1484,9 @@ impl CommandKind {
 }
 
 /// The demo backend's account and chat, so the examples run against `--backend demo`.
+/// The examples' time to send at: 01/01/2100, always ahead.
+const EXAMPLE_SEND_AT_MS: u64 = 4_102_444_800_000;
+
 fn example_account() -> AccountId {
     AccountId::new_unchecked(crate::fake::DEMO_ACCOUNT)
 }

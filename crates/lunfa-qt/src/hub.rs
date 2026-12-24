@@ -62,6 +62,20 @@ enum Pending {
     },
     /// An edit of one of our messages.
     Edit,
+    /// A scheduled-send command (#39).
+    Schedule,
+    /// A scheduled send sent now: answered as a send, and the schedule is gone then.
+    SendScheduledNow(lunfa_core::ScheduleId),
+    /// Files sent in one message; it shows when the core answers.
+    SendFiles,
+    /// Telling a chat we type, or stopped (#37).
+    Typing,
+    /// A reaction (or taking ours off).
+    React,
+    /// A delete, for everyone or only for us.
+    Delete {
+        for_everyone: bool,
+    },
     /// A send, shown at once as the local echo `local`.
     Send {
         local: MessageId,
@@ -91,6 +105,10 @@ enum Pending {
     LockNow,
     /// Linking a new account from the window (#213).
     Link,
+    /// A link the person cancelled: its `cancelled` answer is expected, and quiet.
+    LinkCancelling,
+    /// The `cancel_link` for it.
+    CancelLink,
 }
 
 /// Sets a member and emits its notify signal, only if the value changed.
@@ -113,12 +131,15 @@ mod accounts;
 mod attachments;
 mod chats;
 mod events;
+mod files;
 mod link;
 mod lock;
 mod messages;
 mod notifications;
+mod schedule;
 mod shortcuts;
 mod startup;
+mod typing;
 mod voice;
 
 use notifications::NoNotifier;
@@ -196,8 +217,22 @@ pub(crate) struct UiHub {
     restore_scroll: Option<(MessageId, i32)>,
     /// A page of newer messages is on its way (after a jump).
     loading_newer: bool,
+    /// Each account's scheduled sends, soonest first (#39).
+    scheduled: HashMap<AccountId, Vec<lunfa_core::ScheduledSend>>,
+    /// The missed or failed schedules already said, so each is said once.
+    schedules_told: HashSet<(AccountId, lunfa_core::ScheduleId)>,
+    /// The files picked for the next send in the open chat (#35).
+    picked: Vec<files::Picked>,
+    /// The chat the picked files are for.
+    picked_chat: Option<ChatId>,
+    /// The chat we told we are typing in (#37), if any.
+    typing_to: Option<typing::TypingTo>,
+    /// Who is typing to us, per chat.
+    typists: typing::Typists,
     /// The message the composer is editing (Up in an empty composer), in the open chat.
     editing: Option<MessageId>,
+    /// The message the composer replies to, in the open chat; the next send quotes it.
+    replying: Option<MessageId>,
     /// The replies we jumped from to their quotes, newest last: the ↓ button walks back
     /// through them before going to the bottom (Telegram's "reply return").
     jump_returns: Vec<MessageId>,
@@ -239,10 +274,17 @@ pub(crate) struct UiHub {
     current_chat_tint: i32,
     current_chat_badge: String,
     current_chat_muted: bool,
+    current_chat_typing: String,
     has_older: bool,
     loading_older: bool,
     at_latest: bool,
     editing_text: String,
+    chat_scheduled: String,
+    chat_scheduled_count: i32,
+    chat_scheduled_attention: i32,
+    picked_files: String,
+    replying_name: String,
+    replying_text: String,
     can_jump_back: bool,
     unread_total: i32,
     tray_icon: String,
@@ -376,7 +418,14 @@ impl UiHub {
             chat_state_loaded: HashSet::new(),
             restore_scroll: None,
             loading_newer: false,
+            scheduled: HashMap::new(),
+            schedules_told: HashSet::new(),
+            picked: Vec::new(),
+            picked_chat: None,
+            typing_to: None,
+            typists: HashMap::new(),
             editing: None,
+            replying: None,
             jump_returns: Vec::new(),
             chat_filter: String::new(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -413,10 +462,17 @@ impl UiHub {
             current_chat_tint: 0,
             current_chat_badge: String::new(),
             current_chat_muted: false,
+            current_chat_typing: String::new(),
             has_older: false,
             loading_older: false,
             at_latest: true,
             editing_text: String::new(),
+            chat_scheduled: String::from("[]"),
+            chat_scheduled_count: 0,
+            chat_scheduled_attention: 0,
+            picked_files: String::from("[]"),
+            replying_name: String::new(),
+            replying_text: String::new(),
             can_jump_back: false,
             unread_total: 0,
             tray_icon: crate::tray::icon_file(0),
@@ -657,6 +713,38 @@ impl UiHub {
         Member = current_chat_muted,
         Notify = current_chat_changed
     );
+    // The open chat's scheduled sends (#39), soonest first, as JSON: [{key, text, when,
+    // state ("waiting", "missed", "failed"), problem}]; how many; and how many need the
+    // person (missed or failed).
+    qproperty!(
+        "chatScheduled",
+        Member = chat_scheduled,
+        Notify = chat_scheduled_changed
+    );
+    qproperty!(
+        "chatScheduledCount",
+        Member = chat_scheduled_count,
+        Notify = chat_scheduled_changed
+    );
+    qproperty!(
+        "chatScheduledAttention",
+        Member = chat_scheduled_attention,
+        Notify = chat_scheduled_changed
+    );
+
+    // The files picked for the next send, as JSON: [{name, size}] (#35).
+    qproperty!(
+        "pickedFiles",
+        Member = picked_files,
+        Notify = picked_changed
+    );
+
+    // Who is typing in the open chat: "typing…", "Ana is typing…"; "" for nobody (#37).
+    qproperty!(
+        "currentChatTyping",
+        Member = current_chat_typing,
+        Notify = current_chat_changed
+    );
     // Older messages exist above the loaded ones.
     qproperty!("hasOlder", Member = has_older, Notify = has_older_changed);
     qproperty!(
@@ -672,6 +760,18 @@ impl UiHub {
         "editingText",
         Member = editing_text,
         Notify = editing_changed
+    );
+    // Replying: who wrote the message the composer replies to ("You" for us), and its
+    // text as the bar shows it; both "" when not replying.
+    qproperty!(
+        "replyingName",
+        Member = replying_name,
+        Notify = replying_changed
+    );
+    qproperty!(
+        "replyingText",
+        Member = replying_text,
+        Notify = replying_changed
     );
     // A reply we jumped from is there to go back to: the ↓ button goes there first.
     qproperty!(
@@ -866,6 +966,12 @@ impl UiHub {
     fn at_latest_changed(&mut self);
     #[qsignal]
     fn editing_changed(&mut self);
+    #[qsignal]
+    fn chat_scheduled_changed(&mut self);
+    #[qsignal]
+    fn picked_changed(&mut self);
+    #[qsignal]
+    fn replying_changed(&mut self);
     #[qsignal]
     fn can_jump_back_changed(&mut self);
     /// Show row `index` (newest is 0) in the middle of the view and flash it: the message
@@ -1120,6 +1226,120 @@ impl UiHub {
     #[qslot]
     fn edit_last(&mut self) -> String {
         messages::edit_last(self)
+    }
+
+    /// What the schedule dialog offers, as JSON: `presets` [{label, date, hour, minute}]
+    /// and `days` [{label, date}] (#39).
+    #[qslot]
+    fn schedule_options(&mut self) -> String {
+        schedule::schedule_options(self)
+    }
+
+    /// Schedules `text` for the open chat at local `date` (YYYY-MM-DD) `hour`:`minute`.
+    /// Returns whether it was taken (the composer then clears); says why not otherwise.
+    #[qslot]
+    fn schedule_send(&mut self, text: String, date: String, hour: i32, minute: i32) -> bool {
+        schedule::schedule_send(self, text, date, hour, minute)
+    }
+
+    /// A schedule of the open chat as the edit dialog starts: `{text, date, hour, minute}`.
+    #[qslot]
+    fn scheduled_fields(&mut self, key: String) -> String {
+        schedule::scheduled_fields(self, &key)
+    }
+
+    /// Changes a schedule's text and time; a missed or failed one waits again.
+    #[qslot]
+    fn edit_scheduled(
+        &mut self,
+        key: String,
+        text: String,
+        date: String,
+        hour: i32,
+        minute: i32,
+    ) -> bool {
+        schedule::edit_scheduled(self, key, text, date, hour, minute)
+    }
+
+    /// Sends a schedule now (a missed or failed one, say).
+    #[qslot]
+    fn send_scheduled_now(&mut self, key: String) {
+        schedule::send_scheduled_now(self, key);
+    }
+
+    /// Drops a schedule.
+    #[qslot]
+    fn cancel_scheduled(&mut self, key: String) {
+        schedule::cancel_scheduled(self, key);
+    }
+
+    /// Picks files for the next send: `file:` URLs, one per line (the 📎 button's dialog,
+    /// or files dropped on the chat). Says why when some can't be sent.
+    #[qslot]
+    fn add_files(&mut self, urls: String) {
+        files::add_files(self, urls);
+    }
+
+    /// Takes picked file `index` back out (its ✕).
+    #[qslot]
+    fn remove_file(&mut self, index: i32) {
+        files::remove_file(self, index);
+    }
+
+    /// The message menu's Edit: starts editing message `key` of the open chat, if Signal
+    /// still lets us. Returns its text for the composer, or "" when it can't be edited.
+    #[qslot]
+    fn start_edit(&mut self, key: String) -> String {
+        messages::start_edit(self, key)
+    }
+
+    /// The message menu's Reply (or a double click): the next send from the composer
+    /// quotes message `key`. Returns whether it can be replied to.
+    #[qslot]
+    fn start_reply(&mut self, key: String) -> bool {
+        messages::start_reply(self, key)
+    }
+
+    /// Ctrl+Up / Ctrl+Down: picks an older or newer loaded message to reply to. Returns
+    /// its row to show, or -1 when nothing is picked now.
+    #[qslot]
+    fn step_reply(&mut self, older: bool) -> i32 {
+        messages::step_reply(self, older)
+    }
+
+    /// Stops replying (Esc, or the reply bar's ✕); the composer keeps its text.
+    #[qslot]
+    fn cancel_reply(&mut self) {
+        messages::cancel_reply(self);
+    }
+
+    /// Reacts to message `key` with `emoji`, or takes our reaction off if it is already
+    /// `emoji` (a click on our own reaction does that). The bubble changes when the core
+    /// says it did.
+    #[qslot]
+    fn react(&mut self, key: String, emoji: String) {
+        messages::react(self, key, emoji);
+    }
+
+    /// Deletes message `key`: for everyone (ours, within Signal's time limit), or only on
+    /// this account's devices. The timeline changes when the core says it did.
+    #[qslot]
+    fn delete_message(&mut self, key: String, for_everyone: bool) {
+        messages::delete_message(self, key, for_everyone);
+    }
+
+    /// What the message menu offers for message `key` of the open chat, as JSON:
+    /// `{"copy", "edit", "reply", "react", "delete", "delete_for_everyone"}`, each a bool,
+    /// and `"reaction"`: our reaction's emoji, or "".
+    #[qslot]
+    fn message_actions(&mut self, key: String) -> String {
+        messages::message_actions(self, &key)
+    }
+
+    /// The text the message menu's Copy puts on the clipboard, or "".
+    #[qslot]
+    fn message_text(&mut self, key: String) -> String {
+        messages::message_text(self, &key)
     }
 
     /// Stops editing without changing the message (Esc, or the edit bar's ✕).

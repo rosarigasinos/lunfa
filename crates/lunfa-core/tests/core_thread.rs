@@ -15,6 +15,7 @@ fn link(request_id: u64, timeout_secs: u32) -> Command {
         request_id: RequestId(request_id),
         device_name: "Lunfa".into(),
         timeout_secs,
+        history: true,
     }
 }
 
@@ -415,6 +416,11 @@ fn every_registry_command_gets_exactly_its_reply() {
     for (n, info) in registry().enumerate() {
         let id = RequestId(u64::try_from(n).unwrap() + 100);
         let mut example = info.kind.example(id);
+        // Its example names the link just before it, which ended already: tested in
+        // tests/linking.rs.
+        if matches!(example, Command::CancelLink { .. }) {
+            continue;
+        }
         if let Command::SendFiles { files, .. } = &mut example {
             *files = vec![photo.display().to_string()];
         }
@@ -1100,24 +1106,30 @@ mod startup {
                 request_id: RequestId(1),
                 device_name: "test".into(),
                 timeout_secs: 5,
+                history: true,
             })
             .unwrap();
-        // Commands run in order: the ping is answered after the new database opened.
+        let account = loop {
+            match events.blocking_recv().unwrap() {
+                Event::Linked { account, .. } => break account.id,
+                Event::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        };
+        // The new database opens before the next command is read: a ping sent now is
+        // answered after it.
         sender
             .submit_blocking(Command::Ping {
                 request_id: RequestId(2),
             })
             .unwrap();
-        let mut linked = None;
         loop {
             match events.blocking_recv().unwrap() {
-                Event::Linked { account, .. } => linked = Some(account.id),
                 Event::Pong { .. } => break,
                 Event::Error { message, .. } => panic!("{message}"),
                 _ => {}
             }
         }
-        let account = linked.unwrap();
         assert_eq!(account.as_str(), "fake-2");
         assert!(dir.path().join("fake-2").join(APP_DB_FILE).exists());
         core.shutdown().unwrap();
@@ -1535,9 +1547,10 @@ impl lunfa_core::Backend for Closing {
     async fn link_device(
         &self,
         name: &str,
+        history: bool,
         url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, lunfa_core::BackendError> {
-        self.0.link_device(name, url).await
+        self.0.link_device(name, history, url).await
     }
     async fn chats(
         &self,

@@ -247,17 +247,26 @@ pub trait Backend {
     async fn accounts(&self) -> Result<Vec<AccountSummary>, BackendError>;
 
     /// Links a new account as a secondary device. Calls `on_url` once with the
-    /// `sgnl://linkdevice` URL to show as a QR code, then waits for the phone. The core
-    /// applies the timeout; implementations just wait.
+    /// `sgnl://linkdevice` URL to show as a QR code, then waits for the phone. With
+    /// `history`, the URL asks the phone for its message history (Link & Sync), whose
+    /// progress the backend pushes as [`Update::HistoryImport`]. The core applies the
+    /// timeout and may drop the future to cancel it (then calls
+    /// [`Backend::link_abandoned`]); implementations just wait.
     ///
     /// # Errors
     ///
-    /// Returns [`BackendError`] if linking is refused or fails.
+    /// Returns [`BackendError`] if linking is refused (`not_allowed`) or fails.
     async fn link_device(
         &self,
         device_name: &str,
+        history: bool,
         on_url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError>;
+
+    /// A [`Backend::link_device`] was cancelled or timed out and its future dropped:
+    /// remove whatever it began (a half-made store), so no account is left behind. The
+    /// default does nothing.
+    async fn link_abandoned(&self) {}
 
     /// An account's chats, most recent activity first.
     ///
@@ -335,6 +344,12 @@ pub trait Backend {
         Err(BackendError::unsupported(
             "this backend can't send replies yet",
         ))
+    }
+
+    /// Scheduled sends to start with, for a backend without app databases, where the core
+    /// would otherwise read them (#39): the demo's. The default has none.
+    fn demo_scheduled(&self) -> Vec<(AccountId, crate::schedule::ScheduledSend)> {
+        Vec::new()
     }
 
     /// Sends `files` as one message with `text` as its caption (maybe empty), replying to
@@ -577,6 +592,16 @@ pub trait Backend {
         std::future::pending().await
     }
 
+    /// The account id the next [`Backend::link_device`] will use, if the backend knows
+    /// it ahead. The core then opens that account's app database first and hands over
+    /// its store key ([`Backend::attach_store_key`]), so whatever the backend keeps for
+    /// the account is encrypted from the moment of linking. A failed link leaves that
+    /// database empty, for the next link to reuse. The default is `None`: the database
+    /// is opened after the link only.
+    async fn link_slot(&self) -> Option<AccountId> {
+        None
+    }
+
     /// Hands the backend `account`'s open app database, once the core has opened it: at
     /// startup, and right after linking. The core still owns it and closes it at
     /// shutdown; a clone shares the same connection. The default ignores it: a backend
@@ -598,6 +623,14 @@ pub trait Backend {
     /// key is needed. The default has none: a backend that keeps nothing on disk.
     fn diagnose(&self) -> Vec<crate::diagnose::Check> {
         Vec::new()
+    }
+
+    /// Forgets messages whose disappearing timer ran out (#38): the core has deleted them
+    /// from the app database already, and the backend drops any copy of its own (its
+    /// store, cached attachment bytes). Best effort; failures are logged. The default
+    /// does nothing: a backend that keeps no copies.
+    async fn forget_messages(&self, account: &AccountId, messages: &[(ChatId, MessageId)]) {
+        let _ = (account, messages);
     }
 
     /// Stops the backend's own tasks and closes its databases, waiting for them. The

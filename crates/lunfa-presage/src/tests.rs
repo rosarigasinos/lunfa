@@ -344,10 +344,28 @@ fn an_unregistered_store_opens_and_lists_no_accounts() {
 }
 
 #[test]
+fn a_stopped_link_leaves_no_store_or_marker_behind() {
+    let (_root, b) = backend(Server::Staging);
+    let account = slot(1).unwrap();
+    let path = b.store_path(&account);
+    let marker = b.linking_marker(&account);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"half made").unwrap();
+    std::fs::write(&marker, b"").unwrap();
+    *b.linking_now.borrow_mut() = Some(account.clone());
+    block_on(b.link_abandoned());
+    assert!(!path.exists() && !marker.exists());
+    assert!(block_on(b.accounts()).unwrap().is_empty());
+    // Only once: nothing is running any more.
+    assert!(b.linking_now.borrow().is_none());
+}
+
+#[test]
 fn production_linking_is_refused_before_touching_the_network_or_disk() {
     let (_root, b) = backend(Server::Production);
     let mut urls = Vec::new();
-    let err = block_on(b.link_device("Lunfa", &mut |url| urls.push(url))).unwrap_err();
+    let err = block_on(b.link_device("Lunfa", true, &mut |url| urls.push(url))).unwrap_err();
+    assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
     assert!(
         err.message
             .contains("linking to production is not allowed yet"),
@@ -364,7 +382,7 @@ fn production_linking_with_history_is_refused_and_reports_nothing() {
     let (report_tx, report_rx) = std::sync::mpsc::channel();
     let b = PresageBackend::new(Server::Production, dir).with_history_transfer(report_tx);
     let mut urls = Vec::new();
-    let err = block_on(b.link_device("Lunfa", &mut |url| urls.push(url))).unwrap_err();
+    let err = block_on(b.link_device("Lunfa", true, &mut |url| urls.push(url))).unwrap_err();
     assert!(
         err.message
             .contains("linking to production is not allowed yet"),
@@ -569,5 +587,47 @@ fn diagnose_reports_a_failed_store_encryption_until_it_succeeds() {
             line(&b),
             lunfa_core::diagnose::Check::ok("account acc-1 store", "encrypted")
         );
+    });
+}
+
+/// QA's case for #207: a link cancelled before the phone answered leaves an encrypted,
+/// unregistered store. With its `linking` marker it is no account, and its slot is free.
+#[test]
+fn a_link_that_never_finished_leaves_no_account() {
+    let (_root, b) = backend(Server::Staging);
+    let acc = slot(1).unwrap();
+    let key = lunfa_core::db::DbKey::from_bytes([9; 32]).presage_store_key();
+    block_on(async {
+        let path = b.store_path(&acc);
+        let store = PresageBackend::open_new_store(&path, &key).await.unwrap();
+        presage::store::Store::close(&store).await.unwrap();
+        // Without the marker, an unkeyed encrypted store reads as an account.
+        assert_eq!(b.list_accounts().await.unwrap().len(), 1);
+        std::fs::write(path.with_file_name("linking"), b"").unwrap();
+        // A fresh backend (the next start): no account, and the slot is free.
+        let next = PresageBackend::new(Server::Staging, b.server_dir.clone());
+        assert!(next.list_accounts().await.unwrap().is_empty());
+        assert_eq!(next.free_slot().await.unwrap(), acc);
+    });
+}
+
+/// QA's hardening for #207: a marker that outlived a finished link never hides or
+/// deletes the account.
+#[test]
+fn a_stale_linking_marker_never_hides_an_account() {
+    let (_root, b) = backend(Server::Staging);
+    let acc = slot(1).unwrap();
+    block_on(async {
+        let store = fake_link(&b, &acc).await;
+        presage::store::Store::close(&store).await.unwrap();
+        let marker = b.store_path(&acc).with_file_name("linking");
+        std::fs::write(&marker, b"").unwrap();
+        assert_eq!(
+            b.list_accounts().await.unwrap().len(),
+            1,
+            "still an account"
+        );
+        assert!(!marker.exists(), "the stale marker is cleared");
+        assert_eq!(b.free_slot().await.unwrap(), slot(2).unwrap());
     });
 }

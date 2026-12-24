@@ -29,6 +29,7 @@ use crate::error::CoreError;
 use crate::guard::SendAllowList;
 use crate::ids::{AccountId, RequestId};
 use crate::passphrase::{Passphrase, PassphraseError};
+use crate::schedule::{self, SCHEDULE_TICK, Scheduler};
 use crate::secrets::{KeyError, MemorySecretStore, SecretStore, keyring_locked};
 use crate::startup::{OpenError, StartupPlan, open_app_db};
 use crate::storage::InstanceLock;
@@ -111,6 +112,17 @@ pub async fn dispatch<B: Backend>(
             request_id: Some(request_id),
             enabled: false,
             locked: false,
+        },
+        // A running core keeps the schedules (with the accounts' databases); alone,
+        // dispatch has none.
+        Command::ScheduleSend { request_id, .. }
+        | Command::ListScheduled { request_id, .. }
+        | Command::EditScheduled { request_id, .. }
+        | Command::SendScheduledNow { request_id, .. }
+        | Command::CancelScheduled { request_id, .. } => Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::Unavailable,
+            message: "scheduled sends are kept by the running core".to_owned(),
         },
         Command::GetLog { request_id, limit } => {
             if limit == 0 || limit > LOG_LINES_MAX {
@@ -430,7 +442,23 @@ pub async fn dispatch<B: Backend>(
             request_id,
             device_name,
             timeout_secs,
-        } => link_device(backend, request_id, &device_name, timeout_secs, progress).await,
+            history,
+        } => {
+            let link = LinkRequest {
+                request_id,
+                device_name: &device_name,
+                timeout_secs,
+                history,
+            };
+            link_device(backend, link, progress).await
+        }
+        // Links run beside the loop in `run`, which answers this while one runs; here
+        // none does.
+        Command::CancelLink { request_id, link } => Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::NotFound,
+            message: format!("no link {link} is running"),
+        },
         Command::LoadAttachment {
             request_id,
             account,
@@ -468,13 +496,25 @@ pub async fn dispatch<B: Backend>(
     }
 }
 
+/// A [`Command::LinkDevice`]'s fields.
+struct LinkRequest<'a> {
+    request_id: RequestId,
+    device_name: &'a str,
+    timeout_secs: u32,
+    history: bool,
+}
+
 async fn link_device<B: Backend>(
     backend: &B,
-    request_id: RequestId,
-    device_name: &str,
-    timeout_secs: u32,
+    link: LinkRequest<'_>,
     progress: &mut dyn FnMut(Event),
 ) -> Event {
+    let LinkRequest {
+        request_id,
+        device_name,
+        timeout_secs,
+        history,
+    } = link;
     let name_chars = device_name.chars().count();
     if device_name.trim().is_empty()
         || name_chars > DEVICE_NAME_MAX_CHARS
@@ -498,17 +538,25 @@ async fn link_device<B: Backend>(
         });
     };
     let limit = Duration::from_secs(u64::from(timeout_secs));
-    match tokio::time::timeout(limit, backend.link_device(device_name, &mut on_url)).await {
+    let linked = tokio::time::timeout(
+        limit,
+        backend.link_device(device_name, history, &mut on_url),
+    )
+    .await;
+    match linked {
         Ok(Ok(account)) => Event::Linked {
             request_id,
             account,
         },
         Ok(Err(err)) => backend_error(request_id, err),
-        Err(_) => Event::Error {
-            request_id: Some(request_id),
-            code: ErrorCode::Timeout,
-            message: format!("no phone scanned the code within {timeout_secs} s"),
-        },
+        Err(_) => {
+            backend.link_abandoned().await;
+            Event::Error {
+                request_id: Some(request_id),
+                code: ErrorCode::Timeout,
+                message: format!("no phone scanned the code within {timeout_secs} s"),
+            }
+        }
     }
 }
 
@@ -610,7 +658,7 @@ fn check_outgoing<B: Backend>(
 
 /// Refuses an outgoing change to a chat the send allow-list (the testing guard) doesn't
 /// name. Only real servers are guarded: the fake sends nothing anywhere.
-fn check_allowed<B: Backend>(
+pub(crate) fn check_allowed<B: Backend>(
     backend: &B,
     allow: &SendAllowList,
     request_id: RequestId,
@@ -1039,6 +1087,10 @@ struct Startup<S> {
     /// Startup stopped at the keyring step because the keyring is locked: the core
     /// watches it and starts the step again by itself once the user unlocks it (#80).
     keyring_locked: bool,
+    /// Scheduled sends (#39), read from each account's database once it opens.
+    schedules: Scheduler,
+    /// Whether a backend without databases gave its starting schedules.
+    schedules_seeded: bool,
     /// Accounts whose database did not open for a reason of their own (a key gone, a
     /// file the key doesn't open): Lunfa goes on without them, and Retry tries them
     /// again. Nothing of theirs is made anew or written over meanwhile.
@@ -1262,7 +1314,28 @@ impl<S: SecretStore> Startup<S> {
             locked: false,
             memory_lock: MemoryLock::default(),
             keyring_locked: false,
+            schedules: Scheduler::default(),
+            schedules_seeded: false,
             broken: Vec::new(),
+        }
+    }
+
+    /// Reads the schedules of accounts whose databases opened since last time; without
+    /// databases, takes the backend's starting ones, once.
+    async fn load_schedules<B: Backend>(&mut self, backend: &B) {
+        if self.plan.is_none() {
+            if !self.schedules_seeded {
+                self.schedules_seeded = true;
+                for (account, send) in backend.demo_scheduled() {
+                    self.schedules.put(&account, send);
+                }
+            }
+            return;
+        }
+        for (account, db) in &self.databases {
+            if let Err(err) = self.schedules.load(account, db).await {
+                tracing::warn!(%account, error = %err, "could not read the scheduled sends");
+            }
         }
     }
 
@@ -1412,6 +1485,8 @@ async fn run_commands<B: Backend, S: SecretStore>(
     // in the demo, a CDN round trip on Signal) must not hold up opening a chat.
     let mut loading = FuturesUnordered::new();
     let mut waiting: VecDeque<Command> = VecDeque::new();
+    // A link runs beside the other commands too (#213): it waits minutes for a phone.
+    let mut linking: Option<Linking<'_>> = None;
     loop {
         let waits = startup.progress.waits_on_backend();
         let seen = startup.progress.seen;
@@ -1439,9 +1514,44 @@ async fn run_commands<B: Backend, S: SecretStore>(
             }
             break;
         }
+        // Disappearing messages whose time came go first, wherever the core is: at
+        // startup that is right after each database opens, before the UI reads it (#38).
+        let (next_expiry, gone) = sweep_expired(backend, &startup.databases).await;
+        let mut stopped = false;
+        for event in gone {
+            if !send(events, cancel, event).await {
+                stopped = true;
+                break;
+            }
+        }
+        if stopped {
+            break;
+        }
+        let expiry_wait = next_expiry
+            .map(|at| Duration::from_millis(at.saturating_sub(wall_clock_ms())).min(EXPIRY_TICK));
+        // Scheduled sends go out once startup is done. The sleep is at most a tick, so a
+        // clock change or a suspend is seen; `due_now` says whether it ends at the send's
+        // time.
+        startup.load_schedules(backend).await;
+        let due = (startup.progress.state == StartupState::Ready)
+            .then(|| startup.schedules.next_due())
+            .flatten();
+        let (wait, due_now) = match &due {
+            Some((_, send)) => {
+                let left =
+                    Duration::from_millis(send.send_at_ms.saturating_sub(schedule::now_ms()));
+                if left <= SCHEDULE_TICK {
+                    (left, true)
+                } else {
+                    (SCHEDULE_TICK, false)
+                }
+            }
+            None => (SCHEDULE_TICK, false),
+        };
         // `recv`, `cancelled`, `next_update` and `catch_up` are all cancellation safe
-        // (the last two by the Backend contract), and so is polling `loading`. Commands
-        // come first, then updates, so the backlog is pushed before `ready`.
+        // (the last two by the Backend contract), and so is polling `loading` and the
+        // schedule's sleep. Commands come first, then updates, so the backlog is pushed
+        // before `ready`.
         let command = tokio::select! {
             biased;
             () = cancel.cancelled() => break,
@@ -1460,12 +1570,44 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
                 continue;
             }
+            event = poll_link(&mut linking), if linking.is_some() => {
+                let tried_first = linking.take().and_then(|link| link.tried_first);
+                let linked = match &event {
+                    Event::Linked { account, .. } => Some(account.id.clone()),
+                    _ => None,
+                };
+                if !send(events, cancel, event).await {
+                    break;
+                }
+                // Not again if it was tried before the link and failed: that was said once.
+                if let Some(account) = linked
+                    && tried_first.as_ref() != Some(&account)
+                {
+                    startup.open_linked(backend, &account, events, cancel).await;
+                }
+                continue;
+            }
             Some(event) = loading.next(), if !loading.is_empty() => {
                 if let Some(next) = waiting.pop_front() {
                     loading.push(Box::pin(load_attachment(backend, allow, next)));
                 }
                 if !send(events, cancel, event).await {
                     break;
+                }
+                continue;
+            }
+            () = tokio::time::sleep(expiry_wait.unwrap_or(EXPIRY_TICK)), if expiry_wait.is_some() => continue,
+            () = tokio::time::sleep(wait), if due.is_some() => {
+                if due_now && let Some((account, due)) = due {
+                    let store = store_for(startup.plan.is_some(), &startup.databases, &account);
+                    let fired =
+                        schedule::fire(backend, allow, &mut startup.schedules, store, &account, due)
+                            .await;
+                    for event in fired {
+                        if !send(events, cancel, event).await {
+                            break;
+                        }
+                    }
                 }
                 continue;
             }
@@ -1491,6 +1633,72 @@ async fn run_commands<B: Backend, S: SecretStore>(
             } else {
                 waiting.push_back(command);
             }
+            continue;
+        }
+        if let Command::CancelLink { request_id, link } = command {
+            let answer = match &linking {
+                Some(running) if running.request_id == link => {
+                    // Dropping the future stops the link; then what it began goes.
+                    linking = None;
+                    backend.link_abandoned().await;
+                    tracing::info!("the link was cancelled");
+                    let stopped = Event::Error {
+                        request_id: Some(link),
+                        code: ErrorCode::Cancelled,
+                        message: "the link was cancelled".to_owned(),
+                    };
+                    if !send(events, cancel, stopped).await {
+                        break;
+                    }
+                    Event::LinkCancelled { request_id }
+                }
+                _ => Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::NotFound,
+                    message: format!("no link {link} is running"),
+                },
+            };
+            if !send(events, cancel, answer).await {
+                break;
+            }
+            continue;
+        }
+        if let Command::LinkDevice { request_id, .. } = &command {
+            let request_id = *request_id;
+            if linking.is_some() {
+                let busy = Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::Busy,
+                    message: "a link is already running: cancel it first".to_owned(),
+                };
+                if !send(events, cancel, busy).await {
+                    break;
+                }
+                continue;
+            }
+            // A new account's database (and so its key) comes before the link, so the
+            // backend's own store is encrypted from its first write (#28).
+            let mut tried_first = None;
+            if let Some(account) = backend.link_slot().await {
+                startup.open_linked(backend, &account, events, cancel).await;
+                tried_first = Some(account);
+            }
+            linking = Some(Linking {
+                request_id,
+                tried_first,
+                run: Box::pin(async move {
+                    // Progress (the QR code's URL) must not wait on a slow reader, so it
+                    // is queued without waiting; the queue holds EVENT_QUEUE events.
+                    let mut progress = |event: Event| {
+                        if events.try_send(event).is_err() {
+                            tracing::warn!(
+                                "dropped a progress event: the event queue is full or closed"
+                            );
+                        }
+                    };
+                    dispatch(backend, allow, command, &mut progress).await
+                }),
+            });
             continue;
         }
         let event = match command {
@@ -1547,36 +1755,154 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
                 continue;
             }
-            command => {
-                // Progress must not wait on a slow reader inside the command, so it is
-                // queued without waiting; the queue holds EVENT_QUEUE events and progress
-                // is rare.
-                let mut progress = |event: Event| {
-                    if events.try_send(event).is_err() {
-                        tracing::warn!(
-                            "dropped a progress event: the event queue is full or closed"
-                        );
-                    }
+            command @ (Command::ScheduleSend { .. }
+            | Command::ListScheduled { .. }
+            | Command::EditScheduled { .. }
+            | Command::SendScheduledNow { .. }
+            | Command::CancelScheduled { .. }) => {
+                let Some(account) = schedule::account_of(&command).cloned() else {
+                    continue;
                 };
-                // A long command (link_device) still stops on shutdown.
+                let store = store_for(startup.plan.is_some(), &startup.databases, &account);
+                let mut also = Vec::new();
+                let answer = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    answer = schedule::handle(backend, allow, &mut startup.schedules, store, command, &mut also) => answer,
+                };
+                for event in also {
+                    if !send(events, cancel, event).await {
+                        break;
+                    }
+                }
+                answer
+            }
+            command => {
+                // Commands send no progress: only links do, and they run above.
+                let mut no_progress = |_: Event| {};
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
-                    event = dispatch(backend, allow, command, &mut progress) => event,
+                    event = dispatch(backend, allow, command, &mut no_progress) => event,
                 }
             }
-        };
-        let linked = match &event {
-            Event::Linked { account, .. } => Some(account.id.clone()),
-            _ => None,
         };
         if !send(events, cancel, event).await {
             break;
         }
-        if let Some(account) = linked {
-            startup.open_linked(backend, &account, events, cancel).await;
+    }
+}
+
+/// A [`Command::LinkDevice`] running beside the other commands.
+struct Linking<'a> {
+    request_id: RequestId,
+    /// The new account whose database was opened before the link (#28).
+    tried_first: Option<AccountId>,
+    run: std::pin::Pin<Box<dyn std::future::Future<Output = Event> + 'a>>,
+}
+
+/// The running link's answer; pending while there is none.
+async fn poll_link(linking: &mut Option<Linking<'_>>) -> Event {
+    match linking {
+        Some(link) => link.run.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The longest the core sleeps before looking at the wall clock again for disappearing
+/// messages, so a clock change or a suspend is seen.
+const EXPIRY_TICK: Duration = Duration::from_secs(60);
+
+fn wall_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// Deletes the disappearing messages whose time came, in every open database, and tells
+/// the backend (#38). Returns when the next one goes, if any is running, and the events
+/// for the UI.
+async fn sweep_expired<B: Backend>(
+    backend: &B,
+    databases: &[(AccountId, AppDb)],
+) -> (Option<u64>, Vec<Event>) {
+    let mut next: Option<u64> = None;
+    let mut events = Vec::new();
+    for (account, db) in databases {
+        let due = match db.next_expiry().await {
+            Ok(due) => due,
+            Err(err) => {
+                tracing::warn!(%account, error = %err, "could not read disappearing timers");
+                continue;
+            }
+        };
+        let Some(due) = due else { continue };
+        let now = wall_clock_ms();
+        if due > now {
+            next = Some(next.map_or(due, |n| n.min(due)));
+            continue;
+        }
+        let crate::db::Expired { removed, requoted } = match db.remove_expired(now).await {
+            Ok(expired) => expired,
+            Err(err) => {
+                tracing::warn!(%account, error = %err, "could not delete disappearing messages");
+                continue;
+            }
+        };
+        tracing::info!(%account, messages = removed.len(), "disappearing messages expired");
+        backend.forget_messages(account, &removed).await;
+        let mut chats: Vec<&ChatId> = Vec::new();
+        for (chat, message) in &removed {
+            events.push(Event::MessageRemoved {
+                account: account.clone(),
+                chat: chat.clone(),
+                message: message.clone(),
+            });
+            if !chats.contains(&chat) {
+                chats.push(chat);
+            }
+        }
+        // Replies that quoted them show again, without the quoted text.
+        for id in &requoted {
+            if let Ok(Some(message)) = db.message(id).await {
+                events.push(Event::MessageUpdated {
+                    account: account.clone(),
+                    message,
+                });
+            }
+        }
+        // Their rows' previews may have shown them.
+        for chat in chats {
+            if let Ok(Some(row)) = db.chat(chat).await {
+                events.push(Event::ChatUpdated {
+                    account: account.clone(),
+                    chat: row,
+                });
+            }
+        }
+        if let Ok(Some(due)) = db.next_expiry().await {
+            next = Some(next.map_or(due, |n| n.min(due)));
         }
     }
+    (next, events)
+}
+
+/// Where `account`'s schedules are kept: its database once open; memory for backends
+/// without databases (no startup plan).
+fn store_for<'a>(
+    has_plan: bool,
+    databases: &'a [(AccountId, AppDb)],
+    account: &AccountId,
+) -> schedule::Store<'a> {
+    if !has_plan {
+        return schedule::Store::Memory;
+    }
+    databases
+        .iter()
+        .find(|(id, _)| id == account)
+        .map_or(schedule::Store::NotOpen, |(_, db)| schedule::Store::Db(db))
 }
 
 /// Answers one command queued before shutdown, startup's own commands included as plain
@@ -1628,7 +1954,9 @@ async fn load_attachment<B: Backend>(
 }
 
 impl<S: SecretStore> Startup<S> {
-    /// Opens a just-linked account's app database and hands it to the backend, so
+    /// Opens a new account's app database and hands it and its store key to the backend:
+    /// before the link when the backend names the slot ([`Backend::link_slot`]), so its
+    /// store is encrypted from the start, and again right after (a no-op then), so
     /// history that arrives with the link (Link & Sync) has somewhere to go. A failure is
     /// pushed as an error with no request id; the account stays linked.
     async fn open_linked<B: Backend>(

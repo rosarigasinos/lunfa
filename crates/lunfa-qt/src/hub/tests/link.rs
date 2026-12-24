@@ -56,18 +56,29 @@ fn a_second_account_is_added_and_shown() {
 }
 
 #[test]
-fn a_cancelled_link_closes_and_a_late_scan_still_adds_the_account() {
-    let mut rig = no_accounts();
+fn cancel_stops_the_link_quietly_and_a_new_one_can_start() {
+    let mut rig = rig(FakeBackend::hanging_link, None);
+    rig.hub.refresh();
+    rig.settle();
     rig.hub.start_link(String::new(), true);
+    let url = next_event(&mut rig);
+    rig.hub.apply_events(vec![url]);
+    assert_eq!(rig.hub.link_state, "showing");
     rig.hub.cancel_link();
     assert_eq!(rig.hub.link_state, "");
+    assert!(rig.hub.link_qr.is_empty(), "the code is forgotten at once");
     rig.settle();
     assert_eq!(rig.hub.link_state, "", "the code doesn't come back");
-    assert!(rig.hub.link_qr.is_empty());
-    assert_eq!(
-        rig.hub.current_account, "fake-1",
-        "the phone scanned it anyway: the account isn't lost"
-    );
+    assert_eq!(rig.hub.last_error, "", "cancelled is no error");
+    assert_eq!(rig.hub.account_list, "[]", "nothing is kept");
+    assert!(rig.hub.pending.is_empty(), "{:?}", rig.hub.pending);
+    rig.hub.start_link(String::new(), true);
+    let url = next_event(&mut rig);
+    assert!(matches!(url, Event::LinkUrl { .. }), "not busy: {url:?}");
+    rig.hub.apply_events(vec![url]);
+    assert_eq!(rig.hub.link_state, "showing");
+    rig.hub.cancel_link();
+    rig.settle();
     rig.finish();
 }
 

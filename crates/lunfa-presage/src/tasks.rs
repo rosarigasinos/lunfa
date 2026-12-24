@@ -15,6 +15,9 @@ use crate::{PresageBackend, Registered, mirror};
 /// Written in the account directory once presage's store has been copied into the app
 /// database in full; after that, startup copies only what's new.
 pub const BACKFILL_MARKER: &str = "app-db-backfilled";
+/// In an account directory: the timers of disappearing messages saved before Lunfa kept
+/// them are filled in (#38, [`crate::expire::repair_timers`]).
+pub(crate) const TIMERS_MARKER: &str = "app-db-timers";
 
 /// A history transfer running on the core's `LocalSet`; aborted when dropped.
 #[derive(Debug)]
@@ -54,7 +57,7 @@ impl PresageBackend {
         &self,
         account: &AccountId,
         manager: &Registered,
-        report: std::sync::mpsc::Sender<HistoryReport>,
+        report: Option<std::sync::mpsc::Sender<HistoryReport>>,
     ) {
         // This run owns the account's transfer: no resume of an older one.
         self.history_checked.borrow_mut().insert(account.clone());
@@ -64,20 +67,23 @@ impl PresageBackend {
                 tracing::info!("the phone did not offer message history");
                 let ended = Ok(HistoryTransfer::NotOffered);
                 self.push_history_end(account.clone(), &ended);
-                send_report(&report, ended);
+                send_report(report.as_ref(), ended);
                 return;
             }
             Err(err) => {
                 let ended = Err(err);
                 self.push_history_end(account.clone(), &ended);
-                send_report(&report, ended);
+                send_report(report.as_ref(), ended);
                 return;
             }
         };
         let app_db = self.app_db_watch(account).subscribe();
         let progress = transfer::Progress::new(self.updates_tx.clone(), account.clone());
         let task = tokio::task::spawn_local(async move {
-            send_report(&report, Box::pin(pending.run(app_db, &progress)).await);
+            send_report(
+                report.as_ref(),
+                Box::pin(pending.run(app_db, &progress)).await,
+            );
         });
         self.transfers.borrow_mut().push(Transfer(task));
     }
@@ -123,9 +129,7 @@ impl PresageBackend {
             };
             drop(manager);
             let ended = Box::pin(pending.run(app_db, &progress)).await;
-            if let Some(report) = &report {
-                send_report(report, ended);
-            }
+            send_report(report.as_ref(), ended);
         });
         self.transfers.borrow_mut().push(Transfer(task));
     }
@@ -188,7 +192,12 @@ impl PresageBackend {
 }
 
 /// Sends a transfer report; nobody waiting for it is not an error.
-fn send_report(report: &std::sync::mpsc::Sender<HistoryReport>, outcome: HistoryReport) {
+/// Hands a transfer's end to whoever waits for it (`lunfa-cli link --history`), if anyone.
+/// The UI learns it from [`lunfa_core::Update::HistoryImport`] either way.
+fn send_report(report: Option<&std::sync::mpsc::Sender<HistoryReport>>, outcome: HistoryReport) {
+    let Some(report) = report else {
+        return;
+    };
     if report.send(outcome).is_err() {
         tracing::info!("a history transfer ended with nobody waiting for its report");
     }

@@ -45,6 +45,7 @@ impl PresageBackend {
             None => None,
         };
         let sent_at_ms = now_ms()?;
+        let timer = live.chat_timer(&recipient).await;
         let mut message = sent_message(
             &live,
             chat,
@@ -53,6 +54,7 @@ impl PresageBackend {
             quoted
                 .as_ref()
                 .map(|(raw, quoted)| shown_quote(raw, quoted)),
+            timer,
         )?;
         let uploads = tokio::task::spawn_blocking(move || prepare(files))
             .await
@@ -73,6 +75,7 @@ impl PresageBackend {
         if live.app_db.borrow().is_some() {
             let sending = Text {
                 quote: quoted.as_ref().map(|(raw, _)| raw.clone()),
+                expire_timer_s: timer,
                 ..sending
             };
             if live
@@ -227,6 +230,7 @@ async fn send(
         quote: quote.map(|(raw, _)| raw.clone()),
         mentions: Vec::new(),
         attachments: raw,
+        expire_timer_s: message.extras.expire_timer_s,
     })
 }
 
@@ -260,6 +264,7 @@ fn text_of(
                 pointer: Vec::new(),
             })
             .collect(),
+        expire_timer_s: None,
     }
 }
 

@@ -278,6 +278,13 @@ pub(crate) async fn message(
         kind: text.kind,
         quote,
         mentions,
+        expire_timer_s: text.expire_timer_s,
+        // Ours run from when we sent them; someone else's start once read, which the app
+        // database tracks (`AppDb::mark_read`).
+        expires_at_ms: text
+            .expire_timer_s
+            .filter(|_| text.from_me)
+            .map(|t| text.sent_at_ms.saturating_add(u64::from(t) * 1000)),
         ..MessageExtras::default()
     };
     Some(Message {
@@ -433,6 +440,9 @@ mod tests {
     use crate::PresageBackend;
     use crate::convert::tests::{ME, THEM, aci, content, content_to, data, sent_sync};
 
+    /// Opens a store in a temporary directory. A test must end with `store.close()`: a pool
+    /// dropped unclosed is closed on sqlx's worker thread, which races the process exit and
+    /// can crash the run after the test passed (as in `mirror`'s `Fixture::close`).
     async fn store() -> (tempfile::TempDir, std::path::PathBuf, SqliteStore) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("presage.sqlite");
@@ -506,6 +516,7 @@ mod tests {
                 let unique: HashSet<_> = seen.iter().collect();
                 assert_eq!(unique.len(), seen.len());
             }
+            presage::store::Store::close(&store).await.unwrap();
         });
     }
 
@@ -541,6 +552,7 @@ mod tests {
                 .unwrap();
             let times: Vec<u64> = capped.iter().map(|t| t.sent_at_ms).collect();
             assert_eq!(times, [249, 247, 245], "the cap keeps the newest");
+            presage::store::Store::close(&store).await.unwrap();
         });
     }
 
@@ -621,6 +633,7 @@ mod tests {
             let stranger_row = chat_row(&store, &chats[0].0, &chats[0].1, 3).await.unwrap();
             assert_eq!(stranger_row.title, "Unknown");
             assert_eq!(stranger_row.unread_count, 3);
+            presage::store::Store::close(&store).await.unwrap();
         });
     }
 
@@ -668,6 +681,7 @@ mod tests {
             assert_eq!(m.sender_name, None);
             assert_eq!(m.status, Some(MessageStatus::Sent));
             assert_eq!(m.chat.as_str(), format!("aci:{THEM}"));
+            presage::store::Store::close(&store).await.unwrap();
         });
     }
 
@@ -712,6 +726,7 @@ mod tests {
                 .unwrap();
             assert_eq!(missing.message, None, "not on this device");
             assert_eq!(missing.text, "¿vamos?");
+            presage::store::Store::close(&store).await.unwrap();
         });
     }
 }

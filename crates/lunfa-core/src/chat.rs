@@ -91,6 +91,12 @@ opaque_id!(
     MessageId
 );
 opaque_id!(
+    /// One scheduled send within one account
+    /// ([`Command::ScheduleSend`](crate::Command::ScheduleSend)). Opaque; the UI only
+    /// echoes it back.
+    ScheduleId
+);
+opaque_id!(
     /// One attachment within one message. Opaque and stable; the UI only echoes it back
     /// in [`Command::LoadAttachment`](crate::Command::LoadAttachment).
     AttachmentId
@@ -229,6 +235,14 @@ pub struct MessageExtras {
     /// The @mentions in `text`, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<Mention>,
+    /// A disappearing message: the sender's timer, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire_timer_s: Option<u32>,
+    /// When it disappears, once its timer runs: from when we sent it, or from when we read
+    /// it (someone else's). The core deletes it then and pushes
+    /// [`Event::MessageRemoved`](crate::Event::MessageRemoved).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
 }
 
 /// What kind of message a [`Message`] is, so the timeline knows how to draw it.
@@ -543,6 +557,7 @@ mod tests {
                     name: "Martín".into(),
                     is_me: false,
                 }],
+                ..MessageExtras::default()
             },
         };
         let json = serde_json::to_value(&msg).unwrap();

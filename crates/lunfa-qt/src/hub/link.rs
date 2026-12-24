@@ -26,24 +26,33 @@ pub(super) fn start_link(hub: &mut UiHub, device_name: String, history: bool) {
     if !hub.link.start(now, LINK_TIMEOUT_DEFAULT_SECS) {
         return;
     }
-    // TODO(#213): pass `history` once `link_device` takes it (core's half). Until then the
-    // phone's own "Transfer message history" choice decides.
-    let _ = history;
     let request_id = hub.request_id();
     hub.pending.insert(request_id, Pending::Link);
     hub.submit(Command::LinkDevice {
         request_id,
         device_name: name.to_owned(),
         timeout_secs: LINK_TIMEOUT_DEFAULT_SECS,
+        history,
     });
     hub.sync_link();
 }
 
+/// Cancel (or Esc) in the link dialog: the core stops waiting for the phone and keeps
+/// nothing. The link answers `cancelled`, quietly; one that ended meanwhile answers our
+/// cancel with `not_found`, also quietly.
 pub(super) fn cancel_link(hub: &mut UiHub) {
-    // TODO(#213): send `cancel_link` once the core has it. Until then the core keeps
-    // waiting for the phone in the background; if the phone still scans the old code, the
-    // account appears as usual (`linked` is always taken).
-    hub.pending.retain(|_, p| !matches!(p, Pending::Link));
+    let running: Vec<RequestId> = hub
+        .pending
+        .iter()
+        .filter(|(_, p)| matches!(p, Pending::Link))
+        .map(|(id, _)| *id)
+        .collect();
+    for link in running {
+        hub.pending.insert(link, Pending::LinkCancelling);
+        let request_id = hub.request_id();
+        hub.pending.insert(request_id, Pending::CancelLink);
+        hub.submit(Command::CancelLink { request_id, link });
+    }
     hub.link.reset();
     hub.sync_link();
 }
@@ -83,9 +92,8 @@ impl UiHub {
         }
     }
 
-    /// An account was linked: from our dialog, or from a link cancelled in the window
-    /// that the phone still scanned. Either way it joins the list, and our own link
-    /// shows it.
+    /// An account was linked: from our dialog, or from a link the phone finished as the
+    /// person cancelled it. Either way it joins the list, and our own link shows it.
     pub(super) fn linked(&mut self, request_id: RequestId, account: AccountSummary) {
         let ours = matches!(self.pending.remove(&request_id), Some(Pending::Link));
         if let Some(name) = account.name.filter(|n| !n.trim().is_empty()) {

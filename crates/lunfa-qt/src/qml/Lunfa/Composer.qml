@@ -1,6 +1,7 @@
 // The message field. Enter sends, Shift+Enter starts a new line. Up in an empty field
-// edits our last message (Telegram's way): a bar above the field says so, Enter saves and
-// Esc (Main.qml) or ✕ stops.
+// edits our last message (Telegram's way), and the message menu's Edit edits any of ours:
+// a bar above the field says so, Enter saves and Esc (Main.qml) or ✕ stops. Replying
+// shows the same bar with the quoted message; the next send quotes it.
 //
 // `send(text)` returns whether the hub took the text; only then does the field clear.
 import QtQuick
@@ -22,52 +23,107 @@ Rectangle {
     property var editLast: function () { return "" }
     signal editCancelled()
     readonly property bool editing: editingText.length > 0
-    // Leaves editing: the field empties (it held the edit, not a draft).
-    function stopEditing() { field.clear() }
-    // Starts editing our last message, if the field is empty and there is one. Returns
-    // whether it did.
-    function startEditLast() {
-        if (field.length > 0 || composer.editing)
-            return false
-        const text = composer.editLast()
+    // Who wrote the message we reply to ("You" for us) and its text; "" when not replying.
+    property string replyingName: ""
+    property string replyingText: ""
+    signal replyCancelled()
+    readonly property bool replying: replyingName.length > 0 && !editing
+    // What was typed before an edit began: back in the field when the edit ends.
+    property var draftBeforeEdit: null
+    // Leaves editing: the field gets back what was typed before (it held the edit, not
+    // a draft).
+    function stopEditing() {
+        const before = composer.draftBeforeEdit
+        composer.draftBeforeEdit = null
+        if (before !== null && before.text.length > 0)
+            composer.restore(before.text, before.cursor)
+        else
+            field.clear()
+    }
+    // Puts message text `text` in the field to edit (the hub already set editingText).
+    function beginEdit(text) {
         if (text.length === 0)
             return false
+        if (!composer.editing || composer.draftBeforeEdit === null)
+            composer.draftBeforeEdit = { text: field.text, cursor: field.cursorPosition }
         field.text = text
         field.cursorPosition = field.length
         field.forceActiveFocus()
         return true
     }
+    // Starts editing our last message, if the field is empty and there is one. Returns
+    // whether it did.
+    function startEditLast() {
+        if (field.length > 0 || composer.editing)
+            return false
+        return composer.beginEdit(composer.editLast())
+    }
 
-    function clear() { field.clear() }
+    function clear() {
+        composer.draftBeforeEdit = null
+        field.clear()
+    }
+
+    // Right click on the send button: schedule the text instead (#39). The parent opens
+    // the dialog and clears the field when the hub took it.
+    signal scheduleRequested(string text)
+
+    // The files picked for the next send ([{name, size}], hub.rs pickedFiles); the field's
+    // text is their caption. 📎 asks Main.qml for a file dialog.
+    property var pickedFiles: []
+    readonly property bool hasFiles: pickedFiles.length > 0
+    signal attachRequested()
+    signal fileRemoved(int index)
     // Shows a chat's saved draft.
     function restore(text, cursor) {
         field.text = text
         field.cursorPosition = Math.max(0, Math.min(cursor, field.length))
     }
     function focusField() { field.forceActiveFocus() }
+    readonly property alias text: field.text
+    readonly property bool fieldFocused: field.activeFocus
 
     function submit() {
-        if (field.text.trim().length === 0)
+        if (field.text.trim().length === 0 && (!composer.hasFiles || composer.editing))
             return
-        if (composer.send(field.text))
-            field.clear()
+        const wasEditing = composer.editing
+        if (composer.send(field.text)) {
+            if (!wasEditing)
+                field.clear()
+            else if (composer.draftBeforeEdit !== null)
+                composer.stopEditing()
+        }
+    }
+    // The hub ended the edit (saved, or the message went): back to what was typed.
+    onEditingChanged: if (!editing && draftBeforeEdit !== null) stopEditing()
+
+    // ✕ on the bar: stop editing or replying.
+    function closeBar() {
+        if (composer.editing) {
+            composer.stopEditing()
+            composer.editCancelled()
+        } else {
+            composer.replyCancelled()
+        }
+        field.forceActiveFocus()
     }
 
-    implicitHeight: Math.min(scroll.contentHeight, 140) + 20 + editBar.height
+    implicitHeight: Math.min(scroll.contentHeight, 140) + 20 + editBar.height + filesBar.height
     color: Theme.header
 
-    // "Edit message" and the text as it was, above the field while editing.
+    // Above the field: "Edit message" and the text as it was, or "Reply to Ana" and the
+    // message replied to.
     Item {
         id: editBar
         anchors { left: parent.left; right: parent.right; top: parent.top }
-        height: composer.editing ? 44 : 0
-        visible: composer.editing
+        height: composer.editing || composer.replying ? 44 : 0
+        visible: height > 0
         clip: true
 
         Text {
             id: editIcon
             anchors { left: parent.left; leftMargin: 16; verticalCenter: parent.verticalCenter }
-            text: "✎"
+            text: composer.editing ? "✎" : "↩"
             color: Theme.accent
             font.pixelSize: 18
         }
@@ -86,14 +142,17 @@ Rectangle {
                 verticalCenter: editMark.verticalCenter
             }
             Text {
-                text: qsTr("Edit message")
+                width: parent.width
+                text: composer.editing ? qsTr("Edit message") : qsTr("Reply to %1").arg(composer.replyingName)
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
                 color: Theme.accent
                 font.pixelSize: Theme.fontSmall
                 font.weight: Font.DemiBold
             }
             Text {
                 width: parent.width
-                text: composer.editingText
+                text: composer.editing ? composer.editingText : composer.replyingText
                 textFormat: Text.PlainText
                 elide: Text.ElideRight
                 maximumLineCount: 1
@@ -109,22 +168,14 @@ Rectangle {
             color: Theme.secondary
             font.pixelSize: Theme.fontBody
             Accessible.role: Accessible.Button
-            Accessible.name: qsTr("Stop editing")
-            Accessible.onPressAction: {
-                composer.stopEditing()
-                composer.editCancelled()
-                field.forceActiveFocus()
-            }
+            Accessible.name: composer.editing ? qsTr("Stop editing") : qsTr("Stop replying")
+            Accessible.onPressAction: composer.closeBar()
 
             MouseArea {
                 anchors.fill: parent
                 anchors.margins: -8
                 cursorShape: Qt.PointingHandCursor
-                onClicked: {
-                    composer.stopEditing()
-                    composer.editCancelled()
-                    field.forceActiveFocus()
-                }
+                onClicked: composer.closeBar()
             }
         }
     }
@@ -135,19 +186,105 @@ Rectangle {
         color: Theme.divider
     }
 
+    // The picked files, one chip each with its size and a ✕.
+    Item {
+        id: filesBar
+        anchors { left: parent.left; right: parent.right; top: editBar.bottom }
+        height: composer.hasFiles && !composer.editing ? filesFlow.implicitHeight + 12 : 0
+        visible: height > 0
+        clip: true
+
+        Flow {
+            id: filesFlow
+            anchors { left: parent.left; leftMargin: 12; right: parent.right; rightMargin: 12; top: parent.top; topMargin: 10 }
+            spacing: 6
+
+            Repeater {
+                model: composer.pickedFiles
+
+                delegate: Rectangle {
+                    id: chip
+                    required property var modelData
+                    required property int index
+                    width: Math.min(chipRow.implicitWidth + 16, filesFlow.width)
+                    height: 28
+                    radius: 14
+                    color: Theme.field
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: chip.modelData.name + ", " + chip.modelData.size
+
+                    Row {
+                        id: chipRow
+                        anchors { left: parent.left; leftMargin: 10; verticalCenter: parent.verticalCenter }
+                        spacing: 6
+                        Text {
+                            width: Math.min(implicitWidth, filesFlow.width - 120)
+                            text: chip.modelData.name
+                            textFormat: Text.PlainText
+                            elide: Text.ElideMiddle
+                            color: Theme.text
+                            font.pixelSize: Theme.fontSmall
+                        }
+                        Text {
+                            text: chip.modelData.size
+                            color: Theme.secondary
+                            font.pixelSize: Theme.fontSmall
+                        }
+                        Text {
+                            text: "✕"
+                            color: Theme.secondary
+                            font.pixelSize: Theme.fontSmall
+                            Accessible.role: Accessible.Button
+                            Accessible.name: qsTr("Remove %1").arg(chip.modelData.name)
+                            Accessible.onPressAction: composer.fileRemoved(chip.index)
+                            MouseArea {
+                                anchors.fill: parent
+                                anchors.margins: -6
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: composer.fileRemoved(chip.index)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 📎: pick files to send. Not while editing (an edit changes only text).
+    Text {
+        id: attachButton
+        anchors { left: parent.left; leftMargin: 14; bottom: parent.bottom; bottomMargin: 17 }
+        visible: !composer.editing
+        width: visible ? 24 : 0
+        horizontalAlignment: Text.AlignHCenter
+        text: "📎"
+        color: Theme.secondary
+        font.pixelSize: 20
+        Accessible.role: Accessible.Button
+        Accessible.name: qsTr("Attach files")
+        Accessible.onPressAction: composer.attachRequested()
+        MouseArea {
+            anchors.fill: parent
+            anchors.margins: -6
+            cursorShape: Qt.PointingHandCursor
+            onClicked: composer.attachRequested()
+        }
+    }
+
     ScrollView {
         id: scroll
         anchors {
-            left: parent.left; leftMargin: 12
+            left: attachButton.right; leftMargin: attachButton.visible ? 10 : 12
             right: sendButton.left; rightMargin: 8
-            top: editBar.bottom; topMargin: 10
+            top: filesBar.bottom; topMargin: 10
             bottom: parent.bottom; bottomMargin: 10
         }
 
         TextArea {
             id: field
-            placeholderText: qsTr("Message")
-            Accessible.name: composer.editing ? qsTr("Edit message") : qsTr("Message")
+            placeholderText: composer.hasFiles && !composer.editing ? qsTr("Add a caption") : qsTr("Message")
+            Accessible.name: composer.editing ? qsTr("Edit message")
+                : composer.replying ? qsTr("Reply to %1").arg(composer.replyingName) : qsTr("Message")
             placeholderTextColor: Theme.secondary
             color: Theme.text
             wrapMode: TextArea.Wrap
@@ -187,7 +324,7 @@ Rectangle {
         height: 36
         radius: 18
         color: Theme.accentFill
-        opacity: field.text.trim().length > 0 ? 1 : 0
+        opacity: field.text.trim().length > 0 || (composer.hasFiles && !composer.editing) ? 1 : 0
         visible: opacity > 0
         Behavior on opacity { NumberAnimation { duration: 120 } }
         // Not a Tab stop: Enter in the field sends.
@@ -207,7 +344,21 @@ Rectangle {
         MouseArea {
             anchors.fill: parent
             cursorShape: Qt.PointingHandCursor
-            onClicked: composer.submit()
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            onClicked: (mouse) => {
+                if (mouse.button === Qt.RightButton && !composer.editing)
+                    sendMenu.popup()
+                else
+                    composer.submit()
+            }
+        }
+
+        Menu {
+            id: sendMenu
+            MenuItem {
+                text: qsTr("Schedule message…")
+                onTriggered: composer.scheduleRequested(field.text)
+            }
         }
     }
 }

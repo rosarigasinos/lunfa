@@ -161,3 +161,29 @@ async fn a_store_another_lunfa_has_open_is_left_plain() {
     // Once it has closed, the next try encrypts it.
     assert!(encrypt(&path, &key()).await.unwrap());
 }
+
+#[tokio::test]
+async fn a_new_link_s_store_is_encrypted_from_its_first_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("acc-1").join("presage.sqlite");
+    let store = PresageBackend::open_new_store(&path, &key()).await.unwrap();
+    assert!(!store.is_registered().await);
+    presage::store::Store::close(&store).await.unwrap();
+    assert_eq!(state(&path).unwrap(), State::Encrypted);
+    let keyed = StoreFile {
+        path: path.clone(),
+        key: Some(Arc::new(key())),
+    };
+    assert!(
+        !table_counts(&keyed).await.is_empty(),
+        "presage's tables, under the key"
+    );
+
+    // A plain store an earlier (failed) link left is encrypted before the new link.
+    let other = dir.path().join("acc-2");
+    std::fs::create_dir_all(&other).unwrap();
+    let left = plain_store(&other).await;
+    let store = PresageBackend::open_new_store(&left, &key()).await.unwrap();
+    presage::store::Store::close(&store).await.unwrap();
+    assert_eq!(state(&left).unwrap(), State::Encrypted);
+}
