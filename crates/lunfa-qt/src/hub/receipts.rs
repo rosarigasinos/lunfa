@@ -83,6 +83,13 @@ impl UiHub {
         self.sync_receipts();
     }
 
+    /// The core changed `account`'s list on its own (a block or a delete): ask again.
+    pub(super) fn forget_receipts(&mut self, account: &AccountId) {
+        if self.receipts.remove(account).is_some() {
+            self.sync_receipts();
+        }
+    }
+
     /// The header switch and the settings note for the shown account. Asks the core for
     /// the list the first time an account shows.
     pub(super) fn sync_receipts(&mut self) {

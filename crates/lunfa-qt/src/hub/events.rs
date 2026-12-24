@@ -115,8 +115,16 @@ impl UiHub {
             Event::ChatStateSaved { .. } => {}
             // Message requests (#208): the chat_updated or chat_removed push before each
             // answer redraws the chat.
+            // Blocking takes the person off the read-receipt list (#85): ask for it again.
+            Event::ChatBlocked {
+                request_id,
+                account,
+                ..
+            } => {
+                self.pending.remove(&request_id);
+                self.forget_receipts(&account);
+            }
             Event::ChatAccepted { request_id, .. }
-            | Event::ChatBlocked { request_id, .. }
             | Event::ChatUnblocked { request_id, .. }
             | Event::ChatDeleted { request_id, .. } => {
                 self.pending.remove(&request_id);

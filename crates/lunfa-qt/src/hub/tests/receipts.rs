@@ -61,3 +61,26 @@ fn with_it_off_a_person_can_be_put_on_the_list_and_taken_off() {
     assert!(rig.hub.pending.is_empty(), "{:?}", rig.hub.pending);
     rig.finish();
 }
+
+#[test]
+fn blocking_a_person_takes_them_off_the_list() {
+    let mut rig = rig(receipts_off, None);
+    rig.hub.refresh();
+    rig.settle();
+    rig.hub.open_chat(String::from("chat-ana"));
+    rig.settle();
+    rig.hub.set_chat_receipts(true);
+    rig.settle();
+    assert!(rig.hub.read_receipts_note.contains("to Ana"));
+    let account = rig.hub.current_account.clone();
+    rig.hub.block_chat(account, String::from("chat-ana"));
+    rig.settle();
+    assert!(
+        rig.hub
+            .read_receipts_note
+            .contains("nobody gets read receipts"),
+        "re-read after the block: {}",
+        rig.hub.read_receipts_note
+    );
+    rig.finish();
+}
