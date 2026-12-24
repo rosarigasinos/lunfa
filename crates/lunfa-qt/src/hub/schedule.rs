@@ -116,6 +116,16 @@ pub(super) fn schedule_send(
     if text.is_empty() && hub.picked.is_empty() {
         return false;
     }
+    // A schedule keeps no view-once flag: it would go as a normal photo, to keep.
+    if hub.picked_once && !hub.picked.is_empty() {
+        hub.report_error(
+            None,
+            String::from(
+                "A view-once photo can't be scheduled: send it now, or turn view-once off.",
+            ),
+        );
+        return false;
+    }
     let chars = text.chars().count();
     if chars > TEXT_MAX_CHARS {
         hub.report_error(
