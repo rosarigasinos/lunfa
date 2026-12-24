@@ -375,11 +375,12 @@ async fn send_one<B: Backend>(
     send: &ScheduledSend,
 ) -> Event {
     // Written first, so a send cut off by a quit or a crash is never sent twice.
+    // Not `Backend`: nothing went out, so the failure must not say it may have.
     if let Err(message) = store.mark_sending(&send.id).await {
         return Event::Error {
             request_id: Some(request_id),
-            code: ErrorCode::Backend,
-            message,
+            code: ErrorCode::Unavailable,
+            message: format!("{message}; nothing was sent"),
         };
     }
     let command = Command::SendText {
