@@ -110,6 +110,17 @@ impl UiHub {
             Event::AppLock { .. } => {}
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}
+            // The UI doesn't react or delete yet (composer work, M2).
+            Event::Reacted { .. }
+            | Event::MessageDeleted { .. }
+            | Event::TypingSent { .. }
+            | Event::Typing { .. }
+            // Scheduled sends: the UI for them comes later (#39).
+            | Event::Scheduled { .. }
+            | Event::ScheduledSends { .. }
+            | Event::ScheduleCancelled { .. }
+            | Event::ScheduledSent { .. }
+            | Event::ScheduledUpdated { .. } => {}
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {
@@ -133,11 +144,17 @@ impl UiHub {
                     Some(account) => format!("Account {account}: {}", f.reason),
                     None => f.reason,
                 });
+                let waiting = failure.is_some();
                 if self
                     .startup
                     .enter(state, elapsed_ms, failure, Instant::now())
                 {
                     self.sync_startup();
+                }
+                // The other Lunfa quit: what the core refused meanwhile is asked again.
+                if !waiting && self.refused_while_waiting {
+                    self.refused_while_waiting = false;
+                    self.refresh();
                 }
             }
             Event::Accounts { accounts, .. } => {
@@ -362,6 +379,15 @@ impl UiHub {
                     tracing::warn!("startup failed for an account");
                     self.startup.fail(message);
                     self.sync_startup();
+                    return;
+                }
+                // Another Lunfa has this data: the startup screen says so, and what was
+                // refused is asked again once this one goes on.
+                if code == ErrorCode::AlreadyRunning {
+                    if let Some(id) = request_id {
+                        self.pending.remove(&id);
+                    }
+                    self.refused_while_waiting = true;
                     return;
                 }
                 let message = match request_id.and_then(|id| self.pending.remove(&id)) {

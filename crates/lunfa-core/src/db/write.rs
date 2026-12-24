@@ -402,6 +402,26 @@ impl AppDb {
         Ok(())
     }
 
+    /// Marks our messages still `sending` from before `before_ms` as `failed`: a send
+    /// that was cut off (Lunfa quit or crashed mid-upload) never finishes by itself.
+    /// Returns how many.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Invalid`] if the time does not fit; [`DbError::Sql`] if the database
+    /// cannot be written.
+    pub async fn fail_unfinished_sends(&self, before_ms: u64) -> Result<u64, DbError> {
+        let before = to_i64(before_ms, "before_ms")?;
+        let done = sqlx::query(
+            "UPDATE messages SET status = 'failed' \
+             WHERE from_me = 1 AND status = 'sending' AND sent_at_ms < ?",
+        )
+        .bind(before)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected())
+    }
+
     /// Marks a chat read up to `up_to_ms` (a message's sent time). Never moves back.
     /// Returns whether the mark moved.
     ///
@@ -715,6 +735,30 @@ impl AppDb {
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected())
+    }
+
+    /// Removes `message` from this device for good: we deleted it for ourselves, here or on
+    /// another of our devices. Its attachments, reactions and mentions go with it, and so
+    /// do changes still waiting for it. Returns whether it was there.
+    ///
+    /// A later Link & Sync import of history that still holds it would bring it back (no
+    /// record of the removal is kept).
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written.
+    pub async fn remove_message(&self, message: &MessageId) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let done = sqlx::query("DELETE FROM messages WHERE id = ?")
+            .bind(message.as_str())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM pending_changes WHERE target = ?")
+            .bind(message.as_str())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() > 0)
     }
 
     /// Rewrites a call's line once its outcome is known, as "Missed voice call" (#32).

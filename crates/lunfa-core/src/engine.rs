@@ -17,19 +17,22 @@ use tokio::time::Instant;
 
 use crate::api::{
     API_VERSION, Command, DEVICE_NAME_MAX_CHARS, ErrorCode, Event, LINK_TIMEOUT_MAX_SECS,
-    LOAD_MESSAGES_MAX, LOG_LINES_MAX, StartupFailure, StartupState, TEXT_MAX_CHARS,
+    LOAD_MESSAGES_MAX, LOG_LINES_MAX, REACTION_MAX_CHARS, SEND_FILE_MAX_BYTES, SEND_FILES_MAX,
+    SEND_FILES_TOTAL_MAX_BYTES, StartupFailure, StartupState, TEXT_MAX_CHARS,
 };
 use crate::app_lock::{Accounts, LockError, MemoryLock};
-use crate::backend::{Backend, BackendError, BackendErrorKind, CatchUp, Update};
+use crate::backend::{Backend, BackendError, BackendErrorKind, CatchUp, OutgoingFile, Update};
 use crate::chat::ATTACHMENT_DATA_MAX_BYTES;
-use crate::chat::{ChatId, Message, MessageId};
+use crate::chat::{ChatId, Message, MessageId, content_type_for};
 use crate::db::AppDb;
 use crate::error::CoreError;
 use crate::guard::SendAllowList;
 use crate::ids::{AccountId, RequestId};
 use crate::passphrase::{Passphrase, PassphraseError};
+use crate::schedule::{self, SCHEDULE_TICK, Scheduler};
 use crate::secrets::{KeyError, MemorySecretStore, SecretStore, keyring_locked};
 use crate::startup::{OpenError, StartupPlan, open_app_db};
+use crate::storage::InstanceLock;
 
 /// How many commands may wait for the core before senders get [`ErrorCode::Busy`].
 pub const COMMAND_QUEUE: usize = 64;
@@ -109,6 +112,17 @@ pub async fn dispatch<B: Backend>(
             request_id: Some(request_id),
             enabled: false,
             locked: false,
+        },
+        // A running core keeps the schedules (with the accounts' databases); alone,
+        // dispatch has none.
+        Command::ScheduleSend { request_id, .. }
+        | Command::ListScheduled { request_id, .. }
+        | Command::EditScheduled { request_id, .. }
+        | Command::SendScheduledNow { request_id, .. }
+        | Command::CancelScheduled { request_id, .. } => Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::Unavailable,
+            message: "scheduled sends are kept by the running core".to_owned(),
         },
         Command::GetLog { request_id, limit } => {
             if limit == 0 || limit > LOG_LINES_MAX {
@@ -192,13 +206,76 @@ pub async fn dispatch<B: Backend>(
             account,
             chat,
             text,
+            quote,
         } => {
             if let Some(refused) =
                 check_outgoing(backend, allow, request_id, &account, &chat, &text)
             {
                 return refused;
             }
-            match backend.send_text(&account, &chat, &text).await {
+            let sent = match &quote {
+                Some(quote) => backend.send_reply(&account, &chat, &text, quote).await,
+                None => backend.send_text(&account, &chat, &text).await,
+            };
+            match sent {
+                Ok(message) => Event::MessageSent {
+                    request_id,
+                    account,
+                    message,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
+        Command::SendFiles {
+            request_id,
+            account,
+            chat,
+            files,
+            text,
+            quote,
+        } => {
+            if files.is_empty() || files.len() > SEND_FILES_MAX {
+                return invalid(
+                    request_id,
+                    format!("send 1 to {SEND_FILES_MAX} files at once"),
+                );
+            }
+            // A caption of only spaces is no caption.
+            let text = if text.trim().is_empty() {
+                String::new()
+            } else {
+                text
+            };
+            if text.chars().count() > TEXT_MAX_CHARS {
+                return invalid(
+                    request_id,
+                    format!("a caption has at most {TEXT_MAX_CHARS} characters"),
+                );
+            }
+            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat) {
+                return refused;
+            }
+            let read = match tokio::task::spawn_blocking(move || read_files(&files)).await {
+                Ok(Ok(read)) => read,
+                Ok(Err((code, message))) => {
+                    return Event::Error {
+                        request_id: Some(request_id),
+                        code,
+                        message,
+                    };
+                }
+                Err(err) => {
+                    return Event::Error {
+                        request_id: Some(request_id),
+                        code: ErrorCode::Backend,
+                        message: format!("reading the files stopped: {err}"),
+                    };
+                }
+            };
+            match backend
+                .send_files(&account, &chat, &text, read, quote.as_ref())
+                .await
+            {
                 Ok(message) => Event::MessageSent {
                     request_id,
                     account,
@@ -224,6 +301,87 @@ pub async fn dispatch<B: Backend>(
                     request_id,
                     account,
                     message,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
+        Command::React {
+            request_id,
+            account,
+            chat,
+            message,
+            emoji,
+            remove,
+        } => {
+            if emoji.is_empty()
+                || emoji.chars().count() > REACTION_MAX_CHARS
+                || emoji.chars().any(char::is_whitespace)
+            {
+                return invalid(
+                    request_id,
+                    format!("emoji must be 1 to {REACTION_MAX_CHARS} characters, no spaces"),
+                );
+            }
+            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat) {
+                return refused;
+            }
+            match backend
+                .react(&account, &chat, &message, &emoji, remove)
+                .await
+            {
+                Ok(message) => Event::Reacted {
+                    request_id,
+                    account,
+                    message,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
+        Command::DeleteMessage {
+            request_id,
+            account,
+            chat,
+            message,
+            for_everyone,
+        } => {
+            if for_everyone
+                && let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat)
+            {
+                return refused;
+            }
+            match backend
+                .delete_message(&account, &chat, &message, for_everyone)
+                .await
+            {
+                Ok(()) => Event::MessageDeleted {
+                    request_id,
+                    account,
+                    chat,
+                    message,
+                    for_everyone,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
+        Command::SetTyping {
+            request_id,
+            account,
+            chat,
+            typing,
+        } => {
+            // Refused quietly: the UI sends this on every key press.
+            let allowed = backend.server().is_none() || allow.allows(&chat);
+            let sent = if allowed {
+                backend.set_typing(&account, &chat, typing).await
+            } else {
+                tracing::debug!(%account, %chat, "typing not sent: not on the send allow-list");
+                Ok(())
+            };
+            match sent {
+                Ok(()) => Event::TypingSent {
+                    request_id,
+                    account,
+                    chat,
                 },
                 Err(err) => backend_error(request_id, err),
             }
@@ -459,6 +617,18 @@ fn check_outgoing<B: Backend>(
             format!("text must be 1 to {TEXT_MAX_CHARS} characters, not only spaces"),
         ));
     }
+    check_allowed(backend, allow, request_id, account, chat)
+}
+
+/// Refuses an outgoing change to a chat the send allow-list (the testing guard) doesn't
+/// name. Only real servers are guarded: the fake sends nothing anywhere.
+pub(crate) fn check_allowed<B: Backend>(
+    backend: &B,
+    allow: &SendAllowList,
+    request_id: RequestId,
+    account: &AccountId,
+    chat: &ChatId,
+) -> Option<Event> {
     if backend.server().is_some() && !allow.allows(chat) {
         tracing::warn!(%account, %chat, "send refused by the allow-list");
         return Some(Event::Error {
@@ -471,6 +641,74 @@ fn check_outgoing<B: Backend>(
         });
     }
     None
+}
+
+/// Reads the files [`Command::SendFiles`] names, checking each size before reading it.
+/// Errors never name the file: a path can say a lot about someone.
+fn read_files(paths: &[String]) -> Result<Vec<OutgoingFile>, (ErrorCode, String)> {
+    let mut total: u64 = 0;
+    let mut read = Vec::with_capacity(paths.len());
+    for (n, path) in paths.iter().enumerate() {
+        let n = n.saturating_add(1);
+        let path = std::path::Path::new(path);
+        if !path.is_absolute() {
+            return Err((
+                ErrorCode::InvalidCommand,
+                format!("file {n}: give its absolute path"),
+            ));
+        }
+        let not_read = |err: std::io::Error| {
+            (
+                ErrorCode::NotFound,
+                format!("file {n} can't be read: {}", err.kind()),
+            )
+        };
+        let meta = std::fs::metadata(path).map_err(not_read)?;
+        if !meta.is_file() {
+            return Err((ErrorCode::InvalidCommand, format!("file {n} is not a file")));
+        }
+        let too_large = || {
+            (
+                ErrorCode::TooLarge,
+                format!(
+                    "file {n} is too large: at most {} MiB each and {} MiB in all",
+                    SEND_FILE_MAX_BYTES / (1024 * 1024),
+                    SEND_FILES_TOTAL_MAX_BYTES / (1024 * 1024)
+                ),
+            )
+        };
+        if meta.len() > SEND_FILE_MAX_BYTES
+            || total.saturating_add(meta.len()) > SEND_FILES_TOTAL_MAX_BYTES
+        {
+            return Err(too_large());
+        }
+        // Read at most one byte past the cap: a file that grew since the check still
+        // can't get past it.
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(
+                std::fs::File::open(path).map_err(not_read)?,
+                SEND_FILE_MAX_BYTES.saturating_add(1),
+            ),
+            &mut data,
+        )
+        .map_err(not_read)?;
+        let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        total = total.saturating_add(size);
+        if size > SEND_FILE_MAX_BYTES || total > SEND_FILES_TOTAL_MAX_BYTES {
+            return Err(too_large());
+        }
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        read.push(OutgoingFile {
+            content_type: content_type_for(&file_name).to_owned(),
+            file_name,
+            data,
+        });
+    }
+    Ok(read)
 }
 
 fn backend_error(request_id: RequestId, err: BackendError) -> Event {
@@ -493,6 +731,28 @@ fn pushed(update: Update) -> Event {
     match update {
         Update::MessageAdded { account, message } => Event::MessageAdded { account, message },
         Update::MessageUpdated { account, message } => Event::MessageUpdated { account, message },
+        Update::MessageRemoved {
+            account,
+            chat,
+            message,
+        } => Event::MessageRemoved {
+            account,
+            chat,
+            message,
+        },
+        Update::Typing {
+            account,
+            chat,
+            person,
+            name,
+            typing,
+        } => Event::Typing {
+            account,
+            chat,
+            person,
+            name,
+            typing,
+        },
         Update::ChatUpdated { account, chat } => Event::ChatUpdated { account, chat },
         Update::HistoryImport { account, progress } => Event::HistoryImport { account, progress },
         Update::AccountUpdated { account } => Event::AccountUpdated { account },
@@ -747,8 +1007,14 @@ async fn run<B, F, S>(
         "core started"
     );
     let mut startup = Startup::new(plan);
-    startup.open_databases(&backend, &events, &cancel).await;
-    if !cancel.is_cancelled() {
+    // Held until the core stops, after the databases are closed.
+    let instance = startup
+        .hold_instance(&mut commands, &events, &cancel, &drain)
+        .await;
+    if instance.is_some() {
+        startup.open_databases(&backend, &events, &cancel).await;
+    }
+    if instance.is_some() && !cancel.is_cancelled() {
         run_commands(
             &backend,
             &allow,
@@ -766,6 +1032,7 @@ async fn run<B, F, S>(
     for (_, db) in startup.databases {
         db.close().await;
     }
+    drop(instance);
     tracing::info!("core stopped");
 }
 
@@ -784,6 +1051,14 @@ struct Startup<S> {
     /// Startup stopped at the keyring step because the keyring is locked: the core
     /// watches it and starts the step again by itself once the user unlocks it (#80).
     keyring_locked: bool,
+    /// Scheduled sends (#39), read from each account's database once it opens.
+    schedules: Scheduler,
+    /// Whether a backend without databases gave its starting schedules.
+    schedules_seeded: bool,
+    /// Accounts whose database did not open for a reason of their own (a key gone, a
+    /// file the key doesn't open): Lunfa goes on without them, and Retry tries them
+    /// again. Nothing of theirs is made anew or written over meanwhile.
+    broken: Vec<AccountId>,
 }
 
 /// How often a locked keyring is looked at while startup waits for the user to unlock
@@ -915,7 +1190,85 @@ impl Progress {
     }
 }
 
+/// How often startup looks again whether the other Lunfa has quit.
+const INSTANCE_POLL: Duration = Duration::from_secs(1);
+
 impl<S: SecretStore> Startup<S> {
+    /// Takes the plan's server directory for this process ([`InstanceLock`]) before
+    /// anything reads it. While another Lunfa holds it, startup stops at `starting` with
+    /// [`ErrorCode::AlreadyRunning`] and nothing reaches the backend: every command but
+    /// the startup ones is refused. It goes on by itself once the other one quits, or at
+    /// Retry. `None` if the core stopped meanwhile; `Some(None)` without a plan (the
+    /// fakes) or on a file system without locks, where it goes on unguarded.
+    async fn hold_instance(
+        &mut self,
+        commands: &mut mpsc::Receiver<Command>,
+        events: &mpsc::Sender<Event>,
+        cancel: &CancellationToken,
+        drain: &CancellationToken,
+    ) -> Option<Option<InstanceLock>> {
+        let Some(plan) = &self.plan else {
+            return Some(None);
+        };
+        let dir = plan.server_dir.clone();
+        loop {
+            match InstanceLock::try_acquire(&dir) {
+                Ok(Some(lock)) => {
+                    if self.progress.retry() {
+                        push_now(events, self.progress.event(None));
+                    }
+                    return Some(Some(lock));
+                }
+                Ok(None) if self.progress.failure.is_none() => {
+                    self.progress.fail(
+                        ErrorCode::AlreadyRunning,
+                        None,
+                        format!(
+                            "Lunfa is already running with this data ({}). Quit the other \
+                             one (a window, or lunfa-cli) and this one goes on by itself",
+                            dir.display()
+                        ),
+                    );
+                    push_now(events, self.progress.event(None));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not check for another Lunfa: going on");
+                    return Some(None);
+                }
+            }
+            let command = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return None,
+                () = drain.cancelled() => return None,
+                command = commands.recv() => match command {
+                    Some(command) => command,
+                    None => return None,
+                },
+                () = tokio::time::sleep(INSTANCE_POLL) => continue,
+            };
+            let request_id = command.request_id();
+            let answer = match command {
+                Command::GetStartupState { .. } => self.progress.event(Some(request_id)),
+                Command::RetryStartup { .. } => {
+                    // Looked at again right away; a new failure is pushed if still held.
+                    self.progress.retry();
+                    self.progress.event(Some(request_id))
+                }
+                _ => Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::AlreadyRunning,
+                    message: "Lunfa is already running with this data; quit the other one \
+                              first"
+                        .to_owned(),
+                },
+            };
+            if !send(events, cancel, answer).await {
+                return None;
+            }
+        }
+    }
+
     fn new(plan: Option<StartupPlan<S>>) -> Self {
         Self {
             plan,
@@ -925,6 +1278,28 @@ impl<S: SecretStore> Startup<S> {
             locked: false,
             memory_lock: MemoryLock::default(),
             keyring_locked: false,
+            schedules: Scheduler::default(),
+            schedules_seeded: false,
+            broken: Vec::new(),
+        }
+    }
+
+    /// Reads the schedules of accounts whose databases opened since last time; without
+    /// databases, takes the backend's starting ones, once.
+    async fn load_schedules<B: Backend>(&mut self, backend: &B) {
+        if self.plan.is_none() {
+            if !self.schedules_seeded {
+                self.schedules_seeded = true;
+                for (account, send) in backend.demo_scheduled() {
+                    self.schedules.put(&account, send);
+                }
+            }
+            return;
+        }
+        for (account, db) in &self.databases {
+            if let Err(err) = self.schedules.load(account, db).await {
+                tracing::warn!(%account, error = %err, "could not read the scheduled sends");
+            }
         }
     }
 
@@ -989,6 +1364,13 @@ impl<S: SecretStore> Startup<S> {
                         self.databases.push((account.id, db));
                     }
                     Err(OpenError::Cancelled) => return,
+                    // This account only: the others go on (Nico's project lead, 24/12).
+                    Err(err) if only_this_account(&err) => {
+                        if !self.broken.contains(&account.id) {
+                            push(broken_account(&account.id, &err));
+                            self.broken.push(account.id);
+                        }
+                    }
                     Err(err) => {
                         let code = match err {
                             OpenError::Key(KeyError::Timeout(_)) => ErrorCode::Timeout,
@@ -1109,9 +1491,29 @@ async fn run_commands<B: Backend, S: SecretStore>(
         }
         let expiry_wait = next_expiry
             .map(|at| Duration::from_millis(at.saturating_sub(wall_clock_ms())).min(EXPIRY_TICK));
+        // Scheduled sends go out once startup is done. The sleep is at most a tick, so a
+        // clock change or a suspend is seen; `due_now` says whether it ends at the send's
+        // time.
+        startup.load_schedules(backend).await;
+        let due = (startup.progress.state == StartupState::Ready)
+            .then(|| startup.schedules.next_due())
+            .flatten();
+        let (wait, due_now) = match &due {
+            Some((_, send)) => {
+                let left =
+                    Duration::from_millis(send.send_at_ms.saturating_sub(schedule::now_ms()));
+                if left <= SCHEDULE_TICK {
+                    (left, true)
+                } else {
+                    (SCHEDULE_TICK, false)
+                }
+            }
+            None => (SCHEDULE_TICK, false),
+        };
         // `recv`, `cancelled`, `next_update` and `catch_up` are all cancellation safe
-        // (the last two by the Backend contract), and so is polling `loading`. Commands
-        // come first, then updates, so the backlog is pushed before `ready`.
+        // (the last two by the Backend contract), and so is polling `loading` and the
+        // schedule's sleep. Commands come first, then updates, so the backlog is pushed
+        // before `ready`.
         let command = tokio::select! {
             biased;
             () = cancel.cancelled() => break,
@@ -1140,6 +1542,20 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 continue;
             }
             () = tokio::time::sleep(expiry_wait.unwrap_or(EXPIRY_TICK)), if expiry_wait.is_some() => continue,
+            () = tokio::time::sleep(wait), if due.is_some() => {
+                if due_now && let Some((account, due)) = due {
+                    let store = store_for(startup.plan.is_some(), &startup.databases, &account);
+                    let fired =
+                        schedule::fire(backend, allow, &mut startup.schedules, store, &account, due)
+                            .await;
+                    for event in fired {
+                        if !send(events, cancel, event).await {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
             update = backend.next_update() => {
                 if !send(events, cancel, pushed(update)).await {
                     break;
@@ -1212,8 +1628,33 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 if retried && startup.progress.state < StartupState::ShowCachedUi {
                     // Not raced against `cancel`: it watches it itself (see above).
                     startup.open_databases(backend, events, cancel).await;
+                } else if !retried && startup.progress.state >= StartupState::ShowCachedUi {
+                    // Startup is past the databases: only the accounts left behind.
+                    startup.retry_broken(backend, events, cancel).await;
                 }
                 continue;
+            }
+            command @ (Command::ScheduleSend { .. }
+            | Command::ListScheduled { .. }
+            | Command::EditScheduled { .. }
+            | Command::SendScheduledNow { .. }
+            | Command::CancelScheduled { .. }) => {
+                let Some(account) = schedule::account_of(&command).cloned() else {
+                    continue;
+                };
+                let store = store_for(startup.plan.is_some(), &startup.databases, &account);
+                let mut also = Vec::new();
+                let answer = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    answer = schedule::handle(backend, allow, &mut startup.schedules, store, command, &mut also) => answer,
+                };
+                for event in also {
+                    if !send(events, cancel, event).await {
+                        break;
+                    }
+                }
+                answer
             }
             command => {
                 // Progress must not wait on a slow reader inside the command, so it is
@@ -1327,6 +1768,22 @@ async fn sweep_expired<B: Backend>(
     (next, events)
 }
 
+/// Where `account`'s schedules are kept: its database once open; memory for backends
+/// without databases (no startup plan).
+fn store_for<'a>(
+    has_plan: bool,
+    databases: &'a [(AccountId, AppDb)],
+    account: &AccountId,
+) -> schedule::Store<'a> {
+    if !has_plan {
+        return schedule::Store::Memory;
+    }
+    databases
+        .iter()
+        .find(|(id, _)| id == account)
+        .map_or(schedule::Store::NotOpen, |(_, db)| schedule::Store::Db(db))
+}
+
 /// Answers one command queued before shutdown, startup's own commands included as plain
 /// answers (no retry while stopping). Returns whether the core should keep draining.
 async fn answer_while_draining<B: Backend>(
@@ -1386,11 +1843,55 @@ impl<S: SecretStore> Startup<S> {
         events: &mpsc::Sender<Event>,
         cancel: &CancellationToken,
     ) {
+        match self.open_later(backend, account, cancel).await {
+            Ok(()) | Err(OpenError::Cancelled) => {}
+            Err(err) => {
+                tracing::warn!(%account, error = %err, "the new account's app database did not open");
+                let event = startup_error(
+                    ErrorCode::Backend,
+                    format!("account {account}: the app database did not open: {err}"),
+                );
+                if events.try_send(event).is_err() {
+                    tracing::warn!("dropped an error event: the event queue is full or closed");
+                }
+            }
+        }
+    }
+
+    /// Tries again the accounts startup went on without ([`Startup::broken`]). Each one
+    /// that still doesn't open is pushed again as an error with no request id. Its data is
+    /// never made anew: [`open_app_db`] refuses a new key over an existing database.
+    async fn retry_broken<B: Backend>(
+        &mut self,
+        backend: &B,
+        events: &mpsc::Sender<Event>,
+        cancel: &CancellationToken,
+    ) {
+        for account in std::mem::take(&mut self.broken) {
+            match self.open_later(backend, &account, cancel).await {
+                Ok(()) => tracing::info!(%account, "the account's app database opened on retry"),
+                Err(OpenError::Cancelled) => self.broken.push(account),
+                Err(err) => {
+                    push_now(events, broken_account(&account, &err));
+                    self.broken.push(account);
+                }
+            }
+        }
+    }
+
+    /// Opens `account`'s app database outside startup's steps and hands it to the
+    /// backend. `Ok` if it is open already, or there is no plan.
+    async fn open_later<B: Backend>(
+        &mut self,
+        backend: &B,
+        account: &AccountId,
+        cancel: &CancellationToken,
+    ) -> Result<(), OpenError> {
         let Some(plan) = &self.plan else {
-            return;
+            return Ok(());
         };
         if self.databases.iter().any(|(open, _)| open == account) {
-            return;
+            return Ok(());
         }
         // Startup steps were reported at startup; this is not a startup.
         let mut no_steps = |_| {};
@@ -1405,25 +1906,46 @@ impl<S: SecretStore> Startup<S> {
             cancel,
             &mut no_steps,
         );
-        match opening.await {
-            Ok((db, store_key)) => {
-                backend.attach_store_key(account, store_key);
-                backend.attach_app_db(account, db.clone());
-                self.databases.push((account.clone(), db));
-            }
-            Err(OpenError::Cancelled) => {}
-            Err(err) => {
-                tracing::warn!(%account, error = %err, "the new account's app database did not open");
-                let event = startup_error(
-                    ErrorCode::Backend,
-                    format!("account {account}: the app database did not open: {err}"),
-                );
-                if events.try_send(event).is_err() {
-                    tracing::warn!("dropped an error event: the event queue is full or closed");
-                }
-            }
-        }
+        let (db, store_key) = opening.await?;
+        backend.attach_store_key(account, store_key);
+        backend.attach_app_db(account, db.clone());
+        self.databases.push((account.clone(), db));
+        Ok(())
     }
+}
+
+/// Whether `err` is about one account's own data, so startup can go on without it. A
+/// keyring that fails or doesn't answer, a passphrase to ask for, or a new key the
+/// keyring didn't keep concern every account, and stop startup as before.
+fn only_this_account(err: &OpenError) -> bool {
+    match err {
+        OpenError::Key(KeyError::Missing(_) | KeyError::NotAKey(_))
+        | OpenError::Db(_)
+        | OpenError::Storage(_) => true,
+        OpenError::Passphrase(err) => !matches!(
+            err,
+            PassphraseError::WrongPassphrase
+                | PassphraseError::BadPassphrase
+                | PassphraseError::Interrupted
+                | PassphraseError::Random(_)
+        ),
+        OpenError::Key(_)
+        | OpenError::NeedsPassphrase
+        | OpenError::KeyringOnly
+        | OpenError::Cancelled => false,
+    }
+}
+
+/// The error pushed (no request id) for an account startup went on without.
+fn broken_account(account: &AccountId, err: &OpenError) -> Event {
+    tracing::warn!(%account, error = %err, "going on without an account whose database did not open");
+    startup_error(
+        ErrorCode::Backend,
+        format!(
+            "account {account} did not open, so Lunfa goes on without it: {err}. Its data \
+             stays as it is; Retry tries it again"
+        ),
+    )
 }
 
 impl<S: SecretStore> Startup<S> {

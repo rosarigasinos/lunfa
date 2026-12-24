@@ -1,4 +1,4 @@
--- Schema 6 (#38): disappearing messages. `expire_timer_s` is the timer the sender set,
+-- Schema 7 (#38): disappearing messages. `expire_timer_s` is the timer the sender set,
 -- in seconds; `expires_at_ms` is when the message goes: set when we send it, or when we
 -- read one from someone else (Signal starts their timer on read). The core deletes a
 -- message once that time passes, whether Lunfa was running or not.

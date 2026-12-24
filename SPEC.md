@@ -146,6 +146,11 @@ How imports work:
     drop.
   - Schedules are stored encrypted, per account.
   - Later: a headless Lunfa on an always-on machine could fire them.
+- **Known gap: a failed send may have gone out.** libsignal-service sends to the
+  recipient first, then the copy to our own devices, and fails the whole send if only
+  the copy fails. Lunfa then shows the message failed though it arrived, and a retry
+  sends it twice. A failed scheduled send says "it may have gone out"; the fix needs a
+  presage patch.
 - **Silent sends.** Signal's protocol has no "notify without sound" flag. The only
   lever is the `urgent=false` delivery hint, which delays the recipient's notification
   instead of muting it. v1 offers this as **"quiet send"**, with that caveat shown in
@@ -210,6 +215,10 @@ an **MCP server** all call the same commands.
   - **Reads:** caps per call and per minute, so a hijacked agent can't dump a whole
     history. No bulk export through MCP; exports stay a human action.
   - **Attachments** aren't exposed or forwarded unless the grant says so.
+  - **Never free file paths.** `send_files` reads any absolute path the caller names,
+    which suits the UI and the CLI. An MCP tool must never pass an agent's path
+    through, or a hijacked agent could send `~/.ssh` to a chat: files come only from a
+    picker the user drives.
   - **Grants are narrow and expire:** a chat allow-list, and they end after a set
     time or when Lunfa closes.
   - **Taint check:** sending into a chat right after reading untrusted text from
@@ -262,6 +271,19 @@ keyring → open database → show UI from the database → connect → drain qu
 - **Linux pre-flight:** check whether anything provides `org.freedesktop.secrets`, and
   whether it exposes a default collection. KeePassXC with no exposed group is the case
   that made Flare hang; say so in plain words.
+- **One Lunfa per data folder** (coordinator's call, 24/12/2026): the core takes an OS
+  file lock on the server directory (`instance.lock`) before it reads anything. A
+  second Lunfa (another window, or `lunfa-cli` with a command) stops at `starting` with
+  `already_running`, refuses every other command, and goes on by itself once the first
+  quits. The OS drops the lock when a process ends, so a crash never leaves it held.
+  `lunfa-cli --diagnose` is read-only and doesn't take it.
+- **One broken account doesn't stop the others** (coordinator's call, 24/12/2026): when
+  an account's database fails for a reason of its own (its key is gone from the
+  keyring, or the key doesn't open the file), startup goes on with the other accounts
+  and reports that one as an error with no request id; the startup screen lists it with
+  Retry and "Continue without it". Nothing of it is made anew or written over, and
+  Retry (`retry_startup`) tries it again. A keyring that fails or doesn't answer, and
+  the passphrase (app lock), still stop startup for every account.
 - Notifications wait until the queue is drained, because the phone may already have
   read those messages.
 - `lunfa-cli --diagnose` runs the same checks without a UI.

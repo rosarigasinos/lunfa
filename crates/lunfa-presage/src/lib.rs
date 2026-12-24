@@ -44,6 +44,7 @@
 mod accounts;
 mod archive;
 mod attachments;
+mod changes;
 mod convert;
 mod expire;
 mod history;
@@ -55,16 +56,26 @@ mod mirror;
 mod mutes;
 mod receive;
 mod send;
+mod send_files;
+mod settings_sync;
 mod store_file;
 mod tasks;
 mod timeline;
 mod transfer;
+mod typing;
 
 pub use accounts::{ACCOUNT_SLOT, MAX_ACCOUNTS, STORE_FILE};
 pub use archive::{ArchiveError, ArchiveSummary};
 pub use import::ImportReport;
 pub use marks::MARKS_FILE;
 pub use tasks::BACKFILL_MARKER;
+
+/// When this process first made a backend, in Unix milliseconds: sends from before it
+/// belong to an earlier run.
+pub(crate) fn started_ms() -> u64 {
+    static STARTED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| now_ms().unwrap_or(0))
+}
 pub use transfer::{HistoryReport, HistoryTransfer};
 
 use std::cell::RefCell;
@@ -108,6 +119,10 @@ pub struct PresageBackend {
     live: RefCell<HashMap<AccountId, Live>>,
     /// Whether every linked account has been loaded and is receiving.
     all_started: std::cell::Cell<bool>,
+    /// Linked accounts that could not load when the rest did (an encrypted store whose
+    /// key the core hasn't handed over: its app database didn't open). Tried again once
+    /// the key comes ([`PresageBackend::start_all`]).
+    not_started: RefCell<HashSet<AccountId>>,
     /// The receive loop's end of the update queue (cloned into each loop).
     updates_tx: mpsc::Sender<Update>,
     /// The core's end. A tokio mutex, so [`Backend::next_update`] stays cancellation
@@ -130,6 +145,8 @@ pub struct PresageBackend {
     /// Accounts linked in this run. Their stores stay plain until the next start: the
     /// link's manager and history transfer may still hold them open.
     linked_this_run: RefCell<HashSet<AccountId>>,
+    /// When we last told each chat we were typing ([`typing`]).
+    typing_sent: typing::TypingSent,
     /// Per account, keeps the app database in step ([`mirror`]) once it and the account
     /// are both open: a task that copies presage's store, then saves each update queued
     /// here. Stopped if the backend goes away first.
@@ -147,12 +164,14 @@ impl PresageBackend {
     /// a command needs it.
     #[must_use]
     pub fn new(server: Server, server_dir: PathBuf) -> Self {
+        let _ = started_ms();
         let (updates_tx, updates_rx) = mpsc::channel(UPDATE_QUEUE);
         Self {
             server,
             server_dir,
             live: RefCell::new(HashMap::new()),
             all_started: std::cell::Cell::new(false),
+            not_started: RefCell::new(HashSet::new()),
             updates_tx,
             updates_rx: Mutex::new(updates_rx),
             history: None,
@@ -161,6 +180,7 @@ impl PresageBackend {
             app_dbs: RefCell::new(HashMap::new()),
             store_keys: RefCell::new(HashMap::new()),
             linked_this_run: RefCell::new(HashSet::new()),
+            typing_sent: RefCell::default(),
             mirrors: RefCell::new(HashMap::new()),
             sides: RefCell::new(HashMap::new()),
             attachment_cache: RefCell::new(attachments::Cache::default()),
@@ -233,6 +253,70 @@ impl Backend for PresageBackend {
         text: &str,
     ) -> Result<Message, BackendError> {
         Box::pin(self.send(account, chat, text)).await
+    }
+
+    async fn send_reply(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: &MessageId,
+    ) -> Result<Message, BackendError> {
+        Box::pin(PresageBackend::send_reply(self, account, chat, text, quote)).await
+    }
+
+    async fn send_files(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        files: Vec<lunfa_core::OutgoingFile>,
+        quote: Option<&MessageId>,
+    ) -> Result<Message, BackendError> {
+        Box::pin(PresageBackend::send_files(
+            self, account, chat, text, files, quote,
+        ))
+        .await
+    }
+
+    async fn react(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        emoji: &str,
+        remove: bool,
+    ) -> Result<Message, BackendError> {
+        Box::pin(self.send_reaction(account, chat, message, emoji, remove)).await
+    }
+
+    async fn delete_message(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        for_everyone: bool,
+    ) -> Result<(), BackendError> {
+        Box::pin(self.send_delete(account, chat, message, for_everyone)).await
+    }
+
+    async fn edit_text(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        text: &str,
+    ) -> Result<Message, BackendError> {
+        Box::pin(self.send_edit(account, chat, message, text)).await
+    }
+
+    async fn set_typing(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        typing: bool,
+    ) -> Result<(), BackendError> {
+        Box::pin(self.send_typing(account, chat, typing)).await
     }
 
     async fn set_draft(
@@ -313,10 +397,13 @@ impl Backend for PresageBackend {
                 let account = account.clone();
                 self.queue_mirror(&account, mirror::Job::Update(update.clone()));
             }
-            // Nothing the app database keeps (an import writes it itself).
+            // Nothing the app database keeps (an import writes it itself, and a removed
+            // message is already gone from it).
             Update::ConnectionState { .. }
             | Update::HistoryImport { .. }
-            | Update::AccountUpdated { .. } => {}
+            | Update::AccountUpdated { .. }
+            | Update::MessageRemoved { .. }
+            | Update::Typing { .. } => {}
         }
         update
     }

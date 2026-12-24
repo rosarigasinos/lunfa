@@ -2,7 +2,8 @@
 //!
 //! - [`FakeBackend::new`]: empty, quiet. Tests start here.
 //! - [`FakeBackend::demo`]: one account with believable chats; new messages arrive every
-//!   few seconds, and sent messages get delivered and read ticks and a reply. The UI team
+//!   few seconds, and sent messages get delivered and read ticks, a reaction, and a
+//!   reply that is typed first. The UI team
 //!   builds every screen against it (`--backend demo`).
 //! - [`FakeBackend::demo_static`]: the same chats at fixed times, with nothing arriving.
 //!   For tests that need the same output every run.
@@ -26,16 +27,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
 
-use crate::api::{AccountSummary, ConnectionState, EDIT_WINDOW_MS, HistoryImport};
+use crate::api::{
+    AccountSummary, ConnectionState, DELETE_WINDOW_MS, EDIT_WINDOW_MS, HistoryImport,
+};
 use crate::backend::{
-    AttachmentBytes, Backend, BackendError, CatchUp, MessagePage, NewerPage, Update,
+    AttachmentBytes, Backend, BackendError, CatchUp, MessagePage, NewerPage, OutgoingFile, Update,
 };
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant, ChatId, ChatKind,
     ChatSummary, Mention, Message, MessageExtras, MessageId, MessageKind, MessageStatus, Quote,
-    Reaction,
+    Reaction, ScheduleId,
 };
 use crate::ids::AccountId;
+use crate::schedule::{ScheduleState, ScheduledSend};
 use crate::server::Server;
 
 /// The URL the fake hands out. It is not a real link: nothing can scan it.
@@ -55,6 +59,10 @@ pub const DEMO_EXAMPLE_MESSAGE: &str = "chat-ana-0000";
 /// One of our own messages in [`DEMO_EXAMPLE_CHAT`], sent 10 minutes before the demo
 /// starts: recent enough to edit.
 pub const DEMO_EDITABLE_MESSAGE: &str = "chat-ana-0299";
+/// A scheduled send the demo starts with, to Ana, a day ahead.
+pub const DEMO_SCHEDULED: &str = "demo-scheduled-1";
+/// A second one, two days ahead.
+pub const DEMO_SCHEDULED_SECOND: &str = "demo-scheduled-2";
 /// The demo chat with attachments.
 pub const DEMO_ATTACHMENT_CHAT: &str = "chat-sofia";
 /// A demo message with a picture: the first of Sofía's.
@@ -65,6 +73,10 @@ pub const DEMO_ATTACHMENT: &str = "sofia-sunset";
 pub const DEMO_FETCH_DELAY: Duration = Duration::from_millis(400);
 /// How long the demo takes to load an attachment already "downloaded".
 const DEMO_LOAD_DELAY: Duration = Duration::from_millis(30);
+/// How long the demo takes to "upload" the files we send.
+pub const DEMO_UPLOAD_DELAY: Duration = Duration::from_millis(1_500);
+/// Every this many file sends, the demo's upload fails, so the failed state shows.
+pub const DEMO_UPLOAD_FAILS_EVERY: u64 = 5;
 /// The demo attachment whose first fetch fails.
 const DEMO_FAILS_ONCE: &str = "sofia-panorama";
 /// The demo picture sent without its pixel size.
@@ -79,6 +91,12 @@ const DEMO_INCOMING_EVERY: Duration = Duration::from_secs(15);
 const DELIVERED_AFTER: Duration = Duration::from_millis(700);
 const READ_AFTER: Duration = Duration::from_millis(1_800);
 const REPLY_AFTER: Duration = Duration::from_millis(3_000);
+/// When the demo contact starts typing their reply.
+const TYPING_AFTER: Duration = Duration::from_millis(2_000);
+/// When the demo contact reacts to what we sent: after reading it, before replying.
+const REACT_AFTER: Duration = Duration::from_millis(2_400);
+/// What the chat list shows for a message deleted for everyone.
+const DELETED_PREVIEW: &str = "This message was deleted";
 /// The pause between the demo's history import states after a link.
 const HISTORY_STEP: Duration = Duration::from_secs(1);
 /// How often the live demo drops its connection and reconnects.
@@ -141,6 +159,13 @@ enum Pending {
     },
     /// The live demo drops its connection.
     Drop { account: AccountId },
+    /// Someone reacts to a message.
+    Reaction {
+        chat: ChatId,
+        message: MessageId,
+        sender: &'static str,
+        emoji: &'static str,
+    },
     /// One of our messages moves on.
     Status {
         chat: ChatId,
@@ -173,6 +198,13 @@ pub struct FakeBackend {
     catch_up_started: Cell<bool>,
     /// Whether the next startup connection fails (the demo's failed connection).
     connect_fails: Cell<bool>,
+    /// The bytes of files we sent, by attachment id, so they load like received ones.
+    sent_files: RefCell<BTreeMap<AttachmentId, AttachmentBytes>>,
+    /// How many file sends there were, to fail every [`DEMO_UPLOAD_FAILS_EVERY`]th.
+    uploads: Cell<u64>,
+    /// The demo account's starting scheduled sends, in place of the demo's two
+    /// ([`FakeBackend::with_scheduled`]).
+    scheduled: Option<Vec<ScheduledSend>>,
 }
 
 /// How a [`FakeBackend`] catches up at startup.
@@ -357,6 +389,14 @@ impl FakeBackend {
             .get(account)
             .copied()
             .unwrap_or(ConnectionState::Connected)
+    }
+
+    /// This backend, with `sends` as the demo account's scheduled sends instead of the
+    /// demo's two (for tests: they may be due already, or soon).
+    #[must_use]
+    pub fn with_scheduled(mut self, sends: Vec<ScheduledSend>) -> Self {
+        self.scheduled = Some(sends);
+        self
     }
 
     /// The demo chats at fixed times ([`DEMO_STATIC_NOW_MS`]), with nothing arriving and
@@ -615,6 +655,39 @@ impl FakeBackend {
                 self.simulate_drop(&account, DEMO_BACKLOG);
                 Vec::new()
             }
+            Pending::Reaction {
+                chat,
+                message,
+                sender,
+                emoji,
+            } => {
+                let now = self.now_ms();
+                let mut chats = self.chats.borrow_mut();
+                let Some(c) = chats.iter_mut().find(|c| c.summary.id == chat) else {
+                    return Vec::new();
+                };
+                let account = c.account.clone();
+                let Some(m) = c.messages.iter_mut().find(|m| m.id == message) else {
+                    return Vec::new();
+                };
+                if m.extras.deleted {
+                    return Vec::new();
+                }
+                set_reaction(
+                    &mut m.extras.reactions,
+                    Some(sender),
+                    Reaction {
+                        emoji: emoji.to_owned(),
+                        from_me: false,
+                        sender_name: Some(sender.to_owned()),
+                        sent_at_ms: now,
+                    },
+                );
+                vec![Update::MessageUpdated {
+                    account,
+                    message: m.clone(),
+                }]
+            }
             Pending::Status {
                 chat,
                 message,
@@ -639,6 +712,173 @@ impl FakeBackend {
 }
 
 impl FakeBackend {
+    /// Sends `text` to `chat`, quoting `quote`: [`Backend::send_text`] and
+    /// [`Backend::send_reply`].
+    fn send(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<Quote>,
+    ) -> Result<Message, BackendError> {
+        self.send_with(account, chat, text, quote, Vec::new())
+    }
+
+    /// Sends `text` and `files` to `chat`, quoting `quote`. With files, the message stays
+    /// `sending` for [`DEMO_UPLOAD_DELAY`], then is `sent`, or `failed` every
+    /// [`DEMO_UPLOAD_FAILS_EVERY`]th time.
+    fn send_with(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<Quote>,
+        files: Vec<OutgoingFile>,
+    ) -> Result<Message, BackendError> {
+        self.check_account(account)?;
+        let id = self.new_message_id();
+        let uploading = !files.is_empty();
+        let mut attachments = Vec::with_capacity(files.len());
+        for (n, file) in files.into_iter().enumerate() {
+            let attachment = AttachmentId::try_from(format!("{id}-{n}"))
+                .map_err(|_| BackendError::new("could not build an attachment id (a bug)"))?;
+            let summary = AttachmentSummary {
+                id: attachment.clone(),
+                size_bytes: u64::try_from(file.data.len()).unwrap_or(u64::MAX),
+                width: None,
+                height: None,
+                blurhash: None,
+                // As Signal: never for pictures, videos or voice notes.
+                file_name: (!file.content_type.starts_with("image/")
+                    && !file.content_type.starts_with("video/"))
+                .then_some(file.file_name),
+                voice_note: false,
+                state: AttachmentState::Ready,
+                content_type: file.content_type.clone(),
+            };
+            self.sent_files.borrow_mut().insert(
+                attachment,
+                AttachmentBytes {
+                    content_type: file.content_type,
+                    data: file.data,
+                },
+            );
+            attachments.push(summary);
+        }
+        let message = Message {
+            id,
+            chat: chat.clone(),
+            from_me: true,
+            sender_name: None,
+            text: text.to_owned(),
+            sent_at_ms: self.now_ms(),
+            status: Some(if uploading {
+                MessageStatus::Sending
+            } else {
+                MessageStatus::Sent
+            }),
+            attachments,
+            extras: MessageExtras {
+                quote,
+                ..MessageExtras::default()
+            },
+        };
+        let mut chats = self.chats.borrow_mut();
+        let c = chats
+            .iter_mut()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        c.messages.push(message.clone());
+        touch(&mut c.summary, &message);
+        let row = c.summary.clone();
+        let replier = c.people.first().copied();
+        let kind = c.summary.kind;
+        drop(chats);
+
+        self.schedule(
+            Duration::ZERO,
+            Pending::Ready(Box::new(Update::ChatUpdated {
+                account: account.clone(),
+                chat: row,
+            })),
+        );
+        if uploading {
+            self.uploads.set(self.uploads.get().wrapping_add(1));
+            let fails = self.uploads.get().is_multiple_of(DEMO_UPLOAD_FAILS_EVERY);
+            self.schedule(
+                DEMO_UPLOAD_DELAY,
+                Pending::Status {
+                    chat: chat.clone(),
+                    message: message.id.clone(),
+                    status: if fails {
+                        MessageStatus::Failed
+                    } else {
+                        MessageStatus::Sent
+                    },
+                },
+            );
+            if fails {
+                return Ok(message);
+            }
+        }
+        // Ticks and the reply come after the upload.
+        let upload = if uploading {
+            DEMO_UPLOAD_DELAY
+        } else {
+            Duration::ZERO
+        };
+        if self.live && kind != ChatKind::NoteToSelf {
+            for (after, status) in [
+                (DELIVERED_AFTER, MessageStatus::Delivered),
+                (READ_AFTER, MessageStatus::Read),
+            ] {
+                self.schedule(
+                    upload + after,
+                    Pending::Status {
+                        chat: chat.clone(),
+                        message: message.id.clone(),
+                        status,
+                    },
+                );
+            }
+            if let Some(sender) = replier {
+                let n = self.next_counter();
+                // They type the reply, then send it: the stop comes just before it.
+                for (after, typing) in [(TYPING_AFTER, true), (REPLY_AFTER, false)] {
+                    self.schedule(
+                        upload + after,
+                        Pending::Ready(Box::new(Update::Typing {
+                            account: account.clone(),
+                            chat: chat.clone(),
+                            person: demo_person(sender),
+                            name: Some(sender.to_owned()),
+                            typing,
+                        })),
+                    );
+                }
+                self.schedule(
+                    upload + REACT_AFTER,
+                    Pending::Reaction {
+                        chat: chat.clone(),
+                        message: message.id.clone(),
+                        sender,
+                        emoji: pick(REACTION_EMOJI, n).copied().unwrap_or("👍"),
+                    },
+                );
+                let text = pick(REPLY_LINES, n).copied().unwrap_or("dale");
+                self.schedule(
+                    upload + REPLY_AFTER,
+                    Pending::Incoming {
+                        chat: chat.clone(),
+                        sender,
+                        text: text.to_owned(),
+                    },
+                );
+            }
+        }
+        Ok(message)
+    }
+
     /// Adds a message from `sender` to `chat` and returns its updates.
     fn arrive(
         &self,
@@ -676,6 +916,75 @@ impl FakeBackend {
             Update::ChatUpdated { account, chat: row },
         ]
     }
+}
+
+/// The demo's opaque id for someone in [`Update::Typing`].
+fn demo_person(name: &str) -> String {
+    format!("demo:{name}")
+}
+
+/// The message `message` in `account`'s `chat`, or `not_found`.
+fn find_message<'a>(
+    chats: &'a mut [FakeChat],
+    account: &AccountId,
+    chat: &ChatId,
+    message: &MessageId,
+) -> Result<&'a mut Message, BackendError> {
+    chats
+        .iter_mut()
+        .find(|c| &c.account == account && &c.summary.id == chat)
+        .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?
+        .messages
+        .iter_mut()
+        .find(|m| &m.id == message)
+        .ok_or_else(|| BackendError::not_found(format!("no message {message} in {chat}")))
+}
+
+/// How a reply quotes `message`.
+fn quote_of(message: &Message) -> Quote {
+    Quote {
+        message: Some(message.id.clone()),
+        from_me: message.from_me,
+        sender_name: message.sender_name.clone(),
+        text: message.text.clone(),
+        has_attachments: !message.attachments.is_empty(),
+    }
+}
+
+/// Sets `reaction` as the one from `sender` (`None` for us), replacing theirs: Signal
+/// keeps one per person. The newest goes last.
+fn set_reaction(reactions: &mut Vec<Reaction>, sender: Option<&str>, reaction: Reaction) {
+    reactions.retain(|r| match sender {
+        None => !r.from_me,
+        Some(name) => r.from_me || r.sender_name.as_deref() != Some(name),
+    });
+    reactions.push(reaction);
+}
+
+/// Whether Signal lets us delete `message` for everyone at `now_ms`.
+fn check_deletable(message: &Message, now_ms: u64) -> Result<(), BackendError> {
+    if !message.from_me {
+        return Err(BackendError::not_allowed(
+            "only our own messages can be deleted for everyone",
+        ));
+    }
+    if message.extras.deleted {
+        return Err(BackendError::not_allowed("the message is already deleted"));
+    }
+    if matches!(
+        message.status,
+        Some(MessageStatus::Sending | MessageStatus::Failed)
+    ) {
+        return Err(BackendError::not_allowed(
+            "a message that wasn't sent can't be deleted for everyone",
+        ));
+    }
+    if now_ms.saturating_sub(message.sent_at_ms) > DELETE_WINDOW_MS {
+        return Err(BackendError::not_allowed(
+            "Signal allows deleting for everyone only within 24 hours of sending",
+        ));
+    }
+    Ok(())
 }
 
 fn pick<T>(items: &[T], n: u64) -> Option<&T> {
@@ -848,65 +1157,200 @@ impl Backend for FakeBackend {
         chat: &ChatId,
         text: &str,
     ) -> Result<Message, BackendError> {
+        self.send(account, chat, text, None)
+    }
+
+    async fn send_reply(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: &MessageId,
+    ) -> Result<Message, BackendError> {
         self.check_account(account)?;
-        let message = Message {
-            id: self.new_message_id(),
-            chat: chat.clone(),
-            from_me: true,
-            sender_name: None,
-            text: text.to_owned(),
-            sent_at_ms: self.now_ms(),
-            status: Some(MessageStatus::Sent),
-            attachments: Vec::new(),
-            extras: MessageExtras::default(),
+        let quoted = {
+            let mut chats = self.chats.borrow_mut();
+            quote_of(find_message(&mut chats, account, chat, quote)?)
         };
+        self.send(account, chat, text, Some(quoted))
+    }
+
+    fn demo_scheduled(&self) -> Vec<(AccountId, ScheduledSend)> {
+        let account = AccountId::new_unchecked(DEMO_ACCOUNT);
+        if !self.accounts.borrow().iter().any(|a| a.id == account) {
+            return Vec::new();
+        }
+        if let Some(sends) = &self.scheduled {
+            return sends.iter().map(|s| (account.clone(), s.clone())).collect();
+        }
+        const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+        let now = crate::schedule::now_ms();
+        [
+            (DEMO_SCHEDULED, "Feliz cumple, Ana 🎂", 1),
+            (DEMO_SCHEDULED_SECOND, "¿Asado el domingo?", 2),
+        ]
+        .into_iter()
+        .map(|(id, text, days)| {
+            let send = ScheduledSend {
+                id: ScheduleId::new_unchecked(id),
+                chat: ChatId::new_unchecked(DEMO_EXAMPLE_CHAT),
+                text: text.to_owned(),
+                quote: None,
+                send_at_ms: now.saturating_add(days * DAY_MS),
+                state: ScheduleState::Waiting,
+            };
+            (account.clone(), send)
+        })
+        .collect()
+    }
+
+    async fn send_files(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        files: Vec<OutgoingFile>,
+        quote: Option<&MessageId>,
+    ) -> Result<Message, BackendError> {
+        self.check_account(account)?;
+        let quoted = match quote {
+            Some(quote) => {
+                let mut chats = self.chats.borrow_mut();
+                Some(quote_of(find_message(&mut chats, account, chat, quote)?))
+            }
+            None => None,
+        };
+        self.send_with(account, chat, text, quoted, files)
+    }
+
+    async fn react(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        emoji: &str,
+        remove: bool,
+    ) -> Result<Message, BackendError> {
+        self.check_account(account)?;
+        let now = self.now_ms();
+        let mut chats = self.chats.borrow_mut();
+        let m = find_message(&mut chats, account, chat, message)?;
+        if m.extras.deleted || matches!(m.extras.kind, MessageKind::GroupUpdate | MessageKind::Call)
+        {
+            return Err(BackendError::not_allowed(
+                "a deleted message, group change or call can't take reactions",
+            ));
+        }
+        if remove {
+            m.extras.reactions.retain(|r| !r.from_me);
+        } else {
+            set_reaction(
+                &mut m.extras.reactions,
+                None,
+                Reaction {
+                    emoji: emoji.to_owned(),
+                    from_me: true,
+                    sender_name: None,
+                    sent_at_ms: now,
+                },
+            );
+        }
+        let updated = m.clone();
+        drop(chats);
+        self.schedule(
+            Duration::ZERO,
+            Pending::Ready(Box::new(Update::MessageUpdated {
+                account: account.clone(),
+                message: updated.clone(),
+            })),
+        );
+        Ok(updated)
+    }
+
+    async fn delete_message(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        for_everyone: bool,
+    ) -> Result<(), BackendError> {
+        self.check_account(account)?;
+        let now = self.now_ms();
         let mut chats = self.chats.borrow_mut();
         let c = chats
             .iter_mut()
             .find(|c| &c.account == account && &c.summary.id == chat)
             .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
-        c.messages.push(message.clone());
-        touch(&mut c.summary, &message);
-        let row = c.summary.clone();
-        let replier = c.people.first().copied();
-        let kind = c.summary.kind;
-        drop(chats);
-
-        self.schedule(
-            Duration::ZERO,
-            Pending::Ready(Box::new(Update::ChatUpdated {
+        let index = c
+            .messages
+            .iter()
+            .position(|m| &m.id == message)
+            .ok_or_else(|| BackendError::not_found(format!("no message {message} in {chat}")))?;
+        let newest = index.saturating_add(1) == c.messages.len();
+        let mut updates = Vec::new();
+        if for_everyone {
+            let m = c
+                .messages
+                .get_mut(index)
+                .ok_or_else(|| BackendError::not_found(format!("no message {message}")))?;
+            check_deletable(m, now)?;
+            m.text.clear();
+            m.attachments.clear();
+            m.extras = MessageExtras {
+                kind: m.extras.kind,
+                deleted: true,
+                ..MessageExtras::default()
+            };
+            updates.push(Update::MessageUpdated {
                 account: account.clone(),
-                chat: row,
-            })),
-        );
-        if self.live && kind != ChatKind::NoteToSelf {
-            for (after, status) in [
-                (DELIVERED_AFTER, MessageStatus::Delivered),
-                (READ_AFTER, MessageStatus::Read),
-            ] {
-                self.schedule(
-                    after,
-                    Pending::Status {
-                        chat: chat.clone(),
-                        message: message.id.clone(),
-                        status,
-                    },
-                );
-            }
-            if let Some(sender) = replier {
-                let n = self.next_counter();
-                let text = pick(REPLY_LINES, n).copied().unwrap_or("dale");
-                self.schedule(
-                    REPLY_AFTER,
-                    Pending::Incoming {
-                        chat: chat.clone(),
-                        sender,
-                        text: text.to_owned(),
-                    },
-                );
-            }
+                message: m.clone(),
+            });
+        } else {
+            c.messages.remove(index);
+            updates.push(Update::MessageRemoved {
+                account: account.clone(),
+                chat: chat.clone(),
+                message: message.clone(),
+            });
         }
-        Ok(message)
+        if newest {
+            match c.messages.last().cloned() {
+                Some(last) if last.extras.deleted => {
+                    c.summary.last_message_preview = Some(DELETED_PREVIEW.to_owned());
+                }
+                Some(last) => touch(&mut c.summary, &last),
+                None => c.summary.last_message_preview = None,
+            }
+            updates.push(Update::ChatUpdated {
+                account: account.clone(),
+                chat: c.summary.clone(),
+            });
+        }
+        drop(chats);
+        for update in updates {
+            self.schedule(Duration::ZERO, Pending::Ready(Box::new(update)));
+        }
+        Ok(())
+    }
+
+    async fn set_typing(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        _typing: bool,
+    ) -> Result<(), BackendError> {
+        self.check_account(account)?;
+        // Nobody sees it: the demo's people only reply.
+        let known = self
+            .chats
+            .borrow()
+            .iter()
+            .any(|c| &c.account == account && &c.summary.id == chat);
+        if known {
+            Ok(())
+        } else {
+            Err(BackendError::not_found(format!("no chat {chat}")))
+        }
     }
 
     async fn edit_text(
@@ -1057,6 +1501,17 @@ impl Backend for FakeBackend {
     ) -> Result<AttachmentBytes, BackendError> {
         self.check_account(account)?;
         let summary = self.attachment(account, chat, message, attachment)?;
+        let sent = self.sent_files.borrow().get(attachment).cloned();
+        if let Some(bytes) = sent {
+            // A file we sent: its thumbnail is the picture itself, as the UI scales it.
+            if variant == AttachmentVariant::Thumbnail && !summary.is_image() {
+                return Err(BackendError::unsupported(format!(
+                    "{attachment} is not an image, so it has no thumbnail"
+                )));
+            }
+            tokio::time::sleep(DEMO_LOAD_DELAY).await;
+            return Ok(bytes);
+        }
         let media = demo_media(attachment.as_str())
             .ok_or_else(|| BackendError::not_found(format!("no demo bytes for {attachment}")))?;
         if variant == AttachmentVariant::Thumbnail && !summary.is_image() {
@@ -1196,6 +1651,7 @@ const LIVE_LINES: &[&str] = &[
     "Perfecto, gracias!",
 ];
 
+const REACTION_EMOJI: &[&str] = &["❤️", "😂", "👍", "🔥"];
 const REPLY_LINES: &[&str] = &["Dale 👍", "jaja sí", "Ahí te contesto", "Buenísimo", "Ok!"];
 
 fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
@@ -1792,7 +2248,7 @@ mod tests {
     }
 
     #[test]
-    fn live_demo_ticks_then_replies_then_keeps_talking() {
+    fn live_demo_ticks_reacts_then_replies_then_keeps_talking() {
         let rt = rt();
         let fake = rt.block_on(async { FakeBackend::demo() });
         let martin = chat("chat-martin");
@@ -1800,13 +2256,21 @@ mod tests {
             .block_on(fake.send_text(&account(), &martin, "dale"))
             .unwrap();
         let mut kinds = Vec::new();
-        for _ in 0..7 {
+        for _ in 0..10 {
             let update = rt.block_on(fake.next_update());
             kinds.push(match &update {
                 Update::ChatUpdated { .. } => "chat".to_owned(),
                 Update::MessageUpdated { message, .. } => {
                     assert_eq!(message.id, sent.id);
-                    format!("{:?}", message.status.unwrap())
+                    match message.extras.reactions.as_slice() {
+                        [] => format!("{:?}", message.status.unwrap()),
+                        [reaction] => {
+                            assert!(!reaction.from_me);
+                            assert_eq!(reaction.sender_name.as_deref(), Some("Martín"));
+                            "reaction".to_owned()
+                        }
+                        more => panic!("one reaction expected: {more:?}"),
+                    }
                 }
                 Update::MessageAdded { message, .. } => {
                     assert!(!message.from_me);
@@ -1815,6 +2279,11 @@ mod tests {
                 Update::ConnectionState { .. } => "connection".to_owned(),
                 Update::HistoryImport { .. } => "history".to_owned(),
                 Update::AccountUpdated { .. } => "account".to_owned(),
+                Update::MessageRemoved { .. } => "removed".to_owned(),
+                Update::Typing { typing, name, .. } => {
+                    assert_eq!(name.as_deref(), Some("Martín"));
+                    if *typing { "typing" } else { "stopped" }.to_owned()
+                }
             });
         }
         assert_eq!(
@@ -1823,12 +2292,15 @@ mod tests {
                 "chat",
                 "Delivered",
                 "Read",
+                "typing",
+                "reaction",
+                "stopped",
                 "added",
                 "chat",
                 "added",
                 "chat"
             ],
-            "ticks, the reply, then the next live message"
+            "ticks, typing and a reaction, the reply, then the next live message"
         );
     }
 

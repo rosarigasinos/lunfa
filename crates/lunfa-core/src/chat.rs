@@ -91,6 +91,12 @@ opaque_id!(
     MessageId
 );
 opaque_id!(
+    /// One scheduled send within one account
+    /// ([`Command::ScheduleSend`](crate::Command::ScheduleSend)). Opaque; the UI only
+    /// echoes it back.
+    ScheduleId
+);
+opaque_id!(
     /// One attachment within one message. Opaque and stable; the UI only echoes it back
     /// in [`Command::LoadAttachment`](crate::Command::LoadAttachment).
     AttachmentId
@@ -385,6 +391,35 @@ pub enum AttachmentVariant {
     Full,
 }
 
+/// The MIME type to send a file under, from its name's extension; unknown ones are
+/// `application/octet-stream`, which receivers show as a file.
+#[must_use]
+pub fn content_type_for(file_name: &str) -> &'static str {
+    let extension = file_name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "heic" => "image/heic",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "m4a" | "aac" => "audio/aac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "pdf" => "application/pdf",
+        "txt" | "md" => "text/plain",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
 /// The longest side of a [`AttachmentVariant::Thumbnail`], in pixels.
 pub const THUMBNAIL_MAX_PX: u32 = 512;
 /// The most bytes one answer to [`Command::LoadAttachment`](crate::Command::LoadAttachment)
@@ -396,6 +431,14 @@ pub const ATTACHMENT_DATA_MAX_BYTES: u64 = 16 * 1024 * 1024;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_types_come_from_the_extension_in_any_case() {
+        assert_eq!(content_type_for("asado.JPG"), "image/jpeg");
+        assert_eq!(content_type_for("notas.tar.gz"), "application/octet-stream");
+        assert_eq!(content_type_for("README"), "application/octet-stream");
+        assert_eq!(content_type_for("plano.pdf"), "application/pdf");
+    }
 
     #[test]
     fn ids_accept_backend_shapes() {

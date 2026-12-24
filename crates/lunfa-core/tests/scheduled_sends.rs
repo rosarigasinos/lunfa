@@ -1,0 +1,404 @@
+//! Scheduled sends (#39) through the running core: the contract the UI builds on.
+
+#![cfg(test)]
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use lunfa_core::{
+    AccountId, ChatId, Command, Core, DEMO_ACCOUNT, DEMO_EXAMPLE_CHAT, DEMO_SCHEDULED, ErrorCode,
+    Event, FakeBackend, RequestId, SCHEDULE_MIN_AHEAD_MS, SCHEDULE_MISSED_AFTER_MS, ScheduleId,
+    ScheduleState, ScheduledSend, StartupState, dispatch,
+};
+
+type Events = tokio::sync::mpsc::Receiver<Event>;
+
+fn now_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+fn account() -> AccountId {
+    AccountId::try_from(DEMO_ACCOUNT).unwrap()
+}
+
+fn chat() -> ChatId {
+    ChatId::try_from(DEMO_EXAMPLE_CHAT).unwrap()
+}
+
+fn start(backend: impl FnOnce() -> FakeBackend + Send + 'static) -> (Core, Events) {
+    let (core, mut events) = Core::spawn(backend).unwrap();
+    loop {
+        if let Event::StartupState {
+            state: StartupState::Ready,
+            ..
+        } = events.blocking_recv().expect("the core stopped")
+        {
+            return (core, events);
+        }
+    }
+}
+
+/// Sends `command` and returns its answer, keeping what was pushed meanwhile.
+fn ask(core: &Core, events: &mut Events, command: Command, pushed: &mut Vec<Event>) -> Event {
+    let id = command.request_id();
+    core.sender().submit_blocking(command).unwrap();
+    loop {
+        let event = events.blocking_recv().expect("the core stopped");
+        if event.request_id() == Some(id) {
+            return event;
+        }
+        pushed.push(event);
+    }
+}
+
+/// Waits for a pushed event that `pick` accepts, keeping the others.
+fn wait_for(events: &mut Events, pushed: &mut Vec<Event>, pick: impl Fn(&Event) -> bool) -> Event {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    loop {
+        let event = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), events.recv()).await })
+            .expect("nothing came in 10 s")
+            .expect("the core stopped");
+        if pick(&event) {
+            return event;
+        }
+        pushed.push(event);
+    }
+}
+
+fn list(core: &Core, events: &mut Events) -> Vec<ScheduledSend> {
+    let mut pushed = Vec::new();
+    let event = ask(
+        core,
+        events,
+        Command::ListScheduled {
+            request_id: RequestId(90),
+            account: account(),
+        },
+        &mut pushed,
+    );
+    let Event::ScheduledSends { scheduled, .. } = event else {
+        panic!("expected scheduled_sends, got {event:?}");
+    };
+    scheduled
+}
+
+fn code(event: &Event) -> Option<ErrorCode> {
+    match event {
+        Event::Error { code, .. } => Some(*code),
+        _ => None,
+    }
+}
+
+fn seed(id: &str, chat: &str, send_at_ms: u64) -> ScheduledSend {
+    ScheduledSend {
+        id: ScheduleId::try_from(id).unwrap(),
+        chat: ChatId::try_from(chat).unwrap(),
+        text: "feliz cumple".into(),
+        quote: None,
+        send_at_ms,
+        state: ScheduleState::Waiting,
+    }
+}
+
+fn schedule(text: &str, send_at_ms: u64) -> Command {
+    Command::ScheduleSend {
+        request_id: RequestId(1),
+        account: account(),
+        chat: chat(),
+        text: text.into(),
+        quote: None,
+        send_at_ms,
+    }
+}
+
+#[test]
+fn schedule_list_edit_and_cancel() {
+    let (core, mut events) = start(FakeBackend::demo_static);
+    let mut pushed = Vec::new();
+    assert_eq!(
+        list(&core, &mut events).len(),
+        2,
+        "the demo starts with two"
+    );
+
+    let in_an_hour = now_ms() + 3_600_000;
+    let event = ask(
+        &core,
+        &mut events,
+        schedule("feliz cumple", in_an_hour),
+        &mut pushed,
+    );
+    let Event::Scheduled { scheduled, .. } = event else {
+        panic!("expected scheduled, got {event:?}");
+    };
+    assert_eq!(scheduled.state, ScheduleState::Waiting);
+    assert_eq!(scheduled.send_at_ms, in_an_hour);
+    let listed = list(&core, &mut events);
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed[0].id, scheduled.id, "soonest first");
+
+    let event = ask(
+        &core,
+        &mut events,
+        Command::EditScheduled {
+            request_id: RequestId(2),
+            account: account(),
+            id: scheduled.id.clone(),
+            text: "¡feliz cumple!".into(),
+            send_at_ms: in_an_hour + 60_000,
+        },
+        &mut pushed,
+    );
+    let Event::Scheduled {
+        scheduled: edited, ..
+    } = event
+    else {
+        panic!("expected scheduled, got {event:?}");
+    };
+    assert_eq!(edited.id, scheduled.id);
+    assert_eq!(edited.text, "¡feliz cumple!");
+
+    let cancel = |id: &ScheduleId| Command::CancelScheduled {
+        request_id: RequestId(3),
+        account: account(),
+        id: id.clone(),
+    };
+    let event = ask(&core, &mut events, cancel(&scheduled.id), &mut pushed);
+    assert!(
+        matches!(event, Event::ScheduleCancelled { .. }),
+        "{event:?}"
+    );
+    let event = ask(&core, &mut events, cancel(&scheduled.id), &mut pushed);
+    assert_eq!(code(&event), Some(ErrorCode::NotFound), "already gone");
+    assert_eq!(list(&core, &mut events).len(), 2);
+    assert!(
+        !pushed
+            .iter()
+            .any(|e| matches!(e, Event::ScheduledSent { .. })),
+        "nothing went out: {pushed:?}"
+    );
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn bad_schedules_are_refused() {
+    let (core, mut events) = start(FakeBackend::demo_static);
+    let mut pushed = Vec::new();
+    let soon = now_ms() + SCHEDULE_MIN_AHEAD_MS / 2;
+    let later = now_ms() + 3_600_000;
+    for (command, expected) in [
+        (schedule("hola", soon), ErrorCode::InvalidCommand),
+        (schedule("   ", later), ErrorCode::InvalidCommand),
+        (
+            Command::ScheduleSend {
+                request_id: RequestId(1),
+                account: AccountId::try_from("demo-9").unwrap(),
+                chat: chat(),
+                text: "hola".into(),
+                quote: None,
+                send_at_ms: later,
+            },
+            ErrorCode::NotFound,
+        ),
+        (
+            Command::EditScheduled {
+                request_id: RequestId(1),
+                account: account(),
+                id: ScheduleId::try_from("nope").unwrap(),
+                text: "hola".into(),
+                send_at_ms: later,
+            },
+            ErrorCode::NotFound,
+        ),
+        (
+            Command::EditScheduled {
+                request_id: RequestId(1),
+                account: account(),
+                id: ScheduleId::try_from(DEMO_SCHEDULED).unwrap(),
+                text: "hola".into(),
+                send_at_ms: soon,
+            },
+            ErrorCode::InvalidCommand,
+        ),
+    ] {
+        let event = ask(&core, &mut events, command.clone(), &mut pushed);
+        assert_eq!(code(&event), Some(expected), "{command:?} -> {event:?}");
+    }
+    assert_eq!(list(&core, &mut events).len(), 2, "nothing changed");
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn a_send_goes_out_at_its_time() {
+    let due = now_ms() + 300;
+    let (core, mut events) = start(move || {
+        FakeBackend::demo_static().with_scheduled(vec![seed("s1", DEMO_EXAMPLE_CHAT, due)])
+    });
+    let mut pushed = Vec::new();
+    let event = wait_for(&mut events, &mut pushed, |e| {
+        matches!(e, Event::ScheduledSent { .. })
+    });
+    let Event::ScheduledSent { id, message, .. } = event else {
+        unreachable!()
+    };
+    assert_eq!(id.as_str(), "s1");
+    assert_eq!(message.text, "feliz cumple");
+    assert!(message.from_me);
+    assert!(
+        pushed
+            .iter()
+            .any(|e| matches!(e, Event::MessageAdded { message: m, .. } if m.id == message.id)),
+        "the timeline gets it first: {pushed:?}"
+    );
+    assert!(list(&core, &mut events).is_empty(), "gone once sent");
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn a_send_due_while_closed_is_missed_and_waits_for_the_user() {
+    let long_ago = now_ms() - SCHEDULE_MISSED_AFTER_MS - 60_000;
+    let (core, mut events) = start(move || {
+        FakeBackend::demo_static().with_scheduled(vec![seed("s1", DEMO_EXAMPLE_CHAT, long_ago)])
+    });
+    let mut pushed = Vec::new();
+    let event = wait_for(&mut events, &mut pushed, |e| {
+        matches!(e, Event::ScheduledUpdated { .. })
+    });
+    let Event::ScheduledUpdated { scheduled, .. } = event else {
+        unreachable!()
+    };
+    assert_eq!(scheduled.state, ScheduleState::Missed);
+    assert!(
+        !pushed
+            .iter()
+            .any(|e| matches!(e, Event::MessageAdded { .. })),
+        "not sent on its own"
+    );
+    assert_eq!(list(&core, &mut events)[0].state, ScheduleState::Missed);
+
+    let event = ask(
+        &core,
+        &mut events,
+        Command::SendScheduledNow {
+            request_id: RequestId(5),
+            account: account(),
+            id: scheduled.id,
+        },
+        &mut pushed,
+    );
+    assert!(matches!(event, Event::MessageSent { .. }), "{event:?}");
+    assert!(list(&core, &mut events).is_empty());
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn a_send_that_fails_stays_failed() {
+    let due = now_ms() + 300;
+    let (core, mut events) = start(move || {
+        FakeBackend::demo_static().with_scheduled(vec![seed("s1", "chat-nobody", due)])
+    });
+    let mut pushed = Vec::new();
+    let event = wait_for(&mut events, &mut pushed, |e| {
+        matches!(e, Event::ScheduledUpdated { .. })
+    });
+    let Event::ScheduledUpdated { scheduled, .. } = event else {
+        unreachable!()
+    };
+    assert!(
+        matches!(&scheduled.state, ScheduleState::Failed { error } if !error.contains("feliz")),
+        "{scheduled:?}"
+    );
+    assert!(matches!(
+        list(&core, &mut events)[0].state,
+        ScheduleState::Failed { .. }
+    ));
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn without_the_core_there_are_no_schedules() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let backend = FakeBackend::demo_static();
+    let event = rt.block_on(dispatch(
+        &backend,
+        &lunfa_core::SendAllowList::default(),
+        Command::ListScheduled {
+            request_id: RequestId(1),
+            account: account(),
+        },
+        &mut |_| {},
+    ));
+    assert_eq!(code(&event), Some(ErrorCode::Unavailable));
+}
+
+#[test]
+fn with_databases_schedules_are_kept_in_the_account_s_database() {
+    use lunfa_core::secrets::MemorySecretStore;
+    use lunfa_core::startup::StartupPlan;
+    use lunfa_core::{AccountSummary, SendAllowList, Server};
+
+    let dir = tempfile::tempdir().unwrap();
+    let acc = AccountId::try_from("acc-1").unwrap();
+    let accounts = vec![AccountSummary {
+        id: acc.clone(),
+        name: None,
+    }];
+    let plan = StartupPlan {
+        server: Server::Staging,
+        server_dir: dir.path().to_owned(),
+        store: MemorySecretStore::new(),
+    };
+    let (core, mut events) =
+        Core::spawn_with_startup(SendAllowList::default(), Some(plan), move || {
+            FakeBackend::with_accounts(accounts)
+        })
+        .unwrap();
+    loop {
+        if let Event::StartupState { state, .. } = events.blocking_recv().unwrap()
+            && state == StartupState::Ready
+        {
+            break;
+        }
+    }
+    let mut pushed = Vec::new();
+    let event = ask(
+        &core,
+        &mut events,
+        Command::ScheduleSend {
+            request_id: RequestId(1),
+            account: acc.clone(),
+            chat: ChatId::try_from("note-to-self").unwrap(),
+            text: "llamar al plomero".into(),
+            quote: None,
+            send_at_ms: now_ms() + 3_600_000,
+        },
+        &mut pushed,
+    );
+    assert!(matches!(event, Event::Scheduled { .. }), "{event:?}");
+    let event = ask(
+        &core,
+        &mut events,
+        Command::ListScheduled {
+            request_id: RequestId(2),
+            account: acc,
+        },
+        &mut pushed,
+    );
+    let Event::ScheduledSends { scheduled, .. } = event else {
+        panic!("{event:?}");
+    };
+    assert_eq!(scheduled.len(), 1, "no demo schedules with databases");
+    core.shutdown().unwrap();
+}

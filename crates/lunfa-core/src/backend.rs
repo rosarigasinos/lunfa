@@ -105,6 +105,28 @@ impl std::fmt::Debug for AttachmentBytes {
     }
 }
 
+/// A file to send ([`Backend::send_files`]): read by the core from a path the person
+/// picked, held in memory until it is uploaded.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OutgoingFile {
+    /// The file's name, without its folder.
+    pub file_name: String,
+    /// Its MIME type, from its name ([`crate::content_type_for`]).
+    pub content_type: String,
+    /// The bytes.
+    pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for OutgoingFile {
+    /// The type and size, never the name or the bytes: they are someone's file.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutgoingFile")
+            .field("content_type", &self.content_type)
+            .field("len", &self.data.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// One page of a chat's messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessagePage {
@@ -139,6 +161,28 @@ pub enum Update {
         account: AccountId,
         /// The message as it is now.
         message: Message,
+    },
+    /// A message was deleted for us only, here or on another of our devices.
+    MessageRemoved {
+        /// Whose.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// Which message.
+        message: MessageId,
+    },
+    /// Someone started or stopped typing; see [`Event::Typing`](crate::Event::Typing).
+    Typing {
+        /// Whose.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// Who, as a stable opaque id.
+        person: String,
+        /// Their name, if known.
+        name: Option<String>,
+        /// Typing now, or stopped.
+        typing: bool,
     },
     /// A chat-list row changed.
     ChatUpdated {
@@ -271,6 +315,124 @@ pub trait Backend {
         chat: &ChatId,
         text: &str,
     ) -> Result<Message, BackendError>;
+
+    /// Sends a text message that replies to `quote`, a message in the same chat, and
+    /// returns it as stored, with [`MessageExtras::quote`](crate::MessageExtras::quote)
+    /// filled. Otherwise as [`Backend::send_text`]. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account, chat or quoted message;
+    /// others on failure.
+    async fn send_reply(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: &MessageId,
+    ) -> Result<Message, BackendError> {
+        let _ = (account, chat, text, quote);
+        Err(BackendError::unsupported(
+            "this backend can't send replies yet",
+        ))
+    }
+
+    /// Scheduled sends to start with, for a backend without app databases, where the core
+    /// would otherwise read them (#39): the demo's. The default has none.
+    fn demo_scheduled(&self) -> Vec<(AccountId, crate::schedule::ScheduledSend)> {
+        Vec::new()
+    }
+
+    /// Sends `files` as one message with `text` as its caption (maybe empty), replying to
+    /// `quote` if given. Answers at once with the message as stored, status `sending`;
+    /// the upload runs after, and [`Update::MessageUpdated`] brings `sent` or `failed`.
+    /// The core has already read and checked the files, the caption and the send
+    /// allow-list. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account, chat or quoted message;
+    /// others on failure.
+    async fn send_files(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        files: Vec<OutgoingFile>,
+        quote: Option<&MessageId>,
+    ) -> Result<Message, BackendError> {
+        let _ = (account, chat, text, files, quote);
+        Err(BackendError::unsupported(
+            "this backend can't send files yet",
+        ))
+    }
+
+    /// Sets our reaction to a message to `emoji`, replacing any we had, or with `remove`
+    /// takes it off, and returns the message as it is now. The backend also pushes the
+    /// message as [`Update::MessageUpdated`]. The core has already checked the emoji and
+    /// the send allow-list. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account, chat or message;
+    /// [`BackendErrorKind::NotAllowed`] for a message that can't take reactions (a
+    /// deleted one, a group change); others on failure.
+    async fn react(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        emoji: &str,
+        remove: bool,
+    ) -> Result<Message, BackendError> {
+        let _ = (account, chat, message, emoji, remove);
+        Err(BackendError::unsupported(
+            "this backend can't send reactions yet",
+        ))
+    }
+
+    /// Deletes a message: for everyone (one of ours, within
+    /// [`DELETE_WINDOW_MS`](crate::DELETE_WINDOW_MS), then pushed as
+    /// [`Update::MessageUpdated`] with `deleted`), or only for us (pushed as
+    /// [`Update::MessageRemoved`]). A chat whose newest message changed also gets
+    /// [`Update::ChatUpdated`]. The core has already checked the send allow-list for a
+    /// delete for everyone. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account, chat or message;
+    /// [`BackendErrorKind::NotAllowed`] for a delete for everyone that Signal doesn't
+    /// allow; others on failure.
+    async fn delete_message(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        for_everyone: bool,
+    ) -> Result<(), BackendError> {
+        let _ = (account, chat, message, for_everyone);
+        Err(BackendError::unsupported(
+            "this backend can't delete messages yet",
+        ))
+    }
+
+    /// Says whether we are typing in `chat`; the backend throttles repeats
+    /// ([`TYPING_REFRESH_MS`](crate::TYPING_REFRESH_MS)) and honours the account's typing
+    /// indicator setting. The core has already checked the send allow-list. The default
+    /// sends nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account or chat; others on failure.
+    async fn set_typing(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        typing: bool,
+    ) -> Result<(), BackendError> {
+        let _ = (account, chat, typing);
+        Ok(())
+    }
 
     /// Replaces the text of one of our sent messages and returns the message as it is
     /// now. The core has already checked the text and the send allow-list; the backend
