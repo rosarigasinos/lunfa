@@ -338,7 +338,8 @@ keyring → open database → show UI from the database → connect → drain qu
     Note to Self timers.
   - View-once media opens once, then its bytes, pointer and presage's copy are gone, on
     every one of our devices. Not yet: view-once from Link & Sync (skipped, as Signal
-    skips it), and videos over 16 MiB (`too_large`, left unopened).
+    skips it), videos over 16 MiB (`too_large`, left unopened), and an "opened" sync
+    from another of our devices that comes before the message (it's ignored).
   - Message requests (#208): a chat from someone we never wrote to takes no reply,
     reaction, receipt or typing until it is accepted; block, unblock and delete, in step
     with the phone.

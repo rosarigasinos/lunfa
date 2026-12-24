@@ -559,23 +559,16 @@ pub async fn dispatch<B: Backend>(
             chat,
             message,
         } => match backend.open_view_once(&account, &chat, &message).await {
-            Ok(bytes) => {
-                if u64::try_from(bytes.data.len()).unwrap_or(u64::MAX) > ATTACHMENT_DATA_MAX_BYTES {
-                    return Event::Error {
-                        request_id: Some(request_id),
-                        code: ErrorCode::TooLarge,
-                        message: format!("view-once media over {ATTACHMENT_DATA_MAX_BYTES} bytes"),
-                    };
-                }
-                Event::ViewOnceOpened {
-                    request_id,
-                    account,
-                    chat,
-                    message,
-                    content_type: bytes.content_type,
-                    data: crate::base64::encode(&bytes.data),
-                }
-            }
+            // No size check here: by now the backend has forgotten the media, so it must
+            // refuse what is too large itself, before marking it viewed.
+            Ok(bytes) => Event::ViewOnceOpened {
+                request_id,
+                account,
+                chat,
+                message,
+                content_type: bytes.content_type,
+                data: crate::base64::encode(&bytes.data),
+            },
             Err(err) => backend_error(request_id, err),
         },
     }

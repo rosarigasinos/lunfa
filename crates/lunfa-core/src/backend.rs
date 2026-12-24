@@ -586,7 +586,8 @@ pub trait Backend {
     /// message viewed (pushed as [`Update::MessageUpdated`] with no attachments) and tells
     /// our other devices. A failed fetch, or media over
     /// [`ATTACHMENT_DATA_MAX_BYTES`](crate::chat::ATTACHMENT_DATA_MAX_BYTES)
-    /// (`too_large`), leaves it unopened. The default answers `unsupported`.
+    /// (`too_large`), leaves it unopened: refuse it before marking anything, as the
+    /// core can't give the bytes back. The default answers `unsupported`.
     ///
     /// # Errors
     ///
