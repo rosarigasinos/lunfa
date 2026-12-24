@@ -63,6 +63,7 @@ async fn ours_start_at_once_and_theirs_once_read() {
         None,
         "no timer, never expires"
     );
+    db.close().await;
 }
 
 #[tokio::test]
@@ -79,6 +80,7 @@ async fn an_already_read_message_starts_when_saved() {
             .await
             .is_some()
     );
+    db.close().await;
 }
 
 #[tokio::test]
@@ -141,6 +143,7 @@ async fn an_expired_message_goes_with_everything_that_shows_it() {
     assert_eq!(row.last_message_preview.as_deref(), Some("ok"));
     assert_eq!(db.next_expiry().await.unwrap(), None);
     assert_eq!(db.remove_expired(now).await.unwrap(), Expired::default());
+    db.close().await;
 }
 
 #[tokio::test]
@@ -167,4 +170,5 @@ async fn a_message_saved_before_timers_gets_one_later() {
             .await
             .unwrap()
     );
+    db.close().await;
 }
