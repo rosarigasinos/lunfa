@@ -54,6 +54,7 @@ mod mark_read;
 mod marks;
 mod mirror;
 mod mutes;
+mod phones;
 mod receipts;
 mod receive;
 mod requests;
@@ -355,6 +356,13 @@ impl Backend for PresageBackend {
         text: &str,
     ) -> Result<Message, BackendError> {
         Box::pin(self.send_edit(account, chat, message, text)).await
+    }
+
+    async fn contact_phones(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<(ChatId, String)>, BackendError> {
+        Box::pin(self.phones(account)).await
     }
 
     async fn set_typing(

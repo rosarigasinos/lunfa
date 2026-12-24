@@ -1780,6 +1780,18 @@ impl Backend for FakeBackend {
         })
     }
 
+    /// The demo's Sofía has the number of the demo Telegram export's Sofía (#81).
+    async fn contact_phones(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<(ChatId, String)>, BackendError> {
+        Ok(if account.as_str() == DEMO_ACCOUNT {
+            crate::telegram::stage::demo_phones()
+        } else {
+            Vec::new()
+        })
+    }
+
     async fn set_typing(
         &self,
         account: &AccountId,
@@ -2106,7 +2118,7 @@ const LIVE_LINES: &[&str] = &[
 const REACTION_EMOJI: &[&str] = &["❤️", "😂", "👍", "🔥"];
 const REPLY_LINES: &[&str] = &["Dale 👍", "jaja sí", "Ahí te contesto", "Buenísimo", "Ok!"];
 
-fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
+pub(crate) fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
     ChatSummary {
         id: ChatId::new_unchecked(id),
         kind,

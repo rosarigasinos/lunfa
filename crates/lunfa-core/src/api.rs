@@ -21,6 +21,7 @@ use crate::passphrase::Passphrase;
 use crate::schedule::ScheduledSend;
 use crate::search::{SEARCH_LIMIT_DEFAULT, SearchChat, SearchHit, SearchKind};
 use crate::server::Server;
+use crate::telegram::stage::{StagedChat, TelegramChoice};
 
 /// Version of the JSON command protocol. Bump it when a change would break a script or an
 /// agent written against the previous version.
@@ -622,6 +623,51 @@ pub enum Command {
         /// The view-once message.
         message: MessageId,
     },
+    /// Read a Telegram Desktop export (#81) into the account's staging area and suggest
+    /// where each Telegram chat goes. Nothing shows in any chat until it is committed.
+    /// Reading pushes [`Event::TelegramStaging`]; staging again replaces the account's
+    /// staged import. Answers [`Event::TelegramStaged`].
+    StageTelegramImport {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The account to import into.
+        account: AccountId,
+        /// The export folder (the one with `result.json`), a plain local path. The demo
+        /// takes [`DEMO_TELEGRAM_PATH`](crate::telegram::stage::DEMO_TELEGRAM_PATH).
+        path: String,
+    },
+    /// The account's staged Telegram import, to reopen the import screen. Answers
+    /// [`Event::TelegramStaged`], or `not_found` when nothing is staged.
+    GetTelegramStaged {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+    },
+    /// Choose where one staged Telegram chat goes. Answers [`Event::TelegramMatchSet`];
+    /// a Signal chat the account doesn't have answers `not_found`.
+    SetTelegramMatch {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+        /// From [`Event::TelegramStaged`].
+        batch: String,
+        /// The staged chat's `key`.
+        chat: String,
+        /// Where it goes.
+        choice: TelegramChoice,
+    },
+    /// Drop a staged Telegram import. Quietly done when it is already gone. Answers
+    /// [`Event::TelegramImportDiscarded`].
+    DiscardTelegramImport {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+        /// From [`Event::TelegramStaged`].
+        batch: String,
+    },
 }
 
 /// The default for [`Command::LoadMessages`]'s `limit`.
@@ -744,7 +790,11 @@ impl Command {
             | Self::SetDraft { request_id, .. }
             | Self::SetScrollAnchor { request_id, .. }
             | Self::LoadAttachment { request_id, .. }
-            | Self::OpenViewOnce { request_id, .. } => *request_id,
+            | Self::OpenViewOnce { request_id, .. }
+            | Self::StageTelegramImport { request_id, .. }
+            | Self::GetTelegramStaged { request_id, .. }
+            | Self::SetTelegramMatch { request_id, .. }
+            | Self::DiscardTelegramImport { request_id, .. } => *request_id,
         }
     }
 
@@ -1111,6 +1161,52 @@ pub enum Event {
         /// From the command.
         chat: ChatId,
     },
+    /// Answer to [`Command::StageTelegramImport`] and [`Command::GetTelegramStaged`].
+    TelegramStaged {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// This staged import's id: opaque, echo it back.
+        batch: String,
+        /// The Telegram chats, newest activity first.
+        chats: Vec<StagedChat>,
+        /// Messages that won't be imported: unreadable, or nothing Lunfa can show
+        /// (polls, locations, games).
+        skipped_messages: u64,
+        /// Chats that could not be read at all.
+        skipped_chats: u64,
+    },
+    /// Pushed while [`Command::StageTelegramImport`] reads the export, about every
+    /// 250 ms; reading is followed by a short parse with no progress.
+    TelegramStaging {
+        /// Whose.
+        account: AccountId,
+        /// Bytes of `result.json` read so far.
+        done_bytes: u64,
+        /// Its size.
+        total_bytes: u64,
+    },
+    /// Answer to [`Command::SetTelegramMatch`]: the chat with its new choice.
+    TelegramMatchSet {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        batch: String,
+        /// The staged chat as it is now.
+        chat: StagedChat,
+    },
+    /// Answer to [`Command::DiscardTelegramImport`].
+    TelegramImportDiscarded {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        batch: String,
+    },
     /// Answer to [`Command::LoadAttachment`]: the bytes, in memory.
     AttachmentData {
         /// From the command.
@@ -1251,6 +1347,9 @@ impl Event {
             | Self::ChatStateSaved { request_id, .. }
             | Self::AttachmentData { request_id, .. }
             | Self::ViewOnceOpened { request_id, .. }
+            | Self::TelegramStaged { request_id, .. }
+            | Self::TelegramMatchSet { request_id, .. }
+            | Self::TelegramImportDiscarded { request_id, .. }
             | Self::Log { request_id, .. } => Some(*request_id),
             Self::StartupState { request_id, .. }
             | Self::AppLock { request_id, .. }
@@ -1266,7 +1365,8 @@ impl Event {
             | Self::ScheduledUpdated { .. }
             | Self::ChatUpdated { .. }
             | Self::AccountUpdated { .. }
-            | Self::HistoryImport { .. } => None,
+            | Self::HistoryImport { .. }
+            | Self::TelegramStaging { .. } => None,
         }
     }
 
@@ -1644,6 +1744,22 @@ impl CommandKind {
                 "Open a view-once photo or video, once (base64); then it is gone.",
                 EventKind::ViewOnceOpened,
             ),
+            Self::StageTelegramImport => (
+                "Read a Telegram Desktop export into staging and suggest a Signal chat for each of its chats.",
+                EventKind::TelegramStaged,
+            ),
+            Self::GetTelegramStaged => (
+                "Show the account's staged Telegram import again.",
+                EventKind::TelegramStaged,
+            ),
+            Self::SetTelegramMatch => (
+                "Choose where one staged Telegram chat goes: a Signal chat, a local chat, or nowhere.",
+                EventKind::TelegramMatchSet,
+            ),
+            Self::DiscardTelegramImport => (
+                "Drop a staged Telegram import.",
+                EventKind::TelegramImportDiscarded,
+            ),
         };
         CommandInfo {
             kind: self,
@@ -1870,6 +1986,29 @@ impl CommandKind {
                 account: example_account(),
                 chat: ChatId::new_unchecked(crate::fake::DEMO_ATTACHMENT_CHAT),
                 message: MessageId::new_unchecked(crate::fake::DEMO_VIEW_ONCE_MESSAGE),
+            },
+            Self::StageTelegramImport => Command::StageTelegramImport {
+                request_id,
+                account: example_account(),
+                path: crate::telegram::stage::DEMO_TELEGRAM_PATH.to_owned(),
+            },
+            Self::GetTelegramStaged => Command::GetTelegramStaged {
+                request_id,
+                account: example_account(),
+            },
+            Self::SetTelegramMatch => Command::SetTelegramMatch {
+                request_id,
+                account: example_account(),
+                batch: crate::telegram::stage::DEMO_TELEGRAM_BATCH.to_owned(),
+                chat: "9002".to_owned(),
+                choice: TelegramChoice::Signal {
+                    chat: ChatId::new_unchecked("chat-martin"),
+                },
+            },
+            Self::DiscardTelegramImport => Command::DiscardTelegramImport {
+                request_id,
+                account: example_account(),
+                batch: crate::telegram::stage::DEMO_TELEGRAM_BATCH.to_owned(),
             },
         }
     }

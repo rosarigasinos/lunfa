@@ -10,7 +10,7 @@ use futures_util::stream::FuturesUnordered;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -39,6 +39,7 @@ use crate::search::{
 use crate::secrets::{KeyError, MemorySecretStore, SecretStore, keyring_locked};
 use crate::startup::{OpenError, StartupPlan, open_app_db};
 use crate::storage::InstanceLock;
+use crate::telegram::stage::{self, StagedImport, StagedMessages, StagingStore};
 
 /// How many commands may wait for the core before senders get [`ErrorCode::Busy`].
 pub const COMMAND_QUEUE: usize = 64;
@@ -118,6 +119,16 @@ pub async fn dispatch<B: Backend>(
             request_id: Some(request_id),
             enabled: false,
             locked: false,
+        },
+        // A running core keeps staged Telegram imports (with the accounts' databases or
+        // in memory); alone, dispatch has neither.
+        Command::StageTelegramImport { request_id, .. }
+        | Command::GetTelegramStaged { request_id, .. }
+        | Command::SetTelegramMatch { request_id, .. }
+        | Command::DiscardTelegramImport { request_id, .. } => Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::Unavailable,
+            message: "Telegram imports are staged by the running core".to_owned(),
         },
         // A running core keeps the schedules (with the accounts' databases); alone,
         // dispatch has none.
@@ -1366,6 +1377,8 @@ struct Startup<S> {
     schedules: Scheduler,
     /// Whether a backend without databases gave its starting schedules.
     schedules_seeded: bool,
+    /// Staged Telegram imports (#81) without databases (the demo and fake backends).
+    telegram: BTreeMap<AccountId, (StagedImport, StagedMessages)>,
     /// Accounts whose database did not open for a reason of their own (a key gone, a
     /// file the key doesn't open): Lunfa goes on without them, and Retry tries them
     /// again. Nothing of theirs is made anew or written over meanwhile. Each keeps its
@@ -1592,6 +1605,7 @@ impl<S: SecretStore> Startup<S> {
             keyring_locked: false,
             schedules: Scheduler::default(),
             schedules_seeded: false,
+            telegram: BTreeMap::new(),
             broken: Vec::new(),
         }
     }
@@ -2090,6 +2104,44 @@ async fn run_commands<B: Backend, S: SecretStore>(
                         }
                     }
                     Err(refused) => invalid(request_id, refused),
+                }
+            }
+            command @ (Command::StageTelegramImport { .. }
+            | Command::GetTelegramStaged { .. }
+            | Command::SetTelegramMatch { .. }
+            | Command::DiscardTelegramImport { .. }) => {
+                let Some(account) = stage::account_of(&command).cloned() else {
+                    continue;
+                };
+                let store = if startup.plan.is_some() {
+                    startup
+                        .databases
+                        .iter()
+                        .find(|(id, _)| *id == account)
+                        .map(|(_, db)| StagingStore::Db(db))
+                } else {
+                    Some(StagingStore::Memory(&mut startup.telegram))
+                };
+                match store {
+                    None => Event::Error {
+                        request_id: Some(command.request_id()),
+                        code: ErrorCode::Unavailable,
+                        message: "this account's database is not open".to_owned(),
+                    },
+                    Some(store) => {
+                        // Progress is rare (every 250 ms) and must not wait on a slow
+                        // reader.
+                        let mut progress = |event: Event| {
+                            if events.try_send(event).is_err() {
+                                tracing::warn!("dropped a progress event: the event queue is full");
+                            }
+                        };
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => break,
+                            answer = stage::handle(backend, store, command, &mut progress) => answer,
+                        }
+                    }
                 }
             }
             command @ (Command::ScheduleSend { .. }
