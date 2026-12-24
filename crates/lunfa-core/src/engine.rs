@@ -17,13 +17,13 @@ use tokio::time::Instant;
 
 use crate::api::{
     API_VERSION, Command, DEVICE_NAME_MAX_CHARS, ErrorCode, Event, LINK_TIMEOUT_MAX_SECS,
-    LOAD_MESSAGES_MAX, LOG_LINES_MAX, REACTION_MAX_CHARS, StartupFailure, StartupState,
-    TEXT_MAX_CHARS,
+    LOAD_MESSAGES_MAX, LOG_LINES_MAX, REACTION_MAX_CHARS, SEND_FILE_MAX_BYTES, SEND_FILES_MAX,
+    SEND_FILES_TOTAL_MAX_BYTES, StartupFailure, StartupState, TEXT_MAX_CHARS,
 };
 use crate::app_lock::{Accounts, LockError, MemoryLock};
-use crate::backend::{Backend, BackendError, BackendErrorKind, CatchUp, Update};
+use crate::backend::{Backend, BackendError, BackendErrorKind, CatchUp, OutgoingFile, Update};
 use crate::chat::ATTACHMENT_DATA_MAX_BYTES;
-use crate::chat::{ChatId, Message, MessageId};
+use crate::chat::{ChatId, Message, MessageId, content_type_for};
 use crate::db::AppDb;
 use crate::error::CoreError;
 use crate::guard::SendAllowList;
@@ -206,6 +206,64 @@ pub async fn dispatch<B: Backend>(
                 None => backend.send_text(&account, &chat, &text).await,
             };
             match sent {
+                Ok(message) => Event::MessageSent {
+                    request_id,
+                    account,
+                    message,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
+        Command::SendFiles {
+            request_id,
+            account,
+            chat,
+            files,
+            text,
+            quote,
+        } => {
+            if files.is_empty() || files.len() > SEND_FILES_MAX {
+                return invalid(
+                    request_id,
+                    format!("send 1 to {SEND_FILES_MAX} files at once"),
+                );
+            }
+            // A caption of only spaces is no caption.
+            let text = if text.trim().is_empty() {
+                String::new()
+            } else {
+                text
+            };
+            if text.chars().count() > TEXT_MAX_CHARS {
+                return invalid(
+                    request_id,
+                    format!("a caption has at most {TEXT_MAX_CHARS} characters"),
+                );
+            }
+            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat) {
+                return refused;
+            }
+            let read = match tokio::task::spawn_blocking(move || read_files(&files)).await {
+                Ok(Ok(read)) => read,
+                Ok(Err((code, message))) => {
+                    return Event::Error {
+                        request_id: Some(request_id),
+                        code,
+                        message,
+                    };
+                }
+                Err(err) => {
+                    return Event::Error {
+                        request_id: Some(request_id),
+                        code: ErrorCode::Backend,
+                        message: format!("reading the files stopped: {err}"),
+                    };
+                }
+            };
+            match backend
+                .send_files(&account, &chat, &text, read, quote.as_ref())
+                .await
+            {
                 Ok(message) => Event::MessageSent {
                     request_id,
                     account,
@@ -571,6 +629,74 @@ fn check_allowed<B: Backend>(
         });
     }
     None
+}
+
+/// Reads the files [`Command::SendFiles`] names, checking each size before reading it.
+/// Errors never name the file: a path can say a lot about someone.
+fn read_files(paths: &[String]) -> Result<Vec<OutgoingFile>, (ErrorCode, String)> {
+    let mut total: u64 = 0;
+    let mut read = Vec::with_capacity(paths.len());
+    for (n, path) in paths.iter().enumerate() {
+        let n = n.saturating_add(1);
+        let path = std::path::Path::new(path);
+        if !path.is_absolute() {
+            return Err((
+                ErrorCode::InvalidCommand,
+                format!("file {n}: give its absolute path"),
+            ));
+        }
+        let not_read = |err: std::io::Error| {
+            (
+                ErrorCode::NotFound,
+                format!("file {n} can't be read: {}", err.kind()),
+            )
+        };
+        let meta = std::fs::metadata(path).map_err(not_read)?;
+        if !meta.is_file() {
+            return Err((ErrorCode::InvalidCommand, format!("file {n} is not a file")));
+        }
+        let too_large = || {
+            (
+                ErrorCode::TooLarge,
+                format!(
+                    "file {n} is too large: at most {} MiB each and {} MiB in all",
+                    SEND_FILE_MAX_BYTES / (1024 * 1024),
+                    SEND_FILES_TOTAL_MAX_BYTES / (1024 * 1024)
+                ),
+            )
+        };
+        if meta.len() > SEND_FILE_MAX_BYTES
+            || total.saturating_add(meta.len()) > SEND_FILES_TOTAL_MAX_BYTES
+        {
+            return Err(too_large());
+        }
+        // Read at most one byte past the cap: a file that grew since the check still
+        // can't get past it.
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(
+                std::fs::File::open(path).map_err(not_read)?,
+                SEND_FILE_MAX_BYTES.saturating_add(1),
+            ),
+            &mut data,
+        )
+        .map_err(not_read)?;
+        let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        total = total.saturating_add(size);
+        if size > SEND_FILE_MAX_BYTES || total > SEND_FILES_TOTAL_MAX_BYTES {
+            return Err(too_large());
+        }
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        read.push(OutgoingFile {
+            content_type: content_type_for(&file_name).to_owned(),
+            file_name,
+            data,
+        });
+    }
+    Ok(read)
 }
 
 fn backend_error(request_id: RequestId, err: BackendError) -> Event {

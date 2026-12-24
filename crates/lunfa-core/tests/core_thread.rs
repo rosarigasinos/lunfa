@@ -407,9 +407,18 @@ fn every_registry_command_gets_exactly_its_reply() {
     let sender = core.sender();
     let _startup = until_ready_or_failed(&mut events);
 
+    // send_files reads real files: point its example at one that exists.
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("asado.jpg");
+    std::fs::write(&photo, b"jpeg").unwrap();
+
     for (n, info) in registry().enumerate() {
         let id = RequestId(u64::try_from(n).unwrap() + 100);
-        sender.submit_blocking(info.kind.example(id)).unwrap();
+        let mut example = info.kind.example(id);
+        if let Command::SendFiles { files, .. } = &mut example {
+            *files = vec![photo.display().to_string()];
+        }
+        sender.submit_blocking(example).unwrap();
         let mut answer = events.blocking_recv().unwrap();
         while answer.request_id().is_none() {
             if let Event::LinkUrl { for_request, .. } = &answer {

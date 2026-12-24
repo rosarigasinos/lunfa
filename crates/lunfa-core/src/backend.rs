@@ -105,6 +105,28 @@ impl std::fmt::Debug for AttachmentBytes {
     }
 }
 
+/// A file to send ([`Backend::send_files`]): read by the core from a path the person
+/// picked, held in memory until it is uploaded.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OutgoingFile {
+    /// The file's name, without its folder.
+    pub file_name: String,
+    /// Its MIME type, from its name ([`crate::content_type_for`]).
+    pub content_type: String,
+    /// The bytes.
+    pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for OutgoingFile {
+    /// The type and size, never the name or the bytes: they are someone's file.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutgoingFile")
+            .field("content_type", &self.content_type)
+            .field("len", &self.data.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// One page of a chat's messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessagePage {
@@ -312,6 +334,30 @@ pub trait Backend {
         let _ = (account, chat, text, quote);
         Err(BackendError::unsupported(
             "this backend can't send replies yet",
+        ))
+    }
+
+    /// Sends `files` as one message with `text` as its caption (maybe empty), replying to
+    /// `quote` if given. Answers at once with the message as stored, status `sending`;
+    /// the upload runs after, and [`Update::MessageUpdated`] brings `sent` or `failed`.
+    /// The core has already read and checked the files, the caption and the send
+    /// allow-list. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account, chat or quoted message;
+    /// others on failure.
+    async fn send_files(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        files: Vec<OutgoingFile>,
+        quote: Option<&MessageId>,
+    ) -> Result<Message, BackendError> {
+        let _ = (account, chat, text, files, quote);
+        Err(BackendError::unsupported(
+            "this backend can't send files yet",
         ))
     }
 

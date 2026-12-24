@@ -317,7 +317,7 @@ pub(crate) fn summaries(attachments: &[convert::RawAttachment]) -> Vec<Attachmen
 
 /// A chat-list preview for a text: its body, or what its first attachment is when it
 /// has none (the same words as the app database's previews).
-fn preview(text: &Text) -> String {
+pub(crate) fn preview(text: &Text) -> String {
     match text.attachments.first() {
         Some(a) if text.body.trim().is_empty() => if a.voice_note {
             "Voice message"

@@ -55,6 +55,7 @@ mod mirror;
 mod mutes;
 mod receive;
 mod send;
+mod send_files;
 mod settings_sync;
 mod store_file;
 mod tasks;
@@ -67,6 +68,13 @@ pub use archive::{ArchiveError, ArchiveSummary};
 pub use import::ImportReport;
 pub use marks::MARKS_FILE;
 pub use tasks::BACKFILL_MARKER;
+
+/// When this process first made a backend, in Unix milliseconds: sends from before it
+/// belong to an earlier run.
+pub(crate) fn started_ms() -> u64 {
+    static STARTED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| now_ms().unwrap_or(0))
+}
 pub use transfer::{HistoryReport, HistoryTransfer};
 
 use std::cell::RefCell;
@@ -155,6 +163,7 @@ impl PresageBackend {
     /// a command needs it.
     #[must_use]
     pub fn new(server: Server, server_dir: PathBuf) -> Self {
+        let _ = started_ms();
         let (updates_tx, updates_rx) = mpsc::channel(UPDATE_QUEUE);
         Self {
             server,
@@ -253,6 +262,20 @@ impl Backend for PresageBackend {
         quote: &MessageId,
     ) -> Result<Message, BackendError> {
         Box::pin(PresageBackend::send_reply(self, account, chat, text, quote)).await
+    }
+
+    async fn send_files(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        files: Vec<lunfa_core::OutgoingFile>,
+        quote: Option<&MessageId>,
+    ) -> Result<Message, BackendError> {
+        Box::pin(PresageBackend::send_files(
+            self, account, chat, text, files, quote,
+        ))
+        .await
     }
 
     async fn react(

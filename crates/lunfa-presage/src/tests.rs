@@ -409,6 +409,18 @@ fn replies_reactions_deletes_and_edits_without_a_linked_account_are_not_found() 
         block_on(b.delete_message(&account, &chat, &id, true)),
         block_on(b.delete_message(&account, &chat, &id, false)),
         block_on(b.edit_text(&account, &chat, &id, "x")).map(|_| ()),
+        block_on(b.send_files(
+            &account,
+            &chat,
+            "",
+            vec![lunfa_core::OutgoingFile {
+                file_name: "a.png".into(),
+                content_type: "image/png".into(),
+                data: b"png".to_vec(),
+            }],
+            None,
+        ))
+        .map(|_| ()),
     ];
     for result in kinds {
         let err = result.unwrap_err();
