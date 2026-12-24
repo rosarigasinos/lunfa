@@ -291,6 +291,27 @@ Rectangle {
             onKindPicked: (kind) => pane.searchKind = kind
             onHitOpened: (index) => pane.searchHitOpened(index)
         }
+        // With a filter every change resets the model (chats.rs), and a reset puts the
+        // view back at the top. While message hits show under the chats, keep the place
+        // in them: opening a hit marks its chat read, which is such a change.
+        property real keptY: -1
+        Connections {
+            target: list.model
+            function onModelAboutToBeReset() {
+                list.keptY = pane.searchState !== "" ? list.contentY : -1
+            }
+            function onModelReset() {
+                if (list.keptY >= 0)
+                    Qt.callLater(list.restoreY)
+            }
+        }
+        function restoreY() {
+            if (keptY < 0)
+                return
+            forceLayout()
+            contentY = Math.min(keptY, Math.max(originY, originY + contentHeight - height))
+            keptY = -1
+        }
         // The end of the hits: the next page.
         onAtYEndChanged: if (atYEnd && pane.searchMore) pane.searchMoreRequested()
     }

@@ -560,6 +560,7 @@ Rectangle {
             pendingJump = -1
             stick = false
             positionViewAtIndex(index, ListView.Center)
+            forceLayout()
             const item = itemAtIndex(index)
             if (item === null)
                 return
