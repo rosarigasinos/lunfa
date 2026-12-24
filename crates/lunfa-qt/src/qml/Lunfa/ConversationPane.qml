@@ -30,6 +30,10 @@ Rectangle {
     property var pickedFiles: []
     signal attachRequested()
     signal fileRemoved(int index)
+    // View-once (#38): see Composer.qml.
+    property bool pickedOnce: false
+    property bool pickedOnceAllowed: false
+    signal viewOnceToggled(bool on)
     // file: URLs dropped on the chat, one per line.
     signal filesDropped(string urls)
     // "typing…" or "Ana is typing…" under the title; "" for nobody (#37).
@@ -56,6 +60,28 @@ Rectangle {
     property string unreadBadge: ""
     property bool muted: false
     signal jumpBackRequested()
+
+    // Disappearing messages (#38): the chat's timer in seconds (0 off) and in words, the
+    // menu's choices as JSON ([{seconds, label}], hub.rs timerChoices), and a pick.
+    property int timer: 0
+    property string timerText: ""
+    property string timerChoices: "[]"
+    signal timerChosen(int seconds)
+    // A message request ("request") or a blocked chat ("blocked"): a bar with what to do
+    // stands in for the composer (hub.rs, currentChatGate; #208).
+    property string gate: ""
+    // The account whose chat this is (hub.rs, currentAccount): the actions name it and the
+    // chat as they were when the person chose, whatever shows by then.
+    property string account: ""
+    signal acceptRequested(string account, string chat)
+    signal blockRequested(string account, string chat)
+    signal unblockRequested(string account, string chat)
+    signal deleteChatRequested(string account, string chat)
+    // Accepted or unblocked: the composer is back, ready to type.
+    onGateChanged: {
+        if (pane.gate === "" && pane.open)
+            Qt.callLater(composer.focusField)
+    }
 
     // Editing (Up in an empty composer): the edited message's text as it was, "" when not
     // editing. function() -> the text to edit, or "" (hub.rs, editLast).
@@ -274,6 +300,9 @@ Rectangle {
     property var problem: function (messageKey, attachmentKey) { return "" }
     signal retryRequested(string messageKey, string attachmentKey)
     signal pictureOpened(string messageKey, string attachmentKey)
+    // A view-once photo's "View photo" (#38).
+    signal viewOnceRequested(string messageKey)
+    function openViewOnce(messageKey) { pane.viewOnceRequested(messageKey) }
     // Main.qml forwards the hub's signal here. Handlers only take the values.
     signal attachmentLoaded(string message, string attachment, string url, string problem)
     function retry(messageKey, attachmentKey) { pane.retryRequested(messageKey, attachmentKey) }
@@ -400,7 +429,7 @@ Rectangle {
         }
 
         Column {
-            anchors { left: headerAvatar.right; leftMargin: 10; right: scheduledChip.visible ? scheduledChip.left : parent.right; rightMargin: 14; verticalCenter: parent.verticalCenter }
+            anchors { left: headerAvatar.right; leftMargin: 10; right: timerButton.left; rightMargin: 14; verticalCenter: parent.verticalCenter }
             spacing: 1
 
             Text {
@@ -423,6 +452,44 @@ Rectangle {
                 font.pixelSize: Theme.fontSmall
                 Accessible.role: Accessible.StaticText
                 Accessible.name: text
+            }
+        }
+
+        // Disappearing messages (#38): the timer, and a menu to change it. Not in groups
+        // yet (the core can't change a group's timer).
+        Button {
+            id: timerButton
+            anchors { right: scheduledChip.visible ? scheduledChip.left : parent.right; rightMargin: scheduledChip.visible ? 4 : 10; verticalCenter: parent.verticalCenter }
+            visible: pane.kind !== "group"
+            width: visible ? implicitWidth : 0
+            flat: true
+            text: pane.timer > 0 ? "⏱ " + pane.timerText : "⏱"
+            // Off: a plain glyph, big enough to find.
+            font.pixelSize: pane.timer > 0 ? Theme.fontBody : Theme.fontTitle
+            palette.buttonText: pane.timer > 0 ? Theme.accent : Theme.secondary
+            Accessible.name: pane.timer > 0
+                ? qsTr("Disappearing messages: %1").arg(pane.timerText)
+                : qsTr("Disappearing messages: off")
+            // Not over the menu's first item while the menu is open.
+            ToolTip.visible: hovered && !timerMenu.visible
+            ToolTip.delay: 600
+            ToolTip.text: Accessible.name
+            onClicked: timerMenu.popup(timerButton, 0, timerButton.height)
+
+            Menu {
+                id: timerMenu
+                title: qsTr("Disappearing messages")
+
+                Repeater {
+                    model: JSON.parse(pane.timerChoices)
+                    delegate: MenuItem {
+                        required property var modelData
+                        text: modelData.seconds === 0 ? qsTr("Off") : modelData.label
+                        checkable: true
+                        checked: modelData.seconds === pane.timer
+                        onTriggered: pane.timerChosen(modelData.seconds)
+                    }
+                }
             }
         }
 
@@ -682,7 +749,7 @@ Rectangle {
         // A notice (something worked) rather than an error.
         property bool notice: false
         readonly property bool shown: message.length > 0
-        anchors { left: parent.left; right: parent.right; bottom: composer.top }
+        anchors { left: parent.left; right: parent.right; bottom: requestBar.visible ? requestBar.top : composer.top }
         height: shown ? errorRow.implicitHeight + 16 : 0
         clip: true
         visible: height > 0
@@ -758,11 +825,85 @@ Rectangle {
         }
     }
 
+    RequestBar {
+        id: requestBar
+        visible: pane.open && pane.gate !== ""
+        anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+        height: visible ? implicitHeight : 0
+        gate: pane.gate
+        name: pane.title
+        onAcceptRequested: pane.acceptRequested(pane.account, pane.chatId)
+        onBlockRequested: chatActionDialog.ask("block")
+        onUnblockRequested: chatActionDialog.ask("unblock")
+        onDeleteRequested: chatActionDialog.ask("delete")
+    }
+
+    // Block, Unblock and Delete ask first: each reaches our other devices, and Delete
+    // can't be undone (Signal Desktop asks for all three).
+    Dialog {
+        id: chatActionDialog
+        property string action: ""
+        property string account: ""
+        property string chat: ""
+        property string name: ""
+        function ask(what) {
+            action = what
+            account = pane.account
+            chat = pane.chatId
+            name = pane.title
+            open()
+        }
+        anchors.centerIn: parent
+        modal: true
+        width: 440
+        padding: 20
+        topPadding: 8
+        title: action === "block" ? qsTr("Block %1?").arg(name)
+            : action === "unblock" ? qsTr("Unblock %1?").arg(name)
+            : qsTr("Delete this chat?")
+        background: Rectangle {
+            color: Theme.header
+            radius: 8
+            border.color: Theme.divider
+        }
+        Label {
+            width: chatActionDialog.availableWidth
+            wrapMode: Text.Wrap
+            color: Theme.text
+            font.pixelSize: Theme.fontBody
+            text: chatActionDialog.action === "block"
+                ? qsTr("They won't be able to message or call you. Your other devices block them too.")
+                : chatActionDialog.action === "unblock"
+                ? qsTr("They can message and call you again, and the chat counts as accepted: they see when you've read their messages.")
+                : qsTr("The chat and its messages go from all your devices. %1 isn't told.").arg(chatActionDialog.name)
+        }
+        footer: DialogButtonBox {
+            Button {
+                text: qsTr("Cancel")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            Button {
+                text: chatActionDialog.action === "block" ? qsTr("Block")
+                    : chatActionDialog.action === "unblock" ? qsTr("Unblock") : qsTr("Delete")
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                onClicked: {
+                    const d = chatActionDialog
+                    if (d.action === "block")
+                        pane.blockRequested(d.account, d.chat)
+                    else if (d.action === "unblock")
+                        pane.unblockRequested(d.account, d.chat)
+                    else
+                        pane.deleteChatRequested(d.account, d.chat)
+                }
+            }
+        }
+    }
+
     Composer {
         id: composer
-        visible: pane.open
+        visible: pane.open && pane.gate === ""
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
-        height: pane.open ? implicitHeight : 0
+        height: visible ? implicitHeight : 0
         onDraftEdited: (text, cursor) => pane.draftEdited(text, cursor)
         editingText: pane.editingText
         onScheduleRequested: (text) => {
@@ -775,6 +916,9 @@ Rectangle {
         pickedFiles: pane.pickedFiles
         onAttachRequested: pane.attachRequested()
         onFileRemoved: (index) => pane.fileRemoved(index)
+        pickedOnce: pane.pickedOnce
+        pickedOnceAllowed: pane.pickedOnceAllowed
+        onViewOnceToggled: (on) => pane.viewOnceToggled(on)
         editLast: pane.editLast
         onEditCancelled: pane.editCancelled()
         replyingName: pane.replyingName
@@ -914,6 +1058,7 @@ Rectangle {
         messageMenu.close()
         deleteDialog.close()
         composer.clear()
+        chatActionDialog.close()
         // Later: when the first chat opens, `open` and the composer's `visible` still read
         // false here, and a hidden field can't take the focus (#187 QA: the keys went to
         // the chat search after a click on a chat).

@@ -1,0 +1,72 @@
+// Stands in for the composer in a message request or a blocked chat (#208), as Signal
+// Desktop's message-request bar does: what happened, and the ways on.
+import QtQuick
+import QtQuick.Controls.Fusion
+
+Rectangle {
+    id: bar
+
+    // "request" or "blocked" (hub.rs, currentChatGate).
+    property string gate: ""
+    property string name: ""
+    signal acceptRequested()
+    signal blockRequested()
+    signal unblockRequested()
+    signal deleteRequested()
+
+    color: Theme.header
+    implicitHeight: column.implicitHeight + 24
+    Accessible.role: Accessible.Grouping
+    Accessible.name: explain.text
+
+    Rectangle {
+        anchors { left: parent.left; right: parent.right; top: parent.top }
+        height: 1
+        color: Theme.divider
+    }
+
+    Column {
+        id: column
+        anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 16 }
+        spacing: 10
+
+        Text {
+            id: explain
+            width: parent.width
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+            color: Theme.secondary
+            font.pixelSize: Theme.fontBody
+            text: bar.gate === "blocked"
+                ? qsTr("You blocked %1. They can't message or call you.").arg(bar.name)
+                : qsTr("%1 wants to message you. Accept to reply: they won't know you've seen this until then.").arg(bar.name)
+        }
+
+        Row {
+            anchors.horizontalCenter: parent.horizontalCenter
+            spacing: 8
+
+            Button {
+                text: qsTr("Delete")
+                onClicked: bar.deleteRequested()
+            }
+            Button {
+                visible: bar.gate === "request"
+                text: qsTr("Block")
+                onClicked: bar.blockRequested()
+            }
+            Button {
+                visible: bar.gate === "blocked"
+                text: qsTr("Unblock")
+                highlighted: true
+                onClicked: bar.unblockRequested()
+            }
+            Button {
+                visible: bar.gate === "request"
+                text: qsTr("Accept")
+                highlighted: true
+                onClicked: bar.acceptRequested()
+            }
+        }
+    }
+}

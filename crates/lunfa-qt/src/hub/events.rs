@@ -113,19 +113,27 @@ impl UiHub {
             } => self.app_lock_reported(request_id, enabled, locked),
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}
-            // Message requests (#208): the request bar is UI work still to come. The
-            // chat_updated push redraws the row.
-            Event::ChatAccepted { .. }
-            | Event::ChatBlocked { .. }
-            | Event::ChatUnblocked { .. }
-            | Event::ChatDeleted { .. }
-            | Event::ChatRemoved { .. }
-            // Chat timers (#38): the picker is UI work still to come; chat_updated redraws.
-            | Event::ChatTimerSet { .. }
+            // Message requests (#208): the chat_updated or chat_removed push before each
+            // answer redraws the chat.
+            Event::ChatAccepted { request_id, .. }
+            | Event::ChatBlocked { request_id, .. }
+            | Event::ChatUnblocked { request_id, .. }
+            | Event::ChatDeleted { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
+            Event::ChatRemoved { account, chat } => self.chat_removed(&account, &chat),
+            Event::ViewOnceOpened {
+                request_id,
+                content_type,
+                data,
+                ..
+            } => self.view_once_opened(request_id, &content_type, &data),
+            // The header follows the chat_updated that came first.
+            Event::ChatTimerSet { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
             // The read-receipt list (#85): its settings screen is UI work still to come.
-            | Event::ReadReceipts { .. }
-            | Event::ReadReceiptsSet { .. }
-            | Event::ViewOnceOpened { .. } => {}
+            Event::ReadReceipts { .. } | Event::ReadReceiptsSet { .. } => {}
             Event::Scheduled {
                 request_id,
                 account,
@@ -480,6 +488,7 @@ impl UiHub {
                     Some(Pending::LoadAround { .. }) if code == ErrorCode::NotFound => {
                         String::from("That message is no longer in this chat.")
                     }
+                    Some(Pending::ChatAction(action)) => action.failed(&message),
                     // A backend with no schedules: nothing to show, nothing to say.
                     Some(Pending::Schedule) if code == ErrorCode::Unsupported => return,
                     Some(Pending::Schedule) => format!("Scheduling: {message}"),
@@ -519,6 +528,8 @@ impl UiHub {
                         }
                         message
                     }
+                    Some(Pending::ChatTimer) => timer::timer_failure_text(code, &message),
+                    Some(Pending::ViewOnce) => view_once::failure_text(code, &message),
                     Some(Pending::Save { name, .. }) => match code {
                         ErrorCode::TooLarge => format!(
                             "Can't save {name} yet: Lunfa saves files of up to 16 MB for now."
