@@ -1,5 +1,5 @@
-//! Replies, reactions and deletes through the core on the demo backend (#36): the
-//! contract the UI builds on before the presage backend sends them.
+//! Replies, reactions and deletes (#36), and typing (#37), through the core on the demo
+//! backend: the contract the UI builds on.
 
 #![cfg(test)]
 
@@ -334,9 +334,25 @@ fn the_example_commands_run_on_the_demo() {
         lunfa_core::CommandKind::SendText,
         lunfa_core::CommandKind::React,
         lunfa_core::CommandKind::DeleteMessage,
+        lunfa_core::CommandKind::SetTyping,
     ] {
         let info = kind.info();
         let event = run(&backend, kind.example(RequestId(9)));
         assert_eq!(event.kind(), info.reply, "{event:?}");
     }
+}
+
+#[test]
+fn typing_in_an_unknown_chat_is_not_found() {
+    let backend = FakeBackend::demo_static();
+    let event = run(
+        &backend,
+        Command::SetTyping {
+            request_id: RequestId(6),
+            account: account(),
+            chat: ChatId::try_from("chat-nobody").unwrap(),
+            typing: true,
+        },
+    );
+    assert_eq!(code(&event), Some(ErrorCode::NotFound), "{event:?}");
 }

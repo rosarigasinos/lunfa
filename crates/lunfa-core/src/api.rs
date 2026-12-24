@@ -273,6 +273,22 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         for_everyone: bool,
     },
+    /// Say whether we are typing in a chat. Send `typing: true` on every edit of a
+    /// non-empty composer: the core throttles it (Signal's "started" goes out at most every
+    /// [`TYPING_REFRESH_MS`] per chat). Send `typing: false` when the composer empties or
+    /// loses focus; sending a message ends it by itself. Nothing goes out when the
+    /// account's Signal typing indicators are off, or to a chat the send allow-list doesn't
+    /// name; the answer is [`Event::TypingSent`] either way.
+    SetTyping {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// Typing now, or stopped.
+        typing: bool,
+    },
     /// Mark a chat's messages as read, up to and including `up_to` (usually the newest
     /// one on screen). The answer is [`Event::MarkedRead`]; the chat's new unread count
     /// follows as [`Event::ChatUpdated`]. On Signal this also tells our other devices,
@@ -359,6 +375,11 @@ pub const DELETE_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 /// emoji fits, the longest family and couple sequences with skin tones included (10 to
 /// 15); a sentence doesn't.
 pub const REACTION_MAX_CHARS: usize = 32;
+/// How often [`Command::SetTyping`] repeats Signal's "started" while we keep typing.
+pub const TYPING_REFRESH_MS: u64 = 10_000;
+/// How long an [`Event::Typing`] with `typing: true` lasts without a refresh; then the
+/// core pushes `typing: false` itself.
+pub const TYPING_TIMEOUT_MS: u64 = 15_000;
 
 fn default_load_limit() -> u32 {
     LOAD_MESSAGES_DEFAULT
@@ -418,6 +439,7 @@ impl Command {
             | Self::EditText { request_id, .. }
             | Self::React { request_id, .. }
             | Self::DeleteMessage { request_id, .. }
+            | Self::SetTyping { request_id, .. }
             | Self::MarkRead { request_id, .. }
             | Self::SetDraft { request_id, .. }
             | Self::SetScrollAnchor { request_id, .. }
@@ -623,6 +645,15 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         for_everyone: bool,
     },
+    /// Answer to [`Command::SetTyping`].
+    TypingSent {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+    },
     /// Answer to [`Command::SetDraft`] and [`Command::SetScrollAnchor`]: saved. Nothing
     /// is pushed: the UI that set it already knows.
     ChatStateSaved {
@@ -690,6 +721,23 @@ pub enum Event {
         /// Which message.
         message: MessageId,
     },
+    /// Pushed: someone started or stopped typing in a chat. The core pushes
+    /// `typing: false` itself when they stop, send a message, go quiet for
+    /// [`TYPING_TIMEOUT_MS`], or our connection drops, so the UI needs no timer. In a group
+    /// several people can type at once: one event per person.
+    Typing {
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// Who, as a stable opaque id: match `typing: false` to its `typing: true` by it.
+        person: String,
+        /// Their name, for "Ana is typing…"; `None` when not known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Typing now, or stopped.
+        typing: bool,
+    },
     /// Pushed: a chat-list row changed (new message, unread count, title).
     ChatUpdated {
         /// Whose chat.
@@ -723,6 +771,7 @@ impl Event {
             | Self::MessageEdited { request_id, .. }
             | Self::Reacted { request_id, .. }
             | Self::MessageDeleted { request_id, .. }
+            | Self::TypingSent { request_id, .. }
             | Self::MarkedRead { request_id, .. }
             | Self::ChatStateSaved { request_id, .. }
             | Self::AttachmentData { request_id, .. }
@@ -735,6 +784,7 @@ impl Event {
             | Self::MessageAdded { .. }
             | Self::MessageUpdated { .. }
             | Self::MessageRemoved { .. }
+            | Self::Typing { .. }
             | Self::ChatUpdated { .. }
             | Self::AccountUpdated { .. }
             | Self::HistoryImport { .. } => None,
@@ -1026,6 +1076,10 @@ impl CommandKind {
                 "Delete a message for us, or one of ours for everyone (within 24 hours).",
                 EventKind::MessageDeleted,
             ),
+            Self::SetTyping => (
+                "Say whether we are typing in a chat (the core throttles it).",
+                EventKind::TypingSent,
+            ),
             Self::MarkRead => (
                 "Mark a chat read up to a message; the new unread count follows as chat_updated.",
                 EventKind::MarkedRead,
@@ -1137,6 +1191,12 @@ impl CommandKind {
                 chat: example_chat(),
                 message: MessageId::new_unchecked(crate::fake::DEMO_EDITABLE_MESSAGE),
                 for_everyone: true,
+            },
+            Self::SetTyping => Command::SetTyping {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                typing: true,
             },
             Self::MarkRead => Command::MarkRead {
                 request_id,

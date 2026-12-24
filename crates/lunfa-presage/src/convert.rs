@@ -22,7 +22,9 @@ use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
 use presage::libsignal_service::zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 use presage::proto::body_range::AssociatedValue;
 use presage::proto::{AttachmentPointer, BodyRange, DataMessage, GroupContextV2, SyncMessage};
-use presage::proto::{addressable_message, call_message, receipt_message, sync_message};
+use presage::proto::{
+    addressable_message, call_message, receipt_message, sync_message, typing_message,
+};
 use presage::store::Thread;
 
 /// The id of Note to Self in every account.
@@ -654,6 +656,35 @@ fn mentions(ranges: &[BodyRange], me: ServiceId) -> Vec<RawMention> {
     found
 }
 
+/// Someone's typing indicator: in which chat, who, and whether they started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Typing {
+    pub(crate) chat: ChatId,
+    pub(crate) person: ServiceId,
+    pub(crate) started: bool,
+}
+
+/// The typing indicator in `content`, if it holds one from someone else. In a group,
+/// Signal names the group by its identifier: the same one the group's chat id holds.
+pub(crate) fn typing(content: &Content, me: Aci) -> Option<Typing> {
+    let ContentBody::TypingMessage(typing) = &content.body else {
+        return None;
+    };
+    let person = content.metadata.sender;
+    if person == ServiceId::Aci(me) {
+        return None;
+    }
+    let chat = match &typing.group_id {
+        Some(group) => ChatId::try_from(format!("group:{}", hex(group))).ok()?,
+        None => Chat::Direct(person).id()?,
+    };
+    Some(Typing {
+        chat,
+        person,
+        started: typing.action() == typing_message::Action::Started,
+    })
+}
+
 /// What a receipt says about our messages: delivered or read (a "viewed" receipt, for a
 /// voice note say, counts as read), who sent it (their direct chat), and which messages,
 /// by Lunfa id. Signal names them by their sent time only, so the mirror applies it only
@@ -1170,6 +1201,40 @@ pub(crate) mod tests {
             panic!("expected the sticker's image, got {:?}", t.attachments);
         };
         assert_eq!(image.content_type, "image/webp");
+    }
+
+    #[test]
+    fn typing_names_the_chat_and_the_person() {
+        use presage::proto::TypingMessage;
+        let typing = |action: typing_message::Action, group_id: Option<Vec<u8>>| {
+            ContentBody::TypingMessage(TypingMessage {
+                timestamp: Some(5),
+                action: Some(action.into()),
+                group_id,
+            })
+        };
+        let started = typing_message::Action::Started;
+        let direct = super::typing(&content(aci(THEM), typing(started, None)), aci(ME)).unwrap();
+        assert_eq!(direct.chat, Chat::Direct(aci(THEM).into()).id().unwrap());
+        assert_eq!(direct.person, ServiceId::Aci(aci(THEM)));
+        assert!(direct.started);
+
+        let group = super::typing(
+            &content(
+                aci(THEM),
+                typing(typing_message::Action::Stopped, Some(vec![0xab; 32])),
+            ),
+            aci(ME),
+        )
+        .unwrap();
+        assert_eq!(group.chat.as_str(), format!("group:{}", "ab".repeat(32)));
+        assert!(!group.started);
+
+        assert_eq!(
+            super::typing(&content(aci(ME), typing(started, None)), aci(ME)),
+            None,
+            "our own devices"
+        );
     }
 
     #[test]

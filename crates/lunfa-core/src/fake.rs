@@ -2,7 +2,8 @@
 //!
 //! - [`FakeBackend::new`]: empty, quiet. Tests start here.
 //! - [`FakeBackend::demo`]: one account with believable chats; new messages arrive every
-//!   few seconds, and sent messages get delivered and read ticks, a reaction and a reply. The UI team
+//!   few seconds, and sent messages get delivered and read ticks, a reaction, and a
+//!   reply that is typed first. The UI team
 //!   builds every screen against it (`--backend demo`).
 //! - [`FakeBackend::demo_static`]: the same chats at fixed times, with nothing arriving.
 //!   For tests that need the same output every run.
@@ -81,6 +82,8 @@ const DEMO_INCOMING_EVERY: Duration = Duration::from_secs(15);
 const DELIVERED_AFTER: Duration = Duration::from_millis(700);
 const READ_AFTER: Duration = Duration::from_millis(1_800);
 const REPLY_AFTER: Duration = Duration::from_millis(3_000);
+/// When the demo contact starts typing their reply.
+const TYPING_AFTER: Duration = Duration::from_millis(2_000);
 /// When the demo contact reacts to what we sent: after reading it, before replying.
 const REACT_AFTER: Duration = Duration::from_millis(2_400);
 /// What the chat list shows for a message deleted for everyone.
@@ -744,6 +747,19 @@ impl FakeBackend {
             }
             if let Some(sender) = replier {
                 let n = self.next_counter();
+                // They type the reply, then send it: the stop comes just before it.
+                for (after, typing) in [(TYPING_AFTER, true), (REPLY_AFTER, false)] {
+                    self.schedule(
+                        after,
+                        Pending::Ready(Box::new(Update::Typing {
+                            account: account.clone(),
+                            chat: chat.clone(),
+                            person: demo_person(sender),
+                            name: Some(sender.to_owned()),
+                            typing,
+                        })),
+                    );
+                }
                 self.schedule(
                     REACT_AFTER,
                     Pending::Reaction {
@@ -804,6 +820,11 @@ impl FakeBackend {
             Update::ChatUpdated { account, chat: row },
         ]
     }
+}
+
+/// The demo's opaque id for someone in [`Update::Typing`].
+fn demo_person(name: &str) -> String {
+    format!("demo:{name}")
 }
 
 /// The message `message` in `account`'s `chat`, or `not_found`.
@@ -1166,6 +1187,26 @@ impl Backend for FakeBackend {
             self.schedule(Duration::ZERO, Pending::Ready(Box::new(update)));
         }
         Ok(())
+    }
+
+    async fn set_typing(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        _typing: bool,
+    ) -> Result<(), BackendError> {
+        self.check_account(account)?;
+        // Nobody sees it: the demo's people only reply.
+        let known = self
+            .chats
+            .borrow()
+            .iter()
+            .any(|c| &c.account == account && &c.summary.id == chat);
+        if known {
+            Ok(())
+        } else {
+            Err(BackendError::not_found(format!("no chat {chat}")))
+        }
     }
 
     async fn edit_text(
@@ -2060,7 +2101,7 @@ mod tests {
             .block_on(fake.send_text(&account(), &martin, "dale"))
             .unwrap();
         let mut kinds = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..10 {
             let update = rt.block_on(fake.next_update());
             kinds.push(match &update {
                 Update::ChatUpdated { .. } => "chat".to_owned(),
@@ -2084,6 +2125,10 @@ mod tests {
                 Update::HistoryImport { .. } => "history".to_owned(),
                 Update::AccountUpdated { .. } => "account".to_owned(),
                 Update::MessageRemoved { .. } => "removed".to_owned(),
+                Update::Typing { typing, name, .. } => {
+                    assert_eq!(name.as_deref(), Some("Martín"));
+                    if *typing { "typing" } else { "stopped" }.to_owned()
+                }
             });
         }
         assert_eq!(
@@ -2092,13 +2137,15 @@ mod tests {
                 "chat",
                 "Delivered",
                 "Read",
+                "typing",
                 "reaction",
+                "stopped",
                 "added",
                 "chat",
                 "added",
                 "chat"
             ],
-            "ticks, a reaction, the reply, then the next live message"
+            "ticks, typing and a reaction, the reply, then the next live message"
         );
     }
 

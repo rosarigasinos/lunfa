@@ -114,8 +114,11 @@ impl UiHub {
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}
             // The UI doesn't react or delete yet (composer work, M2).
-            Event::Reacted { .. } | Event::MessageDeleted { .. } | Event::MessageRemoved { .. } => {
-            }
+            Event::Reacted { .. }
+            | Event::MessageDeleted { .. }
+            | Event::MessageRemoved { .. }
+            | Event::TypingSent { .. }
+            | Event::Typing { .. } => {}
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {

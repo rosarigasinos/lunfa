@@ -149,6 +149,19 @@ pub enum Update {
         /// Which message.
         message: MessageId,
     },
+    /// Someone started or stopped typing; see [`Event::Typing`](crate::Event::Typing).
+    Typing {
+        /// Whose.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// Who, as a stable opaque id.
+        person: String,
+        /// Their name, if known.
+        name: Option<String>,
+        /// Typing now, or stopped.
+        typing: bool,
+    },
     /// A chat-list row changed.
     ChatUpdated {
         /// Whose.
@@ -349,6 +362,24 @@ pub trait Backend {
         Err(BackendError::unsupported(
             "this backend can't delete messages yet",
         ))
+    }
+
+    /// Says whether we are typing in `chat`; the backend throttles repeats
+    /// ([`TYPING_REFRESH_MS`](crate::TYPING_REFRESH_MS)) and honours the account's typing
+    /// indicator setting. The core has already checked the send allow-list. The default
+    /// sends nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account or chat; others on failure.
+    async fn set_typing(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        typing: bool,
+    ) -> Result<(), BackendError> {
+        let _ = (account, chat, typing);
+        Ok(())
     }
 
     /// Replaces the text of one of our sent messages and returns the message as it is

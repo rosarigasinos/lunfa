@@ -54,7 +54,7 @@ libsqlite3-sys = { version = "0.36.0", features = ["bundled-sqlcipher-vendored-o
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "test-util"] }
 
 [lints]
 workspace = true
