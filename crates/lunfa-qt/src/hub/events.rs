@@ -127,7 +127,9 @@ impl UiHub {
             | Event::ChatBlocked { .. }
             | Event::ChatUnblocked { .. }
             | Event::ChatDeleted { .. }
-            | Event::ChatRemoved { .. } => {}
+            | Event::ChatRemoved { .. }
+            // View-once (#38): drawn by the UI that comes next.
+            | Event::ViewOnceOpened { .. } => {}
             // The header follows the chat_updated that came first.
             Event::ChatTimerSet { request_id, .. } => {
                 self.pending.remove(&request_id);

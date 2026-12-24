@@ -544,6 +544,8 @@ fn new_extras(text: &Text) -> NewExtras {
         }),
         mentions: new_mentions(&text.mentions),
         expire_timer_s: text.expire_timer_s,
+        view_once: false,
+        viewed: false,
     }
 }
 
@@ -681,12 +683,18 @@ async fn read_mark(db: &AppDb, marks: &Marks, row: &ChatSummary) -> Result<(), B
 async fn save_chat(db: &AppDb, store: &SqliteStore, chat: &Chat) -> Result<(), BackendError> {
     let Some(id) = chat.id() else { return Ok(()) };
     db.save_chat(&NewChat {
-        id,
+        id: id.clone(),
         kind: chat.kind(),
         title: history::chat_title(store, chat).await,
     })
     .await
-    .map_err(db_failed)
+    .map_err(db_failed)?;
+    // The chat's timer (#38), the newer of presage's and ours (Link & Sync's).
+    // Only 1:1 chats' timers are kept yet.
+    if let Chat::Direct(person) = chat {
+        crate::timers::reconcile(store, db, *person).await;
+    }
+    Ok(())
 }
 
 /// Whether a message's chat is in the database already.
@@ -728,6 +736,8 @@ async fn save_message(db: &AppDb, me: Aci, message: &Message) -> Result<(), Back
             extras: NewExtras {
                 kind: message.extras.kind,
                 expire_timer_s: message.extras.expire_timer_s,
+                view_once: message.extras.view_once,
+                viewed: message.extras.viewed,
                 ..NewExtras::default()
             },
         })

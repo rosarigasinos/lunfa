@@ -44,6 +44,7 @@ fn send(files: &[&Path], text: &str, quote: Option<MessageId>) -> Command {
         files: files.iter().map(|p| p.display().to_string()).collect(),
         text: text.to_owned(),
         quote,
+        view_once: false,
     }
 }
 
