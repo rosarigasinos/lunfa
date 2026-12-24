@@ -24,7 +24,7 @@ while IFS= read -r f; do
     .github/workflows/ci.yml | .github/scripts/*) all ;; # CI itself changed
     deny.toml) deps=true; continue ;;
     docs/commands.md) ;; # generated from the command registry: `cargo xtask docs --check` covers it
-    *.md | research/* | docs/* | LICENSE | NOTICE | .github/workflows/dev-build.yml) continue ;;
+    *.md | research/* | docs/* | LICENSE | NOTICE | .github/workflows/dev-build.yml | .github/workflows/macos-main.yml) continue ;;
   esac
   code=true
   case $f in crates/lunfa-cli/*) ;; *) app=true ;; esac

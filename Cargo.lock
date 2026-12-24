@@ -2884,12 +2884,14 @@ name = "lunfa-qt"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cc",
  "clap",
  "futures-util",
  "jiff",
  "lunfa-core",
  "lunfa-presage",
  "qtbridge",
+ "qtbridge-build-utils",
  "rodio",
  "serde",
  "serde_json",
@@ -6340,6 +6342,7 @@ dependencies = [
  "lunfa-core",
  "png",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

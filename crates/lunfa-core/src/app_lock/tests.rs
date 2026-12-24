@@ -87,9 +87,11 @@ async fn turning_it_on_moves_every_key_out_of_the_keyring_and_off_puts_them_back
         lock.check(&pass("wrong horse")).await,
         Err(LockError::Passphrase(PassphraseError::WrongPassphrase))
     ));
+    // On again: the same passphrase changes nothing, another is refused.
+    lock.enable(&pass("correct horse")).await.unwrap();
     assert!(matches!(
         lock.enable(&pass("another one")).await,
-        Err(LockError::NotAllowed(_))
+        Err(LockError::Passphrase(PassphraseError::WrongPassphrase))
     ));
 
     lock.disable(&pass("correct horse")).await.unwrap();
@@ -151,7 +153,7 @@ async fn changing_needs_the_old_passphrase_and_rewraps_every_key() {
     ));
 }
 
-/// A keyring that can't delete: turning the lock on says the key is still there.
+/// A keyring that can't delete the key of `acc-2`.
 #[derive(Debug, Default)]
 struct NoDelete(MemorySecretStore);
 
@@ -178,23 +180,89 @@ impl SecretStore for NoDelete {
     ) -> Result<(), crate::secrets::StoreError> {
         self.0.set(name, secret).await
     }
+
+    async fn delete(&self, name: &SecretName) -> Result<(), crate::secrets::StoreError> {
+        if name.as_str().contains("acc-2") {
+            return Err(crate::secrets::StoreError::Failed("refused".to_owned()));
+        }
+        self.0.delete(name).await
+    }
 }
 
 #[tokio::test]
-async fn a_keyring_that_keeps_the_key_is_reported() {
+async fn a_keyring_that_keeps_one_key_is_reported_and_every_account_still_opens() {
     let root = tempfile::tempdir().unwrap();
     let store = NoDelete::default();
-    two_accounts(&store.0, root.path()).await;
+    let three: Vec<AccountId> = ["acc-1", "acc-2", "acc-3"]
+        .into_iter()
+        .map(|id| AccountId::try_from(id).unwrap())
+        .collect();
+    for id in &three {
+        let (db, _) = open(&store.0, root.path(), id, None).await.unwrap();
+        db.close().await;
+    }
     let lock = Accounts {
         store: &store,
         server: Server::Staging,
         server_dir: root.path(),
-        ids: ids(),
+        ids: three.clone(),
     };
-    assert!(matches!(
-        lock.enable(&pass("correct horse")).await,
-        Err(LockError::LeftInKeyring(..))
-    ));
-    // The lock is on all the same: the key files are in place.
+    let Err(LockError::LeftInKeyring(left)) = lock.enable(&pass("correct horse")).await else {
+        panic!("expected the acc-2 copy to be reported");
+    };
+    let left: Vec<_> = left.iter().map(|(id, _)| id.as_str().to_owned()).collect();
+    assert_eq!(left, ["acc-2"]);
+    // The lock is on all the same: every account has its key file and opens with it;
+    // only acc-2's keyring copy is left.
     assert!(lock.enabled());
+    assert!(!in_keyring(&store.0, &three[0]).await);
+    assert!(in_keyring(&store.0, &three[1]).await);
+    assert!(!in_keyring(&store.0, &three[2]).await);
+    for id in &three {
+        let (db, _) = open(&store.0, root.path(), id, Some(&pass("correct horse")))
+            .await
+            .unwrap();
+        db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_change_that_stopped_partway_is_finished_by_the_same_change() {
+    let root = tempfile::tempdir().unwrap();
+    let store = MemorySecretStore::new();
+    two_accounts(&store, root.path()).await;
+    let lock = accounts(&store, root.path());
+    lock.enable(&pass("correct horse")).await.unwrap();
+    // As if a change had stopped after the first account.
+    let first = account_dir(root.path(), &ids()[0]);
+    let key = read_wrapped_key(&first, pass("correct horse"))
+        .await
+        .unwrap();
+    crate::passphrase::write_wrapped_key(&first, key, pass("battery staple"))
+        .await
+        .unwrap();
+
+    lock.change(&pass("correct horse"), &pass("battery staple"))
+        .await
+        .unwrap();
+    for id in ids() {
+        let (db, _) = open(&store, root.path(), &id, Some(&pass("battery staple")))
+            .await
+            .unwrap();
+        db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn turning_it_on_again_removes_a_left_keyring_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let store = MemorySecretStore::new();
+    two_accounts(&store, root.path()).await;
+    let lock = accounts(&store, root.path());
+    let name = SecretName::app_db(Server::Staging, &ids()[1]);
+    let copy = store.get(&name).await.unwrap().unwrap();
+    lock.enable(&pass("correct horse")).await.unwrap();
+    store.set(&name, &copy).await.unwrap();
+    lock.enable(&pass("correct horse")).await.unwrap();
+    assert!(!in_keyring(&store, &ids()[1]).await);
 }

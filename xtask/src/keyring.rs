@@ -7,8 +7,10 @@
 //! really has none, even on a desktop whose packages would auto-start GNOME Keyring.
 //!
 //! Needs `dbus-run-session` and `gnome-keyring-daemon` (Debian/Ubuntu: `dbus`,
-//! `gnome-keyring`). Rows that need KeePassXC, a desktop prompt, Flatpak, macOS or
-//! Windows are not here yet (#80).
+//! `gnome-keyring`). Rows that need KeePassXC, a desktop prompt or Flatpak are not here
+//! yet (#80). On macOS and Windows, row 8 runs instead (`keyring/native.rs`).
+
+mod native;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -47,6 +49,9 @@ enum Keyring {
     GnomeNoDefault,
     /// GNOME Keyring with its login keyring made and unlocked, as at a desktop login.
     GnomeUnlocked,
+    /// GNOME Keyring with its login keyring locked again. The unlock prompt can't show
+    /// (no display), so it is dismissed at once, as when the user closes it.
+    GnomeLocked,
 }
 
 /// What a row expects of one diagnose line.
@@ -100,6 +105,16 @@ const ROWS: &[Row] = &[
         ],
     },
     Row {
+        number: "2",
+        setup: "GNOME Keyring locked, its unlock prompt dismissed",
+        keyring: Keyring::GnomeLocked,
+        stale_account: false,
+        expect: &[
+            ok("default collection", "exposed"),
+            fail("keyring", "the keyring is locked"),
+        ],
+    },
+    Row {
         number: "4",
         setup: "a keyring that exposes no default collection",
         keyring: Keyring::GnomeNoDefault,
@@ -131,6 +146,15 @@ const ROWS: &[Row] = &[
 /// Runs every row with `cli` (a built `lunfa-cli`) and fails if any row's output differs
 /// from what it expects.
 pub(crate) fn matrix(cli: &Path) -> Result<()> {
+    if cfg!(any(target_os = "macos", windows)) {
+        native::matrix(cli)
+    } else {
+        linux(cli)
+    }
+}
+
+/// Rows 1, 4, 5 and 7, each in its own D-Bus session.
+fn linux(cli: &Path) -> Result<()> {
     for tool in ["dbus-run-session", "gnome-keyring-daemon"] {
         if which(tool).is_none() {
             bail!("{tool} is not installed (Debian/Ubuntu: apt install dbus gnome-keyring)");
@@ -156,6 +180,11 @@ pub(crate) fn matrix(cli: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+/// Shell: lock GNOME Keyring's login collection again, or exit 92.
+const LOCK_LOGIN: &str = "dbus-send --session --print-reply --dest=org.freedesktop.secrets \
+     /org/freedesktop/secrets org.freedesktop.Secret.Service.Lock \
+     array:objpath:/org/freedesktop/secrets/collection/login >/dev/null || exit 92; ";
 
 /// Shell: wait (up to 10 s) until something owns `org.freedesktop.secrets` on the session
 /// bus, or exit 91.
@@ -190,6 +219,10 @@ fn run_row(cli: &Path, row: &Row, dir: &Path) -> Result<()> {
             "printf test | gnome-keyring-daemon --unlock --components=secrets >/dev/null \
              || exit 90; "
         }
+        Keyring::GnomeLocked => {
+            "printf test | gnome-keyring-daemon --unlock --components=secrets >/dev/null \
+             || exit 90; "
+        }
     };
     // gnome-keyring-daemon can return before it owns org.freedesktop.secrets on the
     // bus; on a slow CI runner the diagnose then finds no Secret Service. Wait up to
@@ -199,7 +232,12 @@ fn run_row(cli: &Path, row: &Row, dir: &Path) -> Result<()> {
     } else {
         WAIT_FOR_SECRETS
     };
-    let script = format!("{start}{wait}exec \"$0\" --servers staging --diagnose");
+    let lock = if matches!(row.keyring, Keyring::GnomeLocked) {
+        LOCK_LOGIN
+    } else {
+        ""
+    };
+    let script = format!("{start}{wait}{lock}exec \"$0\" --servers staging --diagnose");
     let started = Instant::now();
     let output = Command::new("timeout")
         .arg(ROW_LIMIT.as_secs().to_string())
@@ -221,10 +259,22 @@ fn run_row(cli: &Path, row: &Row, dir: &Path) -> Result<()> {
     match output.status.code() {
         Some(90) => bail!("gnome-keyring-daemon did not start"),
         Some(91) => bail!("gnome-keyring-daemon started but never took org.freedesktop.secrets"),
+        Some(92) => bail!("could not lock GNOME Keyring's login collection"),
         Some(124) => bail!("hung: no answer within {} s", ROW_LIMIT.as_secs()),
         _ => {}
     }
-    for expect in row.expect {
+    check_output(&stdout, output.status.success(), row.expect)
+        .with_context(|| format!("exit status {}", output.status))?;
+    if took > Duration::from_secs(30) {
+        bail!("took {} s: a keyring check waited too long", took.as_secs());
+    }
+    Ok(())
+}
+
+/// Checks `--diagnose`'s output against `expect`, and that it exited with success only if
+/// every expected line passes.
+fn check_output(stdout: &str, success: bool, expect: &[Expect]) -> Result<()> {
+    for expect in expect {
         let prefix = format!(
             "{}  {}: ",
             if expect.ok { "ok  " } else { "FAIL" },
@@ -240,15 +290,9 @@ fn run_row(cli: &Path, row: &Row, dir: &Path) -> Result<()> {
             );
         }
     }
-    let any_fail = row.expect.iter().any(|e| !e.ok);
-    if any_fail == output.status.success() {
-        bail!(
-            "exit status {} does not match the checks; the diagnose printed:\n{stdout}",
-            output.status
-        );
-    }
-    if took > Duration::from_secs(30) {
-        bail!("took {} s: a keyring check waited too long", took.as_secs());
+    let any_fail = expect.iter().any(|e| !e.ok);
+    if any_fail == success {
+        bail!("the exit status does not match the checks; the diagnose printed:\n{stdout}");
     }
     Ok(())
 }

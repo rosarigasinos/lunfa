@@ -89,13 +89,15 @@ this file adds the Claude-specific parts.
   - Details are in `SPEC.md`.
 - **Name: Lunfa.** The EUIPO/USPTO trademark search is still to do (classes 9, 38
   and 42).
+- **App id: `io.github.rosarigasinos.Lunfa`** (D3, Nico, 23/12/2026). Flathub accepts
+  `io.github.<owner>.<Name>` for a GitHub-hosted project, with no domain to buy. It names
+  the `.desktop` file and icon (`packaging/linux/`), the Wayland app id, the
+  `desktop-entry` hint on notifications and the Windows AppUserModelID. In code it is
+  `APP_ID` in `crates/lunfa-qt/src/identity.rs`. Data directories and the keyring
+  service stay `lunfa`.
 
 ## Open decisions (in `SPEC.md`)
 
-- **D3:** the app id. Flathub needs a reverse-DNS id for a domain Nico controls:
-  `io.gilgamezh.Lunfa` if he owns gilgamezh.io, otherwise
-  `io.github.gilgamezh.Lunfa`. **Never derive ids from Nico's real name or email
-  domain.**
 - **D4:** "quiet send" with `urgent=false`. This needs a patch: libsignal-service-rs
   hard-codes `urgent: true` in `src/websocket/sender.rs`.
 - **D5:** where Link & Sync history is imported: presage's store, or Lunfa's app
@@ -221,10 +223,11 @@ to see QML warnings (the smoke check does).
 - **Stage by path, never `git add -A`.**
 - **Commits:** one logical change each, with an imperative subject. End with the
   attribution lines the session provides.
-- **Identifiers use `gilgamezh`:**
-  - app ids `io.gilgamezh.*` or `io.github.gilgamezh.*`;
-  - user agents, signing-key CNs and config keys likewise.
-  Never use Nico's real name or email domain.
+- **Identifiers:**
+  - the app id is `io.github.rosarigasinos.Lunfa`; ids derived from it (test builds,
+    helpers) add a part after it, as `io.github.rosarigasinos.Lunfa.Test`;
+  - user agents, signing-key CNs and config keys use `lunfa` or `gilgamezh`.
+  **Never derive an id from Nico's real name or email domain.**
 - **Dates:** `DD/MM/YYYY` in docs.
 - **Docs style:** plain English, short sentences, tables for comparisons.
   **Keep `SPEC.md` short**; detail goes in `research/` or `docs/`.

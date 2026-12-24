@@ -660,6 +660,96 @@ mod startup {
         }
     }
 
+    /// A keyring that is locked and whose unlock prompt is dismissed, until the test
+    /// unlocks it some other way (as from the keyring's own window).
+    #[derive(Debug, Default)]
+    struct Locked {
+        unlocked: std::sync::Arc<AtomicBool>,
+        inner: MemorySecretStore,
+    }
+
+    impl SecretStore for Locked {
+        fn prompts_on_access(&self) -> bool {
+            false
+        }
+
+        async fn unlock(&self) -> Result<(), StoreError> {
+            if self.unlocked.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(StoreError::Failed("the unlock prompt was dismissed".into()))
+            }
+        }
+
+        async fn is_locked(&self) -> Result<Option<bool>, StoreError> {
+            Ok(Some(!self.unlocked.load(Ordering::SeqCst)))
+        }
+
+        async fn get(&self, name: &SecretName) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+            self.inner.get(name).await
+        }
+
+        async fn set(&self, name: &SecretName, secret: &[u8]) -> Result<(), StoreError> {
+            self.inner.set(name, secret).await
+        }
+    }
+
+    #[test]
+    fn a_locked_keyring_is_waited_on_and_startup_goes_on_once_it_is_unlocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Locked::default();
+        let unlocked = std::sync::Arc::clone(&store.unlocked);
+        let (core, events, mut rx) = start(dir.path(), store);
+        let Some(Event::StartupState {
+            state,
+            failure: Some(failure),
+            ..
+        }) = events.last()
+        else {
+            panic!("expected a failure, got {events:?}");
+        };
+        assert_eq!(*state, StartupState::Keyring);
+        assert!(
+            failure.reason.contains("unlock it and Lunfa goes on"),
+            "{failure:?}"
+        );
+
+        // No Retry: unlocking is enough.
+        unlocked.store(true, Ordering::SeqCst);
+        let after = until_ready_or_failed(&mut rx);
+        assert_eq!(
+            states(&after),
+            [
+                StartupState::Keyring,
+                StartupState::OpenDatabase,
+                StartupState::ShowCachedUi,
+                StartupState::Ready
+            ]
+        );
+        assert!(dir.path().join("acc-1").join(APP_DB_FILE).exists());
+        core.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_keyring_that_cannot_tell_if_it_is_locked_waits_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, events, mut rx) = start(dir.path(), FailsOnce::default());
+        let Some(Event::StartupState {
+            failure: Some(failure),
+            ..
+        }) = events.last()
+        else {
+            panic!("expected a failure, got {events:?}");
+        };
+        assert!(!failure.reason.contains("unlock it"), "{failure:?}");
+        // Nothing starts the step again by itself.
+        std::thread::sleep(Duration::from_millis(2_500));
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(event, Event::StartupState { .. }), "{event:?}");
+        }
+        core.shutdown().unwrap();
+    }
+
     /// Starts a core with the keyring `store` over `dir`; returns the events up to ready
     /// or a failure, and the receiver for the rest.
     fn start<S: SecretStore + 'static>(
@@ -1022,6 +1112,101 @@ mod startup {
             Event::Error { code, .. } => Some(*code),
             _ => None,
         }
+    }
+
+    /// Two accounts whose key files open with different passphrases (a change that
+    /// stopped partway): startup names the account the first one doesn't open, and the
+    /// other passphrase opens it.
+    #[test]
+    fn startup_names_the_account_a_passphrase_does_not_open() {
+        use lunfa_core::passphrase::{WRAPPED_KEY_FILE, read_wrapped_key, write_wrapped_key};
+        let dir = tempfile::tempdir().unwrap();
+        let two = || {
+            ["acc-1", "acc-2"]
+                .into_iter()
+                .map(|id| AccountSummary {
+                    id: AccountId::try_from(id).unwrap(),
+                    name: None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let start_two = || {
+            let plan = StartupPlan {
+                server: Server::Staging,
+                server_dir: dir.path().to_owned(),
+                store: NoKeyring,
+            };
+            let (core, mut events) =
+                Core::spawn_with_startup(SendAllowList::default(), Some(plan), move || {
+                    FakeBackend::with_accounts(two())
+                })
+                .unwrap();
+            let seen = until_ready_or_failed(&mut events);
+            (core, seen, events)
+        };
+        // Both made with one passphrase, then acc-2 rewrapped with another.
+        let (core, _, mut rx) = start_two();
+        let mut pushed = Vec::new();
+        let _ = ask(
+            &core,
+            &mut rx,
+            use_passphrase(1, "correct horse"),
+            &mut pushed,
+        );
+        let opened = until_ready_or_failed(&mut rx);
+        assert_eq!(
+            states(&opened).last(),
+            Some(&StartupState::Ready),
+            "{opened:?}"
+        );
+        core.shutdown().unwrap();
+        let second = dir.path().join("acc-2");
+        assert!(second.join(WRAPPED_KEY_FILE).exists());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let key = read_wrapped_key(&second, pass("correct horse"))
+                .await
+                .unwrap();
+            write_wrapped_key(&second, key, pass("battery staple"))
+                .await
+                .unwrap();
+        });
+
+        let (core, _, mut rx) = start_two();
+        let _ = ask(
+            &core,
+            &mut rx,
+            use_passphrase(2, "correct horse"),
+            &mut pushed,
+        );
+        let stopped = until_ready_or_failed(&mut rx);
+        let Some(Event::StartupState {
+            failure: Some(failure),
+            ..
+        }) = stopped.last()
+        else {
+            panic!("expected a failure: {stopped:?}");
+        };
+        assert_eq!(failure.code, ErrorCode::WrongPassphrase);
+        assert_eq!(
+            failure.account.as_ref().map(AccountId::as_str),
+            Some("acc-2")
+        );
+        let _ = ask(
+            &core,
+            &mut rx,
+            use_passphrase(3, "battery staple"),
+            &mut pushed,
+        );
+        let opened = until_ready_or_failed(&mut rx);
+        assert_eq!(
+            states(&opened).last(),
+            Some(&StartupState::Ready),
+            "{opened:?}"
+        );
+        core.shutdown().unwrap();
     }
 
     #[test]

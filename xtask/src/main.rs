@@ -15,8 +15,9 @@
 //!   the real window system.
 //!   Every screenshot also fails on a black square of 16x16 px or more: nothing in the
 //!   design is black, but a control the style couldn't draw is (#113).
-//! - `keyring-matrix [--exe PATH]` (Linux): the keyring setups people run (#80), each in
-//!   a throwaway D-Bus session, checked through `lunfa-cli --diagnose`.
+//! - `keyring-matrix [--exe PATH]`: the keyring setups people run (#80), checked through
+//!   `lunfa-cli --diagnose`. On Linux each runs in a throwaway D-Bus session; on macOS
+//!   and Windows (CI only) it checks the Keychain or Credential Manager.
 
 mod keyring;
 
@@ -95,10 +96,11 @@ enum Task {
         #[arg(long)]
         native: bool,
     },
-    /// Linux: run `lunfa-cli --diagnose` under each keyring setup from #80 (no Secret
-    /// Service, GNOME Keyring unlocked, no default collection, keyring switched under
-    /// existing data) and check what it says. Needs dbus-run-session and
-    /// gnome-keyring-daemon.
+    /// Run `lunfa-cli --diagnose` under each keyring setup from #80 and check what it
+    /// says. Linux: no Secret Service, GNOME Keyring unlocked, no default collection,
+    /// keyring switched under existing data (needs dbus-run-session and
+    /// gnome-keyring-daemon). macOS and Windows, only where `CI` is set: the Keychain or
+    /// Credential Manager answers with no prompt and keeps a key.
     KeyringMatrix {
         /// Use this lunfa-cli instead of building one.
         #[arg(long, value_name = "PATH")]
@@ -185,7 +187,10 @@ fn keyring_matrix(exe: Option<PathBuf>) -> Result<()> {
             if !status.success() {
                 bail!("building lunfa-cli failed");
             }
-            workspace_root()?.join("target/debug/lunfa-cli")
+            workspace_root()?.join(format!(
+                "target/debug/lunfa-cli{}",
+                std::env::consts::EXE_SUFFIX
+            ))
         }
     };
     keyring::matrix(&cli)
