@@ -81,7 +81,7 @@ impl AppDb {
                   WHERE u.chat = c.id AND u.from_me = 0 AND u.sent_at_ms > c.read_up_to_ms \
                     AND u.kind NOT IN ('group_update', 'call')) \
                      AS unread, \
-                 m.seq AS last_seq, m.body, a.content_type, a.voice_note, \
+                 m.seq AS last_seq, m.body, m.view_once, a.content_type, a.voice_note, \
                  coalesce(k.blocked, 0) AS blocked, c.expire_timer_s, \
                  (c.kind = 'direct' AND NOT coalesce(k.accepted, 0) AND NOT EXISTS ( \
                      SELECT 1 FROM messages s WHERE s.chat = c.id AND s.from_me = 1 \
@@ -381,7 +381,7 @@ impl AppDb {
                 concat!(
                     "SELECT m.seq, m.id, m.from_me, m.sent_at_ms, m.body, m.status, r.name, \
                          m.kind, m.edited_at_ms, m.deleted, m.quote_author, \
-                         m.expire_timer_s, m.expires_at_ms, m.timer_notice_s, \
+                         m.expire_timer_s, m.expires_at_ms, m.timer_notice_s, m.view_once, m.viewed, \
                          m.quote_sent_at_ms, m.quote_text, m.quote_has_attachments, \
                          q.id AS quote_id, qr.name AS quote_name \
                      FROM messages m LEFT JOIN recipients r ON r.id = m.author \
@@ -509,8 +509,12 @@ fn chat_summary(row: &SqliteRow) -> Result<ChatSummary, DbError> {
     let body: Option<String> = row.try_get("body")?;
     let content_type: Option<String> = row.try_get("content_type")?;
     let voice_note: Option<bool> = row.try_get("voice_note")?;
+    let view_once: Option<bool> = row.try_get("view_once")?;
     let last_message_preview =
         last_seq.and_then(|_| match body.as_deref().filter(|b| !b.trim().is_empty()) {
+            None if view_once == Some(true) => {
+                Some(crate::chat::view_once_preview(content_type.as_deref()).to_owned())
+            }
             Some(body) => Some(preview(body)),
             None => content_type
                 .map(|ct| attachment_preview(&ct, voice_note.unwrap_or(false)).to_owned()),
@@ -647,6 +651,8 @@ fn extras(row: &SqliteRow, me: Option<&str>) -> Result<MessageExtras, DbError> {
             .try_get::<Option<i64>, _>("expires_at_ms")?
             .map(|v| to_u64(v, "messages.expires_at_ms"))
             .transpose()?,
+        view_once: row.try_get("view_once")?,
+        viewed: row.try_get("viewed")?,
     })
 }
 

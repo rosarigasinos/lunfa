@@ -544,6 +544,8 @@ fn new_extras(text: &Text) -> NewExtras {
         }),
         mentions: new_mentions(&text.mentions),
         expire_timer_s: text.expire_timer_s,
+        view_once: false,
+        viewed: false,
     }
 }
 
@@ -734,6 +736,8 @@ async fn save_message(db: &AppDb, me: Aci, message: &Message) -> Result<(), Back
             extras: NewExtras {
                 kind: message.extras.kind,
                 expire_timer_s: message.extras.expire_timer_s,
+                view_once: message.extras.view_once,
+                viewed: message.extras.viewed,
                 ..NewExtras::default()
             },
         })

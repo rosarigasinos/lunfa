@@ -43,6 +43,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `set_draft` | `chat_state_saved` | Keep a chat's unsent draft on this device (empty clears it). |
 | `set_scroll_anchor` | `chat_state_saved` | Keep where a chat's timeline was left on this device (no message clears it). |
 | `load_attachment` | `attachment_data` | Load an attachment's thumbnail or whole file, in memory (base64). |
+| `open_view_once` | `view_once_opened` | Open a view-once photo or video, once (base64); then it is gone. |
 
 ## Examples
 
@@ -84,6 +85,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"set_draft","request_id":1,"account":"demo-1","chat":"chat-ana","text":"nos vemos el sáb"}
 {"type":"set_scroll_anchor","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0000","offset":-24}
 {"type":"load_attachment","request_id":1,"account":"demo-1","chat":"chat-sofia","message":"chat-sofia-0000","attachment":"sofia-sunset","variant":"thumbnail"}
+{"type":"open_view_once","request_id":1,"account":"demo-1","chat":"chat-sofia","message":"chat-sofia-0005"}
 ```
 
 Try them: `echo '<line>' | lunfa-cli session`.

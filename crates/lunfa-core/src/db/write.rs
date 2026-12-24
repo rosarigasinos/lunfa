@@ -129,6 +129,10 @@ pub struct NewExtras {
     /// A disappearing message's timer, in seconds (#38). Ours start at once; someone
     /// else's when the chat is read up to them ([`AppDb::mark_read`]).
     pub expire_timer_s: Option<u32>,
+    /// View-once media (#38).
+    pub view_once: bool,
+    /// View-once media already opened, or ours: saved without its attachments.
+    pub viewed: bool,
 }
 
 /// The message a [`NewMessage`] replies to, as the reply describes it.
@@ -395,6 +399,33 @@ impl AppDb {
             Ok((timer, version))
         })
         .transpose()
+    }
+
+    /// Marks view-once media viewed (#38) and deletes its attachments, pointers and all:
+    /// it can't be opened again. Returns false if it is unknown, not view-once or already
+    /// viewed.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written.
+    pub async fn mark_viewed(&self, message: &MessageId) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let seq: Option<i64> = sqlx::query_scalar(
+            "UPDATE messages SET viewed = 1 \
+             WHERE id = ? AND view_once = 1 AND viewed = 0 RETURNING seq",
+        )
+        .bind(message.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(seq) = seq else {
+            return Ok(false);
+        };
+        sqlx::query("DELETE FROM attachments WHERE message = ?")
+            .bind(seq)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Keeps `text` as `chat`'s unsent draft, or clears it with `None` or an empty text.
@@ -1054,7 +1085,9 @@ async fn save_message(conn: &mut SqliteConnection, message: &NewMessage) -> Resu
             .bind(message.status.map(status_str))
             .fetch_one(&mut *tx)
             .await?;
-            insert_attachments(&mut tx, seq, &message.attachments).await?;
+            if !message.extras.viewed {
+                insert_attachments(&mut tx, seq, &message.attachments).await?;
+            }
             write_extras(&mut tx, seq, &message.extras).await?;
             apply_pending(&mut tx, seq, &message.id, &message.author).await?;
             Saved::Inserted
@@ -1082,11 +1115,14 @@ async fn save_message(conn: &mut SqliteConnection, message: &NewMessage) -> Resu
             .bind(seq)
             .execute(&mut *tx)
             .await?;
-            // A deleted message takes no attachments back either.
+            // A deleted message takes no attachments back either, nor viewed view-once
+            // media.
             let has_attachments: bool = sqlx::query_scalar(
-                "SELECT deleted OR EXISTS (SELECT 1 FROM attachments WHERE message = seq) \
+                "SELECT deleted OR viewed OR ? \
+                     OR EXISTS (SELECT 1 FROM attachments WHERE message = seq) \
                  FROM messages WHERE seq = ?",
             )
+            .bind(message.extras.viewed)
             .bind(seq)
             .fetch_one(&mut *tx)
             .await?;
@@ -1421,6 +1457,13 @@ async fn write_extras(
             .await?;
         return Ok(());
     }
+    if extras.view_once || extras.viewed {
+        sqlx::query("UPDATE messages SET view_once = 1, viewed = ? WHERE seq = ?")
+            .bind(extras.viewed)
+            .bind(seq)
+            .execute(&mut **tx)
+            .await?;
+    }
     if let Some(quote) = &extras.quote {
         set_quote(tx, seq, quote).await?;
     }
@@ -1481,6 +1524,20 @@ async fn fill_extras(
     .await?;
     if deleted || extras.kind == MessageKind::TimerChange {
         return Ok(());
+    }
+    if extras.view_once || extras.viewed {
+        // Only ever adds: once viewed, it stays viewed.
+        sqlx::query("UPDATE messages SET view_once = 1, viewed = max(viewed, ?) WHERE seq = ?")
+            .bind(extras.viewed)
+            .bind(seq)
+            .execute(&mut **tx)
+            .await?;
+        if extras.viewed {
+            sqlx::query("DELETE FROM attachments WHERE message = ?")
+                .bind(seq)
+                .execute(&mut **tx)
+                .await?;
+        }
     }
     if kind == message_kind_str(MessageKind::Text) && extras.kind != MessageKind::Text {
         sqlx::query("UPDATE messages SET kind = ? WHERE seq = ?")

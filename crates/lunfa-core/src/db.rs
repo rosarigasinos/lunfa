@@ -345,7 +345,7 @@ mod tests {
     async fn a_new_database_is_created_with_the_schema() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_new(&dir).await;
-        assert_eq!(db.schema_version().await.unwrap(), 20_261_224_160_000);
+        assert_eq!(db.schema_version().await.unwrap(), 20_261_224_170_000);
         sample(&db).await;
         db.close().await;
     }
@@ -367,7 +367,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(applied, 10);
+        assert_eq!(applied, 11);
         db.close().await;
     }
 
