@@ -94,8 +94,7 @@ impl AppDb {
 }
 
 /// Why a scheduled send cut off mid-send reads as failed.
-pub(crate) const STOPPED_WHILE_SENDING: &str =
-    "Lunfa stopped while sending this, so it may have gone out: check the chat before sending it again";
+pub(crate) const STOPPED_WHILE_SENDING: &str = "Lunfa stopped while sending this, so it may have gone out: check the chat before sending it again";
 
 fn from_row(row: Row) -> Result<ScheduledSend, DbError> {
     let (id, chat, text, quote, at, state, error) = row;
@@ -154,7 +153,8 @@ mod tests {
             }
         );
         assert!(matches!(
-            db.mark_scheduled_sending(&ScheduleId::try_from("sch-2").unwrap()).await,
+            db.mark_scheduled_sending(&ScheduleId::try_from("sch-2").unwrap())
+                .await,
             Err(DbError::NotFound(_))
         ));
         db.close().await;

@@ -421,7 +421,9 @@ async fn settle(
                     code: ErrorCode::Backend,
                     message,
                     ..
-                } => format!("{message} (it may have gone out: check the chat before sending it again)"),
+                } => format!(
+                    "{message} (it may have gone out: check the chat before sending it again)"
+                ),
                 Event::Error { message, .. } => message.clone(),
                 other => format!("the send answered {}", <&str>::from(other.kind())),
             };
