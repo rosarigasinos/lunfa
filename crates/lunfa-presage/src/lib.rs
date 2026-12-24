@@ -55,6 +55,7 @@ mod mirror;
 mod mutes;
 mod receive;
 mod send;
+mod send_files;
 mod store_file;
 mod tasks;
 mod timeline;
@@ -247,6 +248,20 @@ impl Backend for PresageBackend {
         quote: &MessageId,
     ) -> Result<Message, BackendError> {
         Box::pin(PresageBackend::send_reply(self, account, chat, text, quote)).await
+    }
+
+    async fn send_files(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        files: Vec<lunfa_core::OutgoingFile>,
+        quote: Option<&MessageId>,
+    ) -> Result<Message, BackendError> {
+        Box::pin(PresageBackend::send_files(
+            self, account, chat, text, files, quote,
+        ))
+        .await
     }
 
     async fn react(

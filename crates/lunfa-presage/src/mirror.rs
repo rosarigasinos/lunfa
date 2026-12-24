@@ -46,6 +46,9 @@ pub(crate) enum Job {
 pub(crate) enum Side {
     /// A text as received, with its quote and mentions by person, not by name.
     Text(Text),
+    /// Files we just sent, uploaded: saved with their pointers, then pushed as `sent`.
+    /// Their bytes are in memory already, so they are saved as here.
+    SentFiles(Text),
     /// A reaction, edit or delete for another message.
     Change(Changed),
     /// A call to us rang or ended.
@@ -166,6 +169,13 @@ pub(crate) async fn run(
             }
         };
         let saved = match job {
+            // A send that failed is not kept, as a text whose send failed is not: it
+            // shows until the next start.
+            Job::Update(Update::MessageUpdated { message, .. })
+                if message.from_me && message.status == Some(MessageStatus::Failed) =>
+            {
+                Ok(())
+            }
             Job::Update(
                 Update::MessageAdded { message, .. } | Update::MessageUpdated { message, .. },
             )
@@ -224,6 +234,7 @@ async fn side(
             save_text(db, live.store(), names, &text).await?;
             Ok(())
         }
+        Side::SentFiles(text) => sent_files(db, live.store(), names, updates, account, &text).await,
         Side::Change(change) => {
             let Some(target) = change.target() else {
                 return Ok(());
@@ -308,6 +319,27 @@ pub(crate) async fn push_updated(
         tracing::warn!("dropped a message update: the update queue is full");
     }
     Ok(())
+}
+
+/// Saves files we sent ([`Side::SentFiles`]) and pushes their message, now `sent`.
+async fn sent_files(
+    db: &AppDb,
+    store: &SqliteStore,
+    names: &mut history::Names,
+    updates: &mpsc::Sender<Update>,
+    account: &AccountId,
+    text: &Text,
+) -> Result<(), BackendError> {
+    save_chat(db, store, &text.chat).await?;
+    save_text(db, store, names, text).await?;
+    let Some(id) = text.id() else { return Ok(()) };
+    for position in 0..text.attachments.len() {
+        let position = u32::try_from(position).unwrap_or(u32::MAX);
+        db.set_attachment_state(&id, position, AttachmentState::Ready)
+            .await
+            .map_err(db_failed)?;
+    }
+    push_updated(db, updates, account, &id).await
 }
 
 /// Remembers a call that rings, or writes how it ended into its row. Returns the row if
@@ -901,6 +933,40 @@ mod tests {
         assert_eq!(stored.pointer, Some(photo.attachments[0].pointer.clone()));
         let row = f.db.chat(&them_chat()).await.unwrap().unwrap();
         assert_eq!(row.last_message_preview.as_deref(), Some("Photo"));
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn sent_files_are_saved_ready_with_their_pointers_and_pushed_as_sent() {
+        let f = fixture().await;
+        let mut names = history::Names::default();
+        let mut d = data("asado", 2000);
+        d.attachments = vec![crate::convert::tests::photo_pointer()];
+        let sent = convert::text(
+            &content_to(aci(ME), aci(THEM), ContentBody::DataMessage(d)),
+            aci(ME),
+        )
+        .unwrap();
+        assert!(sent.from_me);
+        let (tx, mut rx) = mpsc::channel(4);
+        let account = AccountId::try_from("acc-1").unwrap();
+        sent_files(&f.db, &f.store, &mut names, &tx, &account, &sent)
+            .await
+            .unwrap();
+
+        let Some(Update::MessageUpdated { message, .. }) = rx.recv().await else {
+            panic!("pushed");
+        };
+        assert_eq!(message.status, Some(MessageStatus::Sent));
+        assert_eq!(message.text, "asado");
+        assert_eq!(message.attachments.len(), 1);
+        assert_eq!(message.attachments[0].state, AttachmentState::Ready);
+        let stored =
+            f.db.attachment(&them_chat(), &message.id, &message.attachments[0].id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(stored.pointer, Some(sent.attachments[0].pointer.clone()));
         f.close().await;
     }
 
