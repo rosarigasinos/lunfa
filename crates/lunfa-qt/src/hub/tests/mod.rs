@@ -338,6 +338,7 @@ mod files;
 mod lock;
 mod messages;
 mod notifications;
+mod requests;
 mod schedule;
 mod shortcuts;
 mod startup;
