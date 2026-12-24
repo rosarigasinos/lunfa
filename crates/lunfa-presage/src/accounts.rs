@@ -185,6 +185,9 @@ impl PresageBackend {
         let account = now.account;
         let file = self.store_file(&account);
         if now.linked || self.registered(&file).await == Some(true) {
+            // `live()` may have been dropped part way: receiving for it starts at the
+            // first command for the account (`linked()` starts it lazily), and the UI
+            // loads its chats right after Linked.
             tracing::info!(%account, "a stopped link had already linked: kept");
             return Some(AccountSummary {
                 id: account,
