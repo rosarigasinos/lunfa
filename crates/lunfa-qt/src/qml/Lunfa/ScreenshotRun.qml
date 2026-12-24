@@ -45,6 +45,10 @@ Item {
         // `--screenshot-edit-jump`: click the newest quote, start editing our last
         // message, and fail unless the quoted message lights up and the edit bar shows (#41).
         "edit-jump": (arg) => editJumpCheck.start(),
+        // `--screenshot-compose`: open the message menu on the newest message, then reply
+        // to the newest message from someone else and react to it, and fail unless the
+        // menu opened, the reply bar shows and our reaction is drawn (#36).
+        "compose": (arg) => composeCheck.start(),
         // `--screenshot-shortcuts`: open the cheat sheet.
         "shortcuts": (arg) => {
             run.shortcutsSheet.open()
@@ -170,6 +174,52 @@ Item {
                 stop()
                 run.takeScreenshot()
                 return
+            }
+            if (problem.length > 0) {
+                stop()
+                console.error(problem)
+                Qt.exit(1)
+                return
+            }
+            step += 1
+        }
+    }
+
+    // The compose check's steps: the menu, then a reply and a reaction from the demo core.
+    Timer {
+        id: composeCheck
+        property int step: 0
+        property string target: ""
+        property int waited: 0
+        interval: 300
+        repeat: true
+        onTriggered: {
+            let problem = ""
+            if (step === 0) {
+                if (!run.conversation.openMenuOnNewest())
+                    problem = "the message menu did not open"
+            } else if (step === 1) {
+                if (!run.conversation.menuOpen)
+                    problem = "the message menu closed by itself"
+                run.conversation.closeMenu()
+                target = run.conversation.replyToNewestTheirs()
+                if (target.length === 0)
+                    problem = "no message from someone else to reply to"
+                else if (run.appWindow.hub.replyingName.length === 0)
+                    problem = "the reply bar did not show"
+                else
+                    run.appWindow.hub.react(target, "👍")
+            } else {
+                if (run.conversation.ourReactionOn(target) !== "👍") {
+                    if (++waited <= 10)
+                        return
+                    problem = "our reaction on " + target + " was not drawn"
+                }
+                if (problem.length === 0) {
+                    stop()
+                    run.takeScreenshot()
+                    return
+                }
             }
             if (problem.length > 0) {
                 stop()

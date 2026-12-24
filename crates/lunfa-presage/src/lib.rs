@@ -216,6 +216,13 @@ impl Backend for PresageBackend {
         Box::pin(self.list_accounts()).await
     }
 
+    async fn link_slot(&self) -> Option<AccountId> {
+        if self.server == Server::Production {
+            return None;
+        }
+        Box::pin(self.free_slot()).await.ok()
+    }
+
     async fn link_device(
         &self,
         device_name: &str,
