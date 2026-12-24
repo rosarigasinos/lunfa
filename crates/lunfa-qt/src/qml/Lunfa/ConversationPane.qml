@@ -16,6 +16,24 @@ Rectangle {
     property string kind: ""
     property string initials: ""
     property int tint: 0
+    // Scheduled sends (#39): the open chat's ([{key, text, when, state, problem}], hub.rs
+    // chatScheduled), how many need the person, and calls into the hub.
+    property var scheduled: []
+    property int scheduledAttention: 0
+    property var scheduleOptions: function () { return ({ presets: [], days: [] }) }
+    property var scheduleSend: function (text, date, hour, minute) { return false }
+    property var scheduledFields: function (key) { return ({}) }
+    property var editScheduled: function (key, text, date, hour, minute) { return false }
+    signal sendScheduledNow(string key)
+    signal cancelScheduled(string key)
+    // Sending files (#35): the picked ones, parsed (hub.rs, pickedFiles).
+    property var pickedFiles: []
+    signal attachRequested()
+    signal fileRemoved(int index)
+    // file: URLs dropped on the chat, one per line.
+    signal filesDropped(string urls)
+    // "typing…" or "Ana is typing…" under the title; "" for nobody (#37).
+    property string typing: ""
     property bool hasOlder: false
     property bool loadingOlder: false
     property bool atLatest: true
@@ -59,6 +77,104 @@ Rectangle {
         pane.editCancelled()
         return true
     }
+
+    // Replying (the message menu's Reply, or a double click): who wrote the message and
+    // its text, "" when not replying (hub.rs, replyingName).
+    property string replyingName: ""
+    property string replyingText: ""
+    signal replyCancelled()
+    // Esc: stops replying if it is. Returns whether it was.
+    function cancelReply() {
+        if (pane.replyingName.length === 0 || pane.editingText.length > 0)
+            return false
+        pane.replyCancelled()
+        return true
+    }
+
+    // The message menu (#36). function(key) -> what it offers, parsed (hub.rs,
+    // messageActions); function(key) -> the text to copy; function(key) -> the text to
+    // edit, or "" (hub.rs, startEdit); function(key) -> bool (hub.rs, startReply).
+    property var actions: function (key) { return ({}) }
+    property var messageText: function (key) { return "" }
+    property var startEdit: function (key) { return "" }
+    property var startReply: function (key) { return false }
+    // function(older) -> the row of the message now replied to, or -1 (hub.rs, stepReply).
+    property var stepReplyTo: function (older) { return -1 }
+    // Ctrl+Up / Ctrl+Down: pick the message to reply to; it lights up in the middle.
+    function stepReply(older) {
+        const row = pane.stepReplyTo(older)
+        if (row >= 0)
+            pane.showMessage(row)
+        composer.focusField()
+    }
+    // Back to typing, after a dialog closes. Focus comes back to our window a little
+    // after the dialog's accepted/rejected, and a focus asked for before that is lost:
+    // ask again until the field has it (at most half a second).
+    function focusComposer() {
+        if (!pane.open)
+            return
+        refocusTimer.tries = 0
+        refocusTimer.restart()
+    }
+    Timer {
+        id: refocusTimer
+        property int tries: 0
+        interval: 50
+        repeat: true
+        onTriggered: {
+            composer.focusField()
+            tries += 1
+            if (composer.fieldFocused || tries >= 10)
+                stop()
+        }
+    }
+    signal reactRequested(string key, string emoji)
+    signal deleteRequested(string key, bool forEveryone)
+    // Bubbles call these through their `media` property.
+    function openMenu(key, item, x, y) {
+        messageMenu.openFor(key, pane.actions(key), item, x, y)
+    }
+    function react(key, emoji) { pane.reactRequested(key, emoji) }
+    function reply(key) {
+        if (pane.startReply(key))
+            composer.focusField()
+    }
+
+    // Screenshot checks: open the menu on the newest message. Returns whether it did.
+    function openMenuOnNewest() {
+        const item = timeline.itemAtIndex(0)
+        if (item === null)
+            return false
+        item.openMenu()
+        return messageMenu.opened || messageMenu.visible
+    }
+    // Screenshot checks: reply to the newest message from someone else. Returns its key,
+    // or "" when there was none to reply to.
+    function replyToNewestTheirs() {
+        for (let i = 0; i < timeline.count; ++i) {
+            const item = timeline.itemAtIndex(i)
+            if (item === null)
+                break
+            if (!item.mine && !item.isEvent && pane.startReply(item.key))
+                return item.key
+        }
+        return ""
+    }
+    // Screenshot checks: our reaction's emoji on loaded message `key`, or "".
+    function ourReactionOn(key) {
+        for (let i = 0; i < timeline.count; ++i) {
+            const item = timeline.itemAtIndex(i)
+            if (item === null)
+                break
+            if (item.key !== key)
+                continue
+            const mine = item.reactions.find(r => r.mine)
+            return mine === undefined ? "" : mine.emoji
+        }
+        return ""
+    }
+    readonly property bool menuOpen: messageMenu.opened
+    function closeMenu() { messageMenu.close() }
 
     // Screenshot checks: start editing our last message, as Up does. Returns whether it did.
     function editLastMessage() { return composer.startEditLast() }
@@ -253,6 +369,46 @@ Rectangle {
             noteToSelf: pane.kind === "note_to_self"
         }
 
+        // 🕓 N: this chat's scheduled messages; red when one was missed or failed.
+        Rectangle {
+            id: scheduledChip
+            anchors { right: parent.right; rightMargin: 14; verticalCenter: parent.verticalCenter }
+            visible: pane.scheduled.length > 0
+            width: chipLabel.implicitWidth + 18
+            height: 28
+            radius: 14
+            color: pane.scheduledAttention > 0 ? Theme.dangerSoft : Theme.field
+            Accessible.role: Accessible.Button
+            Accessible.name: qsTr("%n scheduled message(s)", "", pane.scheduled.length)
+            Accessible.onPressAction: scheduledPanel.open()
+
+            Text {
+                id: chipLabel
+                anchors.centerIn: parent
+                text: "🕓 " + pane.scheduled.length
+                color: pane.scheduledAttention > 0 ? Theme.danger : Theme.text
+                font.pixelSize: Theme.fontSmall
+            }
+            MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: scheduledPanel.open()
+            }
+
+            ScheduledPanel {
+                id: scheduledPanel
+                x: parent.width - width
+                y: parent.height + 8
+                items: pane.scheduled
+                onSendNowRequested: (key) => { pane.sendScheduledNow(key); scheduledPanel.close() }
+                onDeleteRequested: (key) => pane.cancelScheduled(key)
+                onEditRequested: (key) => {
+                    scheduledPanel.close()
+                    scheduleDialog.openEdit(key, pane.scheduleOptions(), pane.scheduledFields(key))
+                }
+            }
+        }
+
         Column {
             anchors { left: headerAvatar.right; leftMargin: 10; right: timerButton.left; rightMargin: 14; verticalCenter: parent.verticalCenter }
             spacing: 1
@@ -269,9 +425,14 @@ Rectangle {
 
             Text {
                 visible: text.length > 0
-                text: pane.kind === "group" ? qsTr("Group") : ""
-                color: Theme.secondary
+                text: pane.typing.length > 0 ? pane.typing : pane.kind === "group" ? qsTr("Group") : ""
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                width: parent.width
+                color: pane.typing.length > 0 ? Theme.accent : Theme.secondary
                 font.pixelSize: Theme.fontSmall
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
             }
         }
 
@@ -279,7 +440,7 @@ Rectangle {
         // yet (the core can't change a group's timer).
         Button {
             id: timerButton
-            anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
+            anchors { right: scheduledChip.visible ? scheduledChip.left : parent.right; rightMargin: scheduledChip.visible ? 4 : 10; verticalCenter: parent.verticalCenter }
             visible: pane.kind !== "group"
             width: visible ? implicitWidth : 0
             flat: true
@@ -372,6 +533,15 @@ Rectangle {
             case Qt.Key_End:
                 currentIndex = 0
                 positionViewAtBeginning()
+                break
+            case Qt.Key_Menu:
+                if (currentItem !== null)
+                    currentItem.openMenu()
+                break
+            case Qt.Key_F10:
+                if (!(event.modifiers & Qt.ShiftModifier) || currentItem === null)
+                    return
+                currentItem.openMenu()
                 break
             case Qt.Key_Return:
             case Qt.Key_Enter: {
@@ -643,14 +813,139 @@ Rectangle {
         height: pane.open ? implicitHeight : 0
         onDraftEdited: (text, cursor) => pane.draftEdited(text, cursor)
         editingText: pane.editingText
+        onScheduleRequested: (text) => {
+            if (text.trim().length === 0) {
+                pane.showError(qsTr("Type the message to schedule first."))
+                return
+            }
+            scheduleDialog.openNew(pane.scheduleOptions())
+        }
+        pickedFiles: pane.pickedFiles
+        onAttachRequested: pane.attachRequested()
+        onFileRemoved: (index) => pane.fileRemoved(index)
         editLast: pane.editLast
         onEditCancelled: pane.editCancelled()
+        replyingName: pane.replyingName
+        replyingText: pane.replyingText
+        onReplyCancelled: pane.replyCancelled()
         // After a send, show the bottom, where the message appears.
         send: function (text) {
             const taken = pane.send(text)
             if (taken)
                 Qt.callLater(timeline.positionViewAtBeginning)
             return taken
+        }
+    }
+
+    ScheduleDialog {
+        id: scheduleDialog
+        submit: function (text, date, hour, minute) {
+            if (scheduleDialog.editing)
+                return pane.editScheduled(scheduleDialog.key, text, date, hour, minute)
+            const taken = pane.scheduleSend(composer.text, date, hour, minute)
+            if (taken)
+                composer.clear()
+            return taken
+        }
+    }
+
+    // Files dropped anywhere on an open chat are picked for the next send.
+    DropArea {
+        anchors.fill: parent
+        enabled: pane.open
+        onEntered: (drag) => { drag.accepted = drag.hasUrls }
+        onDropped: (drop) => {
+            if (!drop.hasUrls)
+                return
+            pane.filesDropped(drop.urls.map(u => u.toString()).join("\n"))
+            drop.acceptProposedAction()
+            composer.focusField()
+        }
+        Rectangle {
+            anchors.fill: parent
+            visible: parent.containsDrag
+            color: Qt.alpha(Theme.accent, 0.12)
+            border.color: Theme.accent
+            border.width: 2
+            Text {
+                anchors.centerIn: parent
+                text: qsTr("Drop files to send them")
+                color: Theme.accent
+                font.pixelSize: Theme.fontTitle
+            }
+        }
+    }
+
+    MessageMenu {
+        id: messageMenu
+        onReactRequested: (key, emoji) => pane.react(key, emoji)
+        onReplyRequested: (key) => pane.reply(key)
+        onCopyRequested: (key) => {
+            const text = pane.messageText(key)
+            if (text.length === 0)
+                return
+            clipboard.text = text
+            clipboard.selectAll()
+            clipboard.copy()
+            clipboard.text = ""
+        }
+        onEditRequested: (key) => composer.beginEdit(pane.startEdit(key))
+        onDeleteRequested: (key) => {
+            deleteDialog.key = key
+            deleteDialog.forEveryone = pane.actions(key).delete_for_everyone === true
+            deleteDialog.open()
+        }
+    }
+
+    // QML has no clipboard API: a hidden field copies for the menu's Copy text.
+    TextEdit {
+        id: clipboard
+        visible: false
+        textFormat: TextEdit.PlainText
+    }
+
+    // Delete…: for me, or for everyone when Signal still allows it (Signal Desktop's
+    // dialog has the same two choices).
+    Dialog {
+        id: deleteDialog
+        property string key: ""
+        property bool forEveryone: false
+        anchors.centerIn: parent
+        modal: true
+        width: 440
+        padding: 20
+        topPadding: 8
+        title: qsTr("Delete message?")
+        background: Rectangle {
+            color: Theme.header
+            radius: 8
+            border.color: Theme.divider
+        }
+        Label {
+            width: deleteDialog.availableWidth
+            wrapMode: Text.Wrap
+            color: Theme.text
+            font.pixelSize: Theme.fontBody
+            text: deleteDialog.forEveryone
+                ? qsTr("Delete it only on your devices, or for everyone in this chat.")
+                : qsTr("It goes from your devices. The others in the chat still have it.")
+        }
+        footer: DialogButtonBox {
+            Button {
+                text: qsTr("Cancel")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            Button {
+                text: qsTr("Delete for me")
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                onClicked: pane.deleteRequested(deleteDialog.key, false)
+            }
+            Button {
+                visible: deleteDialog.forEveryone
+                text: qsTr("Delete for everyone")
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                onClicked: pane.deleteRequested(deleteDialog.key, true)
+            }
         }
     }
 
@@ -663,9 +958,15 @@ Rectangle {
         timeline.pendingRestore = null
         timeline.pendingJump = -1
         pane.flashKey = ""
+        scheduleDialog.close()
+        messageMenu.close()
+        deleteDialog.close()
         composer.clear()
-        if (pane.open)
-            composer.focusField()
+        // Later: when the first chat opens, `open` and the composer's `visible` still read
+        // false here, and a hidden field can't take the focus (#187 QA: the keys went to
+        // the chat search after a click on a chat).
+        if (chatId.length > 0)
+            Qt.callLater(composer.focusField)
     }
 
     // ---------------------------------------------------------------- no chat open

@@ -51,6 +51,33 @@ impl ChatLocalState {
     }
 }
 
+/// The chat-list query, ending with `$tail` (a `WHERE` or an `ORDER BY`): one row per
+/// chat, with its unread count, newest message and that message's first attachment.
+macro_rules! chat_rows {
+    ($tail:literal) => {
+        concat!(
+            "SELECT c.id, c.kind, c.title, c.last_activity_ms, c.muted_until_ms, c.draft, \
+                 c.scroll_message, c.scroll_offset_px, \
+                 (SELECT count(*) FROM messages u \
+                  WHERE u.chat = c.id AND u.from_me = 0 AND u.sent_at_ms > c.read_up_to_ms \
+                    AND u.kind NOT IN ('group_update', 'call')) \
+                     AS unread, \
+                 m.seq AS last_seq, m.body, m.view_once, a.content_type, a.voice_note, \
+                 coalesce(k.blocked, 0) AS blocked, c.expire_timer_s, \
+                 (c.kind = 'direct' AND NOT coalesce(k.accepted, 0) AND NOT EXISTS ( \
+                     SELECT 1 FROM messages s WHERE s.chat = c.id AND s.from_me = 1 \
+                       AND s.kind != 'group_update')) AS request \
+             FROM chats c \
+             LEFT JOIN chat_consent k ON k.chat = c.id \
+             LEFT JOIN messages m ON m.seq = ( \
+                 SELECT seq FROM messages WHERE chat = c.id \
+                 ORDER BY sent_at_ms DESC, seq DESC LIMIT 1) \
+             LEFT JOIN attachments a ON a.message = m.seq AND a.position = 0 ",
+            $tail
+        )
+    };
+}
+
 /// The name shown for someone the database has no name for.
 const UNKNOWN_NAME: &str = "Unknown";
 
@@ -74,28 +101,9 @@ impl AppDb {
     /// [`DbError::Sql`] if the database cannot be read, or holds a value schema 1 does not
     /// allow.
     pub async fn chats(&self) -> Result<Vec<ChatSummary>, DbError> {
-        let rows = sqlx::query(
-            "SELECT c.id, c.kind, c.title, c.last_activity_ms, c.muted_until_ms, c.draft, \
-                 c.scroll_message, c.scroll_offset_px, \
-                 (SELECT count(*) FROM messages u \
-                  WHERE u.chat = c.id AND u.from_me = 0 AND u.sent_at_ms > c.read_up_to_ms \
-                    AND u.kind NOT IN ('group_update', 'call')) \
-                     AS unread, \
-                 m.seq AS last_seq, m.body, m.view_once, a.content_type, a.voice_note, \
-                 coalesce(k.blocked, 0) AS blocked, c.expire_timer_s, \
-                 (c.kind = 'direct' AND NOT coalesce(k.accepted, 0) AND NOT EXISTS ( \
-                     SELECT 1 FROM messages s WHERE s.chat = c.id AND s.from_me = 1 \
-                       AND s.kind != 'group_update')) AS request \
-             FROM chats c \
-             LEFT JOIN chat_consent k ON k.chat = c.id \
-             LEFT JOIN messages m ON m.seq = ( \
-                 SELECT seq FROM messages WHERE chat = c.id \
-                 ORDER BY sent_at_ms DESC, seq DESC LIMIT 1) \
-             LEFT JOIN attachments a ON a.message = m.seq AND a.position = 0 \
-             ORDER BY c.last_activity_ms DESC, c.id",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = sqlx::query(chat_rows!("ORDER BY c.last_activity_ms DESC, c.id"))
+            .fetch_all(&self.pool)
+            .await?;
         rows.iter().map(chat_summary).collect()
     }
 
@@ -246,8 +254,13 @@ impl AppDb {
     ///
     /// As [`AppDb::chats`].
     pub async fn chat(&self, id: &ChatId) -> Result<Option<ChatSummary>, DbError> {
-        // The list is small (one row per chat), and this keeps one query for the row.
-        Ok(self.chats().await?.into_iter().find(|chat| chat.id == *id))
+        // Only this chat's row: counting every chat's unread messages grows with the
+        // whole history, and mark_read asks for a row each time.
+        let row = sqlx::query(chat_rows!("WHERE c.id = ?"))
+            .bind(id.as_str())
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(chat_summary).transpose()
     }
 
     /// The newest `limit` messages from others in `chat` sent after `after_ms` and up to
@@ -320,6 +333,20 @@ impl AppDb {
         let chat = ChatId::try_from(chat).map_err(|_| corrupt("messages.chat"))?;
         let (messages, _) = self.page(&chat, Window::From(sent_at, seq), 1).await?;
         Ok(messages.into_iter().next())
+    }
+
+    /// Whether `message` is view-once media (#38), opened or not. False for an unknown
+    /// message.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read.
+    pub async fn is_view_once(&self, message: &MessageId) -> Result<bool, DbError> {
+        let found: Option<bool> = sqlx::query_scalar("SELECT view_once FROM messages WHERE id = ?")
+            .bind(message.as_str())
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(found.unwrap_or(false))
     }
 
     /// One attachment of a message in `chat`, with the backend's pointer to fetch it;

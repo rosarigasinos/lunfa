@@ -559,23 +559,16 @@ pub async fn dispatch<B: Backend>(
             chat,
             message,
         } => match backend.open_view_once(&account, &chat, &message).await {
-            Ok(bytes) => {
-                if u64::try_from(bytes.data.len()).unwrap_or(u64::MAX) > ATTACHMENT_DATA_MAX_BYTES {
-                    return Event::Error {
-                        request_id: Some(request_id),
-                        code: ErrorCode::TooLarge,
-                        message: format!("view-once media over {ATTACHMENT_DATA_MAX_BYTES} bytes"),
-                    };
-                }
-                Event::ViewOnceOpened {
-                    request_id,
-                    account,
-                    chat,
-                    message,
-                    content_type: bytes.content_type,
-                    data: crate::base64::encode(&bytes.data),
-                }
-            }
+            // No size check here: by now the backend has forgotten the media, so it must
+            // refuse what is too large itself, before marking it viewed.
+            Ok(bytes) => Event::ViewOnceOpened {
+                request_id,
+                account,
+                chat,
+                message,
+                content_type: bytes.content_type,
+                data: crate::base64::encode(&bytes.data),
+            },
             Err(err) => backend_error(request_id, err),
         },
     }
@@ -1739,6 +1732,8 @@ async fn run_commands<B: Backend, S: SecretStore>(
             }
             continue;
         }
+        // A new account whose database was opened before its link (#28).
+        let mut tried_first: Option<AccountId> = None;
         let event = match command {
             Command::GetStartupState { request_id } => startup.progress.event(Some(request_id)),
             Command::UsePassphrase {
@@ -1816,6 +1811,14 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 answer
             }
             command => {
+                // A new account's database (and so its key) comes before the link, so the
+                // backend's own store is encrypted from its first write (#28).
+                if matches!(command, Command::LinkDevice { .. })
+                    && let Some(account) = backend.link_slot().await
+                {
+                    startup.open_linked(backend, &account, events, cancel).await;
+                    tried_first = Some(account);
+                }
                 // Progress must not wait on a slow reader inside the command, so it is
                 // queued without waiting; the queue holds EVENT_QUEUE events and progress
                 // is rare.
@@ -1841,7 +1844,10 @@ async fn run_commands<B: Backend, S: SecretStore>(
         if !send(events, cancel, event).await {
             break;
         }
-        if let Some(account) = linked {
+        // Not again if it was tried before the link and failed: that was said once.
+        if let Some(account) = linked
+            && tried_first.as_ref() != Some(&account)
+        {
             startup.open_linked(backend, &account, events, cancel).await;
         }
     }
@@ -1992,7 +1998,9 @@ async fn load_attachment<B: Backend>(
 }
 
 impl<S: SecretStore> Startup<S> {
-    /// Opens a just-linked account's app database and hands it to the backend, so
+    /// Opens a new account's app database and hands it and its store key to the backend:
+    /// before the link when the backend names the slot ([`Backend::link_slot`]), so its
+    /// store is encrypted from the start, and again right after (a no-op then), so
     /// history that arrives with the link (Link & Sync) has somewhere to go. A failure is
     /// pushed as an error with no request id; the account stays linked.
     async fn open_linked<B: Backend>(

@@ -233,8 +233,18 @@ async fn drop_blocked(live: &Handle, content: &Content, me: Aci) {
 /// Gives the mirror what an update can't carry. Never waits: when the mirror is behind
 /// (or not running, with no app database), the item is dropped and logged.
 fn hand_over(live: &Handle, item: mirror::Side) {
-    if live.side.try_send(item).is_err() {
-        tracing::debug!("the app database mirror is not taking changes; one was dropped");
+    match live.side.try_send(item) {
+        Ok(()) => {}
+        // No app database for this account (it didn't open): nothing to keep in step.
+        Err(_) if live.app_db.borrow().is_none() => {
+            tracing::debug!("no app database mirror; a change was not kept");
+        }
+        Err(_) => {
+            tracing::warn!(
+                "the app database mirror is behind; a change was dropped (texts come back \
+                 with the next start's copy, reactions, edits and deletes don't)"
+            );
+        }
     }
 }
 
@@ -282,6 +292,10 @@ async fn apply_other(
         if status != MessageStatus::Read || live.manager.settings().read_receipts {
             hand_over(live, mirror::Side::Receipt(status, from, ids));
         }
+        return true;
+    }
+    if let Some(opened) = crate::view_once::opened_elsewhere(content, live.me) {
+        hand_over(live, mirror::Side::ViewedElsewhere(opened));
         return true;
     }
     let removed = convert::deleted_for_me(content, live.me);

@@ -85,6 +85,22 @@ pub(crate) fn list_time(clock: &dyn Clock, ms: u64) -> String {
     }
 }
 
+/// When a scheduled send goes: `Today, 20:00`, `Tomorrow, 09:00`, else `Mon 28 Dec,
+/// 09:00` (with the year when it isn't this year's).
+pub(crate) fn schedule_time(clock: &dyn Clock, ms: u64) -> String {
+    let (Some(when), Some(today)) = (clock.local(ms), today(clock)) else {
+        return String::new();
+    };
+    let time = when.strftime("%H:%M");
+    match days_before(when.date(), today) {
+        0 => format!("Today, {time}"),
+        -1 => format!("Tomorrow, {time}"),
+        1 => format!("Yesterday, {time}"),
+        _ if when.year() == today.year() => format!("{}, {time}", when.strftime("%a %-d %b")),
+        _ => format!("{}, {time}", when.strftime("%a %-d %b %Y")),
+    }
+}
+
 /// The header above a day's first message: `Today`, `Yesterday`, `2 December`, or
 /// `2 December 2025` for another year.
 pub(crate) fn day_label(clock: &dyn Clock, ms: u64) -> String {
@@ -260,5 +276,12 @@ pub(crate) mod tests {
         assert_eq!(unread_badge(998), "998");
         assert_eq!(unread_badge(999), "999+", "999 is the cap: maybe more");
         assert_eq!(unread_badge(5000), "999+");
+    }
+
+    #[test]
+    fn schedule_times_name_the_day() {
+        assert_eq!(schedule_time(&CLOCK, NOW + 7 * HOUR), "Today, 20:00");
+        assert_eq!(schedule_time(&CLOCK, NOW + 20 * HOUR), "Tomorrow, 09:00");
+        assert_eq!(schedule_time(&CLOCK, NOW + 2 * DAY), "Tue 8 Dec, 13:00");
     }
 }
