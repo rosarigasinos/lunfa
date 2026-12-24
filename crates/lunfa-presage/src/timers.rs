@@ -5,11 +5,24 @@
 //! [`MessageKind::TimerChange`] notice, and the app database the chat's new timer.
 //!
 //! Only one-to-one chats for now: a group's timer is a group change.
+//!
+//! presage gives each message we send the chat's timer from its store, at the version
+//! it keeps there. Its store learns timers only from live messages, while Link & Sync
+//! brings each chat's timer and version into the app database. [`reconcile`] carries
+//! the newer of the two each way, before every send and whenever the mirror saves a
+//! chat, so our first sends after linking keep the chat's timer at its version: a lower
+//! version would be ignored by the other side, and the message would never disappear
+//! there. It never makes up a new version: that would tell the other person we changed
+//! the timer.
 
+use lunfa_core::db::AppDb;
 use lunfa_core::{
     AccountId, BackendError, ChatId, Message, MessageExtras, MessageKind, MessageStatus,
 };
+use presage::libsignal_service::protocol::ServiceId;
 use presage::proto::DataMessage;
+use presage::store::{ContentsStore as _, Thread};
+use presage_store_sqlite::SqliteStore;
 
 use crate::convert::{self, Chat, EXPIRATION_TIMER_UPDATE};
 use crate::{PresageBackend, mirror, now_ms};
@@ -35,10 +48,11 @@ impl PresageBackend {
             .await?;
         tracing::info!(%account, on = seconds.is_some(), "set a chat's timer");
         let notice = notice(&live, chat, seconds, sent_at_ms)?;
-        if let Some(db) = self.readable_db(account)
-            && let Err(err) = db.set_chat_timer(chat, seconds).await
+        if let Some(db) = live.app_db.borrow().clone()
+            && let Chat::Direct(person) = recipient.chat
         {
-            tracing::warn!(%account, error = %err, "could not save a chat's timer");
+            // presage moved the timer to its next version as it sent: take both.
+            reconcile(live.store(), &db, person).await;
         }
         self.push(lunfa_core::Update::MessageAdded {
             account: account.clone(),
@@ -55,6 +69,65 @@ impl PresageBackend {
         .await;
         self.queue_mirror(account, mirror::Job::Sent(notice));
         Ok(())
+    }
+}
+
+/// Carries the 1:1 chat's timer with `person` between presage's store and the app
+/// database, whichever has the newer version, and returns it (`None` when off).
+///
+/// On a tie the app database's wins when presage's says off: presage gives the
+/// contacts it makes from the Storage Service version 2 with no timer, a version it
+/// made up, while ours came from the phone. Failures are logged: the timer stays as each
+/// side had it.
+pub(crate) async fn reconcile(store: &SqliteStore, db: &AppDb, person: ServiceId) -> Option<u32> {
+    let thread = Thread::Contact(person);
+    let ours = store.expire_timer(&thread).await.ok().flatten();
+    let (store_timer, store_version) = ours.unwrap_or((0, 0));
+    let store_timer = (store_timer > 0).then_some(store_timer);
+    let Some(chat) = Chat::Direct(person).id() else {
+        return store_timer;
+    };
+    let kept = db.chat_timer(&chat).await.unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "could not read a chat's timer");
+        None
+    });
+    let Some((timer, version)) = kept else {
+        return store_timer;
+    };
+    let newer = version > store_version
+        || (version == store_version && store_timer.is_none() && timer.is_some());
+    if !newer {
+        if let Err(err) = db.set_chat_timer(&chat, store_timer, store_version).await {
+            tracing::warn!(error = %err, "could not save a chat's timer");
+        }
+        return store_timer;
+    }
+    if timer != store_timer || version != store_version {
+        give_store(store, person, timer, version).await;
+    }
+    timer
+}
+
+/// Sets the contact's timer in presage's store. presage's own `update_expire_timer`
+/// skips a tie, which [`reconcile`] needs. presage keeps a timer only for a contact it
+/// has saved; without one the next reconcile tries again.
+async fn give_store(store: &SqliteStore, person: ServiceId, timer: Option<u32>, version: u32) {
+    let mut store = store.clone();
+    let contact = match store.contact_by_id(&person).await {
+        Ok(Some(contact)) => contact,
+        Ok(None) => return,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not read a contact for its timer");
+            return;
+        }
+    };
+    let contact = presage::model::contacts::Contact {
+        expire_timer: timer.unwrap_or(0),
+        expire_timer_version: version,
+        ..contact
+    };
+    if let Err(err) = store.save_contact(&contact).await {
+        tracing::warn!(error = %err, "could not give presage a chat's timer");
     }
 }
 

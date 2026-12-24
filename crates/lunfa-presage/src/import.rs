@@ -285,6 +285,19 @@ impl Importer<'_> {
         if let Some(until) = chat.mute_until_ms.filter(|ms| *ms > 0) {
             self.batch().await?.set_muted(&id, Some(until)).await?;
         }
+        // The timer at its version (#38), so our first sends keep it: presage's store
+        // takes it from here before each send ([`crate::timers::reconcile`]). Only 1:1
+        // chats' timers are kept yet.
+        if matches!(target, Chat::Direct(_)) {
+            let timer = chat
+                .expiration_timer_ms
+                .map(|ms| u32::try_from(ms / 1000).unwrap_or(u32::MAX))
+                .filter(|s| *s > 0);
+            self.batch()
+                .await?
+                .set_chat_timer(&id, timer, chat.expire_timer_version)
+                .await?;
+        }
         self.report.chats = self.report.chats.saturating_add(1);
         self.chats.insert(chat.id, (target, id));
         Ok(())
@@ -883,6 +896,12 @@ mod proto {
         /// Until when it's muted (ms since the epoch); `i64::MAX` for "always".
         #[prost(uint64, optional, tag = "6")]
         pub(super) mute_until_ms: Option<u64>,
+        /// Its disappearing-message timer, in ms; not set or 0 for off.
+        #[prost(uint64, optional, tag = "5")]
+        pub(super) expiration_timer_ms: Option<u64>,
+        /// Signal's version of that timer (#38).
+        #[prost(uint32, tag = "10")]
+        pub(super) expire_timer_version: u32,
     }
 
     #[derive(Clone, PartialEq, prost::Message)]

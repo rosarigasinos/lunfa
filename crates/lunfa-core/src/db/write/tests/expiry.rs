@@ -187,11 +187,16 @@ async fn a_timer_notice_reads_back_with_its_timer_and_words() {
         notice.extras.expire_timer_s = timer;
         db.save_message(&notice).await.unwrap();
     }
-    assert!(db.set_chat_timer(&chat, Some(3600)).await.unwrap());
+    assert!(db.set_chat_timer(&chat, Some(3600), 2).await.unwrap());
     assert!(
-        !db.set_chat_timer(&chat, Some(3600)).await.unwrap(),
+        !db.set_chat_timer(&chat, Some(3600), 2).await.unwrap(),
         "no change"
     );
+    assert!(
+        !db.set_chat_timer(&chat, None, 1).await.unwrap(),
+        "an older version is stale"
+    );
+    assert_eq!(db.chat_timer(&chat).await.unwrap(), Some((Some(3600), 2)));
     let row = db.chat(&chat).await.unwrap().unwrap();
     assert_eq!(row.expire_timer_s, Some(3600));
     // Notices never count as unread.
@@ -210,7 +215,7 @@ async fn a_timer_notice_reads_back_with_its_timer_and_words() {
     );
     assert_eq!(ours.extras.expire_timer_s, None);
     assert_eq!(ours.text, "You turned off disappearing messages");
-    assert!(db.set_chat_timer(&chat, None).await.unwrap());
+    assert!(db.set_chat_timer(&chat, None, 3).await.unwrap());
     assert_eq!(db.chat(&chat).await.unwrap().unwrap().expire_timer_s, None);
     db.close().await;
 }

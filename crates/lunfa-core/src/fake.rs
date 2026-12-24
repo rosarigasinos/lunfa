@@ -18,6 +18,10 @@
 //! reconnects it and delivers a short backlog while `catching_up`, then goes back to
 //! `connected`. The live demo does this by itself every [`DEMO_DROP_EVERY`], so the UI
 //! can show the offline and catching-up states without pulling a cable.
+//!
+//! Disappearing messages (#38): a chat's timer can be set, and our sends then carry it,
+//! but the demo keeps no app database, so nothing is ever removed when it runs out, and
+//! the contacts' replies carry no timer.
 
 mod media;
 

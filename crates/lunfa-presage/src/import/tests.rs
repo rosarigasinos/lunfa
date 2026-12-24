@@ -901,3 +901,4 @@ fn attachments_on_the_transit_cdn_keep_where_they_are_and_how_to_check_them() {
 // Kept after the other tests (and edits' mod line), so PRs touch different places.
 mod calls;
 mod requests;
+mod timers;
