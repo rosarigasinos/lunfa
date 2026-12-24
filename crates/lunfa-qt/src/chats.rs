@@ -334,6 +334,8 @@ pub(crate) mod tests {
             muted_until_ms: None,
             draft: None,
             scroll_anchor: None,
+            request: false,
+            blocked: false,
         }
     }
 

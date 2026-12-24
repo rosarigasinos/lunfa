@@ -21,7 +21,9 @@ use crate::api::{
     SEND_FILES_TOTAL_MAX_BYTES, StartupFailure, StartupState, TEXT_MAX_CHARS,
 };
 use crate::app_lock::{Accounts, LockError, MemoryLock};
-use crate::backend::{Backend, BackendError, BackendErrorKind, CatchUp, OutgoingFile, Update};
+use crate::backend::{
+    Backend, BackendError, BackendErrorKind, CatchUp, ChatResponse, OutgoingFile, Update,
+};
 use crate::chat::ATTACHMENT_DATA_MAX_BYTES;
 use crate::chat::{ChatId, Message, MessageId, content_type_for};
 use crate::db::AppDb;
@@ -209,7 +211,7 @@ pub async fn dispatch<B: Backend>(
             quote,
         } => {
             if let Some(refused) =
-                check_outgoing(backend, allow, request_id, &account, &chat, &text)
+                check_outgoing(backend, allow, request_id, &account, &chat, &text).await
             {
                 return refused;
             }
@@ -252,7 +254,8 @@ pub async fn dispatch<B: Backend>(
                     format!("a caption has at most {TEXT_MAX_CHARS} characters"),
                 );
             }
-            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat) {
+            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat).await
+            {
                 return refused;
             }
             let read = match tokio::task::spawn_blocking(move || read_files(&files)).await {
@@ -292,7 +295,7 @@ pub async fn dispatch<B: Backend>(
             text,
         } => {
             if let Some(refused) =
-                check_outgoing(backend, allow, request_id, &account, &chat, &text)
+                check_outgoing(backend, allow, request_id, &account, &chat, &text).await
             {
                 return refused;
             }
@@ -322,7 +325,8 @@ pub async fn dispatch<B: Backend>(
                     format!("emoji must be 1 to {REACTION_MAX_CHARS} characters, no spaces"),
                 );
             }
-            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat) {
+            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat).await
+            {
                 return refused;
             }
             match backend
@@ -345,7 +349,8 @@ pub async fn dispatch<B: Backend>(
             for_everyone,
         } => {
             if for_everyone
-                && let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat)
+                && let Some(refused) =
+                    check_allowed(backend, allow, request_id, &account, &chat).await
             {
                 return refused;
             }
@@ -363,6 +368,26 @@ pub async fn dispatch<B: Backend>(
                 Err(err) => backend_error(request_id, err),
             }
         }
+        Command::AcceptChat {
+            request_id,
+            account,
+            chat,
+        } => respond(backend, request_id, account, chat, ChatResponse::Accept).await,
+        Command::BlockChat {
+            request_id,
+            account,
+            chat,
+        } => respond(backend, request_id, account, chat, ChatResponse::Block).await,
+        Command::UnblockChat {
+            request_id,
+            account,
+            chat,
+        } => respond(backend, request_id, account, chat, ChatResponse::Unblock).await,
+        Command::DeleteChat {
+            request_id,
+            account,
+            chat,
+        } => respond(backend, request_id, account, chat, ChatResponse::Delete).await,
         Command::SetTyping {
             request_id,
             account,
@@ -371,11 +396,15 @@ pub async fn dispatch<B: Backend>(
         } => {
             // Refused quietly: the UI sends this on every key press.
             let allowed = backend.server().is_none() || allow.allows(&chat);
-            let sent = if allowed {
-                backend.set_typing(&account, &chat, typing).await
-            } else {
+            let sent = if !allowed {
                 tracing::debug!(%account, %chat, "typing not sent: not on the send allow-list");
                 Ok(())
+            } else if let Some(why) = backend.closed_to_sends(&account, &chat).await {
+                // A message request or a blocked chat (#208).
+                tracing::debug!(%account, %chat, why, "typing not sent");
+                Ok(())
+            } else {
+                backend.set_typing(&account, &chat, typing).await
             };
             match sent {
                 Ok(()) => Event::TypingSent {
@@ -601,9 +630,44 @@ async fn load_window<B: Backend>(
     }
 }
 
+/// Answers a chat (#208) and names the answer after the response.
+async fn respond<B: Backend>(
+    backend: &B,
+    request_id: RequestId,
+    account: AccountId,
+    chat: ChatId,
+    response: ChatResponse,
+) -> Event {
+    if let Err(err) = backend.respond_to_chat(&account, &chat, response).await {
+        return backend_error(request_id, err);
+    }
+    match response {
+        ChatResponse::Accept => Event::ChatAccepted {
+            request_id,
+            account,
+            chat,
+        },
+        ChatResponse::Block => Event::ChatBlocked {
+            request_id,
+            account,
+            chat,
+        },
+        ChatResponse::Unblock => Event::ChatUnblocked {
+            request_id,
+            account,
+            chat,
+        },
+        ChatResponse::Delete => Event::ChatDeleted {
+            request_id,
+            account,
+            chat,
+        },
+    }
+}
+
 /// The checks every outgoing text passes before the backend sees it: the text rules, and
 /// the send allow-list for a backend that talks to a server. `Some` is the refusal.
-fn check_outgoing<B: Backend>(
+async fn check_outgoing<B: Backend>(
     backend: &B,
     allow: &SendAllowList,
     request_id: RequestId,
@@ -617,18 +681,26 @@ fn check_outgoing<B: Backend>(
             format!("text must be 1 to {TEXT_MAX_CHARS} characters, not only spaces"),
         ));
     }
-    check_allowed(backend, allow, request_id, account, chat)
+    check_allowed(backend, allow, request_id, account, chat).await
 }
 
 /// Refuses an outgoing change to a chat the send allow-list (the testing guard) doesn't
 /// name. Only real servers are guarded: the fake sends nothing anywhere.
-pub(crate) fn check_allowed<B: Backend>(
+pub(crate) async fn check_allowed<B: Backend>(
     backend: &B,
     allow: &SendAllowList,
     request_id: RequestId,
     account: &AccountId,
     chat: &ChatId,
 ) -> Option<Event> {
+    // A message request or a blocked chat takes nothing from us (#208).
+    if let Some(why) = backend.closed_to_sends(account, chat).await {
+        return Some(Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::NotAllowed,
+            message: why.to_owned(),
+        });
+    }
     if backend.server().is_some() && !allow.allows(chat) {
         tracing::warn!(%account, %chat, "send refused by the allow-list");
         return Some(Event::Error {
@@ -740,6 +812,7 @@ fn pushed(update: Update) -> Event {
             chat,
             message,
         },
+        Update::ChatRemoved { account, chat } => Event::ChatRemoved { account, chat },
         Update::Typing {
             account,
             chat,

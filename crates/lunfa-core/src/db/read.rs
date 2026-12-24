@@ -498,6 +498,8 @@ fn chat_summary(row: &SqliteRow) -> Result<ChatSummary, DbError> {
             .transpose()?,
         draft: row.try_get("draft")?,
         scroll_anchor: scroll_anchor(row)?,
+        request: false,
+        blocked: false,
     })
 }
 

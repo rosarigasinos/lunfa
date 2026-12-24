@@ -403,6 +403,7 @@ impl Backend for PresageBackend {
             | Update::HistoryImport { .. }
             | Update::AccountUpdated { .. }
             | Update::MessageRemoved { .. }
+            | Update::ChatRemoved { .. }
             | Update::Typing { .. } => {}
         }
         update

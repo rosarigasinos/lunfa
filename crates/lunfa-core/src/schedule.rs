@@ -505,7 +505,9 @@ async fn check<B: Backend>(
             SCHEDULE_MIN_AHEAD_MS / 1000
         ));
     }
-    if let Some(refused) = crate::engine::check_allowed(backend, allow, request_id, account, chat) {
+    if let Some(refused) =
+        crate::engine::check_allowed(backend, allow, request_id, account, chat).await
+    {
         return Some(refused);
     }
     check_account(backend, request_id, account).await

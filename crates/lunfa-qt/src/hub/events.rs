@@ -120,7 +120,14 @@ impl UiHub {
             | Event::ScheduledSends { .. }
             | Event::ScheduleCancelled { .. }
             | Event::ScheduledSent { .. }
-            | Event::ScheduledUpdated { .. } => {}
+            | Event::ScheduledUpdated { .. }
+            // Message requests (#208): the request bar is UI work still to come. The
+            // chat_updated push redraws the row.
+            | Event::ChatAccepted { .. }
+            | Event::ChatBlocked { .. }
+            | Event::ChatUnblocked { .. }
+            | Event::ChatDeleted { .. }
+            | Event::ChatRemoved { .. } => {}
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {

@@ -10,6 +10,20 @@ use crate::db::{AppDb, DbKey};
 use crate::ids::AccountId;
 use crate::server::Server;
 
+/// How we answer a chat ([`Backend::respond_to_chat`]), as Signal's message request
+/// responses do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatResponse {
+    /// Accept a message request.
+    Accept,
+    /// Block the person.
+    Block,
+    /// Unblock them.
+    Unblock,
+    /// Delete the chat from this device.
+    Delete,
+}
+
 /// What kind of failure a [`BackendError`] is, so the core can pick the right
 /// [`ErrorCode`](crate::ErrorCode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +204,13 @@ pub enum Update {
         account: AccountId,
         /// The row as it is now.
         chat: ChatSummary,
+    },
+    /// A chat left this device: deleted here or on another of our devices (#208).
+    ChatRemoved {
+        /// Whose.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
     },
     /// A history import moved on; see [`Event::HistoryImport`](crate::Event::HistoryImport).
     HistoryImport {
@@ -581,6 +602,35 @@ pub trait Backend {
     /// The default never returns: a backend with nothing to push.
     async fn next_update(&self) -> Update {
         std::future::pending().await
+    }
+
+    /// Why nothing may be sent to `chat` now, if so: it is a message request not yet
+    /// accepted, or blocked (#208). The core asks before every send, reply, edit,
+    /// reaction, delete for everyone and schedule, and answers `not_allowed` with this.
+    /// The default is `None`: a backend with no requests.
+    async fn closed_to_sends(&self, account: &AccountId, chat: &ChatId) -> Option<&'static str> {
+        let _ = (account, chat);
+        None
+    }
+
+    /// Answers a chat (#208): accept a message request, block or unblock its person, or
+    /// delete it from this device. Pushes what changed ([`crate::Event::ChatUpdated`],
+    /// or [`crate::Event::ChatRemoved`] for a delete) before returning.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendError`] `not_found` for an unknown chat; `unsupported` by default, and
+    /// for groups.
+    async fn respond_to_chat(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        response: ChatResponse,
+    ) -> Result<(), BackendError> {
+        let _ = (account, chat, response);
+        Err(BackendError::unsupported(
+            "message requests are not built for this backend",
+        ))
     }
 
     /// Hands the backend `account`'s open app database, once the core has opened it: at

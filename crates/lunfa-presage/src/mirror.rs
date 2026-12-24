@@ -250,6 +250,7 @@ pub(crate) async fn run(
                 | Update::HistoryImport { .. }
                 | Update::AccountUpdated { .. }
                 | Update::MessageRemoved { .. }
+                | Update::ChatRemoved { .. }
                 | Update::Typing { .. },
             ) => Ok(()),
         };

@@ -300,6 +300,47 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         for_everyone: bool,
     },
+    /// Accept a message request (#208): they get read receipts, typing and our profile
+    /// from now on, and our other devices are told. Pushes [`Event::ChatUpdated`] with
+    /// `request` false. Accepting a chat that is no request changes nothing.
+    AcceptChat {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat: a direct chat (groups come with group sending).
+        chat: ChatId,
+    },
+    /// Block the person in a direct chat: nothing goes to them, and our other devices are
+    /// told. The chat stays, pushed as [`Event::ChatUpdated`] with `blocked` true (and
+    /// `request` false).
+    BlockChat {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat: a direct chat (groups come with group sending).
+        chat: ChatId,
+    },
+    /// Unblock them again: pushes [`Event::ChatUpdated`] with `blocked` false.
+    UnblockChat {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat: a direct chat (groups come with group sending).
+        chat: ChatId,
+    },
+    /// Delete a chat and its messages from this device (and, for a message request, from
+    /// our other devices too). Pushes [`Event::ChatRemoved`].
+    DeleteChat {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat: a direct chat (groups come with group sending).
+        chat: ChatId,
+    },
     /// Say whether we are typing in a chat. Send `typing: true` on every edit of a
     /// non-empty composer: the core throttles it (Signal's "started" goes out at most every
     /// [`TYPING_REFRESH_MS`] per chat). Send `typing: false` when the composer empties or
@@ -538,6 +579,10 @@ impl Command {
             | Self::EditText { request_id, .. }
             | Self::React { request_id, .. }
             | Self::DeleteMessage { request_id, .. }
+            | Self::AcceptChat { request_id, .. }
+            | Self::BlockChat { request_id, .. }
+            | Self::UnblockChat { request_id, .. }
+            | Self::DeleteChat { request_id, .. }
             | Self::SetTyping { request_id, .. }
             | Self::ScheduleSend { request_id, .. }
             | Self::ListScheduled { request_id, .. }
@@ -749,6 +794,42 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         for_everyone: bool,
     },
+    /// Answer to [`Command::AcceptChat`].
+    ChatAccepted {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+    },
+    /// Answer to [`Command::BlockChat`].
+    ChatBlocked {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+    },
+    /// Answer to [`Command::UnblockChat`].
+    ChatUnblocked {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+    },
+    /// Answer to [`Command::DeleteChat`]; [`Event::ChatRemoved`] is pushed before it.
+    ChatDeleted {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+    },
     /// Answer to [`Command::SetTyping`].
     TypingSent {
         /// From the command.
@@ -872,6 +953,14 @@ pub enum Event {
         /// Which message.
         message: MessageId,
     },
+    /// Pushed: a chat is gone from this device (deleted here or on another of our
+    /// devices). Drop its row and close it if open.
+    ChatRemoved {
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+    },
     /// Pushed: someone started or stopped typing in a chat. The core pushes
     /// `typing: false` itself when they stop, send a message, go quiet for
     /// [`TYPING_TIMEOUT_MS`], or our connection drops, so the UI needs no timer. In a group
@@ -922,6 +1011,10 @@ impl Event {
             | Self::MessageEdited { request_id, .. }
             | Self::Reacted { request_id, .. }
             | Self::MessageDeleted { request_id, .. }
+            | Self::ChatAccepted { request_id, .. }
+            | Self::ChatBlocked { request_id, .. }
+            | Self::ChatUnblocked { request_id, .. }
+            | Self::ChatDeleted { request_id, .. }
             | Self::TypingSent { request_id, .. }
             | Self::Scheduled { request_id, .. }
             | Self::ScheduledSends { request_id, .. }
@@ -938,6 +1031,7 @@ impl Event {
             | Self::MessageAdded { .. }
             | Self::MessageUpdated { .. }
             | Self::MessageRemoved { .. }
+            | Self::ChatRemoved { .. }
             | Self::Typing { .. }
             | Self::ScheduledSent { .. }
             | Self::ScheduledUpdated { .. }
@@ -1236,6 +1330,22 @@ impl CommandKind {
                 "Delete a message for us, or one of ours for everyone (within 24 hours).",
                 EventKind::MessageDeleted,
             ),
+            Self::AcceptChat => (
+                "Accept a message request: they get receipts, typing and our profile from now on.",
+                EventKind::ChatAccepted,
+            ),
+            Self::BlockChat => (
+                "Block the person in a direct chat; the chat stays, marked blocked.",
+                EventKind::ChatBlocked,
+            ),
+            Self::UnblockChat => (
+                "Unblock the person in a direct chat.",
+                EventKind::ChatUnblocked,
+            ),
+            Self::DeleteChat => (
+                "Delete a chat and its messages from this device (chat_removed is pushed).",
+                EventKind::ChatDeleted,
+            ),
             Self::SetTyping => (
                 "Say whether we are typing in a chat (the core throttles it).",
                 EventKind::TypingSent,
@@ -1376,6 +1486,26 @@ impl CommandKind {
                 chat: example_chat(),
                 message: MessageId::new_unchecked(crate::fake::DEMO_EDITABLE_MESSAGE),
                 for_everyone: true,
+            },
+            Self::AcceptChat => Command::AcceptChat {
+                request_id,
+                account: example_account(),
+                chat: ChatId::new_unchecked(crate::fake::DEMO_REQUEST_CHAT),
+            },
+            Self::BlockChat => Command::BlockChat {
+                request_id,
+                account: example_account(),
+                chat: ChatId::new_unchecked(crate::fake::DEMO_REQUEST_CHAT),
+            },
+            Self::UnblockChat => Command::UnblockChat {
+                request_id,
+                account: example_account(),
+                chat: ChatId::new_unchecked(crate::fake::DEMO_REQUEST_CHAT),
+            },
+            Self::DeleteChat => Command::DeleteChat {
+                request_id,
+                account: example_account(),
+                chat: ChatId::new_unchecked(crate::fake::DEMO_REQUEST_CHAT),
             },
             Self::SetTyping => Command::SetTyping {
                 request_id,

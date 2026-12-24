@@ -225,6 +225,8 @@ impl PresageBackend {
             muted_until_ms: None,
             draft: None,
             scroll_anchor: None,
+            request: false,
+            blocked: false,
         };
         live.fill_local(&mut row).await;
         if self
