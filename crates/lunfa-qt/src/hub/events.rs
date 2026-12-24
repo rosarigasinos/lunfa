@@ -127,7 +127,9 @@ impl UiHub {
             | Event::ChatBlocked { .. }
             | Event::ChatUnblocked { .. }
             | Event::ChatDeleted { .. }
-            | Event::ChatRemoved { .. } => {}
+            | Event::ChatRemoved { .. }
+            // Chat timers (#38): the picker is UI work still to come; chat_updated redraws.
+            | Event::ChatTimerSet { .. } => {}
             // The new unread count arrives as chat_updated: the badge changes only then.
             Event::MarkedRead { request_id, .. } => {
                 if let Some(Pending::MarkRead { .. }) = self.pending.get(&request_id) {

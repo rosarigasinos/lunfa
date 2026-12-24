@@ -172,3 +172,45 @@ async fn a_message_saved_before_timers_gets_one_later() {
     );
     db.close().await;
 }
+
+#[tokio::test]
+async fn a_timer_notice_reads_back_with_its_timer_and_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = with_chat(&dir).await;
+    let chat = chat_id("aci:ana");
+    for (mut notice, timer) in [
+        (from_ana(10, None), Some(3600)),
+        (mine(20, Some(MessageStatus::Sent)), None),
+    ] {
+        notice.body = None;
+        notice.extras.kind = MessageKind::TimerChange;
+        notice.extras.expire_timer_s = timer;
+        db.save_message(&notice).await.unwrap();
+    }
+    assert!(db.set_chat_timer(&chat, Some(3600)).await.unwrap());
+    assert!(
+        !db.set_chat_timer(&chat, Some(3600)).await.unwrap(),
+        "no change"
+    );
+    let row = db.chat(&chat).await.unwrap().unwrap();
+    assert_eq!(row.expire_timer_s, Some(3600));
+    // Notices never count as unread.
+    assert_eq!(row.unread_count, 0);
+    let page = db.messages(&chat, None, 10).await.unwrap();
+    let [theirs, ours] = page.messages.as_slice() else {
+        panic!("two notices");
+    };
+    assert_eq!(theirs.extras.kind, MessageKind::TimerChange);
+    assert_eq!(theirs.extras.expire_timer_s, Some(3600));
+    assert_eq!(theirs.extras.expires_at_ms, None, "no timer of its own");
+    assert!(
+        theirs.text.ends_with("set disappearing messages to 1 hour"),
+        "{}",
+        theirs.text
+    );
+    assert_eq!(ours.extras.expire_timer_s, None);
+    assert_eq!(ours.text, "You turned off disappearing messages");
+    assert!(db.set_chat_timer(&chat, None).await.unwrap());
+    assert_eq!(db.chat(&chat).await.unwrap().unwrap().expire_timer_s, None);
+    db.close().await;
+}

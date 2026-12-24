@@ -357,6 +357,24 @@ pub enum Command {
         /// Typing now, or stopped.
         typing: bool,
     },
+    /// Set a chat's disappearing-message timer (#38): `seconds` from 1 to
+    /// [`CHAT_TIMER_MAX_S`], or `None` to turn it off. The answer is
+    /// [`Event::ChatTimerSet`], after [`Event::ChatUpdated`] and the chat's
+    /// [`MessageKind::TimerChange`](crate::MessageKind::TimerChange) notice
+    /// ([`Event::MessageAdded`]) are pushed. Our other devices and the other person get
+    /// it as Signal sends it. Message requests and blocked chats answer `not_allowed`;
+    /// groups answer `unsupported` for now.
+    SetChatTimer {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// The new timer, in seconds; `None` turns it off.
+        #[serde(default)]
+        seconds: Option<u32>,
+    },
     /// Schedule a text for later (#39). Lunfa sends it itself at `send_at_ms`, while it
     /// runs: Signal's servers can't hold it. The answer is [`Event::Scheduled`]; when it
     /// goes out, [`Event::ScheduledSent`] is pushed with the message. A send that comes due
@@ -503,6 +521,11 @@ pub const EDIT_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 /// How long after sending a message [`Command::DeleteMessage`] may still delete it for
 /// everyone: 24 hours, Signal's limit.
 pub const DELETE_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
+/// The longest disappearing-message timer a chat takes, in seconds: four weeks, as
+/// Signal's apps offer.
+pub const CHAT_TIMER_MAX_S: u32 = 4 * 7 * 24 * 60 * 60;
+/// The timer the registry's example sets: one week.
+const CHAT_TIMER_EXAMPLE_S: u32 = 7 * 24 * 60 * 60;
 /// The longest emoji [`Command::React`] accepts, in characters (code points). Any one
 /// emoji fits, the longest family and couple sequences with skin tones included (10 to
 /// 15); a sentence doesn't.
@@ -584,6 +607,7 @@ impl Command {
             | Self::UnblockChat { request_id, .. }
             | Self::DeleteChat { request_id, .. }
             | Self::SetTyping { request_id, .. }
+            | Self::SetChatTimer { request_id, .. }
             | Self::ScheduleSend { request_id, .. }
             | Self::ListScheduled { request_id, .. }
             | Self::EditScheduled { request_id, .. }
@@ -830,6 +854,18 @@ pub enum Event {
         /// From the command.
         chat: ChatId,
     },
+    /// Answer to [`Command::SetChatTimer`]: set, and told to the chat.
+    ChatTimerSet {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// The timer now, in seconds; `None` when off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seconds: Option<u32>,
+    },
     /// Answer to [`Command::SetTyping`].
     TypingSent {
         /// From the command.
@@ -1017,6 +1053,7 @@ impl Event {
             | Self::ChatUnblocked { request_id, .. }
             | Self::ChatDeleted { request_id, .. }
             | Self::TypingSent { request_id, .. }
+            | Self::ChatTimerSet { request_id, .. }
             | Self::Scheduled { request_id, .. }
             | Self::ScheduledSends { request_id, .. }
             | Self::ScheduleCancelled { request_id, .. }
@@ -1351,6 +1388,10 @@ impl CommandKind {
                 "Say whether we are typing in a chat (the core throttles it).",
                 EventKind::TypingSent,
             ),
+            Self::SetChatTimer => (
+                "Set or turn off a chat's disappearing-message timer.",
+                EventKind::ChatTimerSet,
+            ),
             Self::ScheduleSend => (
                 "Schedule a text for later; Lunfa sends it while running (scheduled_sent is pushed then).",
                 EventKind::Scheduled,
@@ -1513,6 +1554,12 @@ impl CommandKind {
                 account: example_account(),
                 chat: example_chat(),
                 typing: true,
+            },
+            Self::SetChatTimer => Command::SetChatTimer {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                seconds: Some(CHAT_TIMER_EXAMPLE_S),
             },
             Self::ScheduleSend => Command::ScheduleSend {
                 request_id,

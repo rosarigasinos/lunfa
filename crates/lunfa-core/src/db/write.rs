@@ -356,6 +356,36 @@ impl AppDb {
         set_muted(&mut conn, chat, until_ms).await
     }
 
+    /// Keeps `chat`'s disappearing-message timer (#38), `None` for off. Returns whether
+    /// it changed.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::NotFound`] if the chat is not saved; [`DbError::Sql`] if the database
+    /// cannot be written.
+    pub async fn set_chat_timer(
+        &self,
+        chat: &ChatId,
+        timer_s: Option<u32>,
+    ) -> Result<bool, DbError> {
+        let timer = timer_s.filter(|t| *t > 0).map(i64::from);
+        let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chats WHERE id = ?)")
+            .bind(chat.as_str())
+            .fetch_one(&self.pool)
+            .await?;
+        if !known {
+            return Err(DbError::NotFound("chat"));
+        }
+        let done = sqlx::query(
+            "UPDATE chats SET expire_timer_s = ?1 WHERE id = ?2 AND expire_timer_s IS NOT ?1",
+        )
+        .bind(timer)
+        .bind(chat.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     /// Keeps `text` as `chat`'s unsent draft, or clears it with `None` or an empty text.
     ///
     /// # Errors
@@ -1328,6 +1358,15 @@ async fn write_extras(
         .bind(seq)
         .execute(&mut **tx)
         .await?;
+    if extras.kind == MessageKind::TimerChange {
+        // The new timer, not one of its own.
+        sqlx::query("UPDATE messages SET timer_notice_s = ? WHERE seq = ?")
+            .bind(i64::from(extras.expire_timer_s.unwrap_or(0)))
+            .bind(seq)
+            .execute(&mut **tx)
+            .await?;
+        return Ok(());
+    }
     if let Some(quote) = &extras.quote {
         set_quote(tx, seq, quote).await?;
     }
@@ -1386,7 +1425,7 @@ async fn fill_extras(
     .bind(seq)
     .fetch_one(&mut **tx)
     .await?;
-    if deleted {
+    if deleted || extras.kind == MessageKind::TimerChange {
         return Ok(());
     }
     if kind == message_kind_str(MessageKind::Text) && extras.kind != MessageKind::Text {
@@ -1480,7 +1519,8 @@ pub(super) fn message_kind_str(kind: MessageKind) -> &'static str {
     match kind {
         MessageKind::Text => "text",
         MessageKind::Sticker => "sticker",
-        MessageKind::GroupUpdate => "group_update",
+        // A timer notice is a group change row with `timer_notice_s` (schema 10).
+        MessageKind::GroupUpdate | MessageKind::TimerChange => "group_update",
         MessageKind::Call => "call",
         MessageKind::StoryReply => "story_reply",
     }

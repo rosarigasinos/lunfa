@@ -368,6 +368,36 @@ pub async fn dispatch<B: Backend>(
                 Err(err) => backend_error(request_id, err),
             }
         }
+        Command::SetChatTimer {
+            request_id,
+            account,
+            chat,
+            seconds,
+        } => {
+            if seconds.is_some_and(|s| s == 0 || s > crate::CHAT_TIMER_MAX_S) {
+                return Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::InvalidCommand,
+                    message: format!(
+                        "a timer is 1 to {} seconds, or none to turn it off",
+                        crate::CHAT_TIMER_MAX_S
+                    ),
+                };
+            }
+            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat).await
+            {
+                return refused;
+            }
+            match backend.set_chat_timer(&account, &chat, seconds).await {
+                Ok(()) => Event::ChatTimerSet {
+                    request_id,
+                    account,
+                    chat,
+                    seconds,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
         Command::AcceptChat {
             request_id,
             account,

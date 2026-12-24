@@ -227,6 +227,7 @@ impl PresageBackend {
             scroll_anchor: None,
             request: false,
             blocked: false,
+            expire_timer_s: None,
         };
         live.fill_local(&mut row).await;
         // We just wrote there: not a request, even before the mirror saves our message

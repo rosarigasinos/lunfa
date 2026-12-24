@@ -797,6 +797,13 @@ impl FakeBackend {
             .iter_mut()
             .find(|c| &c.account == account && &c.summary.id == chat)
             .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        // The chat's timer, as Signal gives every message (#38). Ours run from sending.
+        let mut message = message;
+        if let Some(timer) = c.summary.expire_timer_s {
+            message.extras.expire_timer_s = Some(timer);
+            message.extras.expires_at_ms =
+                Some(message.sent_at_ms.saturating_add(u64::from(timer) * 1000));
+        }
         c.messages.push(message.clone());
         touch(&mut c.summary, &message);
         let row = c.summary.clone();
@@ -1342,6 +1349,58 @@ impl Backend for FakeBackend {
         Ok(())
     }
 
+    async fn set_chat_timer(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        seconds: Option<u32>,
+    ) -> Result<(), BackendError> {
+        self.check_account(account)?;
+        let notice = Message {
+            id: self.new_message_id(),
+            chat: chat.clone(),
+            from_me: true,
+            sender_name: None,
+            text: crate::chat::timer_change_text(None, seconds),
+            sent_at_ms: self.now_ms(),
+            status: Some(MessageStatus::Sent),
+            attachments: Vec::new(),
+            extras: MessageExtras {
+                kind: MessageKind::TimerChange,
+                expire_timer_s: seconds,
+                ..MessageExtras::default()
+            },
+        };
+        let mut chats = self.chats.borrow_mut();
+        let c = chats
+            .iter_mut()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        if c.summary.kind == ChatKind::Group {
+            return Err(BackendError::unsupported(
+                "setting a group's timer is not built yet",
+            ));
+        }
+        c.summary.expire_timer_s = seconds;
+        c.messages.push(notice.clone());
+        touch(&mut c.summary, &notice);
+        let row = c.summary.clone();
+        drop(chats);
+        for update in [
+            Update::MessageAdded {
+                account: account.clone(),
+                message: notice,
+            },
+            Update::ChatUpdated {
+                account: account.clone(),
+                chat: row,
+            },
+        ] {
+            self.schedule(Duration::ZERO, Pending::Ready(Box::new(update)));
+        }
+        Ok(())
+    }
+
     async fn closed_to_sends(&self, account: &AccountId, chat: &ChatId) -> Option<&'static str> {
         let chats = self.chats.borrow();
         let c = chats
@@ -1730,6 +1789,7 @@ fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
         scroll_anchor: None,
         request: false,
         blocked: false,
+        expire_timer_s: None,
     }
 }
 
