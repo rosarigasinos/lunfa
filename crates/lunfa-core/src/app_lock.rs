@@ -129,7 +129,7 @@ impl<S: SecretStore> Accounts<'_, S> {
             remove_all(&written);
             return Err(err);
         }
-        self.put_in_place()?;
+        self.put_in_place(&keyring)?;
         // Every account now opens from its key file: remove every keyring copy, the
         // ones a half-done earlier try left too.
         let mut left = Vec::new();
@@ -207,7 +207,8 @@ impl<S: SecretStore> Accounts<'_, S> {
                 return Err(err);
             }
         }
-        self.put_in_place()
+        let ids: Vec<&AccountId> = keys.iter().map(|(id, _)| id).collect();
+        self.put_in_place(&ids)
     }
 
     /// Turns the lock off: the keys go back into the keyring.
@@ -260,15 +261,14 @@ impl<S: SecretStore> Accounts<'_, S> {
         Ok(keys)
     }
 
-    /// Renames every `key.wrapped.next` over its key file.
-    fn put_in_place(&self) -> Result<(), LockError> {
+    /// Renames the `key.wrapped.next` this call wrote for each of `ids` over its key
+    /// file. Only those: a `key.wrapped.next` an earlier try left behind may be wrapped
+    /// with another passphrase, and must never replace a key file.
+    fn put_in_place(&self, ids: &[&AccountId]) -> Result<(), LockError> {
         let mut failed = Vec::new();
         let mut done = 0;
-        for id in &self.ids {
+        for &id in ids {
             let next = self.file(id, NEXT);
-            if !next.exists() {
-                continue;
-            }
             match std::fs::rename(&next, self.file(id, WRAPPED_KEY_FILE)) {
                 Ok(()) => {
                     done += 1;
@@ -281,7 +281,7 @@ impl<S: SecretStore> Accounts<'_, S> {
             (true, _) => Ok(()),
             // Nothing moved: as if it never started.
             (false, 0) => {
-                let nexts: Vec<_> = self.ids.iter().map(|id| self.file(id, NEXT)).collect();
+                let nexts: Vec<_> = ids.iter().map(|id| self.file(id, NEXT)).collect();
                 remove_all(&nexts);
                 Err(LockError::Passphrase(PassphraseError::BadFile(
                     "the key files could not be put in place",

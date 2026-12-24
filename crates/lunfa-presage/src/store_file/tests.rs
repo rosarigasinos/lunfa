@@ -137,3 +137,27 @@ async fn the_diagnose_check_names_each_store_state() {
     assert!(!leftover.failed(), "{leftover}");
     assert!(leftover.to_string().contains("interrupted"), "{leftover}");
 }
+
+#[tokio::test]
+async fn a_store_another_lunfa_has_open_is_left_plain() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = plain_store(dir.path()).await;
+    // Another Lunfa (a second window, or lunfa-cli) receiving on the same account: its
+    // writes would go to the file being renamed away and then removed.
+    let other = PresageBackend::open_store_file(&StoreFile::plain(path.clone()))
+        .await
+        .unwrap();
+    assert!(!other.is_registered().await);
+
+    let err = encrypt(&path, &key()).await.unwrap_err();
+    assert!(err.to_string().contains("open"), "{err}");
+    assert_eq!(state(&path).unwrap(), State::Plain);
+    assert!(!sibling(&path, PLAIN).exists());
+    assert!(!sibling(&path, ENCRYPTING).exists());
+    // The other one still works on the store it has.
+    assert!(!other.is_registered().await);
+    presage::store::Store::close(&other).await.unwrap();
+
+    // Once it has closed, the next try encrypts it.
+    assert!(encrypt(&path, &key()).await.unwrap());
+}
