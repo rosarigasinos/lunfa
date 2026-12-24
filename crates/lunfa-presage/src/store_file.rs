@@ -135,7 +135,9 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Removes `path` and SQLite's `-wal`, `-shm` and `-journal` files beside it, if any.
-pub(crate) fn remove_db(path: &Path) {
+/// Returns whether none is left (a file still open on Windows can't be removed).
+pub(crate) fn remove_db(path: &Path) -> bool {
+    let mut removed = true;
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
@@ -143,8 +145,10 @@ pub(crate) fn remove_db(path: &Path) {
             && err.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(error = %err, "could not remove a leftover store file");
+            removed = false;
         }
     }
+    removed
 }
 
 /// Finishes or undoes a migration a crash interrupted, before the store is opened:

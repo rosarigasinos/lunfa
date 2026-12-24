@@ -1,4 +1,4 @@
-// A message's time and, for ours, its ticks.
+// A message's time and, for ours, its ticks. ⏱ when it disappears (#38).
 import QtQuick
 
 Row {
@@ -7,10 +7,19 @@ Row {
     property string time: ""
     property string status: ""
     property bool mine: false
+    property bool disappears: false
     // Drawn on a picture's dark pill: white text.
     property bool onPicture: false
 
     spacing: 4
+
+    Text {
+        visible: meta.disappears
+        text: "⏱"
+        color: meta.onPicture ? "white" : (meta.mine ? Theme.secondaryMine : Theme.secondary)
+        font.pixelSize: Theme.fontSmall - 1
+        Accessible.name: qsTr("Disappears")
+    }
 
     Text {
         text: meta.time

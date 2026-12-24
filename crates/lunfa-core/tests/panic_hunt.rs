@@ -88,7 +88,11 @@ proptest! {
                     CommandKind::DiscardTelegramImport,
                 ]
                 .contains(&kind)
-                    && matches!(event, Event::Error { code: ErrorCode::Unavailable, .. })),
+                    && matches!(event, Event::Error { code: ErrorCode::Unavailable, .. }))
+                // Links run beside the loop in the running core: dispatch alone has none
+                // to cancel.
+                || (kind == CommandKind::CancelLink
+                    && matches!(event, Event::Error { code: ErrorCode::NotFound, .. })),
             "{:?} got {:?}", kind, event
         );
     }

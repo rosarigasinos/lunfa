@@ -45,6 +45,16 @@ use crate::timeline::{LOCAL_ID_PREFIX, Timeline};
 enum Pending {
     Ping(Instant),
     ListChats,
+    /// Changing the open chat's disappearing-message timer (#38).
+    ChatTimer,
+    /// Opening a view-once photo (#38).
+    ViewOnce,
+    /// The shown account's read-receipt list (#85).
+    GetReceipts,
+    /// A change to it.
+    SetReceipts,
+    /// Accept, block, unblock or delete the open chat (#208).
+    ChatAction(requests::ChatAction),
     /// The shown account's connection state.
     ConnectionState,
     /// Show log.
@@ -137,11 +147,15 @@ mod files;
 mod lock;
 mod messages;
 mod notifications;
+mod receipts;
+mod requests;
 mod schedule;
 mod shortcuts;
 mod startup;
 mod telegram;
+mod timer;
 mod typing;
+mod view_once;
 mod voice;
 
 use notifications::NoNotifier;
@@ -160,6 +174,8 @@ pub(crate) struct UiHub {
     account_ids: Vec<AccountId>,
     /// The accounts' profile names, for those the core knows (#109).
     account_names: HashMap<AccountId, String>,
+    /// Why an account didn't open (startup went on without it), for the rail.
+    account_problems: HashMap<AccountId, String>,
     /// The shown account's chats.
     chats: ChatList,
     /// The other accounts' chats, kept current for their unread counts and notifications.
@@ -227,6 +243,10 @@ pub(crate) struct UiHub {
     picked: Vec<files::Picked>,
     /// The chat the picked files are for.
     picked_chat: Option<ChatId>,
+    /// The picked photo or video goes as view-once media (#38).
+    picked_once: bool,
+    /// What's picked can go as view-once: one photo or video, in a one-to-one chat.
+    picked_once_allowed: bool,
     /// The chat we told we are typing in (#37), if any.
     typing_to: Option<typing::TypingTo>,
     /// Who is typing to us, per chat.
@@ -276,6 +296,19 @@ pub(crate) struct UiHub {
     current_chat_tint: i32,
     current_chat_badge: String,
     current_chat_muted: bool,
+    /// The open chat's disappearing-message timer in seconds, 0 when off (#38), and in
+    /// words ("1 week", "" when off).
+    current_chat_timer: i32,
+    /// The read-receipt lists (#85), by account, once the core has answered.
+    receipts: HashMap<AccountId, receipts::Receipts>,
+    /// The open chat's ✓✓ switch: "on", "off", or "" when the list doesn't matter
+    /// there (Signal's setting on or unknown, a group, Note to Self).
+    current_chat_receipts: String,
+    /// What the settings screen says about read receipts.
+    read_receipts_note: String,
+    current_chat_timer_text: String,
+    /// What stands in for the composer in the open chat: "request", "blocked" or "".
+    current_chat_gate: String,
     current_chat_typing: String,
     has_older: bool,
     loading_older: bool,
@@ -327,6 +360,8 @@ pub(crate) struct UiHub {
     viewer_height: i32,
     /// The blurhash's colour, for the frame before anything has loaded.
     viewer_color: String,
+    /// The viewer shows a view-once photo (#38): no Save, and it's gone once closed.
+    viewer_once: bool,
 
     /// Where voice notes play (voice.rs): the sound card, or a fake in tests.
     speaker: Box<dyn crate::voice::Speaker>,
@@ -394,6 +429,7 @@ impl UiHub {
             account: None,
             account_ids: Vec::new(),
             account_names: HashMap::new(),
+            account_problems: HashMap::new(),
             chats: ChatList::default(),
             others: HashMap::new(),
             timeline: Timeline::default(),
@@ -425,6 +461,8 @@ impl UiHub {
             schedules_told: HashSet::new(),
             picked: Vec::new(),
             picked_chat: None,
+            picked_once: false,
+            picked_once_allowed: false,
             typing_to: None,
             typists: HashMap::new(),
             editing: None,
@@ -465,6 +503,12 @@ impl UiHub {
             current_chat_tint: 0,
             current_chat_badge: String::new(),
             current_chat_muted: false,
+            current_chat_timer: 0,
+            receipts: HashMap::new(),
+            current_chat_receipts: String::new(),
+            read_receipts_note: String::new(),
+            current_chat_timer_text: String::new(),
+            current_chat_gate: String::new(),
             current_chat_typing: String::new(),
             has_older: false,
             loading_older: false,
@@ -505,6 +549,7 @@ impl UiHub {
             viewer_width: 0,
             viewer_height: 0,
             viewer_color: String::new(),
+            viewer_once: false,
             speaker: Box::new(crate::voice::DeviceSpeaker::default()),
             voice: None,
             voice_durations: HashMap::new(),
@@ -718,6 +763,36 @@ impl UiHub {
         Member = current_chat_muted,
         Notify = current_chat_changed
     );
+    // Read receipts for a few people (#85): the open chat's ✓✓ switch ("on", "off", ""
+    // when it doesn't apply) and the settings screen's note.
+    qproperty!(
+        "currentChatReceipts",
+        Member = current_chat_receipts,
+        Notify = receipts_changed
+    );
+    qproperty!(
+        "readReceiptsNote",
+        Member = read_receipts_note,
+        Notify = receipts_changed
+    );
+    // The open chat's disappearing-message timer (#38): seconds (0 off), and in words.
+    qproperty!(
+        "currentChatTimer",
+        Member = current_chat_timer,
+        Notify = current_chat_changed
+    );
+    qproperty!(
+        "currentChatTimerText",
+        Member = current_chat_timer_text,
+        Notify = current_chat_changed
+    );
+    // A message request ("request") or a blocked chat ("blocked"): a bar with what to do
+    // stands in for the composer (#208). "" otherwise.
+    qproperty!(
+        "currentChatGate",
+        Member = current_chat_gate,
+        Notify = current_chat_changed
+    );
     // The open chat's scheduled sends (#39), soonest first, as JSON: [{key, text, when,
     // state ("waiting", "missed", "failed"), problem}]; how many; and how many need the
     // person (missed or failed).
@@ -774,6 +849,14 @@ impl UiHub {
     qproperty!(
         "pickedFiles",
         Member = picked_files,
+        Notify = picked_changed
+    );
+    // The picked photo or video goes as view-once (#38), and whether it may: one photo or
+    // video in a one-to-one chat.
+    qproperty!("pickedOnce", Member = picked_once, Notify = picked_changed);
+    qproperty!(
+        "pickedOnceAllowed",
+        Member = picked_once_allowed,
         Notify = picked_changed
     );
 
@@ -949,6 +1032,8 @@ impl UiHub {
         Member = viewer_color,
         Notify = viewer_changed
     );
+    // The viewer shows a view-once photo: no Save as…, and it's gone once closed (#38).
+    qproperty!("viewerOnce", Member = viewer_once, Notify = viewer_changed);
 
     #[qsignal]
     fn backend_changed(&mut self);
@@ -999,6 +1084,8 @@ impl UiHub {
     fn telegram_changed(&mut self);
     #[qsignal]
     fn picked_changed(&mut self);
+    #[qsignal]
+    fn receipts_changed(&mut self);
     #[qsignal]
     fn replying_changed(&mut self);
     #[qsignal]
@@ -1133,6 +1220,31 @@ impl UiHub {
         self.submit(Command::Ping { request_id });
     }
 
+    /// Opens a view-once photo in the viewer, this once (#38). Closing the viewer forgets it.
+    #[qslot]
+    fn open_view_once(&mut self, message: String) {
+        view_once::open_view_once(self, message);
+    }
+
+    /// Sets the open chat's disappearing-message timer, in seconds; 0 turns it off (#38).
+    #[qslot]
+    fn set_chat_timer(&mut self, seconds: i32) {
+        timer::set_chat_timer(self, seconds);
+    }
+
+    /// The ✓✓ switch: puts the open chat's person on the read-receipt list, or takes
+    /// them off (#85).
+    #[qslot]
+    fn set_chat_receipts(&mut self, on: bool) {
+        receipts::set_chat_receipts(self, on);
+    }
+
+    /// The timer's choices for the menu, as JSON: `[{seconds, label}]`, Off first.
+    #[qslot]
+    fn timer_choices(&self) -> String {
+        timer::timer_choices()
+    }
+
     /// Opens a chat: shows its header at once and loads its newest messages.
     #[qslot]
     fn open_chat(&mut self, chat_id: String) {
@@ -1157,6 +1269,34 @@ impl UiHub {
     #[qslot]
     fn close_chat(&mut self) {
         chats::close_chat(self);
+    }
+
+    /// Accepts a message request: we can reply, and they see receipts.
+    /// `account` and `chat`: the ids the bar showed (currentAccount, currentChatId).
+    #[qslot]
+    fn accept_chat(&mut self, account: String, chat: String) {
+        requests::act(self, requests::ChatAction::Accept, &account, &chat);
+    }
+
+    /// Blocks the person; the chat stays, with Unblock.
+    /// `account` and `chat`: the ids the bar showed (currentAccount, currentChatId).
+    #[qslot]
+    fn block_chat(&mut self, account: String, chat: String) {
+        requests::act(self, requests::ChatAction::Block, &account, &chat);
+    }
+
+    /// Unblocks the person (which accepts the chat too).
+    /// `account` and `chat`: the ids the bar showed (currentAccount, currentChatId).
+    #[qslot]
+    fn unblock_chat(&mut self, account: String, chat: String) {
+        requests::act(self, requests::ChatAction::Unblock, &account, &chat);
+    }
+
+    /// Deletes a chat and its messages from all our devices.
+    /// `account` and `chat`: the ids the bar showed (currentAccount, currentChatId).
+    #[qslot]
+    fn delete_chat(&mut self, account: String, chat: String) {
+        requests::act(self, requests::ChatAction::Delete, &account, &chat);
     }
 
     /// Shows only the chats whose name contains `text` (type-to-search); "" shows all.
@@ -1341,6 +1481,12 @@ impl UiHub {
     #[qslot]
     fn remove_file(&mut self, index: i32) {
         files::remove_file(self, index);
+    }
+
+    /// The ① switch on a picked photo or video: send it as view-once media (#38).
+    #[qslot]
+    fn set_view_once(&mut self, on: bool) {
+        files::set_view_once(self, on);
     }
 
     /// The message menu's Edit: starts editing message `key` of the open chat, if Signal

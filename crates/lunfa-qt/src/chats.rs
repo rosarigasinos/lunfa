@@ -30,6 +30,10 @@ pub(crate) struct ChatRow {
     pub(crate) kind: String,
     /// Muted on one of the account's devices: a grey badge and a mute mark (#70).
     pub(crate) muted: bool,
+    /// Someone we never accepted wrote first (#208): a "Message request" tag.
+    pub(crate) request: bool,
+    /// We blocked them (#208).
+    pub(crate) blocked: bool,
     /// Who is typing, in place of the preview: "typing…", "Ana is typing…"; "" for
     /// nobody (#37).
     pub(crate) typing: String,
@@ -65,6 +69,8 @@ fn row(clock: &dyn Clock, chat: &ChatSummary) -> ChatRow {
         tint: format::tint(chat.id.as_str()),
         kind: kind_name(chat.kind).to_owned(),
         muted: chat.is_muted(clock.now_ms()),
+        request: chat.request,
+        blocked: chat.blocked,
         typing: String::new(),
     }
 }
@@ -222,6 +228,15 @@ impl ChatList {
         ops
     }
 
+    /// Drops chat `id` (deleted, #208).
+    pub(crate) fn remove(&mut self, id: &ChatId) -> Vec<ModelOp<ChatRow>> {
+        let Some(index) = self.entries.iter().position(|(c, _)| &c.id == id) else {
+            return Vec::new();
+        };
+        self.entries.remove(index);
+        self.filtered(vec![ModelOp::Remove(index)])
+    }
+
     /// Holds the rows where they are (`true`: the mouse is over the list) or lets them go
     /// (`false`): then every chat that should have moved moves, one row at a time, so the
     /// list animates instead of resetting.
@@ -372,6 +387,9 @@ pub(crate) mod tests {
             muted_until_ms: None,
             draft: None,
             scroll_anchor: None,
+            request: false,
+            blocked: false,
+            expire_timer_s: None,
         }
     }
 

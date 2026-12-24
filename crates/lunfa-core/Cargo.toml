@@ -34,7 +34,8 @@ serde_json = { workspace = true, features = ["raw_value"] }
 # for the embedded migrations.
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "migrate", "macros"] }
 strum.workspace = true
-# Folds names to match Telegram chats to Signal ones (src/telegram/stage.rs). The
+# Folds chat titles as the search index folds message text (src/search.rs), and names
+# to match Telegram chats to Signal ones (src/telegram/stage.rs). The
 # version idna already builds.
 unicode-normalization = "0.1"
 thiserror.workspace = true

@@ -70,6 +70,7 @@ fn account_count_text_and_errors() {
     let accounts = vec![AccountSummary {
         id: AccountId::try_from("acc-1").unwrap(),
         name: None,
+        problem: None,
     }];
     rig.hub.apply_events(vec![Event::Accounts {
         request_id: RequestId(1),

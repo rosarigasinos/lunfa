@@ -85,7 +85,9 @@ pub struct StagedChat {
     /// Why it was suggested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_by: Option<MatchReason>,
-    /// Where its messages go.
+    /// Where its messages go. It starts on the suggestion when a phone number or Note
+    /// to Self matched, on [`TelegramChoice::Skip`] for a chat with nothing to import,
+    /// and on [`TelegramChoice::Local`] otherwise.
     pub choice: TelegramChoice,
 }
 
@@ -127,6 +129,8 @@ pub fn stage(
         skipped_messages = skipped_messages.saturating_add(chat.skipped);
         let (suggestion, suggested_by) = suggest(&chat, &export.contacts, signal, phones);
         let choice = match (suggested_by, &suggestion) {
+            // Nothing to bring over: a local chat would only be an empty row.
+            _ if chat.messages.is_empty() => TelegramChoice::Skip,
             (Some(MatchReason::Phone | MatchReason::NoteToSelf), Some(id)) => {
                 TelegramChoice::Signal { chat: id.clone() }
             }
@@ -629,18 +633,22 @@ mod tests {
     }
 
     #[test]
-    fn saved_messages_go_to_note_to_self_and_groups_stay_local() {
+    fn saved_messages_go_to_note_to_self_groups_stay_local_empty_ones_are_skipped() {
         let staged = staged();
         let saved = chat(&staged, "9000");
         assert_eq!(saved.suggested_by, Some(MatchReason::NoteToSelf));
         assert!(matches!(saved.choice, TelegramChoice::Signal { .. }));
-        for key in ["9003", "9004"] {
-            let group = chat(&staged, key);
-            assert_eq!(
-                (group.suggestion.as_ref(), group.choice.clone()),
-                (None, TelegramChoice::Local)
-            );
-        }
+        let group = chat(&staged, "9003");
+        assert_eq!(
+            (group.suggestion.as_ref(), group.choice.clone()),
+            (None, TelegramChoice::Local)
+        );
+        // The channel has nothing to import: a local chat would be an empty row.
+        let channel = chat(&staged, "9004");
+        assert_eq!(
+            (channel.messages, channel.choice.clone()),
+            (0, TelegramChoice::Skip)
+        );
     }
 
     #[test]
