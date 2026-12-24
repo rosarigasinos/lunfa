@@ -187,6 +187,45 @@ impl LockView {
     }
 }
 
+/// The idle times auto-lock offers, in minutes (Telegram Desktop's choices); 0 is off.
+pub(crate) const AUTO_LOCK_CHOICES: [u32; 5] = [0, 1, 5, 60, 300];
+
+/// Locking the window after a while without use. Off by default. Only does anything
+/// while the app lock is on; QML reports use (pointer, keys, window focus) and asks
+/// now and then whether it is time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AutoLock {
+    /// Minutes without use before locking; 0 is off.
+    pub(crate) minutes: u32,
+    /// When the window was last used, in ms since the epoch.
+    pub(crate) last_use_ms: u64,
+}
+
+impl AutoLock {
+    /// `minutes` as saved, or off when it isn't one of the choices.
+    pub(crate) fn with_minutes(minutes: u32) -> Self {
+        Self {
+            minutes: if AUTO_LOCK_CHOICES.contains(&minutes) {
+                minutes
+            } else {
+                0
+            },
+            last_use_ms: 0,
+        }
+    }
+
+    /// The window was used at `now_ms`.
+    pub(crate) fn used(&mut self, now_ms: u64) {
+        self.last_use_ms = now_ms;
+    }
+
+    /// Whether the window has gone unused long enough to lock at `now_ms`.
+    pub(crate) fn due(&self, now_ms: u64) -> bool {
+        self.minutes > 0
+            && now_ms.saturating_sub(self.last_use_ms) >= u64::from(self.minutes) * 60_000
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,5 +293,20 @@ mod tests {
         assert!(lock.changing());
         lock.changed(true, false);
         assert!(lock.enabled && lock.setting_problem.is_empty());
+    }
+
+    #[test]
+    fn auto_lock_is_off_by_default_and_counts_from_the_last_use() {
+        let off = AutoLock::default();
+        assert!(!off.due(u64::MAX), "off never locks");
+
+        let mut five = AutoLock::with_minutes(5);
+        five.used(1_000);
+        assert!(!five.due(1_000 + 5 * 60_000 - 1));
+        assert!(five.due(1_000 + 5 * 60_000));
+        five.used(1_000 + 4 * 60_000);
+        assert!(!five.due(1_000 + 5 * 60_000), "use starts the wait again");
+
+        assert_eq!(AutoLock::with_minutes(7).minutes, 0, "not a choice: off");
     }
 }

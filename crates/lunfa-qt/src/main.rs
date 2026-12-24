@@ -400,6 +400,11 @@ fn run(args: &Args) -> Result<ExitCode> {
         .unwrap_or_default();
     hub.borrow_mut()
         .set_shortcuts(&shortcuts::Shortcuts::with_overrides(&overrides));
+    let auto_lock = settings_path_for_shortcuts
+        .as_deref()
+        .map(settings::load_auto_lock)
+        .unwrap_or(0);
+    hub.borrow_mut().set_auto_lock_saved(auto_lock);
     UiHub::attach_qobject(&hub);
     if let Some(preview) = args.preview_startup {
         let (state, elapsed_ms, failure) = preview.state();

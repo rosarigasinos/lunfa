@@ -71,6 +71,11 @@ ApplicationWindow {
         id: frame
         anchors.fill: parent
 
+        // Use of the window, for auto-lock: the pointer moving or pressing anywhere.
+        // Passive, so every item still gets its events.
+        HoverHandler { onPointChanged: window.noteUse() }
+        PointHandler { onActiveChanged: window.noteUse() }
+
         Item {
             id: page
             anchors.fill: parent
@@ -468,6 +473,27 @@ ApplicationWindow {
         target: window.hub
         enabled: trayLoader.item !== null
         function onTrayMessage(title, body) { trayLoader.item.showMessage(title, body) }
+    }
+
+    // Auto-lock (#44): the hub counts the time since the window was last used and
+    // locks it when the chosen time has passed. QML only reports use, at most every
+    // few seconds: the pointer (above), focus moving, the window coming to the front;
+    // typing counts in the hub (setDraft).
+    property real lastUseNote: 0
+    function noteUse() {
+        const now = Date.now()
+        if (now - lastUseNote < 5000)
+            return
+        lastUseNote = now
+        window.hub.noteActivity()
+    }
+    onActiveChanged: if (active) noteUse()
+    onActiveFocusItemChanged: noteUse()
+    Timer {
+        interval: 15000
+        repeat: true
+        running: window.unlocked && window.hub.appLockEnabled && window.hub.autoLockMinutes > 0
+        onTriggered: window.hub.checkIdle()
     }
 
     // "14:05" turns into "Yesterday" at midnight.

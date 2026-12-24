@@ -204,3 +204,37 @@ fn the_lock_turns_on_locks_unlocks_and_turns_off_through_the_core() {
     );
     rig.finish();
 }
+
+#[test]
+fn auto_lock_locks_after_the_idle_time_only_when_on() {
+    let mut rig = Rig::demo();
+    rig.hub.enable_app_lock(
+        String::from("correct horse battery"),
+        String::from("correct horse battery"),
+    );
+    rig.settle();
+    assert_eq!(rig.hub.auto_lock_minutes, 0, "off by default");
+    rig.hub.auto_lock.last_use_ms = 0;
+    rig.hub.check_idle();
+    assert_eq!(rig.hub.lock_cover, "", "off never locks");
+
+    rig.hub.set_auto_lock(5);
+    assert_eq!(rig.hub.auto_lock_minutes, 5);
+    rig.hub.check_idle();
+    assert_eq!(rig.hub.lock_cover, "", "just used");
+
+    rig.hub.auto_lock.last_use_ms = 0;
+    rig.hub.check_idle();
+    assert_eq!(rig.hub.lock_cover, "locked");
+    rig.settle();
+
+    rig.hub.unlock_app(String::from("correct horse battery"));
+    rig.settle();
+    assert_eq!(rig.hub.lock_cover, "");
+    rig.hub.check_idle();
+    assert_eq!(rig.hub.lock_cover, "", "unlocking starts the wait again");
+
+    rig.hub.set_auto_lock(7);
+    assert_eq!(rig.hub.auto_lock_minutes, 0, "not one of the choices: off");
+    rig.finish();
+}
