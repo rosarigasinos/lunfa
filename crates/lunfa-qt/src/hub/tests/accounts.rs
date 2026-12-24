@@ -173,3 +173,56 @@ fn the_tray_menu_names_each_account_with_its_unread_count() {
     );
     rig.finish();
 }
+
+fn summary(id: AccountId, problem: Option<&str>) -> AccountSummary {
+    AccountSummary {
+        id,
+        name: None,
+        problem: problem.map(str::to_owned),
+    }
+}
+
+#[test]
+fn an_account_that_did_not_open_is_marked_until_a_retry_opens_it() {
+    let mut rig = two_accounts();
+    assert_eq!(account_list(&rig)[1]["problem"], "");
+    rig.hub.apply_events(vec![Event::AccountUpdated {
+        account: summary(second(), Some("its key is missing from the keyring")),
+    }]);
+    assert_eq!(
+        account_list(&rig)[1]["problem"],
+        "its key is missing from the keyring"
+    );
+    assert_eq!(
+        account_list(&rig)[0]["problem"],
+        "",
+        "the other one is fine"
+    );
+    // A retry opened it.
+    rig.hub.apply_events(vec![Event::AccountUpdated {
+        account: summary(second(), None),
+    }]);
+    assert_eq!(account_list(&rig)[1]["problem"], "");
+    rig.finish();
+}
+
+#[test]
+fn startup_shows_an_account_that_opened() {
+    let mut rig = rig(FakeBackend::demo_static_two_accounts, None);
+    rig.hub.apply_events(vec![Event::Accounts {
+        request_id: RequestId(999),
+        accounts: vec![
+            summary(
+                Rig::account(),
+                Some("its database didn't open with its key"),
+            ),
+            summary(second(), None),
+        ],
+    }]);
+    assert_eq!(rig.hub.current_account, DEMO_SECOND_ACCOUNT);
+    assert_eq!(
+        account_list(&rig)[0]["problem"],
+        "its database didn't open with its key"
+    );
+    rig.finish();
+}
