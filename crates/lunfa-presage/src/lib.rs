@@ -55,6 +55,7 @@ mod mirror;
 mod mutes;
 mod receive;
 mod send;
+mod settings_sync;
 mod store_file;
 mod tasks;
 mod timeline;

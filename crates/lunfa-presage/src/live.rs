@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, watch};
 use crate::accounts::{own_name, slot_number};
 use crate::convert::{self, Chat, Target};
 use crate::marks::{MARKS_FILE, Marks};
+use crate::settings_sync;
 use crate::store_file::{self, State, StoreFile};
 use crate::{PresageBackend, Registered, history, mirror, receive};
 
@@ -40,6 +41,9 @@ pub(crate) struct Handle {
     pub(crate) store_path: StoreFile,
     /// The account's app database, once the core attaches it: where mutes are kept.
     pub(crate) app_db: watch::Receiver<Option<AppDb>>,
+    /// Whether the account's privacy settings came from the phone ([`settings_sync`]).
+    /// Until then no read receipt or typing message goes out.
+    pub(crate) settings_known: watch::Receiver<bool>,
 }
 
 impl std::fmt::Debug for Handle {
@@ -99,6 +103,8 @@ impl PresageBackend {
         // `offline` until the loop starts, so its first `connecting` is pushed.
         let (connection_tx, connection) = watch::channel(ConnectionState::Offline);
         let (side, side_rx) = mpsc::channel(mirror::SIDE_QUEUE);
+        let account_dir = lunfa_core::storage::account_dir(&self.server_dir, &account);
+        let settings_known = settings_sync::start(&manager, &account_dir);
         self.sides.borrow_mut().insert(account.clone(), side_rx);
         let handle = Handle {
             manager,
@@ -109,6 +115,7 @@ impl PresageBackend {
             marks,
             store_path: file,
             app_db: self.app_db_watch(&account).subscribe(),
+            settings_known,
         };
         let task = tokio::task::spawn_local(receive::run(
             handle.clone(),
