@@ -281,12 +281,14 @@ Rectangle {
             width: visible ? implicitWidth : 0
             flat: true
             text: pane.timer > 0 ? "⏱ " + pane.timerText : "⏱"
-            font.pixelSize: Theme.fontBody
+            // Off: a plain glyph, big enough to find.
+            font.pixelSize: pane.timer > 0 ? Theme.fontBody : Theme.fontTitle
             palette.buttonText: pane.timer > 0 ? Theme.accent : Theme.secondary
             Accessible.name: pane.timer > 0
                 ? qsTr("Disappearing messages: %1").arg(pane.timerText)
                 : qsTr("Disappearing messages: off")
-            ToolTip.visible: hovered
+            // Not over the menu's first item while the menu is open.
+            ToolTip.visible: hovered && !timerMenu.visible
             ToolTip.delay: 600
             ToolTip.text: Accessible.name
             onClicked: timerMenu.popup(timerButton, 0, timerButton.height)
