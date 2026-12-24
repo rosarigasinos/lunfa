@@ -630,7 +630,10 @@ fn from_data(
         quote,
         mentions,
         attachments,
-        expire_timer_s: data.expire_timer.filter(|t| *t > 0),
+        // Group-change notices carry the group's timer too, but Signal keeps them.
+        expire_timer_s: data
+            .expire_timer
+            .filter(|t| *t > 0 && kind != MessageKind::GroupUpdate && kind != MessageKind::Call),
     })
 }
 
@@ -915,6 +918,22 @@ pub(crate) mod tests {
         assert_eq!(text(&c, aci(ME)).unwrap().expire_timer_s, None);
         let plain = content(aci(THEM), ContentBody::DataMessage(data("hola", 6)));
         assert_eq!(text(&plain, aci(ME)).unwrap().expire_timer_s, None);
+        // A group change carries the group's timer, but its notice stays, as in Signal.
+        let mut change = data("", 7);
+        change.body = None;
+        change.expire_timer = Some(3600);
+        change.group_v2 = Some(GroupContextV2 {
+            master_key: Some(vec![7; 32]),
+            revision: Some(2),
+            group_change: Some(vec![1, 2, 3]),
+        });
+        let notice = text(
+            &content(aci(THEM), ContentBody::DataMessage(change)),
+            aci(ME),
+        )
+        .unwrap();
+        assert_eq!(notice.kind, MessageKind::GroupUpdate);
+        assert_eq!(notice.expire_timer_s, None);
     }
 
     pub(crate) fn photo_pointer() -> AttachmentPointer {

@@ -105,7 +105,11 @@ async fn an_expired_message_goes_with_everything_that_shows_it() {
         .unwrap();
 
     let gone = db.remove_expired(now).await.unwrap();
-    assert_eq!(gone, vec![(chat_id("aci:ana"), secret_id.clone())]);
+    assert_eq!(gone.removed, vec![(chat_id("aci:ana"), secret_id.clone())]);
+    assert_eq!(
+        gone.requoted,
+        vec![msg_id(&format!("{}:aci:ana", now - MIN))]
+    );
     assert_eq!(
         count(
             &db,
@@ -136,7 +140,7 @@ async fn an_expired_message_goes_with_everything_that_shows_it() {
     let row = db.chat(&chat_id("aci:ana")).await.unwrap().unwrap();
     assert_eq!(row.last_message_preview.as_deref(), Some("ok"));
     assert_eq!(db.next_expiry().await.unwrap(), None);
-    assert!(db.remove_expired(now).await.unwrap().is_empty());
+    assert_eq!(db.remove_expired(now).await.unwrap(), Expired::default());
 }
 
 #[tokio::test]

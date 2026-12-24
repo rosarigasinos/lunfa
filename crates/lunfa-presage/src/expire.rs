@@ -45,6 +45,9 @@ impl PresageBackend {
             let (Some(thread), Some(time)) = (thread, convert::message_time(id)) else {
                 continue;
             };
+            // presage finds a message by its time in the thread alone, with no sender: in
+            // a group, another member's message sent in the same millisecond goes too.
+            // Rare enough to accept.
             if store.delete_message(&thread, time).await.is_err() {
                 failed += 1;
             }

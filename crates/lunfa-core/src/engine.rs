@@ -1282,8 +1282,8 @@ async fn sweep_expired<B: Backend>(
             next = Some(next.map_or(due, |n| n.min(due)));
             continue;
         }
-        let removed = match db.remove_expired(now).await {
-            Ok(removed) => removed,
+        let crate::db::Expired { removed, requoted } = match db.remove_expired(now).await {
+            Ok(expired) => expired,
             Err(err) => {
                 tracing::warn!(%account, error = %err, "could not delete disappearing messages");
                 continue;
@@ -1300,6 +1300,15 @@ async fn sweep_expired<B: Backend>(
             });
             if !chats.contains(&chat) {
                 chats.push(chat);
+            }
+        }
+        // Replies that quoted them show again, without the quoted text.
+        for id in &requoted {
+            if let Ok(Some(message)) = db.message(id).await {
+                events.push(Event::MessageUpdated {
+                    account: account.clone(),
+                    message,
+                });
             }
         }
         // Their rows' previews may have shown them.

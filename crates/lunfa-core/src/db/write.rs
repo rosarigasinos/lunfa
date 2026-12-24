@@ -474,12 +474,13 @@ impl AppDb {
 
     /// Deletes every message whose timer ran out by `now_ms` (#38), with its attachments,
     /// reactions, mentions and search entry, and the changes that waited for it. Replies
-    /// that quote one lose the quoted text. Returns the deleted messages, by chat.
+    /// that quote one lose the quoted text. Returns the deleted messages, by chat, and
+    /// the replies whose quote was cleared (to show again).
     ///
     /// # Errors
     ///
     /// [`DbError::Sql`] if the database cannot be written. Nothing is deleted then.
-    pub async fn remove_expired(&self, now_ms: u64) -> Result<Vec<(ChatId, MessageId)>, DbError> {
+    pub async fn remove_expired(&self, now_ms: u64) -> Result<Expired, DbError> {
         let now = to_i64(now_ms, "now_ms")?;
         let mut tx = self.pool.begin().await?;
         let rows: Vec<(String, String)> = sqlx::query_as(
@@ -489,8 +490,18 @@ impl AppDb {
         .fetch_all(&mut *tx)
         .await?;
         if rows.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Expired::default());
         }
+        let requoted: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM messages WHERE (expires_at_ms IS NULL OR expires_at_ms > ?1) \
+               AND quote_text IS NOT NULL \
+               AND EXISTS (SELECT 1 FROM messages q WHERE q.expires_at_ms <= ?1 \
+                 AND q.author = messages.quote_author \
+                 AND q.sent_at_ms = messages.quote_sent_at_ms AND q.chat = messages.chat)",
+        )
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
         sqlx::query(
             "UPDATE messages SET quote_text = NULL, quote_has_attachments = 0 \
              WHERE EXISTS (SELECT 1 FROM messages q WHERE q.expires_at_ms <= ?1 \
@@ -512,13 +523,19 @@ impl AppDb {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        rows.into_iter()
+        let removed = rows
+            .into_iter()
             .map(|(chat, id)| {
                 let chat = ChatId::try_from(chat).map_err(|_| DbError::Invalid("messages.chat"))?;
                 let id = MessageId::try_from(id).map_err(|_| DbError::Invalid("messages.id"))?;
                 Ok((chat, id))
             })
-            .collect()
+            .collect::<Result<_, DbError>>()?;
+        let requoted = requoted
+            .into_iter()
+            .map(|id| MessageId::try_from(id).map_err(|_| DbError::Invalid("messages.id")))
+            .collect::<Result<_, DbError>>()?;
+        Ok(Expired { removed, requoted })
     }
 
     /// Saves `author`'s reaction to a message, replacing theirs if this one is newer (one
@@ -1223,6 +1240,15 @@ async fn write_extras(
         set_timer(tx, seq, timer).await?;
     }
     insert_mentions(tx, seq, &extras.mentions).await
+}
+
+/// What [`AppDb::remove_expired`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Expired {
+    /// The deleted messages, by chat.
+    pub removed: Vec<(ChatId, MessageId)>,
+    /// Replies that quoted one and lost the quoted text.
+    pub requoted: Vec<MessageId>,
 }
 
 /// Gives a message its disappearing timer and, if it is ours or already read, starts it:
