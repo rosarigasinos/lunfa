@@ -743,3 +743,111 @@ async fn the_demo_matches_a_saved_chat_again() {
             .any(|e| matches!(e, Event::ChatRemoved { chat, .. } if *chat == local_chat_id(9002)))
     );
 }
+
+#[tokio::test]
+async fn a_move_that_collides_shifts_by_a_millisecond_and_never_drops() {
+    let outside = tempfile::tempdir().unwrap();
+    let folder = export_folder(outside.path());
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let backend = FakeBackend::demo_static();
+    stage_in(&backend, &db, folder.path(), EXPORT, "tg-1").await;
+    commit_now(&backend, &db, "tg-1").await;
+    rematch_now(&backend, &db, "9001", TelegramChoice::Local).await;
+    let page = db.messages(&local_chat_id(9001), None, 10).await.unwrap();
+    let mut hers: Vec<_> = page.messages.iter().filter(|m| !m.from_me).collect();
+    hers.sort_by_key(|m| m.sent_at_ms);
+    let [first, second, ..] = hers.as_slice() else {
+        panic!("Sofía has two messages in the export: {hers:?}");
+    };
+    // Meanwhile Sofía wrote on Signal at the same millisecond as the first, and (made
+    // up, to fill it) at every millisecond of the second's second.
+    let sofia_signal = RecipientId::try_from(sofia().as_str()).unwrap();
+    let blockers =
+        std::iter::once(first.sent_at_ms).chain((0..=999).map(|ms| second.sent_at_ms + ms));
+    for (n, at) in blockers.enumerate() {
+        db.save_message(&crate::db::NewMessage {
+            id: crate::chat::MessageId::try_from(format!("signal-{n}").as_str()).unwrap(),
+            chat: sofia(),
+            author: sofia_signal.clone(),
+            from_me: false,
+            sent_at_ms: at,
+            received_at_ms: at,
+            body: Some("hola".into()),
+            status: None,
+            attachments: Vec::new(),
+            extras: crate::db::NewExtras::default(),
+        })
+        .await
+        .unwrap();
+    }
+
+    let (answer, _) = rematch_now(
+        &backend,
+        &db,
+        "9001",
+        TelegramChoice::Signal { chat: sofia() },
+    )
+    .await;
+    assert!(
+        matches!(
+            answer,
+            Event::TelegramImportMatchSet {
+                messages: 4,
+                not_moved: 1,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    let moved = db.message(&first.id).await.unwrap().unwrap();
+    assert_eq!(moved.chat, sofia());
+    assert_eq!(moved.sent_at_ms, first.sent_at_ms + 1);
+    // The one with no free millisecond stayed in the local chat, so nothing was lost.
+    let left = db.messages(&local_chat_id(9001), None, 10).await.unwrap();
+    assert_eq!(
+        left.messages.iter().map(|m| &m.id).collect::<Vec<_>>(),
+        [&second.id]
+    );
+}
+
+#[tokio::test]
+async fn imported_messages_of_ours_never_accept_a_message_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let diego = ChatId::try_from(crate::fake::DEMO_REQUEST_CHAT).unwrap();
+    db.save_chat(&NewChat {
+        id: diego.clone(),
+        kind: ChatKind::Direct,
+        title: "Diego".into(),
+    })
+    .await
+    .unwrap();
+    // A message of ours, imported (Telegram), lands in the request somehow.
+    let me = RecipientId::try_from("me-aci").unwrap();
+    let mut tx = db.batch().await.unwrap();
+    let saved = tx
+        .save_imported(
+            &crate::db::NewMessage {
+                id: crate::chat::MessageId::try_from("tg:9000:9005:1").unwrap(),
+                chat: diego.clone(),
+                author: me,
+                from_me: true,
+                sent_at_ms: 1_600_000_000_000,
+                received_at_ms: 1_600_000_000_000,
+                body: Some("hola Diego".into()),
+                status: None,
+                attachments: Vec::new(),
+                extras: crate::db::NewExtras::default(),
+            },
+            "tg-1",
+            &[],
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(saved);
+    // Still a request: no receipts or typing go to Diego, and the request bar stays.
+    assert!(!db.has_sent_in(&diego).await.unwrap());
+    assert!(db.chat(&diego).await.unwrap().unwrap().request);
+}

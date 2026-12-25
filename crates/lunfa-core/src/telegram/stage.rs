@@ -130,7 +130,17 @@ pub fn stage(
     let mut skipped_messages = 0u64;
     for chat in export.chats {
         skipped_messages = skipped_messages.saturating_add(chat.skipped);
-        let (suggestion, suggested_by) = suggest(&chat, &export.contacts, signal, phones);
+        let (suggestion, suggested_by) = match suggest(&chat, &export.contacts, signal, phones) {
+            // Never a message request or a blocked chat: importing would accept it.
+            (Some(id), _)
+                if signal
+                    .iter()
+                    .any(|c| c.id == id && (c.request || c.blocked)) =>
+            {
+                (None, None)
+            }
+            found => found,
+        };
         let choice = match (suggested_by, &suggestion) {
             // Nothing to bring over: a local chat would only be an empty row.
             _ if chat.messages.is_empty() => TelegramChoice::Skip,
@@ -444,10 +454,24 @@ pub(crate) async fn handle<B: Backend>(
             ..
         } => {
             if let TelegramChoice::Signal { chat: target } = &choice {
-                match backend.chats(&account).await {
-                    Ok(chats) if chats.iter().any(|c| c.id == *target) => {}
-                    Ok(_) => return error(ErrorCode::NotFound, format!("no chat {target}")),
+                let row = match backend.chats(&account).await {
+                    Ok(chats) => match chats.into_iter().find(|c| c.id == *target) {
+                        Some(row) => row,
+                        None => return error(ErrorCode::NotFound, format!("no chat {target}")),
+                    },
                     Err(err) => return error(ErrorCode::Backend, err.message),
+                };
+                let staged = match store.get(&account).await {
+                    Ok(staged) => staged,
+                    Err(err) => return db_error(err),
+                };
+                let clash = staged
+                    .as_ref()
+                    .filter(|s| s.batch == batch)
+                    .and_then(|s| s.chats.iter().find(|c| c.key == chat))
+                    .and_then(|c| super::commit::target_refused(&c.name, c.kind, &row));
+                if let Some(why) = clash {
+                    return error(ErrorCode::NotAllowed, why);
                 }
             }
             match store.set_choice(&account, &batch, &chat, &choice).await {
