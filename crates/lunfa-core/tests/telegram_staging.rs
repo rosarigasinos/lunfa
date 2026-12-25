@@ -171,6 +171,24 @@ fn the_demo_stages_matches_and_discards_in_memory() {
         assert_eq!(code(&answer), Some(ErrorCode::NotFound), "{answer:?}");
     }
 
+    // A group goes only to a group, and a person's chat only to a one-to-one chat.
+    for (n, key, to) in [(60, "9003", "chat-sofia"), (61, "9002", "group-asado")] {
+        let (answer, _) = ask(
+            &core,
+            &mut events,
+            Command::SetTelegramMatch {
+                request_id: RequestId(n),
+                account: demo.clone(),
+                batch: batch.clone(),
+                chat: key.into(),
+                choice: TelegramChoice::Signal {
+                    chat: ChatId::try_from(to).unwrap(),
+                },
+            },
+        );
+        assert_eq!(code(&answer), Some(ErrorCode::NotAllowed), "{answer:?}");
+    }
+
     // Reopening shows the choice.
     let (answer, _) = ask(
         &core,
