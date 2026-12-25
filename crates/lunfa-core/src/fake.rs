@@ -69,6 +69,13 @@ pub const DEMO_ATTACHMENT_CHAT: &str = "chat-sofia";
 pub const DEMO_ATTACHMENT_MESSAGE: &str = "chat-sofia-0000";
 /// The picture in [`DEMO_ATTACHMENT_MESSAGE`].
 pub const DEMO_ATTACHMENT: &str = "sofia-sunset";
+/// A demo message with a video: the one before Sofía's last.
+pub const DEMO_VIDEO_MESSAGE: &str = "chat-sofia-0005";
+/// The video in [`DEMO_VIDEO_MESSAGE`]: the UI's demo clip.
+pub const DEMO_VIDEO_ATTACHMENT: &str = "sofia-video";
+/// The demo's clip: 3 s of a test pattern and a 440 Hz tone, H.264 and AAC in MP4, 320 by
+/// 240 (how it was made: `lunfa-qt/src/hub/video.rs`).
+const DEMO_CLIP: &[u8] = include_bytes!("../../lunfa-qt/tests/data/demo-clip.mp4");
 /// How long the demo takes to "download" an attachment the first time.
 pub const DEMO_FETCH_DELAY: Duration = Duration::from_millis(400);
 /// How long the demo takes to load an attachment already "downloaded".
@@ -1551,6 +1558,26 @@ impl Backend for FakeBackend {
         Ok(media.bytes(variant))
     }
 
+    /// The demo's video message answers with the UI's clip; any other attachment is
+    /// refused as not a video.
+    async fn load_video(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<AttachmentBytes, BackendError> {
+        self.check_account(account)?;
+        let summary = self.attachment(account, chat, message, attachment)?;
+        if !summary.content_type.starts_with("video/") {
+            return Err(BackendError::unsupported(format!(
+                "{attachment} is not a video"
+            )));
+        }
+        self.load_attachment(account, chat, message, attachment, AttachmentVariant::Full)
+            .await
+    }
+
     async fn catch_up(&self, seen: Option<CatchUp>) -> Result<CatchUp, BackendError> {
         self.check()?;
         match self.catch_up {
@@ -1937,6 +1964,8 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
     .attach(&["sofia-receta"])
     .say(Some("Sofía"), "", ago(60 * 48 + 20))
     .attach(&["sofia-voice"])
+    .say(Some("Sofía"), "Mirá las olas", ago(60 * 48 + 10))
+    .attach(&[DEMO_VIDEO_ATTACHMENT])
     .say(None, "La vista desde el cerro", ago(60 * 48))
     .attach(&[DEMO_FAILS_ONCE])
     .build();
@@ -1955,6 +1984,8 @@ enum Media {
         name: &'static str,
         text: &'static str,
     },
+    /// The demo clip.
+    Video,
 }
 
 const RECETA: &str = "Empanadas salteñas (12)\n\n\
@@ -2015,6 +2046,7 @@ fn demo_media(id: &str) -> Option<Media> {
             text: RECETA,
         }),
         "sofia-voice" => Some(Media::Voice { ms: 3_500 }),
+        DEMO_VIDEO_ATTACHMENT => Some(Media::Video),
         _ => None,
     }
 }
@@ -2026,17 +2058,25 @@ impl Media {
             Self::Picture(p) => ("image/png", p.png_len()),
             Self::Voice { ms } => ("audio/wav", media::wav_len(ms)),
             Self::File { text, .. } => ("text/plain", u64::try_from(text.len()).unwrap_or(0)),
+            Self::Video => ("video/mp4", u64::try_from(DEMO_CLIP.len()).unwrap_or(0)),
         };
         let picture = match self {
             Self::Picture(p) => Some(p),
             _ => None,
         };
+        let (width, height) = match self {
+            Self::Video => (Some(320), Some(240)),
+            _ => (
+                picture.filter(|_| id != DEMO_NO_SIZE).map(|p| p.width),
+                picture.filter(|_| id != DEMO_NO_SIZE).map(|p| p.height),
+            ),
+        };
         AttachmentSummary {
             id: AttachmentId::new_unchecked(id),
             content_type: content_type.to_owned(),
             size_bytes,
-            width: picture.filter(|_| id != DEMO_NO_SIZE).map(|p| p.width),
-            height: picture.filter(|_| id != DEMO_NO_SIZE).map(|p| p.height),
+            width,
+            height,
             blurhash: picture.map(|p| p.blurhash()),
             file_name: match self {
                 Self::File { name, .. } => Some(name.to_owned()),
@@ -2056,6 +2096,7 @@ impl Media {
             (Self::Picture(p), AttachmentVariant::Full) => ("image/png", p.png(u32::MAX)),
             (Self::Voice { ms }, _) => ("audio/wav", media::wav(ms)),
             (Self::File { text, .. }, _) => ("text/plain", text.as_bytes().to_vec()),
+            (Self::Video, _) => ("video/mp4", DEMO_CLIP.to_vec()),
         };
         AttachmentBytes {
             content_type: content_type.to_owned(),
@@ -2463,7 +2504,7 @@ mod tests {
         let fake = FakeBackend::demo_static();
         let rt = rt();
         let sofia = chat(DEMO_ATTACHMENT_CHAT);
-        let message = MessageId::try_from("chat-sofia-0005").unwrap();
+        let message = MessageId::try_from("chat-sofia-0006").unwrap();
         let panorama = AttachmentId::try_from(DEMO_FAILS_ONCE).unwrap();
         let load = || {
             rt.block_on(fake.load_attachment(

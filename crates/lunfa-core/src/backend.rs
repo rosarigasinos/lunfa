@@ -539,6 +539,30 @@ pub trait Backend {
         )))
     }
 
+    /// A video attachment's whole bytes, for [`Command::OpenVideo`](crate::Command::OpenVideo):
+    /// as [`Backend::load_attachment`] with [`AttachmentVariant::Full`], but up to
+    /// [`VIDEO_MAX_BYTES`](crate::chat::VIDEO_MAX_BYTES), and only for a `video/*`
+    /// attachment. Must never write the decrypted bytes to disk. The default answers
+    /// `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::load_attachment`]; [`BackendErrorKind::Unsupported`] for a
+    /// non-video.
+    async fn load_video(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<AttachmentBytes, BackendError> {
+        let _ = (account, chat, message, attachment);
+        Err(BackendError::unsupported(format!(
+            "the {} backend cannot play videos yet",
+            self.name()
+        )))
+    }
+
     /// Where the backend is in catching up: at once when it differs from `seen` (always
     /// for `None`), otherwise when it next changes. A backend with no account to connect
     /// answers [`CatchUp::Drained`]. The core asks until it gets `Drained`, then never

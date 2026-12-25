@@ -448,6 +448,35 @@ pub enum Command {
         /// A thumbnail (images only) or the whole file.
         variant: AttachmentVariant,
     },
+    /// Play a video attachment in the app (#237). The answer is [`Event::VideoReady`]
+    /// with a `http://127.0.0.1` URL for the player: the core serves the decrypted video
+    /// from memory on a loopback port, under a random token, with byte ranges for
+    /// seeking. Nothing touches the disk. It fetches the video first if needed (its state
+    /// is pushed as for [`Command::LoadAttachment`]). Up to
+    /// [`VIDEO_MAX_BYTES`](crate::chat::VIDEO_MAX_BYTES); a non-video answers
+    /// `unsupported`, a fourth open video `busy`, and the app locked `not_allowed`. Send
+    /// [`Command::CloseVideo`] when the player closes; the core also forgets every video
+    /// when it stops or the app locks.
+    OpenVideo {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// The message the video belongs to.
+        message: MessageId,
+        /// Which of its attachments.
+        attachment: AttachmentId,
+    },
+    /// Stop serving a video [`Command::OpenVideo`] opened, freeing its memory. An unknown
+    /// URL is fine (already closed). The answer is [`Event::VideoClosed`].
+    CloseVideo {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The URL [`Event::VideoReady`] gave.
+        url: String,
+    },
 }
 
 /// The default for [`Command::LoadMessages`]'s `limit`.
@@ -547,7 +576,9 @@ impl Command {
             | Self::MarkRead { request_id, .. }
             | Self::SetDraft { request_id, .. }
             | Self::SetScrollAnchor { request_id, .. }
-            | Self::LoadAttachment { request_id, .. } => *request_id,
+            | Self::LoadAttachment { request_id, .. }
+            | Self::OpenVideo { request_id, .. }
+            | Self::CloseVideo { request_id, .. } => *request_id,
         }
     }
 
@@ -846,6 +877,30 @@ pub enum Event {
         /// encoding.
         data: String,
     },
+    /// Answer to [`Command::OpenVideo`]: where the player reads the video.
+    VideoReady {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// From the command.
+        message: MessageId,
+        /// From the command.
+        attachment: AttachmentId,
+        /// `http://127.0.0.1:<port>/<token>`, valid until [`Command::CloseVideo`].
+        url: String,
+        /// The video's MIME type.
+        content_type: String,
+        /// Its size in bytes.
+        size_bytes: u64,
+    },
+    /// Answer to [`Command::CloseVideo`].
+    VideoClosed {
+        /// From the command.
+        request_id: RequestId,
+    },
     /// Pushed: a message arrived or was sent (from any of our devices).
     MessageAdded {
         /// Whose chat.
@@ -929,6 +984,8 @@ impl Event {
             | Self::MarkedRead { request_id, .. }
             | Self::ChatStateSaved { request_id, .. }
             | Self::AttachmentData { request_id, .. }
+            | Self::VideoReady { request_id, .. }
+            | Self::VideoClosed { request_id, .. }
             | Self::Log { request_id, .. } => Some(*request_id),
             Self::StartupState { request_id, .. }
             | Self::AppLock { request_id, .. }
@@ -1279,6 +1336,14 @@ impl CommandKind {
                 "Load an attachment's thumbnail or whole file, in memory (base64).",
                 EventKind::AttachmentData,
             ),
+            Self::OpenVideo => (
+                "Serve a video attachment to the player on a loopback URL, from memory.",
+                EventKind::VideoReady,
+            ),
+            Self::CloseVideo => (
+                "Stop serving a video opened with open_video.",
+                EventKind::VideoClosed,
+            ),
         };
         CommandInfo {
             kind: self,
@@ -1444,6 +1509,17 @@ impl CommandKind {
                 message: MessageId::new_unchecked(crate::fake::DEMO_ATTACHMENT_MESSAGE),
                 attachment: AttachmentId::new_unchecked(crate::fake::DEMO_ATTACHMENT),
                 variant: AttachmentVariant::Thumbnail,
+            },
+            Self::OpenVideo => Command::OpenVideo {
+                request_id,
+                account: example_account(),
+                chat: ChatId::new_unchecked(crate::fake::DEMO_ATTACHMENT_CHAT),
+                message: MessageId::new_unchecked(crate::fake::DEMO_VIDEO_MESSAGE),
+                attachment: AttachmentId::new_unchecked(crate::fake::DEMO_VIDEO_ATTACHMENT),
+            },
+            Self::CloseVideo => Command::CloseVideo {
+                request_id,
+                url: "http://127.0.0.1:1/v/0".to_owned(),
             },
         }
     }

@@ -428,6 +428,10 @@ pub const THUMBNAIL_MAX_PX: u32 = 512;
 /// own design later.
 pub const ATTACHMENT_DATA_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
+/// The largest video [`Command::OpenVideo`](crate::Command::OpenVideo) plays: above
+/// Signal's 100 MiB attachment limit, so any video someone could send.
+pub const VIDEO_MAX_BYTES: u64 = 128 * 1024 * 1024;
+
 #[cfg(test)]
 mod tests {
     use super::*;

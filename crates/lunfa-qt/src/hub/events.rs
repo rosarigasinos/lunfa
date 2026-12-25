@@ -40,6 +40,9 @@ impl UiHub {
             }
             // The window cannot link yet (M1); lunfa-cli can.
             Event::LinkUrl { .. } | Event::Linked { .. } => {}
+            // The viewer serves the demo clip itself for now (#237); it moves to
+            // OpenVideo once the UI sends it.
+            Event::VideoReady { .. } | Event::VideoClosed { .. } => {}
             Event::AttachmentData {
                 request_id,
                 account,

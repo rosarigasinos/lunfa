@@ -74,13 +74,16 @@ proptest! {
         prop_assert!(
             event.kind() == expected
                 || matches!(event, Event::Error { code: ErrorCode::Backend, .. })
-                // Schedules are kept by the running core, not by dispatch alone.
+                // Schedules and videos are kept by the running core, not by dispatch
+                // alone.
                 || ([
                     CommandKind::ScheduleSend,
                     CommandKind::ListScheduled,
                     CommandKind::EditScheduled,
                     CommandKind::SendScheduledNow,
                     CommandKind::CancelScheduled,
+                    CommandKind::OpenVideo,
+                    CommandKind::CloseVideo,
                 ]
                 .contains(&kind)
                     && matches!(event, Event::Error { code: ErrorCode::Unavailable, .. })),

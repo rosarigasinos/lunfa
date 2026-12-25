@@ -98,6 +98,14 @@ impl MediaServer {
         }
     }
 
+    /// Stops serving every clip (the app locked). Requests already sending one finish.
+    pub fn clear(&self) {
+        self.clips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
     /// How many clips are being served.
     pub fn len(&self) -> usize {
         self.clips

@@ -22,7 +22,7 @@ use futures::AsyncReadExt as _;
 use lunfa_core::db::StoredAttachment;
 use lunfa_core::{
     ATTACHMENT_DATA_MAX_BYTES, AccountId, AttachmentBytes, AttachmentId, AttachmentState,
-    AttachmentVariant, BackendError, ChatId, MessageId, THUMBNAIL_MAX_PX, Update,
+    AttachmentVariant, BackendError, ChatId, MessageId, THUMBNAIL_MAX_PX, Update, VIDEO_MAX_BYTES,
 };
 use presage::libsignal_service::attachment_cipher::decrypt_in_place;
 use presage::libsignal_service::prelude::PushService;
@@ -154,6 +154,51 @@ impl PresageBackend {
         attachment: &AttachmentId,
         variant: AttachmentVariant,
     ) -> Result<AttachmentBytes, BackendError> {
+        self.bytes_up_to(
+            account,
+            chat,
+            message,
+            attachment,
+            variant,
+            Limit::Attachment,
+        )
+        .await
+    }
+
+    /// A video's whole bytes ([`lunfa_core::Backend::load_video`]), up to
+    /// [`VIDEO_MAX_BYTES`].
+    pub(crate) async fn video_bytes(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<AttachmentBytes, BackendError> {
+        self.bytes_up_to(
+            account,
+            chat,
+            message,
+            attachment,
+            AttachmentVariant::Full,
+            Limit::Video,
+        )
+        .await
+    }
+
+    /// [`Self::attachment_bytes`] under `limit`.
+    async fn bytes_up_to(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+        variant: AttachmentVariant,
+        limit: Limit,
+    ) -> Result<AttachmentBytes, BackendError> {
+        let (max, video_only) = match limit {
+            Limit::Attachment => (ATTACHMENT_DATA_MAX_BYTES, false),
+            Limit::Video => (VIDEO_MAX_BYTES, true),
+        };
         if slot_number(account).is_none() {
             return Err(BackendError::not_found(format!("no account {account}")));
         }
@@ -174,11 +219,16 @@ impl PresageBackend {
                 "{attachment} is not an image, so it has no thumbnail"
             )));
         }
-        if summary.size_bytes > ATTACHMENT_DATA_MAX_BYTES {
+        if video_only && !summary.content_type.starts_with("video/") {
+            return Err(BackendError::unsupported(format!(
+                "{attachment} is not a video"
+            )));
+        }
+        if summary.size_bytes > max {
             return Err(BackendError::too_large(format!(
                 "{attachment} is {} MiB; at most {} MiB load here",
                 summary.size_bytes >> 20,
-                ATTACHMENT_DATA_MAX_BYTES >> 20
+                max >> 20
             )));
         }
 
@@ -188,7 +238,7 @@ impl PresageBackend {
             Some(bytes) => bytes,
             None => {
                 let fetched = self
-                    .fetch(account, &db, message, attachment, &stored)
+                    .fetch(account, &db, message, attachment, &stored, max)
                     .await?;
                 self.attachment_cache
                     .borrow_mut()
@@ -223,6 +273,7 @@ impl PresageBackend {
         message: &MessageId,
         attachment: &AttachmentId,
         stored: &StoredAttachment,
+        max: u64,
     ) -> Result<Rc<[u8]>, BackendError> {
         let pointer = stored
             .pointer
@@ -241,7 +292,7 @@ impl PresageBackend {
             .registration_data()
             .signal_servers;
         let push = PushService::new(servers, None, crate::transfer::USER_AGENT);
-        let outcome = download(push, &pointer).await;
+        let outcome = download(push, &pointer, max).await;
         let state = match &outcome {
             Ok(_) => AttachmentState::Ready,
             Err(_) => AttachmentState::Failed,
@@ -290,9 +341,22 @@ impl PresageBackend {
     }
 }
 
+/// Which bytes a load may answer.
+#[derive(Debug, Clone, Copy)]
+enum Limit {
+    /// Any attachment, up to [`ATTACHMENT_DATA_MAX_BYTES`].
+    Attachment,
+    /// A video, up to [`VIDEO_MAX_BYTES`].
+    Video,
+}
+
 /// Downloads the encrypted file, checks it against the pointer's digest or plaintext
 /// hash, and decrypts it.
-async fn download(mut push: PushService, stored: &StoredPointer) -> Result<Vec<u8>, BackendError> {
+async fn download(
+    mut push: PushService,
+    stored: &StoredPointer,
+    max: u64,
+) -> Result<Vec<u8>, BackendError> {
     let Some(pointer) = &stored.pointer else {
         return Err(BackendError::not_found("the attachment has no pointer"));
     };
@@ -309,10 +373,7 @@ async fn download(mut push: PushService, stored: &StoredPointer) -> Result<Vec<u
     let size = u64::from(pointer.size.unwrap_or(0));
     // The encrypted file adds Signal's padding (at most about 5%), an IV, a block of
     // PKCS#7 padding and a MAC. Anything much bigger is not this attachment.
-    let limit = size
-        .min(ATTACHMENT_DATA_MAX_BYTES)
-        .saturating_add(size / 8)
-        .saturating_add(4096);
+    let limit = size.min(max).saturating_add(size / 8).saturating_add(4096);
 
     let download = push
         .get_attachment(pointer)
