@@ -178,6 +178,11 @@ fn extras_json(message: &Message) -> String {
             }),
         );
     }
+    // A group call still running (#32): "In progress" on its line. Lunfa has no calls,
+    // so there is nothing to join.
+    if extras.call_active && extras.kind == MessageKind::Call {
+        out.insert("callActive".into(), true.into());
+    }
     // It disappears (#38): a ⏱ beside its time.
     if extras.expire_timer_s.is_some() && extras.kind != MessageKind::TimerChange {
         out.insert("disappears".into(), true.into());
@@ -1621,5 +1626,18 @@ pub(crate) mod tests {
             },
         ];
         assert_eq!(plain_text(&m), "😬 @Ana y @You, ¿vienen?");
+    }
+
+    #[test]
+    fn a_running_group_call_says_so_and_an_ended_one_does_not() {
+        let mut call = msg("m1", Some("Martín"), NOW);
+        call.extras.kind = MessageKind::Call;
+        call.extras.call_active = true;
+        let row = decorate(&CLOCK, true, &call, None);
+        let extras: serde_json::Value = serde_json::from_str(&row.extras).unwrap();
+        assert_eq!(extras["callActive"], true);
+        call.extras.call_active = false;
+        call.extras.call_ended_at_ms = Some(NOW);
+        assert!(decorate(&CLOCK, true, &call, None).extras.is_empty());
     }
 }

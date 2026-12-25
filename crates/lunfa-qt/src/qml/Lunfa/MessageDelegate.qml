@@ -179,7 +179,9 @@ Item {
                     width: Math.min(implicitWidth, eventPill.width - 24)
                     // The core wrote this text ("Lucía added Ana"), but names come from
                     // strangers: plain text.
-                    text: (message.kind === "call" ? "📞 " : message.kind === "timer" ? "⏱ " : "") + message.text + "  ·  " + message.time
+                    text: (message.kind === "call" ? "📞 " : message.kind === "timer" ? "⏱ " : "") + message.text
+                        + (message.more.callActive === true ? "  ·  " + qsTr("In progress") : "")
+                        + "  ·  " + message.time
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
                     horizontalAlignment: Text.AlignHCenter
