@@ -162,7 +162,7 @@ async fn a_commit_saves_matched_and_local_chats_with_media_unread_free() {
     let page = db.messages(&sofia(), None, 10).await.unwrap();
     assert_eq!(page.messages.len(), 5);
     assert!(page.messages[1].from_me);
-    let photo = |id: i64| crate::telegram::telegram_message_id(9001, id);
+    let photo = |id: i64| crate::telegram::telegram_message_id(Some(9000), 9001, id);
     let first = AttachmentId::try_from("0").unwrap();
     assert_eq!(
         db.attachment_data(&photo(3), &first)
@@ -277,6 +277,11 @@ async fn a_failed_commit_keeps_nothing_and_stays_staged() {
     let mut tx = db.batch().await.unwrap();
     let chat = TelegramChat {
         telegram_id: 9001,
+        owner: staged
+            .chats
+            .iter()
+            .find(|c| c.key == "9001")
+            .and_then(|c| c.owner),
         kind: TelegramChatKind::Personal,
         name: "Sofía".into(),
         messages: Vec::new(),
@@ -359,4 +364,73 @@ async fn senders_get_ids_that_never_hold_more_than_their_telegram_id() {
     );
     assert_eq!(telegram_sender(&message(Some("../ x;"))).as_str(), "tg:x");
     assert_eq!(telegram_sender(&message(None)).as_str(), "tg:unknown");
+}
+
+#[tokio::test]
+async fn imported_history_is_never_unread_nor_reported_read() {
+    let outside = tempfile::tempdir().unwrap();
+    let folder = export_folder(outside.path());
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let backend = FakeBackend::demo_static();
+    // One Signal message from Sofía, unread, older than her whole Telegram history.
+    db.save_chat(&NewChat {
+        id: sofia(),
+        kind: ChatKind::Direct,
+        title: "Sofía".into(),
+    })
+    .await
+    .unwrap();
+    let unread = crate::MessageId::try_from("1500000000000:sofia").unwrap();
+    db.save_message(&crate::db::NewMessage {
+        id: unread.clone(),
+        chat: sofia(),
+        author: RecipientId::try_from(sofia().as_str()).unwrap(),
+        from_me: false,
+        sent_at_ms: 1_500_000_000_000,
+        received_at_ms: 1_500_000_000_000,
+        body: Some("hola".into()),
+        status: None,
+        attachments: Vec::new(),
+        extras: crate::db::NewExtras::default(),
+    })
+    .await
+    .unwrap();
+    stage_in(&backend, &db, folder.path(), EXPORT, "tg-1").await;
+    let (answer, _) = commit_now(&backend, &db, "tg-1").await;
+    assert!(
+        matches!(answer, Event::TelegramImported { .. }),
+        "{answer:?}"
+    );
+
+    // Her four imported messages are newer than the unread one, yet only it counts.
+    let row = db.chat(&sofia()).await.unwrap().unwrap();
+    assert_eq!(row.unread_count, 1);
+    // Reading up to now reports only the Signal message (receipts, read syncs).
+    let read = db
+        .incoming_between(&sofia(), 0, u64::MAX >> 1, 100)
+        .await
+        .unwrap();
+    assert_eq!(read, [unread]);
+    db.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_named_pipe_in_the_export_is_skipped_without_waiting() {
+    let folder = tempfile::tempdir().unwrap();
+    let pipe = folder.path().join("pipe.jpg");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let real = std::fs::canonicalize(folder.path()).unwrap();
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        media_bytes(&real, Path::new("pipe.jpg")),
+    )
+    .await
+    .expect("opening a named pipe must not block");
+    assert_eq!(read, None);
 }

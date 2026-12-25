@@ -64,6 +64,9 @@ pub struct StagedChat {
     pub name: String,
     /// Its kind in Telegram.
     pub kind: TelegramChatKind,
+    /// The Telegram account that exported it ([`TelegramChat::owner`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<i64>,
     /// How many messages would be imported.
     pub messages: u64,
     /// How many of them carry a photo or file.
@@ -141,6 +144,7 @@ pub fn stage(
             key: key.clone(),
             name: chat.name.clone(),
             kind: chat.kind,
+            owner: chat.owner,
             messages: u64::try_from(chat.messages.len()).unwrap_or(u64::MAX),
             media: u64::try_from(chat.messages.iter().filter(|m| m.file.is_some()).count())
                 .unwrap_or(u64::MAX),

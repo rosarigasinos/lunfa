@@ -60,7 +60,7 @@ macro_rules! chat_rows {
                  c.scroll_message, c.scroll_offset_px, \
                  (SELECT count(*) FROM messages u \
                   WHERE u.chat = c.id AND u.from_me = 0 AND u.sent_at_ms > c.read_up_to_ms \
-                    AND u.kind NOT IN ('group_update', 'call')) \
+                    AND u.kind NOT IN ('group_update', 'call') AND u.import_batch IS NULL) \
                      AS unread, \
                  m.seq AS last_seq, m.body, m.view_once, a.content_type, a.voice_note, \
                  coalesce(k.blocked, 0) AS blocked, c.expire_timer_s, c.local_only, \
@@ -301,7 +301,9 @@ impl AppDb {
 
     /// The newest `limit` messages from others in `chat` sent after `after_ms` and up to
     /// `up_to_ms`, oldest first: what moving the read mark from one to the other reads.
-    /// Counts what the unread count counts (no chat updates or calls).
+    /// Counts what the unread count counts (no chat updates, calls or imported history):
+    /// imported messages were never sent to this account, so no receipt or read sync
+    /// is owed for them.
     ///
     /// # Errors
     ///
@@ -319,7 +321,7 @@ impl AppDb {
         let ids: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM messages \
              WHERE chat = ? AND from_me = 0 AND sent_at_ms > ? AND sent_at_ms <= ? \
-               AND kind NOT IN ('group_update', 'call') \
+               AND kind NOT IN ('group_update', 'call') AND import_batch IS NULL \
              ORDER BY sent_at_ms DESC, seq DESC LIMIT ?",
         )
         .bind(chat.as_str())
