@@ -134,7 +134,11 @@ It is staged first (encrypted, in the app database) and lands in no chat until t
 confirms where each Telegram chat goes. A phone-number match and Saved Messages → Note
 to Self are pre-selected; a name-only match is only suggested; anything else goes to a
 local read-only chat (coordinator's call, 24/12, to confirm with Nico). Each import is a
-batch that can be removed whole.
+batch that can be removed whole. Saving is all or nothing, runs beside other commands,
+and copies photos and files (up to 100 MiB each, inside the export folder only) into
+the encrypted app database, never elsewhere on disk. Imported messages arrive read, are
+marked as imported, and are never replied to, reacted to or deleted on their own:
+Signal never had them.
 
 ## Search (first class)
 
@@ -346,6 +350,10 @@ keyring → open database → show UI from the database → connect → drain qu
 - **macOS:** a notarised DMG.
 - **Windows:** an MSIX through the Microsoft Store.
 - One CI pipeline builds every target on each tag, so nobody compiles locally.
+- **Qt Multimedia ships with the app** for videos (#237, Nico 25/12/2026): its FFmpeg
+  backend (LGPL, part of Qt's packages) plays H.264 and AAC on every OS. Arch needs
+  `qt6-multimedia-ffmpeg`; the bundles carry it (deployqt). Without it only the video
+  viewer is missing, never the window.
 
 ## Milestones
 

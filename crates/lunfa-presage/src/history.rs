@@ -436,6 +436,7 @@ pub(crate) async fn chat_row(
         blocked: false,
         expire_timer_s: None,
         send_blocked: None,
+        local_only: false,
     })
 }
 

@@ -261,8 +261,17 @@ fn status_name(status: Option<MessageStatus>) -> &'static str {
     }
 }
 
+/// Whether `b` continues `a`'s run of bubbles: same author, and neither is a notice
+/// line (a group change, a timer change, a call), which ends a run. Without that, a
+/// group message right after its author's "created the group" lost its name.
 fn same_author(a: &Message, b: &Message) -> bool {
-    a.from_me == b.from_me && a.sender_name == b.sender_name
+    let notice = |m: &Message| {
+        matches!(
+            m.extras.kind,
+            MessageKind::GroupUpdate | MessageKind::TimerChange | MessageKind::Call
+        )
+    };
+    !notice(a) && !notice(b) && a.from_me == b.from_me && a.sender_name == b.sender_name
 }
 
 /// The row for `message`, given the message just older than it.
@@ -313,6 +322,8 @@ fn decorate(
             String::new()
         } else if message.extras.kind == MessageKind::Sticker && !message.extras.deleted {
             attachments::describe_sticker(&message.attachments)
+        } else if message.extras.imported_from.is_some() {
+            attachments::describe_imported(&message.attachments)
         } else {
             attachments::describe(&message.attachments)
         },
@@ -358,7 +369,11 @@ impl UnreadLine {
             return;
         }
         for message in messages {
-            if message.from_me {
+            // What the unread count leaves out: ours, centred lines and imported history.
+            if message.from_me
+                || !message.extras.kind.counts_as_unread()
+                || message.extras.imported_from.is_some()
+            {
                 continue;
             }
             self.seen = self.seen.saturating_add(1);
@@ -857,6 +872,18 @@ pub(crate) mod tests {
         (0..n)
             .map(|i| msg(&format!("m{i}"), Some("Ana"), NOW - (n - i) * MIN))
             .collect()
+    }
+
+    #[test]
+    fn a_notice_line_ends_a_run_so_the_next_message_names_its_sender() {
+        let mut created = msg("m1", Some("Martín"), NOW - MIN);
+        created.extras.kind = MessageKind::GroupUpdate;
+        let next = msg("m2", Some("Martín"), NOW);
+        let row = decorate(&CLOCK, true, &next, Some(&created));
+        assert!(row.show_sender);
+        assert!(!row.grouped);
+        let after = msg("m3", Some("Martín"), NOW);
+        assert!(!decorate(&CLOCK, true, &after, Some(&next)).show_sender);
     }
 
     #[test]
@@ -1451,6 +1478,18 @@ pub(crate) mod tests {
         assert_eq!(lines(&model), [("m2", "2 unread messages")]);
         play(&mut model, t.show_latest(&CLOCK, history(5), false));
         assert_eq!(lines(&model), [("m2", "2 unread messages")]);
+    }
+
+    #[test]
+    fn the_unread_line_skips_calls_and_imported_history_as_the_count_does() {
+        let (mut t, mut model) = opened_unread(1);
+        let mut call = msg("m1", Some("Ana"), NOW - 2 * MIN);
+        call.extras.kind = MessageKind::Call;
+        let mut imported = msg("m2", Some("Ana"), NOW - MIN);
+        imported.extras.imported_from = Some(String::from("telegram"));
+        let page = vec![msg("m0", Some("Ana"), NOW - 3 * MIN), call, imported];
+        play(&mut model, t.show_latest(&CLOCK, page, false));
+        assert_eq!(lines(&model), [("m0", "1 unread message")]);
     }
 
     #[test]

@@ -495,6 +495,16 @@ impl Backend for PresageBackend {
         Box::pin(self.attachment_bytes(account, chat, message, attachment, variant)).await
     }
 
+    async fn load_video(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<AttachmentBytes, BackendError> {
+        Box::pin(self.video_bytes(account, chat, message, attachment)).await
+    }
+
     async fn forget_messages(&self, account: &AccountId, messages: &[(ChatId, MessageId)]) {
         Box::pin(self.forget_expired(account, messages)).await;
     }
