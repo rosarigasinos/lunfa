@@ -9,8 +9,9 @@
 //! - `metadata`: the backup id, encrypted with a key from the backup key. It tells at
 //!   once whether the recovery key and the account fit, before the long HMAC pass.
 //! - `files`: the media names the backup uses, in the shared `files/` folder next to
-//!   the backups (not imported yet: media from the transit CDN still load as for Link &
-//!   Sync, older ones stay descriptions).
+//!   the backups. Each attachment keeps where its file is there and its own key, and is
+//!   read from it, decrypted in memory, when it is shown (`src/attachments.rs`). One the
+//!   backup left out loads from the transit CDN as after Link & Sync, if it is there.
 //!
 //! The layout and the metadata's crypto follow Signal-Desktop
 //! `ts/services/backups/util/localBackup.node.ts` (`verifyLocalBackupMetadata`) and
@@ -72,6 +73,8 @@ struct EncryptedBackupId {
 pub(crate) struct Found {
     /// Its `main` file.
     pub(crate) main: PathBuf,
+    /// The media folder the backups share, next to them.
+    pub(crate) files: PathBuf,
     /// For the answer.
     pub(crate) found: BackupFound,
     /// The keys for `main`.
@@ -109,6 +112,9 @@ pub(crate) async fn find(
     check_metadata(&metadata, &backup_key, aci)?;
     Ok(Found {
         main: snapshot.join("main"),
+        files: snapshot
+            .parent()
+            .map_or_else(|| snapshot.join("files"), |backups| backups.join("files")),
         found: BackupFound { snapshot: name },
         keys: ArchiveKeys::derive(&backup_key, aci, None),
     })
@@ -168,7 +174,9 @@ async fn import_main(
     aci: Aci,
     db: &AppDb,
 ) -> Result<ImportReport, HistoryImportFailure> {
-    let Found { main, keys, .. } = found;
+    let Found {
+        main, keys, files, ..
+    } = found;
     // The HMAC pass reads the whole file: off the core's thread.
     let compressed = tokio::task::spawn_blocking(move || {
         let file = std::fs::File::open(&main).map_err(archive::ArchiveError::Decompress)?;
@@ -180,13 +188,15 @@ async fn import_main(
         tracing::warn!(error = %err, "could not read a Signal backup");
         HistoryImportFailure::Archive
     })?;
-    import::import(compressed, aci, db).await.map_err(|err| {
-        tracing::warn!(error = %err, "could not import a Signal backup");
-        match err {
-            ImportError::Archive(_) => HistoryImportFailure::Archive,
-            ImportError::Db(_) => HistoryImportFailure::NotSaved,
-        }
-    })
+    import::import(compressed, aci, db, Some(&files))
+        .await
+        .map_err(|err| {
+            tracing::warn!(error = %err, "could not import a Signal backup");
+            match err {
+                ImportError::Archive(_) => HistoryImportFailure::Archive,
+                ImportError::Db(_) => HistoryImportFailure::NotSaved,
+            }
+        })
 }
 
 /// The backup folder to read: `folder` itself when it is one backup, otherwise the

@@ -29,6 +29,7 @@
 //!   the archive are never read (`Contact.e164` is not decoded).
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 use lunfa_core::db::{
     AppDb, Batch, Consent, DbError, NewAttachment, NewChat, NewExtras, NewMention, NewMessage,
@@ -105,6 +106,7 @@ enum Who {
 }
 
 /// Imports a decrypted, still compressed archive into `db`. `me` is this account's ACI.
+/// `files` is an on-device backup's media folder; `None` for Link & Sync.
 ///
 /// # Errors
 ///
@@ -114,6 +116,7 @@ pub(crate) async fn import(
     compressed: impl std::io::Read,
     me: Aci,
     db: &AppDb,
+    files: Option<&Path>,
 ) -> Result<ImportReport, ImportError> {
     let mut frames = FrameReader::new(compressed)?;
     // Who "me" is, so quotes of our messages and mentions of us read back as ours.
@@ -123,6 +126,7 @@ pub(crate) async fn import(
     let mut importer = Importer {
         me,
         db,
+        files,
         batch: None,
         in_batch: 0,
         recipients: HashMap::new(),
@@ -145,6 +149,8 @@ pub(crate) async fn import(
 struct Importer<'a> {
     me: Aci,
     db: &'a AppDb,
+    /// An on-device backup's media folder.
+    files: Option<&'a Path>,
     /// The open transaction, if any ([`BATCH_MESSAGES`]). Dropped on an error, which
     /// takes back only this batch: earlier ones are committed.
     batch: Option<Batch>,
@@ -386,8 +392,11 @@ impl Importer<'_> {
                     _ => (None, Vec::new()),
                 };
                 let quote = message.quote.as_ref().and_then(|quote| self.quote(quote));
-                let attachments: Vec<NewAttachment> =
-                    message.attachments.iter().filter_map(attachment).collect();
+                let attachments: Vec<NewAttachment> = message
+                    .attachments
+                    .iter()
+                    .filter_map(|a| attachment(a, self.files))
+                    .collect();
                 if body.is_none() && attachments.is_empty() {
                     self.report.skip("empty");
                     return Ok(());
@@ -408,7 +417,7 @@ impl Importer<'_> {
                 let image = sticker
                     .data
                     .as_ref()
-                    .and_then(|data| file_attachment(data, false));
+                    .and_then(|data| file_attachment(data, false, self.files));
                 (
                     MessageKind::Sticker,
                     Some(sticker.emoji.unwrap_or_default()),
@@ -687,17 +696,26 @@ fn send_status(statuses: &[proto::SendStatus]) -> Option<MessageStatus> {
         .max_by_key(|s| rank(*s))
 }
 
-fn attachment(attachment: &proto::MessageAttachment) -> Option<NewAttachment> {
+fn attachment(
+    attachment: &proto::MessageAttachment,
+    files: Option<&Path>,
+) -> Option<NewAttachment> {
     /// `MessageAttachment.Flag.VOICE_MESSAGE`.
     const VOICE_MESSAGE: i32 = 1;
     file_attachment(
         attachment.pointer.as_ref()?,
         attachment.flag == VOICE_MESSAGE,
+        files,
     )
 }
 
-/// A `FilePointer` as an attachment to save: a message's, or a sticker's image.
-fn file_attachment(pointer: &proto::FilePointer, voice_note: bool) -> Option<NewAttachment> {
+/// A `FilePointer` as an attachment to save: a message's, or a sticker's image. `files`
+/// is an on-device backup's media folder, when importing one.
+fn file_attachment(
+    pointer: &proto::FilePointer,
+    voice_note: bool,
+    files: Option<&Path>,
+) -> Option<NewAttachment> {
     let content_type = pointer
         .content_type
         .clone()
@@ -711,7 +729,7 @@ fn file_attachment(pointer: &proto::FilePointer, voice_note: bool) -> Option<New
     let stored = pointer
         .locator_info
         .as_ref()
-        .and_then(|l| stored_pointer(l, &content_type))
+        .and_then(|l| stored_pointer(l, &content_type, files))
         .map(|p| p.to_bytes());
     Some(NewAttachment {
         size_bytes: pointer
@@ -733,9 +751,65 @@ fn file_attachment(pointer: &proto::FilePointer, voice_note: bool) -> Option<New
     })
 }
 
-/// Where a transit-CDN copy of the attachment is and how to check and decrypt it; `None`
-/// if the archive gives no CDN copy, no key, or nothing to check the bytes against.
-fn stored_pointer(locator: &proto::LocatorInfo, content_type: &str) -> Option<StoredPointer> {
+/// Where copies of the attachment are and how to check and decrypt them: a transit-CDN
+/// copy, and (from an on-device backup) a file in its media folder. `None` if there is
+/// neither, no key, or nothing to check the bytes against.
+fn stored_pointer(
+    locator: &proto::LocatorInfo,
+    content_type: &str,
+    files: Option<&Path>,
+) -> Option<StoredPointer> {
+    let local = files.and_then(|files| local_copy(locator, files));
+    let cdn = cdn_pointer(locator, content_type);
+    if cdn.is_none() && local.is_none() {
+        return None;
+    }
+    let (local_file, local_key) = local.unzip();
+    Some(StoredPointer {
+        local_file,
+        local_key,
+        ..cdn.unwrap_or_else(|| StoredPointer {
+            pointer: None,
+            plaintext_hash: match &locator.integrity_check {
+                Some(proto::IntegrityCheck::PlaintextHash(hash)) => Some(hash.clone()),
+                _ => None,
+            },
+            ..StoredPointer::default()
+        })
+    })
+}
+
+/// An on-device backup's copy of the attachment, if the backup has it: the file in
+/// `files` named `hex(sha256(plaintextHash || localKey))` (Signal-Desktop
+/// `getLocalBackupFileName`), in a folder named by its first two characters, and its
+/// key. Its plaintext hash checks it when it is read.
+fn local_copy(locator: &proto::LocatorInfo, files: &Path) -> Option<(String, Vec<u8>)> {
+    use sha2::Digest as _;
+    let key = locator.local_key.as_ref().filter(|k| k.len() == 64)?;
+    let Some(proto::IntegrityCheck::PlaintextHash(hash)) = &locator.integrity_check else {
+        return None;
+    };
+    if hash.is_empty() {
+        return None;
+    }
+    let mut digest = sha2::Sha256::new();
+    digest.update(hash);
+    digest.update(key);
+    let name: String = digest
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let path = files.join(name.get(..2)?).join(&name);
+    // Only one the backup has: one it left out would show as downloadable, then fail.
+    std::fs::metadata(&path)
+        .is_ok_and(|m| m.is_file())
+        .then(|| (path.display().to_string(), key.clone()))
+}
+
+/// Where a transit-CDN copy of the attachment is; `None` without one, a key, or
+/// something to check the bytes against.
+fn cdn_pointer(locator: &proto::LocatorInfo, content_type: &str) -> Option<StoredPointer> {
     let cdn_key = locator.transit_cdn_key.clone().filter(|k| !k.is_empty())?;
     let cdn_number = locator.transit_cdn_number?;
     if locator.key.len() != 64 {
@@ -761,6 +835,7 @@ fn stored_pointer(locator: &proto::LocatorInfo, content_type: &str) -> Option<St
             ..AttachmentPointer::default()
         }),
         plaintext_hash,
+        ..StoredPointer::default()
     })
 }
 
@@ -1132,6 +1207,9 @@ mod proto {
         pub(super) transit_cdn_key: Option<String>,
         #[prost(uint32, optional, tag = "5")]
         pub(super) transit_cdn_number: Option<u32>,
+        /// An on-device backup's own key for its copy of the file.
+        #[prost(bytes = "vec", optional, tag = "9")]
+        pub(super) local_key: Option<Vec<u8>>,
     }
 
     impl std::fmt::Debug for LocatorInfo {

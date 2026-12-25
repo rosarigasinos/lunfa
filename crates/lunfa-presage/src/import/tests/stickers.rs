@@ -40,7 +40,7 @@ async fn a_sticker_keeps_its_image_as_its_one_attachment() {
         item.kind = 13; // stickerMessage
         item.write(&mut f);
     }
-    let report = import(&*archive(&f), me(), &db).await.unwrap();
+    let report = import(&*archive(&f), me(), &db, None).await.unwrap();
     assert_eq!(report.messages_inserted, 2, "{report:?}");
 
     let ana = Chat::Direct(Aci::from_uuid_bytes(ANA).into()).id().unwrap();

@@ -188,3 +188,122 @@ fn only_dated_folders_are_backups() {
         assert!(!snapshot_name(name), "{name}");
     }
 }
+
+/// A photo Ana sent, as an on-device backup keeps it: in the backup and, when `in_files`,
+/// in the shared media folder under its local name. Returns the photo's bytes.
+fn backup_with_photo(root: &Path, in_files: bool) -> (PathBuf, Vec<u8>) {
+    use crate::import::tests::{
+        ANA, Item, archive, chat, contact, field, number, recipient, standard,
+    };
+    use sha2::Digest as _;
+    let photo: Vec<u8> = (0..5000_u32)
+        .map(|n| u8::try_from(n % 251).unwrap())
+        .collect();
+    let hash = sha2::Sha256::digest(&photo).to_vec();
+    let local_key = [8_u8; 64];
+    let mut locator = Vec::new();
+    field(&mut locator, 1, &[9; 64]); // the attachment's own key; no CDN copy
+    number(&mut locator, 3, u64::try_from(photo.len()).unwrap());
+    field(&mut locator, 9, &local_key);
+    field(&mut locator, 10, &hash);
+    let mut pointer = Vec::new();
+    field(&mut pointer, 4, b"image/jpeg");
+    field(&mut pointer, 13, &locator);
+    let mut attachment = Vec::new();
+    field(&mut attachment, 1, &pointer);
+    let mut frames = Vec::new();
+    recipient(&mut frames, 1, 5, &[]);
+    recipient(&mut frames, 2, 2, &contact(ANA, "Ana"));
+    chat(&mut frames, 10, 2);
+    Item::incoming(10, 2, 1000, standard("el asado", &[attachment], &[])).write(&mut frames);
+
+    let folder = root.join(BACKUPS_FOLDER);
+    write_backup(&folder, NEWEST, &recovery_key(KEY), &me(), archive(&frames));
+    if in_files {
+        let mut name_hash = sha2::Sha256::new();
+        name_hash.update(&hash);
+        name_hash.update(local_key);
+        let name: String = name_hash
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let dir = folder.join("files").join(name.get(..2).unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut encrypted = photo.clone();
+        encrypt_in_place([4; 16], local_key, &mut encrypted);
+        std::fs::write(dir.join(name), encrypted).unwrap();
+    }
+    (folder, photo)
+}
+
+/// The stored pointer of the one imported photo.
+async fn imported_photo(db: &AppDb) -> (Option<crate::attachments::StoredPointer>, u64) {
+    let chats = db.chats().await.unwrap();
+    let ana = chats.iter().find(|c| c.title == "Ana").unwrap();
+    let page = db.messages(&ana.id, None, 10).await.unwrap();
+    let message = page.messages.first().unwrap();
+    let attachment = message.attachments.first().unwrap();
+    let stored = db
+        .attachment(&ana.id, &message.id, &attachment.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let pointer = stored
+        .pointer
+        .as_deref()
+        .map(|p| crate::attachments::StoredPointer::decode(p).unwrap());
+    (pointer, attachment.size_bytes)
+}
+
+#[tokio::test]
+async fn photos_in_the_backup_load_from_its_media_folder_in_memory() {
+    let root = tempfile::tempdir().unwrap();
+    let (folder, photo) = backup_with_photo(root.path(), true);
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let found = find(&folder, &recovery_key(KEY), &me()).await.unwrap();
+    run_to_end(found, &db).await;
+    let (pointer, size) = imported_photo(&db).await;
+    let pointer = pointer.expect("the backup's copy is kept");
+    assert!(pointer.pointer.is_none(), "no CDN copy");
+    let read = crate::attachments::read_local(&pointer, size)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, photo);
+
+    // A copy that was changed fails its hash, and one that was moved away is gone.
+    let file = PathBuf::from(pointer.local_file.clone().unwrap());
+    let mut bytes = std::fs::read(&file).unwrap();
+    let last = bytes.len() - 40;
+    bytes[last] ^= 1;
+    std::fs::write(&file, &bytes).unwrap();
+    assert!(
+        crate::attachments::read_local(&pointer, size)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    std::fs::remove_file(&file).unwrap();
+    let err = crate::attachments::read_local(&pointer, size)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_photo_the_backup_left_out_stays_a_description() {
+    let root = tempfile::tempdir().unwrap();
+    let (folder, _) = backup_with_photo(root.path(), false);
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let found = find(&folder, &recovery_key(KEY), &me()).await.unwrap();
+    run_to_end(found, &db).await;
+    let (pointer, size) = imported_photo(&db).await;
+    assert!(pointer.is_none(), "nothing to load it from");
+    assert_eq!(size, 5000);
+    db.close().await;
+}

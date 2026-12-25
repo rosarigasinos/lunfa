@@ -230,7 +230,7 @@ pub(crate) fn raw_attachment(pointer: &AttachmentPointer) -> Option<RawAttachmen
             .any(|p| content_type.starts_with(p));
     let stored = crate::attachments::StoredPointer {
         pointer: Some(pointer.clone()),
-        plaintext_hash: None,
+        ..crate::attachments::StoredPointer::default()
     };
     Some(RawAttachment {
         size_bytes: u64::from(pointer.size()),
