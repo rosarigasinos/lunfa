@@ -379,6 +379,7 @@ pub async fn dispatch<B: Backend>(
             chat,
             message,
             text,
+            mentions,
         } => {
             // An edit would go out over Signal for a Telegram message.
             if let Some(refused) = imported_stays(request_id, &message) {
@@ -389,7 +390,17 @@ pub async fn dispatch<B: Backend>(
             {
                 return refused;
             }
-            match backend.edit_text(&account, &chat, &message, &text).await {
+            if let Err(why) = crate::chat::check_mentions(&text, &mentions) {
+                return invalid(request_id, why.to_owned());
+            }
+            let edited = if mentions.is_empty() {
+                backend.edit_text(&account, &chat, &message, &text).await
+            } else {
+                backend
+                    .edit_with_mentions(&account, &chat, &message, &text, &mentions)
+                    .await
+            };
+            match edited {
                 Ok(message) => Event::MessageEdited {
                     request_id,
                     account,
