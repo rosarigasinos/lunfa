@@ -224,7 +224,8 @@ impl UiHub {
             // thread's; until then nothing asks.
             Event::TelegramImported { request_id, .. }
             | Event::TelegramImports { request_id, .. }
-            | Event::TelegramImportRemoved { request_id, .. } => {
+            | Event::TelegramImportRemoved { request_id, .. }
+            | Event::TelegramImportCancelled { request_id } => {
                 self.pending.remove(&request_id);
             }
             Event::TelegramCommitting { .. } => {}

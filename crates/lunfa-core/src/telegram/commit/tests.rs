@@ -89,6 +89,7 @@ async fn commit_now(backend: &FakeBackend, db: &AppDb, batch: &str) -> (Event, V
         demo(),
         batch.into(),
         &mut |e| pushed.push(e),
+        &CancellationToken::new(),
     )
     .await;
     (answer, pushed)
@@ -494,6 +495,60 @@ async fn a_file_over_the_cap_keeps_its_real_size_and_counts_as_too_large() {
             (big, AttachmentState::Failed),
             (2000, AttachmentState::Failed)
         ]
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_cancelled_commit_keeps_nothing_and_stays_staged() {
+    let outside = tempfile::tempdir().unwrap();
+    let folder = export_folder(outside.path());
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let backend = FakeBackend::demo_static();
+    stage_in(&backend, &db, folder.path(), EXPORT, "tg-1").await;
+    let stop = CancellationToken::new();
+    stop.cancel();
+    let answer = commit(
+        &backend,
+        ImportStore::Db(&db),
+        RequestId(1),
+        demo(),
+        "tg-1".into(),
+        &mut |_| {},
+        &stop,
+    )
+    .await;
+    assert!(
+        matches!(
+            answer,
+            Event::Error {
+                code: ErrorCode::Cancelled,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    // Sofía's chat is not even in the database: nothing reached it.
+    let kept = db
+        .messages(&sofia(), None, 50)
+        .await
+        .map(|page| page.messages)
+        .unwrap_or_default();
+    assert!(
+        kept.iter().all(|m| m.extras.imported_from.is_none()),
+        "an imported message was kept"
+    );
+    assert!(db.telegram_imports().await.unwrap().is_empty());
+    assert_eq!(
+        db.telegram_staged().await.unwrap().map(|s| s.batch),
+        Some("tg-1".to_owned())
+    );
+    // And it saves later as if nothing happened.
+    let (answer, _) = commit_now(&backend, &db, "tg-1").await;
+    assert!(
+        matches!(answer, Event::TelegramImported { messages: 7, .. }),
+        "{answer:?}"
     );
     db.close().await;
 }

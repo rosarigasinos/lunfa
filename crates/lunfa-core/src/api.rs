@@ -674,6 +674,19 @@ pub enum Command {
         /// From [`Event::TelegramStaged`].
         batch: String,
     },
+    /// Stop a [`Command::CommitTelegramImport`] that is saving: it stops between two
+    /// batches of messages, removes everything it saved, and answers `cancelled`; the
+    /// import stays staged, so it can be saved later. The answer is
+    /// [`Event::TelegramImportCancelled`], which comes first; `not_found` if that import
+    /// is not saving (it already ended).
+    CancelTelegramImport {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+        /// The batch being saved.
+        batch: String,
+    },
     /// List the Telegram imports saved into the account's history. Answers
     /// [`Event::TelegramImports`].
     ListTelegramImports {
@@ -831,6 +844,7 @@ impl Command {
             | Self::GetTelegramStaged { request_id, .. }
             | Self::SetTelegramMatch { request_id, .. }
             | Self::CommitTelegramImport { request_id, .. }
+            | Self::CancelTelegramImport { request_id, .. }
             | Self::ListTelegramImports { request_id, .. }
             | Self::RemoveTelegramImport { request_id, .. }
             | Self::DiscardTelegramImport { request_id, .. } => *request_id,
@@ -1283,6 +1297,11 @@ pub enum Event {
         /// Newest first.
         imports: Vec<TelegramImportSummary>,
     },
+    /// Answer to [`Command::CancelTelegramImport`]: the import is stopping.
+    TelegramImportCancelled {
+        /// From the command.
+        request_id: RequestId,
+    },
     /// Answer to [`Command::RemoveTelegramImport`].
     TelegramImportRemoved {
         /// From the command.
@@ -1449,6 +1468,7 @@ impl Event {
             | Self::TelegramImported { request_id, .. }
             | Self::TelegramImports { request_id, .. }
             | Self::TelegramImportRemoved { request_id, .. }
+            | Self::TelegramImportCancelled { request_id }
             | Self::Log { request_id, .. } => Some(*request_id),
             Self::StartupState { request_id, .. }
             | Self::AppLock { request_id, .. }
@@ -1860,6 +1880,10 @@ impl CommandKind {
                 "Save a staged Telegram import into the history, media included; all or nothing.",
                 EventKind::TelegramImported,
             ),
+            Self::CancelTelegramImport => (
+                "Stop a Telegram import that is saving; what it saved is removed.",
+                EventKind::TelegramImportCancelled,
+            ),
             Self::ListTelegramImports => (
                 "List the Telegram imports saved into the account's history.",
                 EventKind::TelegramImports,
@@ -2118,6 +2142,11 @@ impl CommandKind {
                 },
             },
             Self::CommitTelegramImport => Command::CommitTelegramImport {
+                request_id,
+                account: example_account(),
+                batch: crate::telegram::stage::DEMO_TELEGRAM_BATCH.to_owned(),
+            },
+            Self::CancelTelegramImport => Command::CancelTelegramImport {
                 request_id,
                 account: example_account(),
                 batch: crate::telegram::stage::DEMO_TELEGRAM_BATCH.to_owned(),

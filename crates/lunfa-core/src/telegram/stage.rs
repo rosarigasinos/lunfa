@@ -472,6 +472,8 @@ pub(crate) async fn handle<B: Backend>(
                 account,
                 batch,
                 progress,
+                // Alone, nothing can cancel it: the running core can.
+                &tokio_util::sync::CancellationToken::new(),
             )
             .await
         }

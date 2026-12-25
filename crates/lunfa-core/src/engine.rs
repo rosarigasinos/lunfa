@@ -127,6 +127,7 @@ pub async fn dispatch<B: Backend>(
         | Command::GetTelegramStaged { request_id, .. }
         | Command::SetTelegramMatch { request_id, .. }
         | Command::CommitTelegramImport { request_id, .. }
+        | Command::CancelTelegramImport { request_id, .. }
         | Command::ListTelegramImports { request_id, .. }
         | Command::RemoveTelegramImport { request_id, .. }
         | Command::DiscardTelegramImport { request_id, .. } => Event::Error {
@@ -1973,6 +1974,31 @@ async fn run_commands<B: Backend, S: SecretStore>(
             }
             continue;
         }
+        if let Command::CancelTelegramImport {
+            request_id,
+            account,
+            batch,
+        } = &command
+        {
+            let answer = match &importing {
+                Some(running) if running.account == *account && running.batch == *batch => {
+                    tracing::info!("the Telegram import was cancelled");
+                    running.stop.cancel();
+                    Event::TelegramImportCancelled {
+                        request_id: *request_id,
+                    }
+                }
+                _ => Event::Error {
+                    request_id: Some(*request_id),
+                    code: ErrorCode::NotFound,
+                    message: format!("no Telegram import {batch} is saving"),
+                },
+            };
+            if !send(events, cancel, answer).await {
+                break;
+            }
+            continue;
+        }
         if stage::account_of(&command).is_some() && importing.is_some() {
             let busy = Event::Error {
                 request_id: Some(command.request_id()),
@@ -1994,7 +2020,13 @@ async fn run_commands<B: Backend, S: SecretStore>(
         {
             let (request_id, account, batch, db) =
                 (*request_id, account.clone(), batch.clone(), db.clone());
+            let stop = CancellationToken::new();
+            let (running_account, running_batch, running_stop) =
+                (account.clone(), batch.clone(), stop.clone());
             importing = Some(Importing {
+                account: running_account,
+                batch: running_batch,
+                stop: running_stop,
                 run: Box::pin(async move {
                     // Progress is rare and must not wait on a slow reader; the rows that
                     // follow must all arrive, so they are sent after, waiting.
@@ -2018,6 +2050,7 @@ async fn run_commands<B: Backend, S: SecretStore>(
                             account,
                             batch,
                             &mut push,
+                            &stop,
                         )
                         .await
                     };
@@ -2322,6 +2355,12 @@ struct Linking<'a> {
 
 /// A [`Command::CommitTelegramImport`] running beside the other commands.
 struct Importing<'a> {
+    /// Whose import.
+    account: AccountId,
+    /// Which one.
+    batch: String,
+    /// [`Command::CancelTelegramImport`] trips it; the commit stops and undoes itself.
+    stop: CancellationToken,
     run: std::pin::Pin<Box<dyn std::future::Future<Output = Event> + 'a>>,
 }
 

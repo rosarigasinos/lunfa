@@ -570,3 +570,31 @@ fn the_demo_saves_and_removes_an_import_in_memory() {
     );
     core.shutdown().unwrap();
 }
+
+#[test]
+fn cancelling_an_import_that_is_not_saving_is_not_found() {
+    let (core, mut events) = lunfa_core::Core::spawn(lunfa_core::FakeBackend::demo).unwrap();
+    let cancel = lunfa_core::Command::CancelTelegramImport {
+        request_id: lunfa_core::RequestId(77),
+        account: lunfa_core::AccountId::try_from(lunfa_core::DEMO_ACCOUNT).unwrap(),
+        batch: "tg-none".to_owned(),
+    };
+    core.sender().submit_blocking(cancel).unwrap();
+    loop {
+        let event = events.blocking_recv().unwrap();
+        if event.request_id() == Some(lunfa_core::RequestId(77)) {
+            assert!(
+                matches!(
+                    event,
+                    lunfa_core::Event::Error {
+                        code: lunfa_core::ErrorCode::NotFound,
+                        ..
+                    }
+                ),
+                "{event:?}"
+            );
+            break;
+        }
+    }
+    core.shutdown().unwrap();
+}
