@@ -275,7 +275,46 @@ fn chosen(
         })
 }
 
-/// Where a staged chat goes, checked against the account's chats.
+/// Why a Telegram chat can't go into a Signal chat of `signal` kind, if it can't. A
+/// group's messages in a one-to-one chat would all read as from that one person, and
+/// moving them out again couldn't tell the senders apart; a person's chat in a group
+/// would read as from strangers to the group.
+fn kinds_clash(name: &str, telegram: TelegramChatKind, signal: ChatKind) -> Option<String> {
+    let group = matches!(
+        telegram,
+        TelegramChatKind::Group | TelegramChatKind::Channel
+    );
+    match (group, signal == ChatKind::Group) {
+        (true, false) => Some(format!(
+            "{name} is a Telegram group: match it to a Signal group, or keep it in Lunfa only"
+        )),
+        (false, true) => Some(format!(
+            "{name} is a one-to-one Telegram chat: match it to a one-to-one Signal chat, or keep it in Lunfa only"
+        )),
+        _ => None,
+    }
+}
+
+/// Why a Telegram chat can't go into the Signal chat `row`, if it can't: a kind that
+/// doesn't fit ([`kinds_clash`]), or a message request or blocked chat. Importing into
+/// a request would look like an answer to it, and history doesn't belong to a blocked
+/// chat.
+pub(super) fn target_refused(
+    name: &str,
+    telegram: TelegramChatKind,
+    row: &ChatSummary,
+) -> Option<String> {
+    if row.request || row.blocked {
+        return Some(format!(
+            "{} is a message request or blocked: accept it first, or keep {name} in Lunfa only",
+            row.title
+        ));
+    }
+    kinds_clash(name, telegram, row.kind)
+}
+
+/// Where a staged chat goes, checked against the account's chats. A group goes only to
+/// a Signal group and a one-to-one chat only to a one-to-one chat (or Note to Self).
 fn target_of(
     choice: &TelegramChoice,
     chat: &TelegramChat,
@@ -283,6 +322,12 @@ fn target_of(
 ) -> Result<Target, Stop> {
     match choice {
         TelegramChoice::Signal { chat: id } => match signal.iter().find(|c| c.id == *id) {
+            Some(row)
+                if let Some(why) = target_refused(&chat.name, chat.kind, row)
+                    && !row.local_only =>
+            {
+                Err(Stop::Refused(ErrorCode::NotAllowed, why))
+            }
             Some(row) if !row.local_only => Ok(Target::Signal(NewChat {
                 id: id.clone(),
                 kind: row.kind,
