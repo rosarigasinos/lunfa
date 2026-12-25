@@ -812,6 +812,9 @@ pub const SEND_FILE_MAX_BYTES: u64 = 100 * 1024 * 1024;
 /// The most bytes one [`Command::SendFiles`] sends in all. The files are held in memory
 /// until they are uploaded, so this keeps one send from taking gigabytes.
 pub const SEND_FILES_TOTAL_MAX_BYTES: u64 = 300 * 1024 * 1024;
+/// The most often [`Event::VideoProgress`] is pushed for one video, in ms.
+pub const VIDEO_PROGRESS_EVERY_MS: u64 = 250;
+
 /// The most often [`Event::UploadProgress`] is pushed for one message, in ms.
 pub const UPLOAD_PROGRESS_EVERY_MS: u64 = 250;
 /// How often [`Command::SetTyping`] repeats Signal's "started" while we keep typing.
@@ -1463,6 +1466,11 @@ pub enum Event {
         content_type: String,
         /// Its size in bytes.
         size_bytes: u64,
+        /// It is still downloading (#238): the URL answers what has been checked so far,
+        /// and a request for later bytes waits for them. A failed check cuts the answer
+        /// off. Left out when the whole video was in before this answer.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        streaming: bool,
     },
     /// Answer to [`Command::CloseVideo`].
     VideoClosed {
@@ -1555,6 +1563,18 @@ pub enum Event {
         /// Bytes to send in all.
         total_bytes: u64,
     },
+    /// Pushed while a streamed video downloads ([`Event::VideoReady`] with `streaming`,
+    /// #238): how much of it has been checked and can be played, at most every
+    /// [`VIDEO_PROGRESS_EVERY_MS`] and once when all of it is in (`have_bytes ==
+    /// size_bytes`). A failed check or a closed video just stops it.
+    VideoProgress {
+        /// The video's URL, as [`Event::VideoReady`] gave it.
+        url: String,
+        /// Bytes checked and ready, from the start.
+        have_bytes: u64,
+        /// The video's size.
+        size_bytes: u64,
+    },
     /// Pushed: a chat-list row changed (new message, unread count, title).
     ChatUpdated {
         /// Whose chat.
@@ -1628,6 +1648,7 @@ impl Event {
             | Self::ChatRemoved { .. }
             | Self::Typing { .. }
             | Self::UploadProgress { .. }
+            | Self::VideoProgress { .. }
             | Self::ScheduledSent { .. }
             | Self::ScheduledUpdated { .. }
             | Self::ChatUpdated { .. }

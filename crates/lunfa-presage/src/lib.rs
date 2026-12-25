@@ -68,6 +68,7 @@ mod timeline;
 mod timers;
 mod transfer;
 mod typing;
+mod video_stream;
 mod view_once;
 
 pub use accounts::{ACCOUNT_SLOT, MAX_ACCOUNTS, STORE_FILE};
@@ -468,6 +469,16 @@ impl Backend for PresageBackend {
         attachment: &AttachmentId,
     ) -> Result<AttachmentBytes, BackendError> {
         Box::pin(self.video_bytes(account, chat, message, attachment)).await
+    }
+
+    async fn stream_video(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<Option<lunfa_core::StreamedVideo>, BackendError> {
+        Box::pin(self.video_stream(account, chat, message, attachment)).await
     }
 
     async fn forget_messages(&self, account: &AccountId, messages: &[(ChatId, MessageId)]) {

@@ -185,6 +185,103 @@ impl PresageBackend {
         .await
     }
 
+    /// A video that plays while it downloads ([`lunfa_core::Backend::stream_video`],
+    /// #238): only when its pointer has the sender's incremental MAC, and it isn't in
+    /// memory or the app database already (then the whole of it is quicker). The
+    /// download runs beside the command loop and fills the feed with checked bytes
+    /// ([`crate::video_stream`]).
+    pub(crate) async fn video_stream(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<Option<lunfa_core::StreamedVideo>, BackendError> {
+        if slot_number(account).is_none() {
+            return Err(BackendError::not_found(format!("no account {account}")));
+        }
+        let db = self.app_db_watch(account).borrow().clone();
+        let Some(db) = db else {
+            return Ok(None);
+        };
+        if db.is_view_once(message).await.map_err(read_failed)? {
+            return Err(BackendError::not_allowed(
+                "view-once media opens only with open_view_once",
+            ));
+        }
+        let Some(stored) = db
+            .attachment(chat, message, attachment)
+            .await
+            .map_err(read_failed)?
+        else {
+            return Ok(None);
+        };
+        let summary = &stored.summary;
+        if !summary.content_type.starts_with("video/") || summary.size_bytes > VIDEO_MAX_BYTES {
+            // load_video says why.
+            return Ok(None);
+        }
+        let key = (account.clone(), message.clone(), attachment.clone());
+        if self.attachment_cache.borrow_mut().get(&key).is_some()
+            || db
+                .attachment_data(message, attachment)
+                .await
+                .map_err(read_failed)?
+                .is_some()
+        {
+            return Ok(None);
+        }
+        let Some(stored_pointer) = stored
+            .pointer
+            .as_deref()
+            .and_then(|bytes| StoredPointer::decode(bytes).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(pointer) = stored_pointer.pointer.clone() else {
+            return Ok(None);
+        };
+        let (Some(macs), Some(chunk)) = (pointer.incremental_mac.as_deref(), pointer.chunk_size)
+        else {
+            return Ok(None);
+        };
+        let Ok(key) = <[u8; 64]>::try_from(pointer.key.as_deref().unwrap_or_default()) else {
+            return Ok(None);
+        };
+        let Ok(size) = usize::try_from(summary.size_bytes) else {
+            return Ok(None);
+        };
+        let Ok(opener) = crate::video_stream::Opener::new(
+            &key,
+            size,
+            usize::try_from(chunk).unwrap_or(0),
+            macs,
+            pointer.digest.as_deref(),
+            stored_pointer.plaintext_hash.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+        let servers = self
+            .linked(account)
+            .await?
+            .manager
+            .registration_data()
+            .signal_servers;
+        let push = PushService::new(servers, None, crate::transfer::USER_AGENT);
+        let feed = lunfa_core::media_server::VideoFeed::new(size);
+        tokio::task::spawn_local(stream_into(
+            push,
+            pointer,
+            opener,
+            std::sync::Arc::clone(&feed),
+        ));
+        tracing::info!(%account, %attachment, "streaming a video");
+        Ok(Some(lunfa_core::StreamedVideo {
+            content_type: summary.content_type.clone(),
+            feed,
+        }))
+    }
+
     /// [`Self::attachment_bytes`] under `limit`.
     async fn bytes_up_to(
         &self,
@@ -399,6 +496,51 @@ enum Limit {
     Attachment,
     /// A video, up to [`VIDEO_MAX_BYTES`].
     Video,
+}
+
+/// Downloads a video for [`PresageBackend::video_stream`], handing each checked piece
+/// to `feed`; a failed check or download fails it.
+async fn stream_into(
+    mut push: PushService,
+    pointer: AttachmentPointer,
+    mut opener: crate::video_stream::Opener,
+    feed: std::sync::Arc<lunfa_core::media_server::VideoFeed>,
+) {
+    let fail = |why: &dyn std::fmt::Display| {
+        tracing::warn!(reason = %why, "a streamed video stopped");
+        feed.fail();
+    };
+    let mut download = match push.get_attachment(&pointer).await {
+        Ok(download) => download,
+        Err(err) => return fail(&format!("the download did not start: {err}")),
+    };
+    let mut piece = vec![0_u8; 64 * 1024];
+    loop {
+        let n = match download.stream.read(&mut piece).await {
+            Ok(n) => n,
+            Err(err) => return fail(&format!("the download failed: {err}")),
+        };
+        if n == 0 {
+            break;
+        }
+        match opener.update(piece.get(..n).unwrap_or_default()) {
+            Ok(plain) => {
+                if !feed.push(&plain) {
+                    tracing::debug!("a streamed video was closed before it finished");
+                    return;
+                }
+            }
+            Err(err) => return fail(&err),
+        }
+    }
+    match opener.finish() {
+        Ok(rest) => {
+            feed.push(&rest);
+            feed.finish();
+            tracing::info!("a streamed video is in");
+        }
+        Err(err) => fail(&err),
+    }
 }
 
 /// Downloads the encrypted file, checks it against the pointer's digest or plaintext
