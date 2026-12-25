@@ -1463,6 +1463,11 @@ pub enum Event {
         content_type: String,
         /// Its size in bytes.
         size_bytes: u64,
+        /// It is still downloading (#238): the URL answers what has been checked so far,
+        /// and a request for later bytes waits for them. A failed check cuts the answer
+        /// off. Left out when the whole video was in before this answer.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        streaming: bool,
     },
     /// Answer to [`Command::CloseVideo`].
     VideoClosed {

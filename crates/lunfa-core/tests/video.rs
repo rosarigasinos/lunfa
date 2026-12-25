@@ -100,12 +100,15 @@ fn a_video_is_served_on_loopback_until_it_is_closed() {
         content_type,
         size_bytes,
         attachment,
+        streaming,
         ..
     } = ask(&core, &mut events, open_demo(1))
     else {
         panic!("no video");
     };
     assert_eq!(attachment.as_str(), DEMO_VIDEO_ATTACHMENT);
+    // The demo's video plays while it arrives (#238); the whole of it still comes.
+    assert!(streaming);
     assert_eq!(content_type, "video/mp4");
     assert!(url.starts_with("http://127.0.0.1:"), "{url}");
     let (status, body) = get(&url, None);

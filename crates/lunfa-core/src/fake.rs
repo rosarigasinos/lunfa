@@ -95,6 +95,10 @@ pub const DEMO_VIDEO_MESSAGE: &str = "chat-sofia-0006";
 pub const DEMO_VIDEO_ATTACHMENT: &str = "sofia-video";
 /// The demo's clip: 3 s of a test pattern and a 440 Hz tone, H.264 and AAC in MP4, 320 by
 /// 240 (how it was made: `lunfa-qt/src/hub/video.rs`).
+/// The demo video arrives in this many pieces ([`Backend::stream_video`]).
+const DEMO_STREAM_PIECES: usize = 10;
+/// The wait before each piece of the demo video.
+const DEMO_STREAM_STEP: Duration = Duration::from_millis(150);
 const DEMO_CLIP: &[u8] = include_bytes!("../../lunfa-qt/tests/data/demo-clip.mp4");
 /// How long the demo takes to "download" an attachment the first time.
 pub const DEMO_FETCH_DELAY: Duration = Duration::from_millis(400);
@@ -2201,6 +2205,40 @@ impl Backend for FakeBackend {
         }
         self.load_attachment(account, chat, message, attachment, AttachmentVariant::Full)
             .await
+    }
+
+    /// The demo's video plays while it "downloads" (#238): its bytes arrive in
+    /// [`DEMO_STREAM_PIECES`] pieces, [`DEMO_STREAM_STEP`] apart.
+    async fn stream_video(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<Option<crate::StreamedVideo>, BackendError> {
+        let bytes = Backend::load_video(self, account, chat, message, attachment).await?;
+        let feed = crate::media_server::VideoFeed::new(bytes.data.len());
+        let filling = std::sync::Arc::clone(&feed);
+        let data = bytes.data;
+        let piece = data.len().div_ceil(DEMO_STREAM_PIECES).max(1);
+        let spawned = std::thread::Builder::new()
+            .name(String::from("lunfa-demo-stream"))
+            .spawn(move || {
+                for chunk in data.chunks(piece) {
+                    std::thread::sleep(DEMO_STREAM_STEP);
+                    if !filling.push(chunk) {
+                        return;
+                    }
+                }
+                filling.finish();
+            });
+        if spawned.is_err() {
+            return Ok(None);
+        }
+        Ok(Some(crate::StreamedVideo {
+            content_type: bytes.content_type,
+            feed,
+        }))
     }
 
     async fn catch_up(&self, seen: Option<CatchUp>) -> Result<CatchUp, BackendError> {

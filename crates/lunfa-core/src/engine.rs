@@ -2681,6 +2681,31 @@ impl Videos {
 }
 
 impl VideoSlot {
+    /// Serves a still-downloading video's `feed` unless the app locked since the open
+    /// came in ([`Self::serve`]).
+    fn serve_feed(
+        self,
+        feed: Arc<crate::media_server::VideoFeed>,
+        content_type: &str,
+    ) -> Result<String, (ErrorCode, String)> {
+        self.locked_since()?;
+        self.videos
+            .server
+            .serve_feed(feed, content_type)
+            .map_err(no_randomness)
+    }
+
+    /// Refuses when the app locked since the open came in.
+    fn locked_since(&self) -> Result<(), (ErrorCode, String)> {
+        if self.videos.era.load(Ordering::Acquire) != self.era {
+            return Err((
+                ErrorCode::NotAllowed,
+                "Lunfa locked while the video loaded".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Serves `bytes` unless the app locked since the open came in.
     fn serve(self, bytes: Arc<[u8]>, content_type: &str) -> Result<String, (ErrorCode, String)> {
         if self.videos.era.load(Ordering::Acquire) != self.era {
@@ -2700,6 +2725,13 @@ impl VideoSlot {
                 )
             })
     }
+}
+
+fn no_randomness(err: getrandom::Error) -> (ErrorCode, String) {
+    (
+        ErrorCode::Unavailable,
+        format!("no randomness for the video's address: {err}"),
+    )
 }
 
 impl Drop for VideoSlot {
@@ -2727,17 +2759,62 @@ async fn beside<B: Backend>(
             },
             Some(slot),
         ) => {
+            let error = |code: ErrorCode, message: String| Event::Error {
+                request_id: Some(request_id),
+                code,
+                message,
+            };
+            // Played while it downloads when the backend can check it piece by piece.
+            match backend
+                .stream_video(&account, &chat, &message, &attachment)
+                .await
+            {
+                Ok(Some(video)) => {
+                    let size_bytes = u64::try_from(video.feed.total()).unwrap_or(u64::MAX);
+                    let refused = if size_bytes > VIDEO_MAX_BYTES {
+                        Some(error(
+                            ErrorCode::TooLarge,
+                            format!("video {attachment} is over {VIDEO_MAX_BYTES} bytes"),
+                        ))
+                    } else if !video.content_type.starts_with("video/") {
+                        Some(error(
+                            ErrorCode::Unsupported,
+                            format!("{attachment} is not a video"),
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(refused) = refused {
+                        video.feed.cancel();
+                        return refused;
+                    }
+                    return match slot.serve_feed(Arc::clone(&video.feed), &video.content_type) {
+                        Ok(url) => Event::VideoReady {
+                            request_id,
+                            account,
+                            chat,
+                            message,
+                            attachment,
+                            url,
+                            content_type: video.content_type,
+                            size_bytes,
+                            streaming: true,
+                        },
+                        Err((code, message)) => {
+                            video.feed.cancel();
+                            error(code, message)
+                        }
+                    };
+                }
+                Ok(None) => {}
+                Err(err) => return backend_error(request_id, err),
+            }
             let bytes = match backend
                 .load_video(&account, &chat, &message, &attachment)
                 .await
             {
                 Ok(bytes) => bytes,
                 Err(err) => return backend_error(request_id, err),
-            };
-            let error = |code: ErrorCode, message: String| Event::Error {
-                request_id: Some(request_id),
-                code,
-                message,
             };
             let size_bytes = u64::try_from(bytes.data.len()).unwrap_or(u64::MAX);
             if size_bytes > VIDEO_MAX_BYTES {
@@ -2762,6 +2839,7 @@ async fn beside<B: Backend>(
                     url,
                     content_type: bytes.content_type,
                     size_bytes,
+                    streaming: false,
                 },
                 Err((code, message)) => error(code, message),
             }
