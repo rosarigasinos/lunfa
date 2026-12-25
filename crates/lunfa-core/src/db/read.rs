@@ -63,7 +63,10 @@ macro_rules! chat_rows {
                   WHERE u.chat = c.id AND u.from_me = 0 AND u.sent_at_ms > c.read_up_to_ms \
                     AND u.kind NOT IN ('group_update', 'call') AND u.import_batch IS NULL) \
                      AS unread, \
-                 m.seq AS last_seq, m.body, m.view_once, a.content_type, a.voice_note, \
+                 m.seq AS last_seq, m.body, m.view_once, \
+                 (SELECT json_group_array(json_array(x.start, x.length, coalesce(xr.name, ''))) \
+                  FROM mentions x LEFT JOIN recipients xr ON xr.id = x.recipient \
+                  WHERE x.message = m.seq) AS last_mentions, a.content_type, a.voice_note, \
                  coalesce(k.blocked, 0) AS blocked, c.expire_timer_s, c.send_blocked, c.local_only, \
                  (c.kind = 'direct' AND NOT c.local_only AND NOT coalesce(k.accepted, 0) \
                    AND NOT EXISTS ( \
@@ -451,7 +454,7 @@ impl AppDb {
                          m.kind, m.edited_at_ms, m.deleted, m.quote_author, \
                          m.expire_timer_s, m.expires_at_ms, m.timer_notice_s, m.view_once, m.viewed, \
                          m.quote_sent_at_ms, m.quote_text, m.quote_has_attachments, \
-                         q.id AS quote_id, qr.name AS quote_name \
+                         q.id AS quote_id, q.seq AS quote_seq, qr.name AS quote_name \
                      FROM messages m LEFT JOIN recipients r ON r.id = m.author \
                      LEFT JOIN messages q ON q.author = m.quote_author \
                          AND q.sent_at_ms = m.quote_sent_at_ms AND q.chat = m.chat \
@@ -485,16 +488,19 @@ impl AppDb {
 
         let mut messages = Vec::with_capacity(rows.len());
         let mut seqs = Vec::with_capacity(rows.len());
+        let mut quoted = Vec::with_capacity(rows.len());
         for row in rows
             .iter()
             .take(usize::try_from(limit).unwrap_or(usize::MAX))
         {
             seqs.push(row.try_get::<i64, _>("seq")?);
+            quoted.push(row.try_get::<Option<i64>, _>("quote_seq")?);
             messages.push(message(row, chat, me)?);
         }
         if matches!(window, Window::Before(..)) {
             messages.reverse();
             seqs.reverse();
+            quoted.reverse();
         }
 
         // All the page's attachments in one query.
@@ -568,6 +574,66 @@ impl AppDb {
             }
         }
 
+        // A quote of a message with mentions says "@Name" where the placeholder was.
+        let quoted_seqs: Vec<i64> = messages
+            .iter()
+            .zip(&quoted)
+            .filter(|(m, _)| {
+                m.extras
+                    .quote
+                    .as_ref()
+                    .is_some_and(|q| q.text.contains('\u{FFFC}'))
+            })
+            .filter_map(|(_, seq)| *seq)
+            .collect();
+        if messages.iter().any(|m| {
+            m.extras
+                .quote
+                .as_ref()
+                .is_some_and(|q| q.text.contains('\u{FFFC}'))
+        }) {
+            let list = serde_json::to_string(&quoted_seqs)
+                .map_err(|_| DbError::Invalid("message sequence numbers"))?;
+            let rows = sqlx::query(
+                "SELECT x.message, x.start, x.length, r.name \
+                 FROM mentions x LEFT JOIN recipients r ON r.id = x.recipient \
+                 WHERE x.message IN (SELECT value FROM json_each(?)) \
+                 ORDER BY x.message, x.start",
+            )
+            .bind(&list)
+            .fetch_all(&mut *conn)
+            .await?;
+            let mut by_seq: std::collections::HashMap<i64, Vec<Mention>> =
+                std::collections::HashMap::new();
+            for row in &rows {
+                let range = |column: &'static str| -> Result<u32, DbError> {
+                    u32::try_from(row.try_get::<i64, _>(column)?).map_err(|_| corrupt(column))
+                };
+                by_seq
+                    .entry(row.try_get("message")?)
+                    .or_default()
+                    .push(Mention {
+                        start: range("start")?,
+                        length: range("length")?,
+                        name: name_or_unknown(row)?,
+                        is_me: false,
+                        recipient: None,
+                    });
+            }
+            for (target, seq) in messages.iter_mut().zip(&quoted) {
+                let Some(quote) = target.extras.quote.as_mut() else {
+                    continue;
+                };
+                if quote.text.contains('\u{FFFC}') {
+                    let mentions = seq.and_then(|seq| by_seq.get(&seq));
+                    quote.text = crate::chat::with_mention_names(
+                        &quote.text,
+                        mentions.map_or(&[], Vec::as_slice),
+                    );
+                }
+            }
+        }
+
         // Our group messages' delivery (#255), named as the UI shows members.
         let delivery_rows = sqlx::query(
             "SELECT x.message, x.recipient, x.delivered, r.name \
@@ -631,10 +697,18 @@ fn chat_summary(row: &SqliteRow) -> Result<ChatSummary, DbError> {
     let content_type: Option<String> = row.try_get("content_type")?;
     let voice_note: Option<bool> = row.try_get("voice_note")?;
     let view_once: Option<bool> = row.try_get("view_once")?;
+    let mentions = row
+        .try_get::<Option<String>, _>("last_mentions")?
+        .map(|json| mentions_from_json(&json))
+        .transpose()?
+        .unwrap_or_default();
     let last_message_preview =
         last_seq.and_then(|_| match body.as_deref().filter(|b| !b.trim().is_empty()) {
             None if view_once == Some(true) => {
                 Some(crate::chat::view_once_preview(content_type.as_deref()).to_owned())
+            }
+            Some(body) if body.contains('\u{FFFC}') => {
+                Some(preview(&crate::chat::with_mention_names(body, &mentions)))
             }
             Some(body) => Some(preview(body)),
             None => content_type
@@ -844,6 +918,26 @@ fn attachment(row: &SqliteRow) -> Result<AttachmentSummary, DbError> {
         voice_note: row.try_get("voice_note")?,
         state: attachment_state_from_str(&state).ok_or_else(|| corrupt("attachments.state"))?,
     })
+}
+
+/// Mentions as the chat list query lists them: `[[start, length, name], …]`.
+fn mentions_from_json(json: &str) -> Result<Vec<Mention>, DbError> {
+    let rows: Vec<(u32, u32, String)> =
+        serde_json::from_str(json).map_err(|_| corrupt("mentions"))?;
+    Ok(rows
+        .into_iter()
+        .map(|(start, length, name)| Mention {
+            start,
+            length,
+            name: if name.is_empty() {
+                UNKNOWN_NAME.to_owned()
+            } else {
+                name
+            },
+            is_me: false,
+            recipient: None,
+        })
+        .collect())
 }
 
 /// The text shortened to one line for the chat list: whitespace collapsed, at most
