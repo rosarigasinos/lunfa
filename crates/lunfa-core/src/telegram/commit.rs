@@ -396,7 +396,10 @@ async fn save_staged<B: Backend>(
                     }
                 }
                 let had_file = message.file.is_some();
-                if tx.save_imported(&new, batch, &[data.clone()]).await? {
+                if tx
+                    .save_imported(&new, batch, std::slice::from_ref(&data))
+                    .await?
+                {
                     counts.messages += 1;
                     saved_any = true;
                     match (had_file, data.is_some()) {
