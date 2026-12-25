@@ -173,8 +173,9 @@ pub(crate) struct Text {
     pub(crate) quote: Option<RawQuote>,
     /// The @mentions in `body`.
     pub(crate) mentions: Vec<RawMention>,
-    /// Its attachments, in the sender's order (#166). Empty for view-once media, which
-    /// Lunfa doesn't show yet (#38).
+    /// Its attachments, in the sender's order (#166). View-once media keeps its one
+    /// photo or video, or none when it's ours (we can't open our own, #38) or was opened
+    /// on another device before it came: no attachment means opened.
     pub(crate) attachments: Vec<RawAttachment>,
     /// A disappearing message's timer, in seconds (#38).
     pub(crate) expire_timer_s: Option<u32>,
@@ -182,6 +183,8 @@ pub(crate) struct Text {
     /// the group an update naming its era; only the first one seen makes a row
     /// ([`AppDb::claim_group_call`](lunfa_core::db::AppDb::claim_group_call)).
     pub(crate) group_call: Option<String>,
+    /// View-once media (#38).
+    pub(crate) view_once: bool,
 }
 
 /// An attachment as a message carries it: what the timeline shows, and where to fetch
@@ -540,6 +543,9 @@ pub(crate) fn thread_of(
 /// call: see [`Text::group_call`]). Reactions, deletions, edits, receipts, typing and
 /// stories themselves give `None`: the first three change another message (see
 /// [`change`]). A message with only attachments is a text with an empty body.
+/// `DataMessage.Flags.EXPIRATION_TIMER_UPDATE`: the message sets the chat's timer.
+pub(crate) const EXPIRATION_TIMER_UPDATE: u32 = 2;
+
 pub(crate) fn text(content: &Content, me: Aci) -> Option<Text> {
     let sender = content.metadata.sender;
     let me = ServiceId::Aci(me);
@@ -626,6 +632,7 @@ fn call_row(chat: Chat, author: ServiceId, me: ServiceId, sent_at_ms: u64, video
         attachments: Vec::new(),
         expire_timer_s: None,
         group_call: None,
+        view_once: false,
     }
 }
 
@@ -660,13 +667,20 @@ fn from_data(
         .group_v2
         .as_ref()
         .is_some_and(|group| group.group_change.as_ref().is_some_and(|c| !c.is_empty()));
-    // View-once media is left out until it can be shown once and then removed (#38).
-    let attachments: Vec<RawAttachment> = if data.is_view_once() {
-        Vec::new()
-    } else {
-        data.attachments.iter().filter_map(raw_attachment).collect()
-    };
-    let (kind, body) = if let Some(sticker) = &data.sticker {
+    let attachments: Vec<RawAttachment> =
+        data.attachments.iter().filter_map(raw_attachment).collect();
+    let timer_change = data.flags() & EXPIRATION_TIMER_UPDATE != 0;
+    let (kind, body) = if timer_change {
+        // A group's timer changes with the group (a group change); only 1:1 here (#38).
+        if data.group_v2.is_some() {
+            return None;
+        }
+        let timer = data.expire_timer.filter(|t| *t > 0);
+        (
+            MessageKind::TimerChange,
+            lunfa_core::chat::timer_summary(timer),
+        )
+    } else if let Some(sticker) = &data.sticker {
         (
             MessageKind::Sticker,
             sticker.emoji.clone().unwrap_or_default(),
@@ -689,7 +703,11 @@ fn from_data(
     } else {
         return None;
     };
+    // View-once media (#38): its one photo or video, opened once. Ours can't be opened.
+    let view_once = data.is_view_once() && kind == MessageKind::Text;
     let attachments = match kind {
+        MessageKind::Text if view_once && author == me => Vec::new(),
+        MessageKind::Text if view_once => attachments.into_iter().take(1).collect(),
         MessageKind::Text | MessageKind::StoryReply => attachments,
         // Its image, fetched and shown as a photo is (#32).
         MessageKind::Sticker => data
@@ -739,11 +757,13 @@ fn from_data(
         quote,
         mentions,
         attachments,
-        // Group-change notices carry the group's timer too, but Signal keeps them.
+        // Group-change notices carry the group's timer too, but Signal keeps them. A
+        // timer notice's is the new timer.
         expire_timer_s: data
             .expire_timer
             .filter(|t| *t > 0 && kind != MessageKind::GroupUpdate && kind != MessageKind::Call),
         group_call: None,
+        view_once,
     })
 }
 
@@ -783,6 +803,7 @@ fn group_call(
         attachments: Vec::new(),
         expire_timer_s: None,
         group_call: Some(era),
+        view_once: false,
     })
 }
 
@@ -863,9 +884,89 @@ pub(crate) fn receipt(
     Some((status, from, ids))
 }
 
+/// A whole chat another of our devices deleted for us (a `DeleteForMe` sync's
+/// conversation delete). It names the chat's newest messages as that device saw them:
+/// everything up to the newest of those we have goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChatDeletedForMe {
+    pub(crate) chat: ChatId,
+    /// The newest messages it named, by Lunfa id.
+    pub(crate) newest: Vec<MessageId>,
+    /// The whole chat goes, not only its messages.
+    pub(crate) full: bool,
+}
+
+/// The whole chats another of our devices deleted for us. Only our own devices may send
+/// them; chats named by phone number are skipped.
+pub(crate) fn chats_deleted_for_me(content: &Content, me: Aci) -> Vec<ChatDeletedForMe> {
+    use presage::proto::conversation_identifier::Identifier;
+    let ContentBody::SynchronizeMessage(SyncMessage {
+        content: Some(sync_message::Content::DeleteForMe(delete)),
+        ..
+    }) = &content.body
+    else {
+        return Vec::new();
+    };
+    if content.metadata.sender != ServiceId::Aci(me) {
+        return Vec::new();
+    }
+    delete
+        .conversation_deletes
+        .iter()
+        .filter_map(|c| {
+            let chat = match c.conversation.as_ref()?.identifier.as_ref()? {
+                Identifier::ThreadServiceId(text) => {
+                    direct(ServiceId::parse_from_service_id_string(text)?, me)
+                }
+                Identifier::ThreadServiceIdBinary(bytes) => {
+                    direct(ServiceId::parse_from_service_id_binary(bytes)?, me)
+                }
+                Identifier::ThreadGroupId(id) => {
+                    ChatId::try_from(format!("group:{}", hex(id))).ok()
+                }
+                Identifier::ThreadE164(_) => None,
+            }?;
+            let newest = c
+                .most_recent_messages
+                .iter()
+                .chain(&c.most_recent_non_expiring_messages)
+                .filter_map(addressed)
+                .collect();
+            Some(ChatDeletedForMe {
+                chat,
+                newest,
+                full: c.is_full_delete.unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// A person's chat id, Note to Self for ourselves.
+fn direct(person: ServiceId, me: Aci) -> Option<ChatId> {
+    if person == ServiceId::Aci(me) {
+        Chat::NoteToSelf.id()
+    } else {
+        Chat::Direct(person).id()
+    }
+}
+
+/// The Lunfa id of a message named by author and sent time; `None` for phone numbers.
+fn addressed(m: &presage::proto::AddressableMessage) -> Option<MessageId> {
+    let author = match m.author.as_ref()? {
+        addressable_message::Author::AuthorServiceId(text) => {
+            ServiceId::parse_from_service_id_string(text)
+        }
+        addressable_message::Author::AuthorServiceIdBinary(bytes) => {
+            ServiceId::parse_from_service_id_binary(bytes)
+        }
+        addressable_message::Author::AuthorE164(_) => None,
+    }?;
+    message_id(m.sent_timestamp?, &author)
+}
+
 /// The messages another of our devices deleted for us only (Signal's `DeleteForMe`
-/// sync), by Lunfa id. Whole-chat deletes and attachment deletes are not read yet. Only
-/// our own devices may send it: anything else is dropped.
+/// sync), by Lunfa id. Whole chats are [`chats_deleted_for_me`]; attachment deletes are
+/// not read yet. Only our own devices may send it: anything else is dropped.
 pub(crate) fn deleted_for_me(content: &Content, me: Aci) -> Vec<MessageId> {
     let ContentBody::SynchronizeMessage(SyncMessage {
         content: Some(sync_message::Content::DeleteForMe(delete)),
@@ -881,18 +982,7 @@ pub(crate) fn deleted_for_me(content: &Content, me: Aci) -> Vec<MessageId> {
         .message_deletes
         .iter()
         .flat_map(|deletes| &deletes.messages)
-        .filter_map(|m| {
-            let author = match m.author.as_ref()? {
-                addressable_message::Author::AuthorServiceId(text) => {
-                    ServiceId::parse_from_service_id_string(text)
-                }
-                addressable_message::Author::AuthorServiceIdBinary(bytes) => {
-                    ServiceId::parse_from_service_id_binary(bytes)
-                }
-                addressable_message::Author::AuthorE164(_) => None,
-            }?;
-            message_id(m.sent_timestamp?, &author)
-        })
+        .filter_map(addressed)
         .collect()
 }
 
@@ -1220,10 +1310,15 @@ pub(crate) mod tests {
         assert_eq!(stored.pointer, Some(photo_pointer()));
         assert!(!format!("{text:?}").contains("[4, 4"));
 
-        // View-once media is not shown yet (#38): nothing left to show.
+        // View-once media keeps its one photo (#38); ours keeps none.
         d.is_view_once = Some(true);
-        let once = content(aci(THEM), ContentBody::DataMessage(d));
-        assert_eq!(super::text(&once, aci(ME)), None);
+        let once = content(aci(THEM), ContentBody::DataMessage(d.clone()));
+        let once = super::text(&once, aci(ME)).unwrap();
+        assert!(once.view_once);
+        assert_eq!(once.attachments.len(), 1);
+        let ours = content(aci(ME), sent_sync(Some(aci(THEM)), d));
+        let ours = super::text(&ours, aci(ME)).unwrap();
+        assert!(ours.view_once && ours.attachments.is_empty());
     }
 
     #[test]

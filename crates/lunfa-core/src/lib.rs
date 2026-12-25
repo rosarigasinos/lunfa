@@ -20,11 +20,13 @@ pub mod ids;
 pub mod logging;
 pub mod passphrase;
 pub mod schedule;
+pub mod search;
 pub mod secrets;
 pub mod server;
 pub mod session;
 pub mod startup;
 pub mod storage;
+pub mod telegram;
 
 // The crate root re-exports each module's public items whole, so a PR that adds a type
 // to a module doesn't also edit this list (it was a merge-conflict hotspot). `storage`
@@ -39,5 +41,6 @@ pub use fake::*;
 pub use guard::*;
 pub use ids::*;
 pub use schedule::*;
+pub use search::*;
 pub use server::*;
 pub use storage::StorageError;

@@ -32,8 +32,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use lunfa_core::db::{
-    AppDb, Batch, DbError, NewAttachment, NewChat, NewExtras, NewMention, NewMessage, NewQuote,
-    RecipientId, Saved,
+    AppDb, Batch, Consent, DbError, NewAttachment, NewChat, NewExtras, NewMention, NewMessage,
+    NewQuote, RecipientId, Saved,
 };
 use lunfa_core::{AttachmentState, ChatId, ChatKind, MessageKind, MessageStatus};
 use presage::libsignal_service::protocol::{Aci, Pni, ServiceId};
@@ -205,12 +205,43 @@ impl Importer<'_> {
         }
     }
 
+    /// Keeps whether the phone had accepted (shared its profile with, or has in its
+    /// address book) or blocked this person (#208). Neither is kept as nothing: a request unless we wrote to them.
+    async fn consent(
+        &mut self,
+        id: ServiceId,
+        contact: &proto::Contact,
+    ) -> Result<(), ImportError> {
+        // Someone in the phone's address book counts as accepted, as on Android.
+        let in_contacts = [
+            &contact.system_given_name,
+            &contact.system_family_name,
+            &contact.system_nickname,
+        ]
+        .iter()
+        .any(|name| !name.trim().is_empty());
+        let consent = Consent {
+            accepted: contact.profile_sharing || in_contacts,
+            blocked: contact.blocked,
+        };
+        if consent == Consent::default() {
+            return Ok(());
+        }
+        if let Some(chat) = Chat::Direct(id).id() {
+            self.batch().await?.set_consent(&chat, consent).await?;
+        }
+        Ok(())
+    }
+
     async fn recipient(&mut self, recipient: proto::Recipient) -> Result<(), ImportError> {
         use proto::recipient::Destination;
         let who = match recipient.destination {
             Some(Destination::SelfRecipient(_)) => Who::Me,
             Some(Destination::Contact(contact)) => match service_id(&contact) {
-                Some(id) => Who::Person(id, contact_name(&contact)),
+                Some(id) => {
+                    self.consent(id, &contact).await?;
+                    Who::Person(id, contact_name(&contact))
+                }
                 None => Who::Other,
             },
             Some(Destination::Group(group)) => match <[u8; 32]>::try_from(group.master_key) {
@@ -254,6 +285,19 @@ impl Importer<'_> {
         // there, which leaves whatever this device knows.
         if let Some(until) = chat.mute_until_ms.filter(|ms| *ms > 0) {
             self.batch().await?.set_muted(&id, Some(until)).await?;
+        }
+        // The timer at its version (#38), so our first sends keep it: presage's store
+        // takes it from here before each send ([`crate::timers::reconcile`]). Only 1:1
+        // chats' timers are kept yet.
+        if matches!(target, Chat::Direct(_)) {
+            let timer = chat
+                .expiration_timer_ms
+                .map(|ms| u32::try_from(ms / 1000).unwrap_or(u32::MAX))
+                .filter(|s| *s > 0);
+            self.batch()
+                .await?
+                .set_chat_timer(&id, timer, chat.expire_timer_version)
+                .await?;
         }
         self.report.chats = self.report.chats.saturating_add(1);
         self.chats.insert(chat.id, (target, id));
@@ -506,6 +550,9 @@ impl Importer<'_> {
                     mentions: mentions.clone(),
                     // Disappearing messages are left out of imports (as Signal does).
                     expire_timer_s: None,
+                    // And view-once media (`ViewOnceMessage` items are skipped).
+                    view_once: false,
+                    viewed: false,
                 },
             })
             .await?;
@@ -767,7 +814,7 @@ fn file_attachment(pointer: &proto::FilePointer, voice_note: bool) -> Option<New
     let stored = pointer
         .locator_info
         .as_ref()
-        .and_then(|l| stored_pointer(l, &content_type))
+        .and_then(|l| stored_pointer(l, pointer, &content_type))
         .map(|p| p.to_bytes());
     Some(NewAttachment {
         size_bytes: pointer
@@ -791,7 +838,11 @@ fn file_attachment(pointer: &proto::FilePointer, voice_note: bool) -> Option<New
 
 /// Where a transit-CDN copy of the attachment is and how to check and decrypt it; `None`
 /// if the archive gives no CDN copy, no key, or nothing to check the bytes against.
-fn stored_pointer(locator: &proto::LocatorInfo, content_type: &str) -> Option<StoredPointer> {
+fn stored_pointer(
+    locator: &proto::LocatorInfo,
+    file: &proto::FilePointer,
+    content_type: &str,
+) -> Option<StoredPointer> {
     let cdn_key = locator.transit_cdn_key.clone().filter(|k| !k.is_empty())?;
     let cdn_number = locator.transit_cdn_number?;
     if locator.key.len() != 64 {
@@ -814,6 +865,14 @@ fn stored_pointer(locator: &proto::LocatorInfo, content_type: &str) -> Option<St
             key: Some(locator.key.clone()),
             size: Some(locator.size),
             digest,
+            // Kept as a live message keeps them, so a video imported now can stream once
+            // Lunfa can (#238). Both or neither: one is no use without the other.
+            incremental_mac: file.incremental_mac.clone().filter(|mac| {
+                !mac.is_empty() && file.incremental_mac_chunk_size.is_some_and(|s| s > 0)
+            }),
+            chunk_size: file
+                .incremental_mac_chunk_size
+                .filter(|s| *s > 0 && file.incremental_mac.as_ref().is_some_and(|m| !m.is_empty())),
             ..AttachmentPointer::default()
         }),
         plaintext_hash,
@@ -881,6 +940,10 @@ mod proto {
         pub(super) pni: Option<Vec<u8>>,
         #[prost(string, optional, tag = "3")]
         pub(super) username: Option<String>,
+        #[prost(bool, tag = "5")]
+        pub(super) blocked: bool,
+        #[prost(bool, tag = "10")]
+        pub(super) profile_sharing: bool,
         #[prost(string, optional, tag = "11")]
         pub(super) profile_given_name: Option<String>,
         #[prost(string, optional, tag = "12")]
@@ -993,6 +1056,12 @@ mod proto {
         /// Until when it's muted (ms since the epoch); `i64::MAX` for "always".
         #[prost(uint64, optional, tag = "6")]
         pub(super) mute_until_ms: Option<u64>,
+        /// Its disappearing-message timer, in ms; not set or 0 for off.
+        #[prost(uint64, optional, tag = "5")]
+        pub(super) expiration_timer_ms: Option<u64>,
+        /// Signal's version of that timer (#38).
+        #[prost(uint32, tag = "10")]
+        pub(super) expire_timer_version: u32,
     }
 
     #[derive(Clone, PartialEq, prost::Message)]
@@ -1194,6 +1263,12 @@ mod proto {
     pub(super) struct FilePointer {
         #[prost(string, optional, tag = "4")]
         pub(super) content_type: Option<String>,
+        /// What lets a video play while it downloads (#238): MACs over each
+        /// `incremental_mac_chunk_size` bytes. Kept, never checked here.
+        #[prost(bytes = "vec", optional, tag = "5")]
+        pub(super) incremental_mac: Option<Vec<u8>>,
+        #[prost(uint32, optional, tag = "6")]
+        pub(super) incremental_mac_chunk_size: Option<u32>,
         #[prost(string, optional, tag = "7")]
         pub(super) file_name: Option<String>,
         #[prost(uint32, optional, tag = "8")]

@@ -717,7 +717,11 @@ async fn drafts_and_scroll_anchors_are_kept_per_chat_and_cleared() {
     let dir = tempfile::tempdir().unwrap();
     let db = with_chat(&dir).await;
     let ana = chat_id("aci:ana");
-    let empty = crate::db::ChatLocalState::default();
+    // Ana's chat is a request until answered (#208); nothing else is kept yet.
+    let empty = crate::db::ChatLocalState {
+        request: true,
+        ..crate::db::ChatLocalState::default()
+    };
     assert_eq!(db.local_state(&ana).await.unwrap(), empty);
 
     db.set_draft(&ana, Some("ya voy")).await.unwrap();
@@ -736,6 +740,10 @@ async fn drafts_and_scroll_anchors_are_kept_per_chat_and_cleared() {
             muted_until_ms: Some(77),
             draft: Some("ya voy".into()),
             scroll_anchor: Some((anchor, -40)),
+            // Ana wrote first and nobody answered: a request (#208).
+            request: true,
+            blocked: false,
+            expire_timer_s: None,
         }
     );
     // Filling a row built elsewhere copies all three.
@@ -805,4 +813,42 @@ async fn a_message_removed_for_us_is_gone_with_what_hangs_off_it() {
     db.close().await;
 }
 
+#[tokio::test]
+async fn many_messages_are_removed_in_one_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = with_chat(&dir).await;
+    for t in [100, 200, 300] {
+        db.save_message(&from_ana(t, Some("hola"))).await.unwrap();
+    }
+    let gone = [
+        msg_id("100:aci:ana"),
+        msg_id("200:aci:ana"),
+        msg_id("999:aci:ana"),
+    ];
+    // Only the ones that were there come back.
+    assert_eq!(db.remove_messages(&gone).await.unwrap(), gone[..2].to_vec());
+    assert_eq!(scalar_i64(&db, "SELECT count(*) FROM messages").await, 1);
+    assert!(db.remove_messages(&gone).await.unwrap().is_empty());
+    db.close().await;
+}
+
 mod expiry;
+mod view_once;
+
+#[tokio::test]
+async fn an_early_view_is_kept_until_its_message_comes_or_it_is_too_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = with_chat(&dir).await;
+    let day = 24 * 60 * 60 * 1000;
+    let early = msg_id("5:aci:ana");
+    db.note_early_view(&early, 100 * day).await.unwrap();
+    db.note_early_view(&early, 101 * day).await.unwrap();
+    assert!(db.take_early_view(&early).await.unwrap());
+    assert!(!db.take_early_view(&early).await.unwrap(), "only once");
+
+    let stale = msg_id("6:aci:ana");
+    db.note_early_view(&stale, 100 * day).await.unwrap();
+    assert_eq!(db.drop_stale_changes(131 * day).await.unwrap(), 1);
+    assert!(!db.take_early_view(&stale).await.unwrap());
+    db.close().await;
+}

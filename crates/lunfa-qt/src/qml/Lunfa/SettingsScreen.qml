@@ -217,6 +217,18 @@ Item {
                     onToggled: (on) => settings.hub.setMutedPref("badge", on)
                 }
 
+                // ---------------------------------------------------- read receipts
+                // #85: who gets read receipts from Lunfa; the hub writes the words.
+                SectionTitle {
+                    visible: settings.hub.readReceiptsNote !== ""
+                    text: qsTr("Read receipts")
+                    topPadding: 18
+                }
+                Hint {
+                    visible: settings.hub.readReceiptsNote !== ""
+                    text: settings.hub.readReceiptsNote
+                }
+
                 // ---------------------------------------------------- app lock
                 SectionTitle { text: qsTr("App lock"); topPadding: 18 }
 

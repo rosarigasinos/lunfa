@@ -95,6 +95,12 @@ pub(crate) async fn run(
                             tracing::warn!(%account, "a message could not be decrypted");
                         }
                         Received::Content(content) => {
+                            if content.metadata.sender != ServiceId::from(me)
+                                && crate::requests::blocked(&live, content.metadata.sender).await
+                            {
+                                drop_blocked(&live, &content, me).await;
+                                continue;
+                            }
                             if crate::mutes::storage_changed(&content, me) {
                                 read_mutes(&live, &account, &updates);
                             }
@@ -126,6 +132,10 @@ pub(crate) async fn run(
                                             person.as_str().to_owned(),
                                         );
                                     }
+                                    let text = crate::view_once::opened_before_arrival(
+                                        &live, &account, text,
+                                    )
+                                    .await;
                                     hand_over(&live, mirror::Side::Text(text.clone()));
                                     push_text(&live, &account, &updates, text).await
                                 }
@@ -210,6 +220,26 @@ fn read_mutes(live: &Handle, account: &AccountId, updates: &mpsc::Sender<Update>
     ));
 }
 
+/// Drops a message from someone blocked, as Signal does: never shown, and its copy in
+/// presage's store goes too, or the next start's backfill would bring it in.
+async fn drop_blocked(live: &Handle, content: &Content, me: Aci) {
+    tracing::debug!("dropped a message from someone blocked");
+    let (Some(text), Some(time)) = (convert::text(content, me), convert::store_time(content))
+    else {
+        return;
+    };
+    let thread = text.chat.thread(me);
+    if live
+        .store()
+        .clone()
+        .delete_message(&thread, time)
+        .await
+        .is_err()
+    {
+        tracing::warn!("could not delete a blocked person's message from the store");
+    }
+}
+
 /// Gives the mirror what an update can't carry. Never waits: when the mirror is behind
 /// (or not running, with no app database), the item is dropped and logged.
 fn hand_over(live: &Handle, item: mirror::Side) {
@@ -259,7 +289,8 @@ async fn typing_changed(
 }
 
 /// What is neither a text nor a change: receipts for our messages (read ones only if
-/// the account's read receipts are on), deletes for us from
+/// the account's read receipts are on, or the sender is on its list, #85), deletes for
+/// us from
 /// our other devices, and read syncs. Returns false only if the core is gone.
 async fn apply_other(
     live: &Handle,
@@ -268,16 +299,35 @@ async fn apply_other(
     content: &Content,
 ) -> bool {
     if let Some((status, from, ids)) = convert::receipt(content, live.me) {
-        // As in Signal: with read receipts off, we don't see anyone else's either.
-        if status != MessageStatus::Read || live.manager.settings().read_receipts {
+        // As in Signal: with read receipts off, we don't see anyone else's either, but
+        // for the people we send them to (#85). Unlike sending, this doesn't wait for
+        // the phone's settings (presage's default is on): it never did, and showing a
+        // tick early tells no one anything.
+        if status != MessageStatus::Read
+            || live.manager.settings().read_receipts
+            || crate::receipts::listed(live, content.metadata.sender).await
+        {
             hand_over(live, mirror::Side::Receipt(status, from, ids));
         }
         return true;
     }
-    let removed = convert::deleted_for_me(content, live.me);
-    if !removed.is_empty() {
-        hand_over(live, mirror::Side::RemovedForMe(removed));
+    if let Some(opened) = crate::view_once::opened_elsewhere(content, live.me) {
+        hand_over(live, mirror::Side::ViewedElsewhere(opened));
         return true;
+    }
+    let removed = convert::deleted_for_me(content, live.me);
+    let chats = convert::chats_deleted_for_me(content, live.me);
+    if !removed.is_empty() || !chats.is_empty() {
+        if !removed.is_empty() {
+            hand_over(live, mirror::Side::RemovedForMe(removed));
+        }
+        if !chats.is_empty() {
+            hand_over(live, mirror::Side::ChatsRemovedForMe(chats));
+        }
+        return true;
+    }
+    if let Some(news) = crate::requests::news(content, live.me) {
+        return crate::requests::apply(live, account, updates, news).await;
     }
     apply_read_sync(live, account, updates, content).await
 }
@@ -449,6 +499,10 @@ async fn push_text(
     let mut chat = history::chat_row(store, &text.chat, &text, unread).await;
     if let Some(row) = &mut chat {
         live.fill_local(row).await;
+        // presage's store has the timer this message set; the mirror may not yet (#38).
+        if let (Chat::Direct(person), Some(db)) = (text.chat, live.app_db.borrow().clone()) {
+            row.expire_timer_s = crate::timers::reconcile(store, &db, person).await;
+        }
     }
     let message = history::message(store, &mut history::Names::default(), live.me, text).await;
     let (Some(message), Some(chat)) = (message, chat) else {

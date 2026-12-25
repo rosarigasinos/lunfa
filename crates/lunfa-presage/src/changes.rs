@@ -172,6 +172,7 @@ impl PresageBackend {
                 // An edit keeps the timer the message already has.
                 expire_timer_s: None,
                 group_call: None,
+                view_once: false,
             },
         };
         mirror::apply_change(&db, &target.message.id, &change).await?;
@@ -220,7 +221,7 @@ impl PresageBackend {
     }
 
     /// Pushes `chat`'s row as the app database has it now (its preview may have changed).
-    async fn push_row(&self, account: &AccountId, db: &AppDb, chat: &ChatId) {
+    pub(crate) async fn push_row(&self, account: &AccountId, db: &AppDb, chat: &ChatId) {
         match db.chat(chat).await {
             Ok(Some(row)) => self.push(Update::ChatUpdated {
                 account: account.clone(),
@@ -232,7 +233,7 @@ impl PresageBackend {
     }
 
     /// Hands an update to the core without waiting: the core is the one reading.
-    fn push(&self, update: Update) {
+    pub(crate) fn push(&self, update: Update) {
         if self.updates_tx.try_send(update).is_err() {
             tracing::warn!("dropped an update: the update queue is full");
         }
