@@ -5,8 +5,8 @@
 #![cfg(test)]
 
 use lunfa_core::{
-    ChatSummary, Command, DEMO_ACCOUNT, DEMO_SECOND_ACCOUNT, ErrorCode, Event, FakeBackend,
-    MessageStatus, SendAllowList, SendBlocked, dispatch,
+    Backend, ChatSummary, Command, DEMO_ACCOUNT, DEMO_SECOND_ACCOUNT, ErrorCode, Event,
+    FakeBackend, MessageStatus, SendAllowList, SendBlocked, Update, dispatch,
 };
 use serde_json::json;
 
@@ -28,6 +28,22 @@ fn run(backend: &FakeBackend, command: serde_json::Value) -> Event {
             command,
             &mut |_| {},
         ))
+}
+
+/// Every update the backend has pushed so far.
+fn pushed(backend: &FakeBackend) -> Vec<Update> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let mut all = Vec::new();
+    while let Ok(update) = rt.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_millis(1), backend.next_update()).await
+    }) {
+        all.push(update);
+    }
+    all
 }
 
 fn chat(backend: &FakeBackend, account: &str, id: &str) -> ChatSummary {
@@ -336,6 +352,27 @@ fn an_edit_carries_its_mentions_and_replaces_the_old_ones() {
         .map(|m| m.name.as_str())
         .collect();
     assert_eq!(names, ["Martín", "Ana"]);
+    // The pushed row and the stored one keep them too, not only the answer.
+    let pushed_names: Vec<Vec<String>> = pushed(&backend)
+        .into_iter()
+        .filter_map(|update| match update {
+            Update::MessageUpdated { message: m, .. } if m.id == message.id => {
+                Some(m.extras.mentions.into_iter().map(|m| m.name).collect())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        pushed_names.last().map(Vec::as_slice),
+        Some(["Martín".to_owned(), "Ana".to_owned()].as_slice())
+    );
+    let Event::Messages { messages, .. } = run(
+        &backend,
+        json!({"type": "load_messages", "request_id": 4, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP, "limit": 1}),
+    ) else {
+        panic!("no messages");
+    };
+    assert_eq!(messages.last().unwrap().extras.mentions.len(), 2);
 
     let plain = edit("traigan hielo", json!([]));
     let Event::MessageEdited { message: plain, .. } = plain else {
