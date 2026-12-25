@@ -664,7 +664,7 @@ fn file_attachment(pointer: &proto::FilePointer, voice_note: bool) -> Option<New
     let stored = pointer
         .locator_info
         .as_ref()
-        .and_then(|l| stored_pointer(l, &content_type))
+        .and_then(|l| stored_pointer(l, pointer, &content_type))
         .map(|p| p.to_bytes());
     Some(NewAttachment {
         size_bytes: pointer
@@ -688,7 +688,11 @@ fn file_attachment(pointer: &proto::FilePointer, voice_note: bool) -> Option<New
 
 /// Where a transit-CDN copy of the attachment is and how to check and decrypt it; `None`
 /// if the archive gives no CDN copy, no key, or nothing to check the bytes against.
-fn stored_pointer(locator: &proto::LocatorInfo, content_type: &str) -> Option<StoredPointer> {
+fn stored_pointer(
+    locator: &proto::LocatorInfo,
+    file: &proto::FilePointer,
+    content_type: &str,
+) -> Option<StoredPointer> {
     let cdn_key = locator.transit_cdn_key.clone().filter(|k| !k.is_empty())?;
     let cdn_number = locator.transit_cdn_number?;
     if locator.key.len() != 64 {
@@ -711,6 +715,14 @@ fn stored_pointer(locator: &proto::LocatorInfo, content_type: &str) -> Option<St
             key: Some(locator.key.clone()),
             size: Some(locator.size),
             digest,
+            // Kept as a live message keeps them, so a video imported now can stream once
+            // Lunfa can (#238). Both or neither: one is no use without the other.
+            incremental_mac: file.incremental_mac.clone().filter(|mac| {
+                !mac.is_empty() && file.incremental_mac_chunk_size.is_some_and(|s| s > 0)
+            }),
+            chunk_size: file
+                .incremental_mac_chunk_size
+                .filter(|s| *s > 0 && file.incremental_mac.as_ref().is_some_and(|m| !m.is_empty())),
             ..AttachmentPointer::default()
         }),
         plaintext_hash,
@@ -1049,6 +1061,12 @@ mod proto {
     pub(super) struct FilePointer {
         #[prost(string, optional, tag = "4")]
         pub(super) content_type: Option<String>,
+        /// What lets a video play while it downloads (#238): MACs over each
+        /// `incremental_mac_chunk_size` bytes. Kept, never checked here.
+        #[prost(bytes = "vec", optional, tag = "5")]
+        pub(super) incremental_mac: Option<Vec<u8>>,
+        #[prost(uint32, optional, tag = "6")]
+        pub(super) incremental_mac_chunk_size: Option<u32>,
         #[prost(string, optional, tag = "7")]
         pub(super) file_name: Option<String>,
         #[prost(uint32, optional, tag = "8")]
