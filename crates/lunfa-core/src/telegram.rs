@@ -408,6 +408,18 @@ struct RawMessage {
     actor_id: Option<String>,
     #[serde(default)]
     action: Option<String>,
+    /// Service messages: a new group title.
+    #[serde(default)]
+    title: Option<String>,
+    /// Service messages: who was added or removed (`null` for a deleted account).
+    #[serde(default)]
+    members: Vec<Option<String>>,
+    /// Service messages: how a call ended (`missed`, `busy`, `hangup`, …).
+    #[serde(default)]
+    discard_reason: Option<String>,
+    /// Service messages: how long a call lasted.
+    #[serde(default)]
+    duration_seconds: Option<u64>,
     #[serde(default)]
     text: Value,
     #[serde(default)]
@@ -436,6 +448,74 @@ struct RawMessage {
     height: Option<u32>,
 }
 
+/// A service message's centred line, worded as a sentence: the common actions by name,
+/// "… changed the group" for the rest.
+fn service_line(raw: &RawMessage, who: &str) -> (MessageKind, String) {
+    let action = raw.action.as_deref().unwrap_or_default();
+    let members: Vec<&str> = raw
+        .members
+        .iter()
+        .map(|m| m.as_deref().unwrap_or("Deleted Account"))
+        .collect();
+    let only_self = members.as_slice() == [who];
+    let names = names_list(&members);
+    let line = match action {
+        "phone_call" => {
+            let line = match (raw.discard_reason.as_deref(), raw.duration_seconds) {
+                (Some("missed"), _) => "Missed call".to_owned(),
+                (Some("busy"), _) => "Declined call".to_owned(),
+                (_, Some(s)) if s >= 60 => format!("Call, {} min", s / 60),
+                (_, Some(s)) if s > 0 => format!("Call, {s} s"),
+                _ => "Call".to_owned(),
+            };
+            return (MessageKind::Call, line);
+        }
+        "group_call" => return (MessageKind::Call, format!("{who} started a group call")),
+        "invite_to_group_call" => format!("{who} invited {names} to the group call"),
+        "create_group" => format!("{who} created the group"),
+        "create_channel" => format!("{who} created the channel"),
+        "invite_members" if only_self || members.is_empty() => format!("{who} joined"),
+        "invite_members" => format!("{who} added {names}"),
+        "remove_members" if only_self || members.is_empty() => format!("{who} left"),
+        "remove_members" => format!("{who} removed {names}"),
+        "join_group_by_link" => format!("{who} joined using an invite link"),
+        "edit_group_title" => match raw.title.as_deref().filter(|t| !t.is_empty()) {
+            Some(title) => format!(
+                "{who} changed the title to “{}”",
+                title.chars().take(200).collect::<String>()
+            ),
+            None => format!("{who} changed the title"),
+        },
+        "edit_group_photo" => format!("{who} changed the group photo"),
+        "delete_group_photo" => format!("{who} removed the group photo"),
+        "pin_message" => format!("{who} pinned a message"),
+        "migrate_to_supergroup" | "migrate_from_group" => {
+            "The group was upgraded to a supergroup".to_owned()
+        }
+        "clear_history" => format!("{who} cleared the history"),
+        "set_messages_ttl" => format!("{who} changed the disappearing messages timer"),
+        _ => format!("{who} changed the group"),
+    };
+    (MessageKind::GroupUpdate, line)
+}
+
+/// "Ana", "Ana and Martín", "Ana, Martín and Lucía"; past [`NAMES_SHOWN`], "Ana, …,
+/// Pedro and 295 others" (a bulk add can name hundreds).
+fn names_list(names: &[&str]) -> String {
+    /// The most names a line spells out.
+    const NAMES_SHOWN: usize = 5;
+    if names.len() > NAMES_SHOWN {
+        let others = names.len() - NAMES_SHOWN;
+        let shown = names.get(..NAMES_SHOWN).unwrap_or_default().join(", ");
+        return format!("{shown} and {others} others");
+    }
+    match names {
+        [] => "someone".to_owned(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 fn message(
     value: &RawValue,
     chat: TelegramChatKind,
@@ -447,9 +527,9 @@ fn message(
     let service = raw.kind == "service";
     let file = attachment(&raw);
     let (sender_id, sender_name) = if service {
-        (raw.actor_id, raw.actor)
+        (raw.actor_id.clone(), raw.actor.clone())
     } else {
-        (raw.from_id, raw.from)
+        (raw.from_id.clone(), raw.from.clone())
     };
     let from_me = match me {
         _ if chat == TelegramChatKind::Saved => true,
@@ -462,14 +542,7 @@ fn message(
         None => false,
     };
     let (kind, body) = if service {
-        let action = raw.action.as_deref().unwrap_or("changed something");
-        let kind = if action == "phone_call" || action == "group_call" {
-            MessageKind::Call
-        } else {
-            MessageKind::GroupUpdate
-        };
-        let who = sender_name.as_deref().unwrap_or("Someone");
-        (kind, format!("{who}: {}", action.replace('_', " ")))
+        service_line(&raw, sender_name.as_deref().unwrap_or("Someone"))
     } else if raw.media_type.as_deref() == Some("sticker") {
         (
             MessageKind::Sticker,
