@@ -129,6 +129,12 @@ enum Pending {
     TelegramMatch,
     /// Dropping the staged Telegram import.
     TelegramDiscard,
+    /// Saving the staged Telegram import into the history.
+    TelegramCommit,
+    /// The saved Telegram imports, for Settings.
+    TelegramList,
+    /// Removing one saved Telegram import.
+    TelegramRemove,
 }
 
 /// Sets a member and emits its notify signal, only if the value changed.
@@ -341,6 +347,12 @@ pub(crate) struct UiHub {
     telegram_chats: String,
     telegram_summary: String,
     telegram_targets: String,
+    telegram_import_done: i32,
+    /// The screen closed while an import was being saved: its end is told as a notice.
+    telegram_closed_while_importing: bool,
+    telegram_import_total: i32,
+    telegram_done_text: String,
+    telegram_imports: String,
     chat_scheduled_count: i32,
     chat_scheduled_attention: i32,
     picked_files: String,
@@ -552,6 +564,11 @@ impl UiHub {
             telegram_chats: String::from("[]"),
             telegram_summary: String::new(),
             telegram_targets: String::from("[]"),
+            telegram_import_done: 0,
+            telegram_closed_while_importing: false,
+            telegram_import_total: 0,
+            telegram_done_text: String::new(),
+            telegram_imports: String::from("[]"),
             chat_scheduled_count: 0,
             chat_scheduled_attention: 0,
             picked_files: String::from("[]"),
@@ -864,6 +881,28 @@ impl UiHub {
         Member = telegram_targets,
         Notify = telegram_changed
     );
+    // Importing: messages saved so far and how many; done: what was imported.
+    qproperty!(
+        "telegramImportDone",
+        Member = telegram_import_done,
+        Notify = telegram_changed
+    );
+    qproperty!(
+        "telegramImportTotal",
+        Member = telegram_import_total,
+        Notify = telegram_changed
+    );
+    qproperty!(
+        "telegramDoneText",
+        Member = telegram_done_text,
+        Notify = telegram_changed
+    );
+    // Settings: the saved imports, [{batch, label}].
+    qproperty!(
+        "telegramImports",
+        Member = telegram_imports,
+        Notify = telegram_imports_changed
+    );
     qproperty!(
         "chatScheduled",
         Member = chat_scheduled,
@@ -1138,6 +1177,8 @@ impl UiHub {
     fn chat_scheduled_changed(&mut self);
     #[qsignal]
     fn telegram_changed(&mut self);
+    #[qsignal]
+    fn telegram_imports_changed(&mut self);
     #[qsignal]
     fn picked_changed(&mut self);
     #[qsignal]
@@ -1484,6 +1525,24 @@ impl UiHub {
     #[qslot]
     fn discard_telegram(&mut self) {
         telegram::discard_telegram(self);
+    }
+
+    /// Saves the staged Telegram import into the history.
+    #[qslot]
+    fn commit_telegram(&mut self) {
+        telegram::commit_telegram(self);
+    }
+
+    /// Asks for the saved Telegram imports (Settings).
+    #[qslot]
+    fn list_telegram_imports(&mut self) {
+        telegram::list_telegram_imports(self);
+    }
+
+    /// Removes the saved Telegram import `batch` and every message it brought.
+    #[qslot]
+    fn remove_telegram_import(&mut self, batch: String) {
+        telegram::remove_telegram_import(self, batch);
     }
 
     /// The Telegram import screen closed; the staged import stays for next time.

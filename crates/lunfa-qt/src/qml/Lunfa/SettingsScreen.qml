@@ -27,6 +27,7 @@ Item {
     readonly property bool opened: visible
     function open() {
         visible = true
+        hub.listTelegramImports()
         forceActiveFocus()
     }
     function close() {
@@ -227,6 +228,50 @@ Item {
                 Hint {
                     visible: settings.hub.readReceiptsNote !== ""
                     text: settings.hub.readReceiptsNote
+                }
+
+                // ---------------------------------------------------- Telegram imports
+                // #87: what was imported from Telegram, each removable (hub/telegram.rs).
+                SectionTitle {
+                    id: importsTitle
+                    readonly property var imports: JSON.parse(settings.hub.telegramImports)
+                    visible: imports.length > 0
+                    text: qsTr("Telegram imports")
+                    topPadding: 18
+                }
+                Hint {
+                    visible: importsTitle.visible
+                    text: qsTr("Removing an import deletes the messages it brought in. Your Signal messages stay.")
+                }
+                Repeater {
+                    model: importsTitle.imports
+                    delegate: Row {
+                        id: importRow
+                        required property var modelData
+                        property bool confirming: false
+                        spacing: 8
+                        topPadding: 4
+                        Label {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: importRow.modelData.label
+                            color: Theme.text
+                        }
+                        Button {
+                            text: importRow.confirming ? qsTr("Remove for good") : qsTr("Remove…")
+                            flat: !importRow.confirming
+                            onClicked: {
+                                if (importRow.confirming)
+                                    settings.hub.removeTelegramImport(importRow.modelData.batch)
+                                importRow.confirming = !importRow.confirming
+                            }
+                        }
+                        Button {
+                            visible: importRow.confirming
+                            text: qsTr("Keep it")
+                            flat: true
+                            onClicked: importRow.confirming = false
+                        }
+                    }
                 }
 
                 // ---------------------------------------------------- app lock

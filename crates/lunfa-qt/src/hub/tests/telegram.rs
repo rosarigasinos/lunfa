@@ -129,3 +129,71 @@ fn a_folder_without_an_export_says_what_to_pick() {
     let _ = std::fs::remove_dir_all(&dir);
     rig.finish();
 }
+
+#[test]
+fn importing_saves_the_chats_and_settings_lists_and_removes_it() {
+    let mut rig = Rig::demo();
+    staged(&mut rig);
+    rig.hub.commit_telegram();
+    assert_eq!(rig.hub.telegram_state, "importing");
+    rig.settle();
+    assert_eq!(
+        rig.hub.telegram_state, "done",
+        "{}",
+        rig.hub.telegram_problem
+    );
+    assert!(
+        rig.hub.telegram_done_text.starts_with("Imported "),
+        "{}",
+        rig.hub.telegram_done_text
+    );
+    // A Lunfa-only chat came in: it reads only.
+    let local = rig
+        .hub
+        .chats
+        .all_ids()
+        .into_iter()
+        .find(|id| rig.hub.chats.get(id).is_some_and(|c| c.local_only))
+        .expect("a Lunfa-only chat");
+    rig.hub.open_chat(local.as_str().to_owned());
+    rig.settle();
+    assert_eq!(rig.hub.current_chat_gate, "imported");
+
+    rig.hub.list_telegram_imports();
+    rig.settle();
+    let imports: Vec<serde_json::Value> = serde_json::from_str(&rig.hub.telegram_imports).unwrap();
+    assert_eq!(imports.len(), 1, "{imports:?}");
+    let batch = imports[0]["batch"].as_str().unwrap().to_owned();
+    rig.hub.remove_telegram_import(batch);
+    rig.settle();
+    assert_eq!(rig.hub.telegram_imports, "[]");
+    assert!(
+        rig.hub.chats.get(&local).is_none(),
+        "the Lunfa-only chat went with it"
+    );
+    assert_eq!(rig.hub.last_error, "");
+    rig.finish();
+}
+
+#[test]
+fn imported_messages_offer_no_reply_react_or_delete() {
+    let mut rig = Rig::demo();
+    staged(&mut rig);
+    rig.hub.commit_telegram();
+    rig.settle();
+    rig.hub.open_chat(String::from("chat-sofia"));
+    rig.settle();
+    let imported = rig
+        .hub
+        .timeline
+        .messages()
+        .find(|m| m.extras.imported_from.is_some())
+        .map(|m| m.id.as_str().to_owned())
+        .expect("Sofía's Telegram messages are in her chat");
+    let actions: serde_json::Value =
+        serde_json::from_str(&rig.hub.message_actions(imported)).unwrap();
+    assert_eq!(actions["reply"], false);
+    assert_eq!(actions["react"], false);
+    assert_eq!(actions["delete"], false);
+    rig.finish();
+}

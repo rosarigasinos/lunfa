@@ -220,14 +220,41 @@ impl UiHub {
             Event::TelegramImportDiscarded { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
-            // Saving and removing imports (#81 part 3): the screen's half is the UI
-            // thread's; until then nothing asks.
-            Event::TelegramImported { request_id, .. }
-            | Event::TelegramImports { request_id, .. }
-            | Event::TelegramImportRemoved { request_id, .. } => {
+            Event::TelegramCommitting {
+                account,
+                batch,
+                done_messages,
+                total_messages,
+            } => self.telegram_committing(&account, &batch, done_messages, total_messages),
+            Event::TelegramImported {
+                request_id,
+                account,
+                chats,
+                messages,
+                media,
+                skipped_media,
+                ..
+            } => {
                 self.pending.remove(&request_id);
+                self.telegram_imported(&account, chats, messages, media, skipped_media);
             }
-            Event::TelegramCommitting { .. } => {}
+            Event::TelegramImports {
+                request_id,
+                account,
+                imports,
+            } => {
+                self.pending.remove(&request_id);
+                self.telegram_imports_listed(&account, &imports);
+            }
+            Event::TelegramImportRemoved {
+                request_id,
+                account,
+                messages,
+                ..
+            } => {
+                self.pending.remove(&request_id);
+                self.telegram_import_removed(&account, messages);
+            }
             Event::TelegramStaging {
                 account,
                 done_bytes,
@@ -659,7 +686,10 @@ impl UiHub {
                         pending @ (Pending::TelegramStage
                         | Pending::TelegramGet
                         | Pending::TelegramMatch
-                        | Pending::TelegramDiscard),
+                        | Pending::TelegramDiscard
+                        | Pending::TelegramCommit
+                        | Pending::TelegramList
+                        | Pending::TelegramRemove),
                     ) => {
                         self.telegram_failed(&pending, code, &message);
                         return;

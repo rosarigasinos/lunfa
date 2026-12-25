@@ -309,6 +309,10 @@ ApplicationWindow {
                 }
                 onMatchChosen: (key, to, chat) => window.hub.setTelegramMatch(key, to, chat)
                 onDiscardRequested: window.hub.discardTelegram()
+                onImportRequested: window.hub.commitTelegram()
+                importDone: window.hub.telegramImportDone
+                importTotal: window.hub.telegramImportTotal
+                doneText: window.hub.telegramDoneText
                 onClosed: window.hub.closeTelegram()
             }
 

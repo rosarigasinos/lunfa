@@ -463,7 +463,7 @@ Rectangle {
         Button {
             id: receiptsButton
             anchors { right: timerButton.left; rightMargin: 2; verticalCenter: parent.verticalCenter }
-            visible: pane.receipts !== ""
+            visible: pane.receipts !== "" && pane.gate !== "imported"
             width: visible ? implicitContentWidth + 20 : 0
             flat: true
             text: "✓✓"
@@ -491,7 +491,8 @@ Rectangle {
         Button {
             id: timerButton
             anchors { right: scheduledChip.visible ? scheduledChip.left : parent.right; rightMargin: scheduledChip.visible ? 4 : 10; verticalCenter: parent.verticalCenter }
-            visible: pane.kind !== "group"
+            // Not for a chat imported from Telegram: nobody there to tell (#87).
+            visible: pane.kind !== "group" && pane.gate !== "imported"
             width: visible ? implicitWidth : 0
             flat: true
             text: pane.timer > 0 ? "⏱ " + pane.timerText : "⏱"
