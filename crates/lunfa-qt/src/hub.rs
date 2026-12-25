@@ -160,6 +160,8 @@ pub(crate) struct UiHub {
     account_ids: Vec<AccountId>,
     /// The accounts' profile names, for those the core knows (#109).
     account_names: HashMap<AccountId, String>,
+    /// Why an account didn't open (startup went on without it), for the rail.
+    account_problems: HashMap<AccountId, String>,
     /// The shown account's chats.
     chats: ChatList,
     /// The other accounts' chats, kept current for their unread counts and notifications.
@@ -395,6 +397,7 @@ impl UiHub {
             account: None,
             account_ids: Vec::new(),
             account_names: HashMap::new(),
+            account_problems: HashMap::new(),
             chats: ChatList::default(),
             others: HashMap::new(),
             timeline: Timeline::default(),
