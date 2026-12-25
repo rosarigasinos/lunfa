@@ -75,6 +75,10 @@ pub const DEMO_EDITABLE_MESSAGE: &str = "chat-ana-0299";
 /// Our message in the demo group that missed one member (#255), for
 /// [`Command::RetrySend`](crate::Command::RetrySend).
 pub const DEMO_RETRY_MESSAGE: &str = "group-asado-0003";
+/// The demo group with a group call still running (#32).
+pub const DEMO_CALL_CHAT: &str = "group-asado";
+/// How long after the live demo starts its running group call ends.
+pub const DEMO_CALL_ENDS_AFTER: Duration = Duration::from_secs(30);
 /// A scheduled send the demo starts with, to Ana, a day ahead.
 pub const DEMO_SCHEDULED: &str = "demo-scheduled-1";
 /// A second one, two days ahead.
@@ -186,6 +190,8 @@ enum Pending {
         text: String,
         sent_at_ms: u64,
     },
+    /// The running group call in a chat ends (#32).
+    CallEnds { chat: ChatId },
     /// An account's connection moves on.
     Connection {
         account: AccountId,
@@ -332,6 +338,12 @@ impl FakeBackend {
         let account = AccountId::new_unchecked(DEMO_ACCOUNT);
         fake.schedule_next_incoming();
         fake.schedule(DEMO_DROP_EVERY, Pending::Drop { account });
+        fake.schedule(
+            DEMO_CALL_ENDS_AFTER,
+            Pending::CallEnds {
+                chat: ChatId::new_unchecked(DEMO_CALL_CHAT),
+            },
+        );
         fake
     }
 
@@ -649,6 +661,24 @@ impl FakeBackend {
         self.schedule(DEMO_INCOMING_EVERY, pending);
     }
 
+    /// Ends the running group call in `chat`, as the calling server would say (#32).
+    fn end_call(&self, chat: &ChatId) -> Option<Update> {
+        let now = self.now_ms();
+        let mut chats = self.chats.borrow_mut();
+        let c = chats.iter_mut().find(|c| &c.summary.id == chat)?;
+        let m = c
+            .messages
+            .iter_mut()
+            .find(|m| m.extras.kind == MessageKind::Call && m.extras.call_active)?;
+        m.extras.call_active = false;
+        m.extras.call_ended_at_ms = Some(now);
+        m.text = crate::chat::group_call_ended_text(m.sent_at_ms, now);
+        Some(Update::MessageUpdated {
+            account: c.account.clone(),
+            message: m.clone(),
+        })
+    }
+
     /// The attachment as it is now, if the chat, message and attachment exist.
     /// Whether the message is view-once media (#38).
     fn is_view_once(&self, account: &AccountId, chat: &ChatId, message: &MessageId) -> bool {
@@ -723,6 +753,7 @@ impl FakeBackend {
     fn fire(&self, pending: Pending) -> Vec<Update> {
         match pending {
             Pending::Ready(update) => vec![*update],
+            Pending::CallEnds { chat } => self.end_call(&chat).into_iter().collect(),
             Pending::Imported { chats } => {
                 let updates = chats
                     .iter()
@@ -2732,6 +2763,8 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
             m.extras.reactions = vec![reaction("🍷", None, ago(199))];
         })
         .event(MessageKind::Call, "Martín started a group call", ago(120))
+        // Still running (#32): the live demo ends it soon after start.
+        .with(|m| m.extras.call_active = true)
         .say(Some("Ana"), "Yo llevo ensalada y postre", ago(30))
         .with(|m| m.extras.edited_at_ms = Some(ago(29)))
         .say(Some("Martín"), "", ago(27))
@@ -3183,6 +3216,38 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.kind, crate::BackendErrorKind::NotFound, "{chat_id}");
         }
+    }
+
+    #[test]
+    fn the_demo_group_call_runs_until_it_ends() {
+        let rt = rt();
+        let fake = FakeBackend::demo_static();
+        let call = |fake: &FakeBackend| {
+            rt.block_on(fake.messages(&account(), &chat(DEMO_CALL_CHAT), None, 50))
+                .unwrap()
+                .messages
+                .into_iter()
+                .find(|m| m.extras.kind == MessageKind::Call)
+                .unwrap()
+        };
+        assert!(call(&fake).extras.call_active);
+        let updates = fake.fire(Pending::CallEnds {
+            chat: chat(DEMO_CALL_CHAT),
+        });
+        let [Update::MessageUpdated { message, .. }] = updates.as_slice() else {
+            panic!("one update: {updates:?}");
+        };
+        assert!(!message.extras.call_active);
+        assert!(message.extras.call_ended_at_ms.is_some());
+        assert!(message.text.starts_with("Group call, "), "{}", message.text);
+        assert_eq!(call(&fake).text, message.text);
+        assert!(
+            fake.fire(Pending::CallEnds {
+                chat: chat(DEMO_CALL_CHAT),
+            })
+            .is_empty(),
+            "it ends once"
+        );
     }
 
     #[test]

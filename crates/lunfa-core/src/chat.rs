@@ -341,6 +341,30 @@ pub struct MessageExtras {
     /// else, our messages sent from the phone too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_delivery: Option<GroupDelivery>,
+    /// A group call's row (#32) while the call is still running, as Signal's calling
+    /// server last said: show it as in progress. Lunfa has no calls, so there is
+    /// nothing to join.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub call_active: bool,
+    /// When a group call ended, if we saw it end (to within about a minute). Its row's
+    /// `text` then says how long it lasted, as "Group call, 12 min".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_ended_at_ms: Option<u64>,
+}
+
+/// A group call's row once it ended (#32): "Group call, 12 min", at least a minute,
+/// and "Group call, 1 h 5 min" from an hour.
+#[must_use]
+pub fn group_call_ended_text(started_at_ms: u64, ended_at_ms: u64) -> String {
+    let minutes = ended_at_ms
+        .saturating_sub(started_at_ms)
+        .div_ceil(60_000)
+        .max(1);
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("Group call, {m} min"),
+        (h, 0) => format!("Group call, {h} h"),
+        (h, m) => format!("Group call, {h} h {m} min"),
+    }
 }
 
 /// How far our message in a group got ([`MessageExtras::group_delivery`]).
