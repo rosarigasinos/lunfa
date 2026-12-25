@@ -67,7 +67,7 @@ macro_rules! chat_rows {
                  (c.kind = 'direct' AND NOT c.local_only AND NOT coalesce(k.accepted, 0) \
                    AND NOT EXISTS ( \
                      SELECT 1 FROM messages s WHERE s.chat = c.id AND s.from_me = 1 \
-                       AND s.kind != 'group_update')) AS request \
+                       AND s.kind != 'group_update' AND s.import_batch IS NULL)) AS request \
              FROM chats c \
              LEFT JOIN chat_consent k ON k.chat = c.id \
              LEFT JOIN messages m ON m.seq = ( \
@@ -338,7 +338,8 @@ impl AppDb {
 
     /// Whether we ever sent anything in `chat` (a message or a call): Lunfa's sign that
     /// the chat is accepted, so its people may get read receipts and typing. A chat a
-    /// stranger started gets neither until we answer.
+    /// stranger started gets neither until we answer. Imported messages (Telegram) don't
+    /// count: they were never sent on Signal, so they accept nothing.
     ///
     /// # Errors
     ///
@@ -346,7 +347,8 @@ impl AppDb {
     pub async fn has_sent_in(&self, chat: &ChatId) -> Result<bool, DbError> {
         let sent: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM messages \
-             WHERE chat = ? AND from_me = 1 AND kind != 'group_update')",
+             WHERE chat = ? AND from_me = 1 AND kind != 'group_update' \
+             AND import_batch IS NULL)",
         )
         .bind(chat.as_str())
         .fetch_one(&self.pool)

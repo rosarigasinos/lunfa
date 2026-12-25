@@ -172,7 +172,12 @@ fn the_demo_stages_matches_and_discards_in_memory() {
     }
 
     // A group goes only to a group, and a person's chat only to a one-to-one chat.
-    for (n, key, to) in [(60, "9003", "chat-sofia"), (61, "9002", "group-asado")] {
+    // Nor into a message request: importing our messages would look like an answer.
+    for (n, key, to) in [
+        (60, "9003", "chat-sofia"),
+        (61, "9002", "group-asado"),
+        (62, "9002", lunfa_core::DEMO_REQUEST_CHAT),
+    ] {
         let (answer, _) = ask(
             &core,
             &mut events,
