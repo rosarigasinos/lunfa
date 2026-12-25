@@ -213,14 +213,15 @@ Dialog {
             font.pixelSize: Theme.fontSmall
             text: qsTr("Imported messages stay on this computer: Signal and your phone don't get them. You can remove an import later in Settings.")
         }
-        // Choices for many chats at once; each button only while it would change a row.
+        // Choices for many chats at once. A button with nothing left to change is disabled,
+        // not hidden, so the others never move under the mouse.
         Flow {
             Layout.fillWidth: true
             spacing: 6
             Button {
                 readonly property int count: dialog.chats.filter(c => (c.suggestion || "").length > 0
                     && !(c.to === "signal" && c.target === c.suggestion)).length
-                visible: count > 0
+                enabled: count > 0
                 flat: true
                 text: qsTr("Use every suggested chat (%1)").arg(count)
                 onClicked: dialog.bulkChosen("accept_suggestions")
@@ -228,14 +229,14 @@ Dialog {
             Button {
                 readonly property int count: dialog.chats.filter(c => (c.kind === "Group" || c.kind === "Channel")
                     && c.to !== "skip").length
-                visible: count > 0
+                enabled: count > 0
                 flat: true
                 text: qsTr("Skip groups and channels (%1)").arg(count)
                 onClicked: dialog.bulkChosen("skip_groups")
             }
             Button {
                 readonly property int count: dialog.chats.filter(c => c.to === "local").length
-                visible: count > 0
+                enabled: count > 0
                 flat: true
                 text: qsTr("Skip chats with no Signal match (%1)").arg(count)
                 onClicked: dialog.bulkChosen("skip_unmatched")
