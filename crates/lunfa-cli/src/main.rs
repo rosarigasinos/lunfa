@@ -120,7 +120,8 @@ enum Cmd {
     },
     /// Serve a video attachment to a player, from memory (#237): prints its loopback URL,
     /// type and size, then serves it until Ctrl-C, or for --seconds. Open the URL in any
-    /// player (`mpv URL`). Nothing decrypted is written to disk.
+    /// player (`mpv URL`). Nothing decrypted is written to disk. Behind an HTTP proxy,
+    /// keep loopback out of it (`NO_PROXY=127.0.0.1`, or `curl --noproxy '*'`).
     Video {
         /// The chat the message is in.
         #[arg(long, value_parser = parse_chat)]
