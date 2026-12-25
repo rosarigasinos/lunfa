@@ -197,10 +197,53 @@ fn extras_json(message: &Message) -> String {
 /// bold and the web links in the text between them as links. Ranges count UTF-16 code units (`Mention`); one that doesn't fit the text, or
 /// overlaps the one before, is left as it is.
 fn styled_with_mentions(message: &Message) -> String {
+    let mut out = String::new();
+    for piece in pieces(message) {
+        match piece {
+            Piece::Text(text) => out.push_str(&escape_linked(&text)),
+            Piece::Mention(mention) => {
+                let weight = if mention.is_me { "b" } else { "span" };
+                out.push_str(&format!(
+                    "<{weight}><font color=\"mention\">@{}</font></{weight}>",
+                    escape(&mention.name)
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// `message`'s text as plain text, with "@Name" for each mention's placeholder: for
+/// previews, quotes, notifications, copying and editing (#255).
+pub(crate) fn plain_text(message: &Message) -> String {
+    if message.extras.mentions.is_empty() {
+        return message.text.clone();
+    }
+    let mut out = String::with_capacity(message.text.len());
+    for piece in pieces(message) {
+        match piece {
+            Piece::Text(text) => out.push_str(&text),
+            Piece::Mention(mention) => {
+                out.push('@');
+                out.push_str(&mention.name);
+            }
+        }
+    }
+    out
+}
+
+enum Piece<'a> {
+    Text(String),
+    Mention(&'a lunfa_core::Mention),
+}
+
+/// `message`'s text cut at its mentions. Ranges count UTF-16 code units (`Mention`); one
+/// that doesn't fit the text, or overlaps the one before, is left as text.
+fn pieces(message: &Message) -> Vec<Piece<'_>> {
     let units: Vec<u16> = message.text.encode_utf16().collect();
     let mut mentions: Vec<_> = message.extras.mentions.iter().collect();
     mentions.sort_by_key(|m| m.start);
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut at = 0usize;
     for mention in mentions {
         let Ok(start) = usize::try_from(mention.start) else {
@@ -215,17 +258,13 @@ fn styled_with_mentions(message: &Message) -> String {
         if start < at || end > units.len() {
             continue;
         }
-        out.push_str(&escape_linked(&String::from_utf16_lossy(
+        out.push(Piece::Text(String::from_utf16_lossy(
             units.get(at..start).unwrap_or_default(),
         )));
-        let weight = if mention.is_me { "b" } else { "span" };
-        out.push_str(&format!(
-            "<{weight}><font color=\"mention\">@{}</font></{weight}>",
-            escape(&mention.name)
-        ));
+        out.push(Piece::Mention(mention));
         at = end;
     }
-    out.push_str(&escape_linked(&String::from_utf16_lossy(
+    out.push(Piece::Text(String::from_utf16_lossy(
         units.get(at..).unwrap_or_default(),
     )));
     out
@@ -1559,5 +1598,28 @@ pub(crate) mod tests {
         );
         play(&mut model, t.show_latest(&CLOCK, history(4), false));
         assert!(lines(&model).is_empty());
+    }
+
+    #[test]
+    fn plain_text_puts_the_names_where_the_placeholders_were() {
+        let mut m = msg("m1", Some("Lucía"), NOW);
+        m.text = "😬 \u{FFFC} y \u{FFFC}, ¿vienen?".into();
+        m.extras.mentions = vec![
+            lunfa_core::Mention {
+                start: 3,
+                length: 1,
+                name: "Ana".into(),
+                is_me: false,
+                recipient: None,
+            },
+            lunfa_core::Mention {
+                start: 7,
+                length: 1,
+                name: "You".into(),
+                is_me: true,
+                recipient: None,
+            },
+        ];
+        assert_eq!(plain_text(&m), "😬 @Ana y @You, ¿vienen?");
     }
 }

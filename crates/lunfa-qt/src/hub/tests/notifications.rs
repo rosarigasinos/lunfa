@@ -507,10 +507,7 @@ fn a_muted_chat_notifies_only_mentions_and_replies_to_us() {
     rig.arrive(mention);
     assert_eq!(
         rig.take_shown(),
-        [(
-            "Asado del domingo".into(),
-            "Lucía: \u{fffc} traé hielo".into()
-        )]
+        [("Asado del domingo".into(), "Lucía: @Vos traé hielo".into())]
     );
     // So does a reply to one of our messages.
     let mut reply = from("m-4", "group-asado", "Lucía", "dale");

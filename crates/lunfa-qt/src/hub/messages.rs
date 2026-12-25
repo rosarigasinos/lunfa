@@ -246,7 +246,8 @@ pub(super) fn start_edit(hub: &mut UiHub, key: String) -> String {
     else {
         return String::new();
     };
-    let (id, text) = (message.id.clone(), message.text.clone());
+    // edit_text takes no mentions: they come back as "@Name" text.
+    let (id, text) = (message.id.clone(), crate::timeline::plain_text(message));
     hub.cancel_reply();
     hub.editing = Some(id);
     update!(hub.editing_text = text.clone(), editing_changed);
@@ -422,9 +423,7 @@ pub(super) fn delete_message(hub: &mut UiHub, key: String, for_everyone: bool) {
 /// The text the message menu's Copy puts on the clipboard: what the bubble says, or ""
 /// when there is nothing to copy.
 pub(super) fn message_text(hub: &UiHub, key: &str) -> String {
-    message_by_key(hub, key)
-        .map(|m| copy_text(m).to_owned())
-        .unwrap_or_default()
+    message_by_key(hub, key).map(copy_text).unwrap_or_default()
 }
 
 /// What the message menu offers (see [`message_actions`]).
@@ -508,7 +507,7 @@ fn our_reaction(message: &Message) -> Option<&str> {
 fn quote_preview(message: &Message) -> String {
     use lunfa_core::MessageKind;
     if !message.text.is_empty() && message.extras.kind != MessageKind::Sticker {
-        return message.text.clone();
+        return crate::timeline::plain_text(message);
     }
     if message.extras.kind == MessageKind::Sticker {
         return String::from("Sticker");
@@ -544,11 +543,11 @@ fn message_by_key<'a>(hub: &'a UiHub, key: &str) -> Option<&'a Message> {
 
 /// A message's own text: none for a deleted message, a group change or a call (their
 /// text is the core's wording, not something anyone wrote), nor a sticker's emoji.
-fn copy_text(message: &Message) -> &str {
+fn copy_text(message: &Message) -> String {
     if message.extras.deleted || message.extras.kind != lunfa_core::MessageKind::Text {
-        ""
+        String::new()
     } else {
-        &message.text
+        crate::timeline::plain_text(message)
     }
 }
 
