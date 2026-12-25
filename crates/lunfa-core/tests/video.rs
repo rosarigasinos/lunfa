@@ -258,3 +258,67 @@ fn opens_at_once_past_the_cap_are_refused_before_downloading() {
     }
     core.shutdown().unwrap();
 }
+
+/// Every file under `dir`, with its length and modification time.
+fn files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64, std::time::SystemTime)> {
+    let mut found = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                todo.push(entry.path());
+            } else if meta.is_file() {
+                found.push((
+                    entry.path(),
+                    meta.len(),
+                    meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+                ));
+            }
+        }
+    }
+    found
+}
+
+/// Nothing decrypted reaches the disk (#237): opening, playing and closing a video
+/// leaves no file anywhere under the temporary folder or the working folder that holds
+/// any of its bytes. (The demo's clip stands in for a decrypted attachment.)
+#[test]
+fn playing_a_video_writes_none_of_it_to_disk() {
+    let places = [std::env::temp_dir(), std::env::current_dir().unwrap()];
+    let before: Vec<_> = places.iter().flat_map(|p| files(p)).collect();
+    let (core, mut events) = demo();
+    let Event::VideoReady { url, .. } = ask(&core, &mut events, open_demo(1)) else {
+        panic!("no video");
+    };
+    let (_, clip) = get(&url, None);
+    get(&url, Some("100-"));
+    let close = Command::CloseVideo {
+        request_id: RequestId(2),
+        url,
+    };
+    ask(&core, &mut events, close);
+    core.shutdown().unwrap();
+    // A run of the clip that no other file would have: past the MP4 header.
+    let probe = clip.get(1024..1088).expect("the clip is bigger than that");
+    for (path, len, modified) in places.iter().flat_map(|p| files(p)) {
+        if before
+            .iter()
+            .any(|(p, l, m)| *p == path && *l == len && *m == modified)
+        {
+            continue;
+        }
+        // New or changed while the video played: it must not hold the clip.
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        assert!(
+            !bytes.windows(probe.len()).any(|w| w == probe),
+            "{} holds the video's bytes",
+            path.display()
+        );
+    }
+}
