@@ -1183,7 +1183,10 @@ fn touch(summary: &mut ChatSummary, message: &Message) {
         Some(attachment) if message.text.trim().is_empty() => {
             attachment_preview(attachment).to_owned()
         }
-        _ => preview(&message.text),
+        _ => preview(&crate::chat::with_mention_names(
+            &message.text,
+            &message.extras.mentions,
+        )),
     });
 }
 
@@ -2064,13 +2067,14 @@ impl Backend for FakeBackend {
         };
         sent.extras.mentions = shown;
         let mut chats = self.chats.borrow_mut();
-        if let Some(kept) = chats
+        if let Some(c) = chats
             .iter_mut()
-            .filter(|c| &c.account == account && &c.summary.id == chat)
-            .flat_map(|c| c.messages.iter_mut())
-            .find(|m| m.id == sent.id)
+            .find(|c| &c.account == account && &c.summary.id == chat)
         {
-            kept.extras.mentions.clone_from(&sent.extras.mentions);
+            if let Some(kept) = c.messages.iter_mut().find(|m| m.id == sent.id) {
+                kept.extras.mentions.clone_from(&sent.extras.mentions);
+            }
+            touch(&mut c.summary, &sent);
         }
         Ok(sent)
     }
@@ -2409,7 +2413,10 @@ fn demo_person_chat(name: &str) -> ChatId {
 /// A demo chat's row after its messages changed: its newest message and time.
 fn refresh_row(chat: &mut FakeChat) {
     if let Some(last) = chat.messages.last() {
-        chat.summary.last_message_preview = Some(last.text.clone());
+        chat.summary.last_message_preview = Some(crate::chat::with_mention_names(
+            &last.text,
+            &last.extras.mentions,
+        ));
         chat.summary.last_activity_ms = last.sent_at_ms;
     } else {
         chat.summary.last_message_preview = None;

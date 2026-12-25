@@ -835,3 +835,61 @@ mod timer_text_tests {
         );
     }
 }
+
+/// `text` with each mention's placeholder (U+FFFC, where Signal puts it) written as
+/// "@Name", for places that show plain text: the chat list, a quote. A placeholder no
+/// mention covers is dropped.
+#[must_use]
+pub fn with_mention_names(text: &str, mentions: &[Mention]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at: u32 = 0;
+    let mut skip_to: u32 = 0;
+    for c in text.chars() {
+        let here = at;
+        let width = u32::try_from(c.len_utf16()).unwrap_or(1);
+        at = at.saturating_add(width);
+        if here < skip_to {
+            continue;
+        }
+        if let Some(m) = mentions.iter().find(|m| m.start == here && m.length > 0) {
+            out.push('@');
+            out.push_str(&m.name);
+            skip_to = here.saturating_add(m.length);
+            continue;
+        }
+        if c != '\u{FFFC}' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod mention_name_tests {
+    use super::*;
+
+    fn m(start: u32, length: u32, name: &str) -> Mention {
+        Mention {
+            start,
+            length,
+            name: name.to_owned(),
+            is_me: false,
+            recipient: None,
+        }
+    }
+
+    #[test]
+    fn placeholders_become_names_counted_in_utf16() {
+        assert_eq!(
+            with_mention_names("Che \u{FFFC} traé hielo", &[m(4, 1, "Beto")]),
+            "Che @Beto traé hielo"
+        );
+        // An emoji is two UTF-16 units: the mention after it starts at 3.
+        assert_eq!(
+            with_mention_names("😬 \u{FFFC}!", &[m(3, 1, "Ana")]),
+            "😬 @Ana!"
+        );
+        assert_eq!(with_mention_names("\u{FFFC} hola", &[]), " hola");
+        assert_eq!(with_mention_names("sin marcas", &[]), "sin marcas");
+    }
+}
