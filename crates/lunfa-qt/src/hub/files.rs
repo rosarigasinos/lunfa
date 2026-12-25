@@ -140,6 +140,7 @@ impl UiHub {
             files,
             text: text.to_owned(),
             quote,
+            view_once: false,
         });
         true
     }

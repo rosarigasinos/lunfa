@@ -171,6 +171,7 @@ impl PresageBackend {
                 attachments: Vec::new(),
                 // An edit keeps the timer the message already has.
                 expire_timer_s: None,
+                view_once: false,
             },
         };
         mirror::apply_change(&db, &target.message.id, &change).await?;
