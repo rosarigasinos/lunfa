@@ -137,6 +137,8 @@ enum Pending {
     TelegramList,
     /// Removing one saved Telegram import.
     TelegramRemove,
+    /// Moving one chat of a saved Telegram import.
+    TelegramRematch,
 }
 
 /// Sets a member and emits its notify signal, only if the value changed.
@@ -1552,6 +1554,13 @@ impl UiHub {
     #[qslot]
     fn list_telegram_imports(&mut self) {
         telegram::list_telegram_imports(self);
+    }
+
+    /// Moves the chat `key` of the saved import `batch`: `to` is "signal" (into
+    /// `chat`), "local" or "skip".
+    #[qslot]
+    fn rematch_telegram_chat(&mut self, batch: String, key: String, to: String, chat: String) {
+        telegram::rematch_telegram_chat(self, batch, key, to, chat);
     }
 
     /// Removes the saved Telegram import `batch` and every message it brought.

@@ -220,9 +220,18 @@ impl UiHub {
             Event::TelegramImportDiscarded { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
-            Event::TelegramImportCancelled { request_id }
-            | Event::TelegramImportMatchSet { request_id, .. } => {
+            Event::TelegramImportCancelled { request_id } => {
                 self.pending.remove(&request_id);
+            }
+            Event::TelegramImportMatchSet {
+                request_id,
+                account,
+                moved_to,
+                messages,
+                ..
+            } => {
+                self.pending.remove(&request_id);
+                self.telegram_import_rematched(&account, moved_to.as_ref(), messages);
             }
             Event::TelegramCommitting {
                 account,
@@ -699,7 +708,8 @@ impl UiHub {
                         | Pending::TelegramCommit
                         | Pending::TelegramCancel
                         | Pending::TelegramList
-                        | Pending::TelegramRemove),
+                        | Pending::TelegramRemove
+                        | Pending::TelegramRematch),
                     ) => {
                         self.telegram_failed(&pending, code, &message);
                         return;

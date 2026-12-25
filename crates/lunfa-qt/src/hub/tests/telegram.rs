@@ -302,3 +302,56 @@ fn stop_does_nothing_unless_an_import_is_saving() {
     );
     rig.finish();
 }
+
+#[test]
+fn a_saved_chat_moves_into_a_signal_chat_and_its_own_chat_goes() {
+    let mut rig = Rig::demo();
+    staged(&mut rig);
+    rig.hub.commit_telegram();
+    rig.settle();
+    assert_eq!(rig.hub.telegram_state, "done");
+    rig.hub.close_telegram();
+    rig.hub.list_telegram_imports();
+    rig.settle();
+    let imports: Vec<serde_json::Value> = serde_json::from_str(&rig.hub.telegram_imports).unwrap();
+    let batch = imports[0]["batch"].as_str().unwrap().to_owned();
+    let chats = imports[0]["chats"].as_array().unwrap();
+    let local = chats
+        .iter()
+        .find(|c| c["local"] == true && c["kind"] == "Person")
+        .unwrap_or_else(|| panic!("a person in a Lunfa-only chat: {chats:?}"));
+    assert_eq!(local["place"], "In a Lunfa-only chat");
+    let key = local["key"].as_str().unwrap().to_owned();
+    let own = ChatId::try_from(local["chat"].as_str().unwrap().to_owned()).unwrap();
+    assert!(rig.hub.chats.get(&own).is_some());
+    // Settings' picker offers Signal chats, not the Lunfa-only ones.
+    let targets: Vec<serde_json::Value> = serde_json::from_str(&rig.hub.telegram_targets).unwrap();
+    assert!(
+        targets
+            .iter()
+            .any(|t| t["chat"] == own.as_str() && t["local"] == true)
+    );
+
+    rig.hub
+        .rematch_telegram_chat(batch, key.clone(), "signal".into(), "chat-martin".into());
+    rig.settle();
+    assert_eq!(rig.hub.last_error, "");
+    assert!(
+        rig.hub.chats.get(&own).is_none(),
+        "its own chat emptied and went"
+    );
+    let imports: Vec<serde_json::Value> = serde_json::from_str(&rig.hub.telegram_imports).unwrap();
+    let moved = imports[0]["chats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["key"] == key.as_str())
+        .expect("still listed");
+    assert_eq!(moved["chat"], "chat-martin");
+    assert_eq!(moved["local"], false);
+    assert!(
+        moved["place"].as_str().unwrap().starts_with("In "),
+        "{moved}"
+    );
+    rig.finish();
+}

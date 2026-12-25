@@ -241,13 +241,17 @@ Item {
                 }
                 Hint {
                     visible: importsTitle.visible
-                    text: qsTr("Removing an import deletes the messages it brought in. Your Signal messages stay.")
+                    text: qsTr("Removing an import deletes the messages it brought in. Your Signal messages stay. Move a chat to put its messages in another chat.")
                 }
                 Repeater {
                     model: importsTitle.imports
-                    delegate: Row {
+                    delegate: Column {
+                      id: importBlock
+                      required property var modelData
+                      spacing: 2
+                      Row {
                         id: importRow
-                        required property var modelData
+                        readonly property var modelData: importBlock.modelData
                         property bool confirming: false
                         spacing: 8
                         topPadding: 4
@@ -271,6 +275,55 @@ Item {
                             flat: true
                             onClicked: importRow.confirming = false
                         }
+                      }
+                      // Each chat it brought, where its messages are, and Move….
+                      Repeater {
+                        model: importBlock.modelData.chats || []
+                        delegate: Row {
+                            id: savedRow
+                            required property var modelData
+                            leftPadding: 16
+                            spacing: 8
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: savedRow.modelData.label
+                                color: Theme.text
+                                font.pixelSize: Theme.fontSmall + 1
+                            }
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: savedRow.modelData.place
+                                color: Theme.secondary
+                                font.pixelSize: Theme.fontSmall + 1
+                            }
+                            Button {
+                                id: moveButton
+                                text: qsTr("Move…")
+                                flat: true
+                                Accessible.name: qsTr("Move %1").arg(savedRow.modelData.label)
+                                onClicked: moveMenu.popup(moveButton, 0, moveButton.height)
+                                Menu {
+                                    id: moveMenu
+                                    MenuItem {
+                                        text: qsTr("Into another Signal chat…")
+                                        onTriggered: movePicker.openFor(importBlock.modelData.batch,
+                                                                        savedRow.modelData, moveButton)
+                                    }
+                                    MenuItem {
+                                        text: qsTr("Into a Lunfa-only chat of its own")
+                                        enabled: !savedRow.modelData.local
+                                        onTriggered: settings.hub.rematchTelegramChat(
+                                            importBlock.modelData.batch, savedRow.modelData.key, "local", "")
+                                    }
+                                    MenuItem {
+                                        text: qsTr("Remove its messages")
+                                        onTriggered: settings.hub.rematchTelegramChat(
+                                            importBlock.modelData.batch, savedRow.modelData.key, "skip", "")
+                                    }
+                                }
+                            }
+                        }
+                      }
                     }
                 }
 
@@ -577,6 +630,72 @@ Item {
 
     // ------------------------------------------------------------ row types
     // A passphrase field: dots, no prediction, Enter sends the form.
+    // A Signal chat for a saved Telegram chat to move into: a filtered list.
+    Popup {
+        id: movePicker
+        property string batch: ""
+        property var saved: ({})
+        function openFor(batch, saved, anchor) {
+            movePicker.batch = batch
+            movePicker.saved = saved
+            moveFilter.text = ""
+            const at = anchor.mapToItem(settings, 0, anchor.height)
+            movePicker.x = Math.min(at.x, settings.width - movePicker.width - 8)
+            movePicker.y = Math.min(at.y, settings.height - movePicker.height - 8)
+            movePicker.open()
+            moveFilter.forceActiveFocus()
+        }
+        parent: settings
+        width: 260
+        height: 300
+        padding: 6
+        modal: true
+        background: Rectangle {
+            color: Theme.header
+            radius: 6
+            border.color: Theme.divider
+        }
+        Column {
+            anchors.fill: parent
+            spacing: 4
+            TextField {
+                id: moveFilter
+                width: parent.width
+                placeholderText: qsTr("Find a Signal chat")
+                selectByMouse: true
+                Accessible.name: qsTr("Find a Signal chat")
+                Keys.onReturnPressed: if (moveFound.count > 0) moveFound.itemAtIndex(0).choose()
+            }
+            ListView {
+                id: moveFound
+                width: parent.width
+                height: parent.height - moveFilter.height - 4
+                clip: true
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                model: {
+                    const q = moveFilter.text.trim().toLowerCase()
+                    // A person's or bot's chat goes to a direct chat or your notes.
+                    const oneToOne = movePicker.saved.kind === "Person" || movePicker.saved.kind === "Bot"
+                    return JSON.parse(settings.hub.telegramTargets).filter(t => !t.local
+                        && t.chat !== movePicker.saved.chat
+                        && (!oneToOne || t.kind !== "group")
+                        && (q.length === 0 || t.title.toLowerCase().includes(q)))
+                }
+                delegate: ItemDelegate {
+                    required property var modelData
+                    width: ListView.view.width
+                    text: modelData.title
+                    function choose() {
+                        settings.hub.rematchTelegramChat(movePicker.batch, movePicker.saved.key,
+                                                         "signal", modelData.chat)
+                        movePicker.close()
+                    }
+                    onClicked: choose()
+                }
+            }
+        }
+    }
+
     component PassField: TextField {
         id: passField
         width: Math.min(body.width, 360)

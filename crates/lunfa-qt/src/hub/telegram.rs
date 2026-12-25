@@ -54,6 +54,8 @@ struct TargetJson<'a> {
     title: &'a str,
     /// "direct", "group" or "note": a person's chat goes to a direct chat or notes.
     kind: &'static str,
+    /// A Lunfa-only chat an earlier import made: not a Signal chat to move into.
+    local: bool,
 }
 
 /// Opens the screen: the staged import if there is one, else the folder picker asks.
@@ -263,6 +265,38 @@ pub(super) fn list_telegram_imports(hub: &mut UiHub) {
     });
 }
 
+/// Moves one chat of a saved import (Settings): `to` is "signal" (into `chat`), "local"
+/// (a Lunfa-only chat of its own) or "skip" (its messages are removed).
+pub(super) fn rematch_telegram_chat(
+    hub: &mut UiHub,
+    batch: String,
+    key: String,
+    to: String,
+    chat: String,
+) {
+    let Some(account) = hub.account.clone() else {
+        return;
+    };
+    let choice = match to.as_str() {
+        "signal" => match ChatId::try_from(chat) {
+            Ok(chat) => TelegramChoice::Signal { chat },
+            Err(_) => return,
+        },
+        "local" => TelegramChoice::Local,
+        "skip" => TelegramChoice::Skip,
+        _ => return,
+    };
+    let request_id = hub.request_id();
+    hub.pending.insert(request_id, Pending::TelegramRematch);
+    hub.submit(Command::SetTelegramImportMatch {
+        request_id,
+        account,
+        batch,
+        chat: key,
+        choice,
+    });
+}
+
 /// Removes a saved import and what it brought; Settings' list follows.
 pub(super) fn remove_telegram_import(hub: &mut UiHub, batch: String) {
     let Some(account) = hub.account.clone() else {
@@ -394,10 +428,25 @@ impl UiHub {
             return;
         }
         #[derive(Serialize)]
+        struct SavedJson<'a> {
+            key: &'a str,
+            /// `Martín · Person · 12 messages`.
+            label: String,
+            /// `In Martín` or `In a Lunfa-only chat`.
+            place: String,
+            /// The chat its messages are in now.
+            chat: &'a str,
+            /// That chat is a Lunfa-only one.
+            local: bool,
+            /// "Person", "Group"…: a person's chat can't go into a group.
+            kind: &'static str,
+        }
+        #[derive(Serialize)]
         struct ImportJson<'a> {
             batch: &'a str,
             /// `24 Dec 2026 · 5 chats · 1,204 messages`.
             label: String,
+            chats: Vec<SavedJson<'a>>,
         }
         let rows: Vec<ImportJson<'_>> = imports
             .iter()
@@ -411,13 +460,62 @@ impl UiHub {
                     plural(i.chats, "chat", "chats"),
                     plural(i.messages, "message", "messages"),
                 ),
+                chats: i
+                    .saved_chats
+                    .iter()
+                    .map(|c| {
+                        let now = self.chats.get(&c.chat);
+                        let local = now.is_none_or(|n| n.local_only);
+                        SavedJson {
+                            key: &c.key,
+                            // Saved Messages has no name of its own.
+                            label: [
+                                c.name.trim().to_owned(),
+                                kind_text(c.kind).to_owned(),
+                                plural(c.messages, "message", "messages"),
+                            ]
+                            .into_iter()
+                            .filter(|p| !p.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                            place: match now {
+                                Some(n) if !n.local_only => format!("In {}", n.title),
+                                _ => String::from("In a Lunfa-only chat"),
+                            },
+                            chat: c.chat.as_str(),
+                            local,
+                            kind: kind_text(c.kind),
+                        }
+                    })
+                    .collect(),
             })
             .collect();
         let json = serde_json::to_string(&rows).unwrap_or_else(|_| String::from("[]"));
         update!(self.telegram_imports = json, telegram_imports_changed);
+        // The chats a saved one can move into, for Settings' picker.
+        self.sync_telegram();
     }
 
     /// One saved import is gone: say so, and list again.
+    /// A saved import's chat moved: Settings' list is read again, and a notice says so.
+    pub(super) fn telegram_import_rematched(
+        &mut self,
+        account: &AccountId,
+        moved_to: Option<&ChatId>,
+        messages: u64,
+    ) {
+        if self.account.as_ref() != Some(account) {
+            return;
+        }
+        let what = plural(messages, "message", "messages");
+        self.notice(match moved_to.and_then(|id| self.chats.get(id)) {
+            None if moved_to.is_none() => format!("Removed {what} imported from Telegram."),
+            Some(chat) if !chat.local_only => format!("Moved {what} into {}.", chat.title),
+            _ => format!("Moved {what} into a Lunfa-only chat."),
+        });
+        list_telegram_imports(self);
+    }
+
     pub(super) fn telegram_import_removed(&mut self, account: &AccountId, messages: u64) {
         self.notice(format!(
             "Removed the Telegram import: {}.",
@@ -504,6 +602,14 @@ impl UiHub {
                     self.report_error(None, why);
                 }
             }
+            Pending::TelegramRematch => {
+                let why = if code == ErrorCode::NotFound {
+                    String::from("Couldn't move it: that chat or import is gone.")
+                } else {
+                    format!("Couldn't move the Telegram chat: {message}")
+                };
+                self.report_error(None, why);
+            }
             Pending::TelegramRemove => {
                 self.report_error(
                     None,
@@ -575,6 +681,7 @@ impl UiHub {
                     lunfa_core::ChatKind::Group => "group",
                     lunfa_core::ChatKind::NoteToSelf => "note",
                 },
+                local: c.local_only,
             })
             .collect();
         targets.sort_by_key(|t| crate::chats::fold(t.title));
