@@ -226,3 +226,37 @@ fn startup_shows_an_account_that_opened() {
     );
     rig.finish();
 }
+
+#[test]
+fn a_search_hit_in_the_other_account_opens_there_marked_read_and_still_filtered() {
+    let mut rig = two_accounts();
+    rig.hub.set_viewing(true);
+    rig.hub.set_chat_filter(String::from("tomi"));
+    rig.hub.search_messages(String::from("tomi"), String::new());
+    rig.settle();
+    let hits: Vec<serde_json::Value> = serde_json::from_str(&rig.hub.search_hits).unwrap();
+    let at = hits
+        .iter()
+        .position(|h| h["chat"] == "Lucas")
+        .unwrap_or_else(|| panic!("Lucas's message is found: {hits:?}"));
+    assert_ne!(hits[at]["account"], "", "it says which account");
+    rig.hub.open_search_hit(i32::try_from(at).unwrap());
+    rig.settle();
+    assert_eq!(rig.hub.account.as_ref(), Some(&second()));
+    assert_eq!(rig.hub.current_chat_id, "two-lucas");
+    let lucas = ChatId::try_from("two-lucas").unwrap();
+    assert_eq!(
+        rig.hub.chats.get(&lucas).map(|c| c.unread_count),
+        Some(0),
+        "seen at the hit, so read"
+    );
+    assert!(
+        rig.hub
+            .chats
+            .rows()
+            .iter()
+            .all(|r| crate::chats::fold(&r.title).contains("tomi")),
+        "the search box still filters the other account's list"
+    );
+    rig.finish();
+}

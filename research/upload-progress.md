@@ -23,7 +23,8 @@ nothing for a single large video, which is where progress matters most.
 
 ## The smallest patch for real progress
 
-Two small patches, through `gilgamezh/` forks with `[patch]` (`SPEC.md`, D2):
+Two small patches, through Lunfa's forks (`SPEC.md`, D2). Done 25/12/2026: see
+`docs/forks.md`.
 
 1. **libsignal-service-rs** (about 40 lines, two files):
    - `src/push_service/cdn.rs`: in `upload_to_cdn2` and `upload_to_cdn3`, send the

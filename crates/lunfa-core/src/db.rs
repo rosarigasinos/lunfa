@@ -372,7 +372,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(applied, 17);
+        assert_eq!(applied, 18);
         db.close().await;
     }
 

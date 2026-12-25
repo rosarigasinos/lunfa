@@ -93,7 +93,7 @@ Column {
             height: hitColumn.implicitHeight + 14
             color: hitArea.containsMouse ? Theme.hover : "transparent"
             Accessible.role: Accessible.ListItem
-            Accessible.name: hit.modelData.chat + ", " + hit.modelData.when
+            Accessible.name: hit.modelData.chat + (hit.modelData.account ? ", " + hit.modelData.account : "") + ", " + hit.modelData.when
             Accessible.onPressAction: results.hitOpened(hit.index)
 
             Column {
@@ -106,7 +106,9 @@ Column {
                     Text {
                         id: hitTitle
                         anchors { left: parent.left; right: hitWhen.left; rightMargin: 8 }
-                        text: hit.modelData.chat
+                        // In another account: its name after the chat's (#42).
+                        text: hit.modelData.account ? hit.modelData.chat + " · " + hit.modelData.account
+                                                    : hit.modelData.chat
                         textFormat: Text.PlainText
                         elide: Text.ElideRight
                         color: Theme.text
