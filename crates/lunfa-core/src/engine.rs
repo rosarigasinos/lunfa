@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -1468,10 +1469,10 @@ async fn run_commands<B: Backend, S: SecretStore>(
     // Attachment loads run beside the other commands, a few at a time: a download (400 ms
     // in the demo, a CDN round trip on Signal) must not hold up opening a chat.
     let mut loading = FuturesUnordered::new();
-    let mut waiting: VecDeque<Command> = VecDeque::new();
+    let mut waiting: VecDeque<(Command, Option<VideoSlot>)> = VecDeque::new();
     // Videos being played (#237), served from memory on loopback; started the first time
     // one opens. Dropping it at the end of the loop stops it and frees every video.
-    let mut videos: Option<Arc<MediaServer>> = None;
+    let mut videos: Option<Arc<Videos>> = None;
     loop {
         let waits = startup.progress.waits_on_backend();
         let seen = startup.progress.seen;
@@ -1556,9 +1557,8 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 continue;
             }
             Some(event) = loading.next(), if !loading.is_empty() => {
-                if let Some(next) = waiting.pop_front() {
-                    let server = videos.clone();
-                    loading.push(Box::pin(beside(backend, allow, server, next)));
+                if let Some((next, slot)) = waiting.pop_front() {
+                    loading.push(Box::pin(beside(backend, allow, slot, next)));
                 }
                 if !send(events, cancel, event).await {
                     break;
@@ -1596,25 +1596,40 @@ async fn run_commands<B: Backend, S: SecretStore>(
             }
         };
         tracing::debug!(kind = <&str>::from(command.kind()), request_id = %command.request_id(), "command");
+        // A video takes its slot before its download starts, so a fourth is refused at
+        // once, not after up to 128 MiB.
+        let mut slot = None;
         if let Command::OpenVideo { request_id, .. } = command {
-            // Not while locked: the lock covers what the window shows.
-            let refused = if startup.is_locked() {
-                Some((ErrorCode::NotAllowed, "Lunfa is locked".to_owned()))
+            let taken = if startup.is_locked() {
+                // The lock covers what the window shows.
+                Err((ErrorCode::NotAllowed, "Lunfa is locked".to_owned()))
             } else {
-                media_server(&mut videos)
-                    .err()
-                    .map(|message| (ErrorCode::Unavailable, message))
+                open_videos(&mut videos)
+                    .map_err(|message| (ErrorCode::Unavailable, message))
+                    .and_then(|videos| {
+                        videos.reserve().ok_or_else(|| {
+                            (
+                                ErrorCode::Busy,
+                                format!(
+                                    "{VIDEOS_AT_ONCE} videos are open already: close one first"
+                                ),
+                            )
+                        })
+                    })
             };
-            if let Some((code, message)) = refused {
-                let event = Event::Error {
-                    request_id: Some(request_id),
-                    code,
-                    message,
-                };
-                if !send(events, cancel, event).await {
-                    break;
+            match taken {
+                Ok(taken) => slot = Some(taken),
+                Err((code, message)) => {
+                    let event = Event::Error {
+                        request_id: Some(request_id),
+                        code,
+                        message,
+                    };
+                    if !send(events, cancel, event).await {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
             }
         }
         if matches!(
@@ -1622,16 +1637,15 @@ async fn run_commands<B: Backend, S: SecretStore>(
             Command::LoadAttachment { .. } | Command::OpenVideo { .. }
         ) {
             if loading.len() < ATTACHMENTS_AT_ONCE {
-                let server = videos.clone();
-                loading.push(Box::pin(beside(backend, allow, server, command)));
+                loading.push(Box::pin(beside(backend, allow, slot, command)));
             } else {
-                waiting.push_back(command);
+                waiting.push_back((command, slot));
             }
             continue;
         }
         if let Command::CloseVideo { request_id, url } = &command {
-            if let Some(server) = &videos {
-                server.forget(url);
+            if let Some(videos) = &videos {
+                videos.server.forget(url);
             }
             let event = Event::VideoClosed {
                 request_id: *request_id,
@@ -1674,9 +1688,9 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 let (answer, pushed) = startup.app_lock(command).await;
                 // Locked: no video plays behind the lock screen, and none stays in memory.
                 if startup.is_locked()
-                    && let Some(server) = &videos
+                    && let Some(videos) = &videos
                 {
-                    server.clear();
+                    videos.lock();
                 }
                 // The change goes to everyone first, then the answer.
                 if let Some(pushed) = pushed
@@ -1917,15 +1931,94 @@ const ATTACHMENTS_AT_ONCE: usize = 4;
 /// [`VIDEO_MAX_BYTES`].
 const VIDEOS_AT_ONCE: usize = 3;
 
-/// Runs one `load_attachment` command (it reports no progress).
-/// A command that runs beside the loop: an attachment load, or a video to open.
+/// The videos being played (#237): the loopback server, and the opens still loading.
+#[derive(Debug)]
+struct Videos {
+    server: MediaServer,
+    /// Opens holding a [`VideoSlot`]: still loading, or waiting their turn.
+    loading: AtomicUsize,
+    /// Bumped by each lock: a video that started loading before it is not served.
+    era: AtomicU64,
+}
+
+/// Room for one more open video, taken before its download starts and given back when
+/// the open is answered.
+#[derive(Debug)]
+struct VideoSlot {
+    videos: Arc<Videos>,
+    /// [`Videos::era`] when the open came in.
+    era: u64,
+}
+
+impl Videos {
+    fn start() -> Result<Arc<Self>, String> {
+        let server =
+            MediaServer::start().map_err(|err| format!("the video server did not start: {err}"))?;
+        Ok(Arc::new(Self {
+            server,
+            loading: AtomicUsize::new(0),
+            era: AtomicU64::new(0),
+        }))
+    }
+
+    /// A slot, unless [`VIDEOS_AT_ONCE`] are served or loading already. Only the
+    /// command loop takes slots, so the check and the take don't race.
+    fn reserve(self: &Arc<Self>) -> Option<VideoSlot> {
+        let loading = self.loading.load(Ordering::Acquire);
+        if self.server.len().saturating_add(loading) >= VIDEOS_AT_ONCE {
+            return None;
+        }
+        self.loading.fetch_add(1, Ordering::AcqRel);
+        Some(VideoSlot {
+            videos: Arc::clone(self),
+            era: self.era.load(Ordering::Acquire),
+        })
+    }
+
+    /// The app locked: forget every video, and refuse those still loading.
+    fn lock(&self) {
+        self.era.fetch_add(1, Ordering::AcqRel);
+        self.server.clear();
+    }
+}
+
+impl VideoSlot {
+    /// Serves `bytes` unless the app locked since the open came in.
+    fn serve(self, bytes: Arc<[u8]>, content_type: &str) -> Result<String, (ErrorCode, String)> {
+        if self.videos.era.load(Ordering::Acquire) != self.era {
+            return Err((
+                ErrorCode::NotAllowed,
+                "Lunfa locked while the video loaded".to_owned(),
+            ));
+        }
+        // Served before the slot is given back (on drop), so the count never dips.
+        self.videos
+            .server
+            .serve(bytes, content_type)
+            .map_err(|err| {
+                (
+                    ErrorCode::Unavailable,
+                    format!("no randomness for the video's address: {err}"),
+                )
+            })
+    }
+}
+
+impl Drop for VideoSlot {
+    fn drop(&mut self) {
+        self.videos.loading.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A command that runs beside the loop: an attachment load, or a video to open with
+/// its slot.
 async fn beside<B: Backend>(
     backend: &B,
     allow: &SendAllowList,
-    videos: Option<Arc<MediaServer>>,
+    slot: Option<VideoSlot>,
     command: Command,
 ) -> Event {
-    match (command, videos) {
+    match (command, slot) {
         (
             Command::OpenVideo {
                 request_id,
@@ -1934,7 +2027,7 @@ async fn beside<B: Backend>(
                 message,
                 attachment,
             },
-            Some(videos),
+            Some(slot),
         ) => {
             let bytes = match backend
                 .load_video(&account, &chat, &message, &attachment)
@@ -1961,13 +2054,7 @@ async fn beside<B: Backend>(
                     format!("{attachment} is not a video"),
                 );
             }
-            if videos.len() >= VIDEOS_AT_ONCE {
-                return error(
-                    ErrorCode::Busy,
-                    format!("{VIDEOS_AT_ONCE} videos are open already: close one first"),
-                );
-            }
-            match videos.serve(Arc::from(bytes.data), &bytes.content_type) {
+            match slot.serve(Arc::from(bytes.data), &bytes.content_type) {
                 Ok(url) => Event::VideoReady {
                     request_id,
                     account,
@@ -1978,29 +2065,10 @@ async fn beside<B: Backend>(
                     content_type: bytes.content_type,
                     size_bytes,
                 },
-                Err(err) => error(
-                    ErrorCode::Unavailable,
-                    format!("no randomness for the video's address: {err}"),
-                ),
+                Err((code, message)) => error(code, message),
             }
         }
         (command, _) => dispatch(backend, allow, command, &mut |_| {}).await,
-    }
-}
-
-/// Starts the media server the first time a video opens. `None` if it can't start (the
-/// caller answers the error).
-fn media_server(videos: &mut Option<Arc<MediaServer>>) -> Result<Arc<MediaServer>, String> {
-    if let Some(server) = videos {
-        return Ok(Arc::clone(server));
-    }
-    match MediaServer::start() {
-        Ok(server) => {
-            let server = Arc::new(server);
-            *videos = Some(Arc::clone(&server));
-            Ok(server)
-        }
-        Err(err) => Err(format!("the video server did not start: {err}")),
     }
 }
 
@@ -2308,4 +2376,14 @@ async fn send(events: &mpsc::Sender<Event>, cancel: &CancellationToken, event: E
         () = cancel.cancelled() => false,
         sent = events.send(event) => sent.is_ok(),
     }
+}
+
+/// Starts the media server the first time a video opens.
+fn open_videos(videos: &mut Option<Arc<Videos>>) -> Result<Arc<Videos>, String> {
+    if let Some(videos) = videos {
+        return Ok(Arc::clone(videos));
+    }
+    let started = Videos::start()?;
+    *videos = Some(Arc::clone(&started));
+    Ok(started)
 }

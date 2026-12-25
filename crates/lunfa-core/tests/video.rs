@@ -205,3 +205,56 @@ fn locking_the_app_forgets_every_video_and_opens_none() {
     );
     core.shutdown().unwrap();
 }
+
+#[test]
+fn a_video_still_loading_when_the_app_locks_is_not_served() {
+    let (core, mut events) = demo();
+    let enable = Command::EnableAppLock {
+        request_id: RequestId(1),
+        passphrase: lunfa_core::passphrase::Passphrase::new("correct horse".to_owned()),
+    };
+    ask(&core, &mut events, enable);
+    // The demo takes a while to "download" the video the first time: lock meanwhile.
+    let sender = core.sender();
+    sender.submit_blocking(open_demo(2)).unwrap();
+    sender
+        .submit_blocking(Command::LockApp {
+            request_id: RequestId(3),
+        })
+        .unwrap();
+    let mut answers = Vec::new();
+    while answers.len() < 2 {
+        let event = events.blocking_recv().unwrap();
+        if matches!(event.request_id(), Some(RequestId(2 | 3))) {
+            answers.push(event);
+        }
+    }
+    assert!(
+        matches!(answers.first(), Some(Event::AppLock { locked: true, .. })),
+        "{answers:?}"
+    );
+    assert_eq!(answers.get(1).and_then(code), Some(ErrorCode::NotAllowed));
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn opens_at_once_past_the_cap_are_refused_before_downloading() {
+    let (core, mut events) = demo();
+    let sender = core.sender();
+    for id in 1..=4 {
+        sender.submit_blocking(open_demo(id)).unwrap();
+    }
+    // The fourth is refused at once, before the three finish their "download".
+    let first = loop {
+        let event = events.blocking_recv().unwrap();
+        if matches!(event.request_id(), Some(RequestId(1..=4))) {
+            break event;
+        }
+    };
+    assert_eq!(first.request_id(), Some(RequestId(4)), "{first:?}");
+    assert_eq!(code(&first), Some(ErrorCode::Busy));
+    for id in 1..=3 {
+        assert!(matches!(answer(&mut events, id), Event::VideoReady { .. }));
+    }
+    core.shutdown().unwrap();
+}

@@ -363,7 +363,7 @@ pub trait Backend {
     ) -> Result<Message, BackendError> {
         let _ = (account, chat, text, files, quote);
         Err(BackendError::unsupported(
-            "this backend can't send files yet",
+            "Sending files isn't available here yet.",
         ))
     }
 
