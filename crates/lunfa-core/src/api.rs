@@ -1187,6 +1187,12 @@ pub struct AccountSummary {
     /// out of the JSON when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Why the account didn't open, for people (never a key or a path), while Lunfa goes
+    /// on without it; `None` when it is open. Set in [`Event::Accounts`] and pushed with
+    /// [`Event::AccountUpdated`] when it breaks or opens on a retry
+    /// ([`Command::RetryStartup`]). Left out of the JSON when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 /// Why a command failed.
@@ -1720,6 +1726,7 @@ mod tests {
             account: AccountSummary {
                 id: example_account(),
                 name: Some("Ana".into()),
+                problem: None,
             },
         };
         assert_eq!(ev.request_id(), None, "pushed");

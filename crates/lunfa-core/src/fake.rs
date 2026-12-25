@@ -436,6 +436,7 @@ impl FakeBackend {
         self.accounts.borrow_mut().push(AccountSummary {
             id: account,
             name: Some(DEMO_SECOND_ACCOUNT_NAME.to_owned()),
+            problem: None,
         });
         self
     }
@@ -447,6 +448,7 @@ impl FakeBackend {
             accounts: RefCell::new(vec![AccountSummary {
                 id: account,
                 name: Some(DEMO_ACCOUNT_NAME.to_owned()),
+                problem: None,
             }]),
             chats: RefCell::new(chats),
             ..Self::default()
@@ -1084,7 +1086,11 @@ impl Backend for FakeBackend {
         let id = AccountId::try_from(slot)
             .map_err(|_| BackendError::new("the fake ran out of account slots"))?;
         let name = Some(format!("Fake account {}", accounts.len().saturating_add(1)));
-        let account = AccountSummary { id, name };
+        let account = AccountSummary {
+            id,
+            name,
+            problem: None,
+        };
         accounts.push(account.clone());
         drop(accounts);
         if self.live {
