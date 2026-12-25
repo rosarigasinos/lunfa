@@ -850,6 +850,74 @@ impl FakeBackend {
 impl FakeBackend {
     /// Sends `text` to `chat`, quoting `quote`: [`Backend::send_text`] and
     /// [`Backend::send_reply`].
+    /// Edits our message to `text` with `mentions` (none for a plain edit), and pushes
+    /// the edited row as it now is.
+    fn edit(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        text: &str,
+        mentions: Vec<Mention>,
+    ) -> Result<Message, BackendError> {
+        self.check_account(account)?;
+        let now = self.now_ms();
+        let mut chats = self.chats.borrow_mut();
+        let c = chats
+            .iter_mut()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        let last = c.messages.len().checked_sub(1);
+        let (index, m) = c
+            .messages
+            .iter_mut()
+            .enumerate()
+            .find(|(_, m)| &m.id == message)
+            .ok_or_else(|| BackendError::not_found(format!("no message {message} in {chat}")))?;
+        if !m.from_me {
+            return Err(BackendError::not_allowed(
+                "only our own messages can be edited",
+            ));
+        }
+        if matches!(
+            m.status,
+            Some(MessageStatus::Sending | MessageStatus::Failed)
+        ) {
+            return Err(BackendError::not_allowed(
+                "a message that wasn't sent can't be edited",
+            ));
+        }
+        if now.saturating_sub(m.sent_at_ms) > EDIT_WINDOW_MS {
+            return Err(BackendError::not_allowed(
+                "Signal allows edits only within 24 hours of sending",
+            ));
+        }
+        text.clone_into(&mut m.text);
+        m.extras.edited_at_ms = Some(now);
+        // An edit replaces the mentions: ones it keeps come again (`edit_with_mentions`).
+        m.extras.mentions = mentions;
+        let edited = m.clone();
+        if Some(index) == last {
+            touch(&mut c.summary, &edited);
+            self.schedule(
+                Duration::ZERO,
+                Pending::Ready(Box::new(Update::ChatUpdated {
+                    account: account.clone(),
+                    chat: c.summary.clone(),
+                })),
+            );
+        }
+        drop(chats);
+        self.schedule(
+            Duration::ZERO,
+            Pending::Ready(Box::new(Update::MessageUpdated {
+                account: account.clone(),
+                message: edited.clone(),
+            })),
+        );
+        Ok(edited)
+    }
+
     fn send(
         &self,
         account: &AccountId,
@@ -1957,62 +2025,7 @@ impl Backend for FakeBackend {
         message: &MessageId,
         text: &str,
     ) -> Result<Message, BackendError> {
-        self.check_account(account)?;
-        let now = self.now_ms();
-        let mut chats = self.chats.borrow_mut();
-        let c = chats
-            .iter_mut()
-            .find(|c| &c.account == account && &c.summary.id == chat)
-            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
-        let last = c.messages.len().checked_sub(1);
-        let (index, m) = c
-            .messages
-            .iter_mut()
-            .enumerate()
-            .find(|(_, m)| &m.id == message)
-            .ok_or_else(|| BackendError::not_found(format!("no message {message} in {chat}")))?;
-        if !m.from_me {
-            return Err(BackendError::not_allowed(
-                "only our own messages can be edited",
-            ));
-        }
-        if matches!(
-            m.status,
-            Some(MessageStatus::Sending | MessageStatus::Failed)
-        ) {
-            return Err(BackendError::not_allowed(
-                "a message that wasn't sent can't be edited",
-            ));
-        }
-        if now.saturating_sub(m.sent_at_ms) > EDIT_WINDOW_MS {
-            return Err(BackendError::not_allowed(
-                "Signal allows edits only within 24 hours of sending",
-            ));
-        }
-        text.clone_into(&mut m.text);
-        m.extras.edited_at_ms = Some(now);
-        // An edit replaces the mentions: ones it keeps come again (`edit_with_mentions`).
-        m.extras.mentions.clear();
-        let edited = m.clone();
-        if Some(index) == last {
-            touch(&mut c.summary, &edited);
-            self.schedule(
-                Duration::ZERO,
-                Pending::Ready(Box::new(Update::ChatUpdated {
-                    account: account.clone(),
-                    chat: c.summary.clone(),
-                })),
-            );
-        }
-        drop(chats);
-        self.schedule(
-            Duration::ZERO,
-            Pending::Ready(Box::new(Update::MessageUpdated {
-                account: account.clone(),
-                message: edited.clone(),
-            })),
-        );
-        Ok(edited)
+        self.edit(account, chat, message, text, Vec::new())
     }
 
     async fn group_members(
@@ -2106,21 +2119,7 @@ impl Backend for FakeBackend {
                 recipient: Some(mention.recipient.clone()),
             });
         }
-        let mut edited = Backend::edit_text(self, account, chat, message, text).await?;
-        edited.extras.mentions = shown;
-        let mut chats = self.chats.borrow_mut();
-        if let Some(c) = chats
-            .iter_mut()
-            .find(|c| &c.account == account && &c.summary.id == chat)
-        {
-            if let Some(kept) = c.messages.iter_mut().find(|m| m.id == edited.id) {
-                kept.extras.mentions.clone_from(&edited.extras.mentions);
-            }
-            if c.messages.last().is_some_and(|m| m.id == edited.id) {
-                touch(&mut c.summary, &edited);
-            }
-        }
-        Ok(edited)
+        self.edit(account, chat, message, text, shown)
     }
 
     async fn retry_send(
