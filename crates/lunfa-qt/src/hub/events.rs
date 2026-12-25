@@ -364,7 +364,11 @@ impl UiHub {
                     // Opened from a search hit (#42): at that message, wherever it is.
                     let at = self.open_at.take().filter(|(c, _)| c == &chat);
                     match (at, place, unread) {
-                        (Some((_, at)), _, _) => self.jump_to_message(at.as_str().to_owned()),
+                        // At a hit the chat is seen: marked read, as when opened.
+                        (Some((_, at)), _, _) => {
+                            self.jump_to_message(at.as_str().to_owned());
+                            self.maybe_mark_read();
+                        }
                         (None, Some((row, offset)), _) => self.scroll_restore(row, offset),
                         (None, None, Some(row)) => self.scroll_to_unread(row),
                         (None, None, None) => self.maybe_mark_read(),
