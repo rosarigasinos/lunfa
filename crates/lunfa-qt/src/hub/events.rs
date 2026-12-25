@@ -187,6 +187,8 @@ impl UiHub {
             Event::ScheduledUpdated { account, scheduled } => {
                 self.schedule_upserted(account, scheduled, true);
             }
+            // Not drawn yet: the bubble's upload bar is the UI's next step (#35).
+            Event::UploadProgress { .. } => {}
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
@@ -443,6 +445,11 @@ impl UiHub {
             }
             // The UI doesn't send edits yet (#41); the pushed MessageUpdated redraws it.
             Event::MessageEdited {
+                request_id,
+                account,
+                message,
+            }
+            | Event::SendRetried {
                 request_id,
                 account,
                 message,

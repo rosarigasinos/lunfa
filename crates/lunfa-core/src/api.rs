@@ -308,6 +308,21 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         view_once: bool,
     },
+    /// Send our group message again to the members it missed (#255), as
+    /// [`MessageExtras::group_delivery`](crate::MessageExtras::group_delivery) lists them.
+    /// The answer is [`Event::SendRetried`] with the message as it is now; it is also
+    /// pushed as [`Event::MessageUpdated`]. A message that missed nobody, or was deleted
+    /// for everyone, answers `not_allowed`: hide the retry then. The send allow-list applies as for [`Command::SendText`].
+    RetrySend {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose message.
+        account: AccountId,
+        /// In which group.
+        chat: ChatId,
+        /// Which message.
+        message: MessageId,
+    },
     /// Edit one of our sent text messages: replace its text with `text`. Signal allows it
     /// for [`EDIT_WINDOW_MS`] after sending; an older message, someone else's, or one not
     /// sent yet answers `not_allowed`. The answer carries the message as it is now; our
@@ -698,6 +713,8 @@ pub const SEND_FILE_MAX_BYTES: u64 = 100 * 1024 * 1024;
 /// The most bytes one [`Command::SendFiles`] sends in all. The files are held in memory
 /// until they are uploaded, so this keeps one send from taking gigabytes.
 pub const SEND_FILES_TOTAL_MAX_BYTES: u64 = 300 * 1024 * 1024;
+/// The most often [`Event::UploadProgress`] is pushed for one message, in ms.
+pub const UPLOAD_PROGRESS_EVERY_MS: u64 = 250;
 /// How often [`Command::SetTyping`] repeats Signal's "started" while we keep typing.
 pub const TYPING_REFRESH_MS: u64 = 10_000;
 /// How long an [`Event::Typing`] with `typing: true` lasts without a refresh; then the
@@ -770,6 +787,7 @@ impl Command {
             | Self::Search { request_id, .. }
             | Self::SendText { request_id, .. }
             | Self::SendFiles { request_id, .. }
+            | Self::RetrySend { request_id, .. }
             | Self::EditText { request_id, .. }
             | Self::React { request_id, .. }
             | Self::DeleteMessage { request_id, .. }
@@ -979,6 +997,15 @@ pub enum Event {
         /// From the command.
         account: AccountId,
         /// The new message.
+        message: Message,
+    },
+    /// Answer to [`Command::RetrySend`]: the message with its delivery as it is now.
+    SendRetried {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// The message as it is now.
         message: Message,
     },
     /// Answer to [`Command::EditText`]: the message with its new text.
@@ -1297,6 +1324,24 @@ pub enum Event {
         /// Typing now, or stopped.
         typing: bool,
     },
+    /// Pushed: how far the upload of a message's files has gone (#35), at most every
+    /// [`UPLOAD_PROGRESS_EVERY_MS`] and once at the end, while the message is `sending`.
+    /// Counts the message's files together, encrypted and padded, so `total_bytes` is a
+    /// little more than their sizes and can grow a little as each file's upload starts.
+    /// The last one has `sent_bytes == total_bytes`; the message's own update follows
+    /// when it is sent. A failed upload just stops.
+    UploadProgress {
+        /// Whose message.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// Which message.
+        message: MessageId,
+        /// Bytes handed to the network so far.
+        sent_bytes: u64,
+        /// Bytes to send in all.
+        total_bytes: u64,
+    },
     /// Pushed: a chat-list row changed (new message, unread count, title).
     ChatUpdated {
         /// Whose chat.
@@ -1329,6 +1374,7 @@ impl Event {
             | Self::Messages { request_id, .. }
             | Self::SearchResults { request_id, .. }
             | Self::MessageSent { request_id, .. }
+            | Self::SendRetried { request_id, .. }
             | Self::MessageEdited { request_id, .. }
             | Self::Reacted { request_id, .. }
             | Self::MessageDeleted { request_id, .. }
@@ -1361,6 +1407,7 @@ impl Event {
             | Self::MessageRemoved { .. }
             | Self::ChatRemoved { .. }
             | Self::Typing { .. }
+            | Self::UploadProgress { .. }
             | Self::ScheduledSent { .. }
             | Self::ScheduledUpdated { .. }
             | Self::ChatUpdated { .. }
@@ -1663,6 +1710,10 @@ impl CommandKind {
                 "Send files as one message with an optional caption; the upload follows as message_updated.",
                 EventKind::MessageSent,
             ),
+            Self::RetrySend => (
+                "Send our group message again to the members it missed.",
+                EventKind::SendRetried,
+            ),
             Self::EditText => (
                 "Edit one of our sent text messages (within 24 hours of sending).",
                 EventKind::MessageEdited,
@@ -1859,6 +1910,12 @@ impl CommandKind {
                 text: "el asado del sábado".to_owned(),
                 quote: None,
                 view_once: false,
+            },
+            Self::RetrySend => Command::RetrySend {
+                request_id,
+                account: example_account(),
+                chat: ChatId::new_unchecked("group-asado"),
+                message: MessageId::new_unchecked(crate::fake::DEMO_RETRY_MESSAGE),
             },
             Self::EditText => Command::EditText {
                 request_id,

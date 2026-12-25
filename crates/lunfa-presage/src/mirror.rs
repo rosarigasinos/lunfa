@@ -59,12 +59,17 @@ pub(crate) enum Side {
     Change(Changed),
     /// A call to us rang or ended.
     Call(CallSignal),
+    /// Our phone declined a group call's ring.
+    GroupCallDeclined(convert::GroupCallDeclined),
     /// Another of our devices deleted these messages for us only.
     RemovedForMe(Vec<lunfa_core::MessageId>),
     /// Another of our devices deleted these whole chats for us.
     ChatsRemovedForMe(Vec<convert::ChatDeletedForMe>),
     /// Another of our devices opened this view-once media (#38).
     ViewedElsewhere(lunfa_core::MessageId),
+    /// Which members our group message reached (#255), after its [`Side::Text`]. A
+    /// retry's members only.
+    GroupDelivery(lunfa_core::MessageId, Vec<(RecipientId, bool)>),
     /// Someone got or read these messages of ours: the status, the sender's direct
     /// chat, and the messages.
     Receipt(
@@ -276,15 +281,16 @@ pub(crate) async fn run(
                 saved
             }
             // Connection state and account names live in the backend, an import writes
-            // the app database itself, and a removed message is gone from it before the
-            // update is pushed: nothing to keep.
+            // the app database itself, a removed message is gone from it before the
+            // update is pushed, and upload progress is only shown: nothing to keep.
             Job::Update(
                 Update::ConnectionState { .. }
                 | Update::HistoryImport { .. }
                 | Update::AccountUpdated { .. }
                 | Update::MessageRemoved { .. }
                 | Update::ChatRemoved { .. }
-                | Update::Typing { .. },
+                | Update::Typing { .. }
+                | Update::UploadProgress { .. },
             ) => Ok(()),
         };
         if let Err(err) = saved {
@@ -346,6 +352,23 @@ async fn side(
             Some(row) => push_updated(db, updates, account, &row).await,
             None => Ok(()),
         },
+        Side::GroupCallDeclined(declined) => {
+            let Some(row) = db
+                .group_call_by_id(&declined.chat, declined.call_id)
+                .await
+                .map_err(db_failed)?
+            else {
+                return Ok(());
+            };
+            if db
+                .set_call_text(&row, convert::DECLINED_GROUP_CALL)
+                .await
+                .map_err(db_failed)?
+            {
+                push_updated(db, updates, account, &row).await?;
+            }
+            Ok(())
+        }
         Side::Receipt(status, from, ids) => receipt(db, updates, account, status, &from, ids).await,
         Side::RemovedForMe(ids) => {
             for id in ids {
@@ -362,6 +385,7 @@ async fn side(
         Side::ViewedElsewhere(id) => {
             crate::view_once::viewed_elsewhere(db, live, updates, account, &id).await
         }
+        Side::GroupDelivery(id, rows) => db.set_group_delivery(&id, &rows).await.map_err(db_failed),
     }
 }
 
@@ -921,6 +945,16 @@ async fn save_text(
         let name = names.of(store, &text.author).await;
         db.save_recipient(&author, &name).await.map_err(db_failed)?;
     }
+    // Only the first update seen for a group call makes its row.
+    if let Some(era) = &text.group_call
+        && !db
+            .claim_group_call(&chat, era, convert::group_call_id(era), &id)
+            .await
+            .map_err(db_failed)?
+    {
+        return Ok(None);
+    }
+    let body = history::line_text(store, text).await;
     let saved = db
         .save_message(&NewMessage {
             id,
@@ -930,7 +964,7 @@ async fn save_text(
             sent_at_ms: text.sent_at_ms,
             // presage's store doesn't keep when it arrived.
             received_at_ms: text.sent_at_ms,
-            body: Some(text.body.clone()).filter(|b| !b.is_empty()),
+            body: Some(body).filter(|b| !b.is_empty()),
             // No receipts in presage's store yet: ours stay "sent", as the UI shows them.
             status: text.from_me.then_some(MessageStatus::Sent),
             attachments: text.attachments.iter().map(new_attachment).collect(),
@@ -1598,6 +1632,55 @@ mod tests {
         assert!(deleted.extras.deleted && deleted.text.is_empty());
         assert!(deleted.extras.reactions.is_empty());
         assert_eq!(deleted.chat, them_chat());
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_group_call_keeps_one_row_however_many_join() {
+        let f = fixture().await;
+        let mut names = history::Names::default();
+        let update = |from: Aci, era: &str, ms: u64| {
+            let mut d = data("", ms);
+            d.body = None;
+            d.group_v2 = Some(presage::proto::GroupContextV2 {
+                master_key: Some(vec![7; 32]),
+                revision: Some(1),
+                group_change: None,
+            });
+            d.group_call_update = Some(presage::proto::data_message::GroupCallUpdate {
+                era_id: Some(era.to_owned()),
+            });
+            convert::text(&content(from, ContentBody::DataMessage(d)), aci(ME)).unwrap()
+        };
+        // They start one and we join; then we start another.
+        let first = update(aci(THEM), "era-1", 70);
+        let joined = update(aci(ME), "era-1", 71);
+        let ours = update(aci(ME), "era-2", 72);
+        save_chat(&f.db, &f.store, &first.chat).await.unwrap();
+        for text in [&first, &joined, &ours, &first] {
+            save_text(&f.db, &f.store, &mut names, text).await.unwrap();
+        }
+        let chat = first.chat.id().unwrap();
+        let rows: Vec<_> =
+            f.db.messages(&chat, None, 10)
+                .await
+                .unwrap()
+                .messages
+                .into_iter()
+                .map(|m| (m.text, m.from_me))
+                .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Someone started a group call".to_owned(), false),
+                (convert::GROUP_CALL_WE_JOINED.to_owned(), true),
+            ]
+        );
+        assert_eq!(f.db.group_call(&chat, "era-1").await.unwrap(), first.id());
+        // Our phone's call events name it by RingRTC's id for the era.
+        let by_id =
+            f.db.group_call_by_id(&chat, convert::group_call_id("era-1"));
+        assert_eq!(by_id.await.unwrap(), first.id());
         f.close().await;
     }
 

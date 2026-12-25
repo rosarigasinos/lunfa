@@ -317,6 +317,25 @@ pub async fn dispatch<B: Backend>(
                 send_read_files(backend, allow, request_id, account, chat, text, read, quote).await
             }
         }
+        Command::RetrySend {
+            request_id,
+            account,
+            chat,
+            message,
+        } => {
+            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat).await
+            {
+                return refused;
+            }
+            match backend.retry_send(&account, &chat, &message).await {
+                Ok(message) => Event::SendRetried {
+                    request_id,
+                    account,
+                    message,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
         Command::EditText {
             request_id,
             account,
@@ -1023,6 +1042,19 @@ fn pushed(update: Update) -> Event {
             person,
             name,
             typing,
+        },
+        Update::UploadProgress {
+            account,
+            chat,
+            message,
+            sent_bytes,
+            total_bytes,
+        } => Event::UploadProgress {
+            account,
+            chat,
+            message,
+            sent_bytes,
+            total_bytes,
         },
         Update::ChatUpdated { account, chat } => Event::ChatUpdated { account, chat },
         Update::HistoryImport { account, progress } => Event::HistoryImport { account, progress },

@@ -40,8 +40,8 @@ use crate::backend::{
 };
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant, ChatId, ChatKind,
-    ChatSummary, Mention, Message, MessageExtras, MessageId, MessageKind, MessageStatus, Quote,
-    Reaction, ScheduleId,
+    ChatSummary, DeliveryMiss, GroupDelivery, Mention, Message, MessageExtras, MessageId,
+    MessageKind, MessageStatus, Quote, Reaction, ScheduleId,
 };
 use crate::ids::AccountId;
 use crate::schedule::{ScheduleState, ScheduledSend};
@@ -71,6 +71,9 @@ pub const DEMO_EXAMPLE_MESSAGE: &str = "chat-ana-0000";
 /// One of our own messages in [`DEMO_EXAMPLE_CHAT`], sent 10 minutes before the demo
 /// starts: recent enough to edit.
 pub const DEMO_EDITABLE_MESSAGE: &str = "chat-ana-0299";
+/// Our message in the demo group that missed one member (#255), for
+/// [`Command::RetrySend`](crate::Command::RetrySend).
+pub const DEMO_RETRY_MESSAGE: &str = "group-asado-0003";
 /// A scheduled send the demo starts with, to Ana, a day ahead.
 pub const DEMO_SCHEDULED: &str = "demo-scheduled-1";
 /// A second one, two days ahead.
@@ -91,6 +94,9 @@ pub const DEMO_FETCH_DELAY: Duration = Duration::from_millis(400);
 const DEMO_LOAD_DELAY: Duration = Duration::from_millis(30);
 /// How long the demo takes to "upload" the files we send.
 pub const DEMO_UPLOAD_DELAY: Duration = Duration::from_millis(1_500);
+/// How many [`Update::UploadProgress`] steps the demo's upload pushes; a failing one stops
+/// halfway.
+const DEMO_UPLOAD_STEPS: u32 = 4;
 /// Every this many file sends, the demo's upload fails, so the failed state shows.
 pub const DEMO_UPLOAD_FAILS_EVERY: u64 = 5;
 /// The demo attachment whose first fetch fails.
@@ -836,8 +842,9 @@ impl FakeBackend {
     }
 
     /// Sends `text` and `files` to `chat`, quoting `quote`. With files, the message stays
-    /// `sending` for [`DEMO_UPLOAD_DELAY`], then is `sent`, or `failed` every
-    /// [`DEMO_UPLOAD_FAILS_EVERY`]th time.
+    /// `sending` for [`DEMO_UPLOAD_DELAY`], pushing its upload progress in
+    /// [`DEMO_UPLOAD_STEPS`], then is `sent`, or `failed` every
+    /// [`DEMO_UPLOAD_FAILS_EVERY`]th time (its progress stops halfway).
     fn send_with(
         &self,
         account: &AccountId,
@@ -923,6 +930,34 @@ impl FakeBackend {
         if uploading {
             self.uploads.set(self.uploads.get().wrapping_add(1));
             let fails = self.uploads.get().is_multiple_of(DEMO_UPLOAD_FAILS_EVERY);
+            let total_bytes = message
+                .attachments
+                .iter()
+                .map(|a| a.size_bytes)
+                .fold(0u64, u64::saturating_add);
+            let steps = if fails {
+                DEMO_UPLOAD_STEPS / 2
+            } else {
+                DEMO_UPLOAD_STEPS
+            };
+            for step in 1..=steps {
+                // The last step lands just before the upload ends, the status at its end.
+                let sent_bytes = total_bytes / u64::from(DEMO_UPLOAD_STEPS) * u64::from(step);
+                self.schedule(
+                    DEMO_UPLOAD_DELAY * step / (DEMO_UPLOAD_STEPS + 1),
+                    Pending::Ready(Box::new(Update::UploadProgress {
+                        account: account.clone(),
+                        chat: chat.clone(),
+                        message: message.id.clone(),
+                        sent_bytes: if step == DEMO_UPLOAD_STEPS {
+                            total_bytes
+                        } else {
+                            sent_bytes
+                        },
+                        total_bytes,
+                    })),
+                );
+            }
             self.schedule(
                 DEMO_UPLOAD_DELAY,
                 Pending::Status {
@@ -1875,6 +1910,50 @@ impl Backend for FakeBackend {
         Ok(edited)
     }
 
+    async fn retry_send(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+    ) -> Result<Message, BackendError> {
+        self.check_account(account)?;
+        let mut chats = self.chats.borrow_mut();
+        let c = chats
+            .iter_mut()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        let m = c
+            .messages
+            .iter_mut()
+            .find(|m| &m.id == message)
+            .ok_or_else(|| BackendError::not_found(format!("no message {message} in {chat}")))?;
+        if m.extras.deleted {
+            return Err(BackendError::not_allowed(
+                "a deleted message can't be sent again",
+            ));
+        }
+        // The demo's retries always get through.
+        match &mut m.extras.group_delivery {
+            Some(delivery) if m.from_me && !delivery.failed.is_empty() => {
+                delivery.sent = delivery.total;
+                delivery.failed.clear();
+            }
+            _ => {
+                return Err(BackendError::not_allowed("this message didn't miss anyone"));
+            }
+        }
+        let retried = m.clone();
+        drop(chats);
+        self.schedule(
+            Duration::ZERO,
+            Pending::Ready(Box::new(Update::MessageUpdated {
+                account: account.clone(),
+                message: retried.clone(),
+            })),
+        );
+        Ok(retried)
+    }
+
     async fn set_draft(
         &self,
         account: &AccountId,
@@ -2361,6 +2440,15 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
                 reaction("👍", Some("Lucía"), ago(234)),
                 reaction("🎉", Some("Martín"), ago(233)),
             ];
+            // It missed Ana (#255): the UI's "Sent to 2 of 3" line and retry.
+            m.extras.group_delivery = Some(GroupDelivery {
+                sent: 2,
+                total: 3,
+                failed: vec![DeliveryMiss {
+                    recipient: ChatId::new_unchecked(DEMO_EXAMPLE_CHAT),
+                    name: "Ana".to_owned(),
+                }],
+            });
         })
         .say(Some("Martín"), "Voy, llevo el vino", ago(200))
         .with(|m| {
@@ -2373,7 +2461,7 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
             });
             m.extras.reactions = vec![reaction("🍷", None, ago(199))];
         })
-        .event(MessageKind::Call, "Missed group voice call", ago(120))
+        .event(MessageKind::Call, "Martín started a group call", ago(120))
         .say(Some("Ana"), "Yo llevo ensalada y postre", ago(30))
         .with(|m| m.extras.edited_at_ms = Some(ago(29)))
         .say(Some("Martín"), "", ago(27))
@@ -2728,6 +2816,44 @@ mod tests {
     }
 
     #[test]
+    fn a_file_send_pushes_its_upload_progress_before_it_is_sent() {
+        let fake = FakeBackend::demo_static();
+        let rt = rt();
+        let sofia = chat("chat-sofia");
+        let file = |n: usize| OutgoingFile {
+            file_name: format!("notes-{n}.txt"),
+            content_type: "text/plain".to_owned(),
+            data: vec![b'a'; 1_000 * n],
+        };
+        let sent = rt
+            .block_on(fake.send_files(&account(), &sofia, "", vec![file(1), file(2)], None))
+            .unwrap();
+        assert_eq!(sent.status, Some(MessageStatus::Sending));
+        let mut seen = Vec::new();
+        loop {
+            match rt.block_on(fake.next_update()) {
+                Update::UploadProgress {
+                    message,
+                    sent_bytes,
+                    total_bytes,
+                    ..
+                } => {
+                    assert_eq!(message, sent.id);
+                    assert_eq!(total_bytes, 3_000);
+                    seen.push(sent_bytes);
+                }
+                Update::MessageUpdated { message, .. } => {
+                    assert_eq!(message.status, Some(MessageStatus::Sent));
+                    break;
+                }
+                Update::ChatUpdated { .. } => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(seen, [750, 1_500, 2_250, 3_000]);
+    }
+
+    #[test]
     fn mark_read_clears_what_was_read_and_pushes_the_row() {
         let fake = FakeBackend::demo_static();
         let rt = rt();
@@ -2846,6 +2972,7 @@ mod tests {
                     assert_eq!(name.as_deref(), Some("Martín"));
                     if *typing { "typing" } else { "stopped" }.to_owned()
                 }
+                Update::UploadProgress { .. } => "upload".to_owned(),
             });
         }
         assert_eq!(

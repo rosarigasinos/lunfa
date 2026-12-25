@@ -106,3 +106,75 @@ fn a_chat_that_takes_sends_leaves_send_blocked_out_of_its_json() {
             .is_none()
     );
 }
+
+#[test]
+fn a_group_message_that_missed_someone_names_them_and_a_retry_reaches_them() {
+    use lunfa_core::DEMO_RETRY_MESSAGE;
+    let backend = FakeBackend::demo_static_two_accounts();
+    let Event::Messages { messages, .. } = run(
+        &backend,
+        json!({"type": "load_messages", "request_id": 1, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP, "limit": 50}),
+    ) else {
+        panic!("no messages");
+    };
+    let missed = messages
+        .iter()
+        .find(|m| m.id.as_str() == DEMO_RETRY_MESSAGE)
+        .unwrap();
+    let delivery = missed.extras.group_delivery.as_ref().unwrap();
+    assert_eq!((delivery.sent, delivery.total), (2, 3));
+    assert_eq!(
+        delivery.failed.first().map(|m| m.name.as_str()),
+        Some("Ana")
+    );
+
+    let retry = || {
+        run(
+            &backend,
+            json!({"type": "retry_send", "request_id": 2, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP, "message": DEMO_RETRY_MESSAGE}),
+        )
+    };
+    let Event::SendRetried { message, .. } = retry() else {
+        panic!("not retried");
+    };
+    let delivery = message.extras.group_delivery.unwrap();
+    assert_eq!((delivery.sent, delivery.total), (3, 3));
+    assert!(delivery.failed.is_empty());
+
+    let again = retry();
+    assert!(
+        matches!(
+            &again,
+            Event::Error {
+                code: ErrorCode::NotAllowed,
+                ..
+            }
+        ),
+        "nobody left to reach: {again:?}"
+    );
+}
+
+#[test]
+fn a_message_deleted_for_everyone_is_never_sent_again() {
+    use lunfa_core::DEMO_RETRY_MESSAGE;
+    let backend = FakeBackend::demo_static_two_accounts();
+    let deleted = run(
+        &backend,
+        json!({"type": "delete_message", "request_id": 1, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP, "message": DEMO_RETRY_MESSAGE, "for_everyone": true}),
+    );
+    assert!(!matches!(deleted, Event::Error { .. }), "{deleted:?}");
+    let retry = run(
+        &backend,
+        json!({"type": "retry_send", "request_id": 2, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP, "message": DEMO_RETRY_MESSAGE}),
+    );
+    assert!(
+        matches!(
+            &retry,
+            Event::Error {
+                code: ErrorCode::NotAllowed,
+                ..
+            }
+        ),
+        "{retry:?}"
+    );
+}

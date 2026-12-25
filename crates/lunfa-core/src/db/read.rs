@@ -15,8 +15,9 @@ use sqlx::sqlite::SqliteRow;
 use super::{AppDb, DbError};
 use crate::backend::{MessagePage, NewerPage};
 use crate::chat::{
-    AttachmentId, AttachmentState, AttachmentSummary, ChatId, ChatKind, ChatSummary, Mention,
-    Message, MessageExtras, MessageId, MessageKind, MessageStatus, Quote, Reaction, SendBlocked,
+    AttachmentId, AttachmentState, AttachmentSummary, ChatId, ChatKind, ChatSummary, DeliveryMiss,
+    Mention, Message, MessageExtras, MessageId, MessageKind, MessageStatus, Quote, Reaction,
+    SendBlocked,
 };
 
 /// What [`AppDb::local_state`] reads: the [`ChatSummary`] fields this device keeps
@@ -560,6 +561,35 @@ impl AppDb {
                 });
             }
         }
+
+        // Our group messages' delivery (#255), named as the UI shows members.
+        let delivery_rows = sqlx::query(
+            "SELECT x.message, x.recipient, x.delivered, r.name \
+             FROM group_delivery x LEFT JOIN recipients r ON r.id = x.recipient \
+             WHERE x.message IN (SELECT value FROM json_each(?)) \
+             ORDER BY x.message, r.name, x.recipient",
+        )
+        .bind(&seq_list)
+        .fetch_all(&mut *conn)
+        .await?;
+        for row in &delivery_rows {
+            let seq: i64 = row.try_get("message")?;
+            let index = seqs.iter().position(|s| *s == seq);
+            if let Some(target) = index.and_then(|i| messages.get_mut(i)) {
+                let delivery = target.extras.group_delivery.get_or_insert_default();
+                delivery.total = delivery.total.saturating_add(1);
+                if row.try_get("delivered")? {
+                    delivery.sent = delivery.sent.saturating_add(1);
+                } else {
+                    let recipient: String = row.try_get("recipient")?;
+                    delivery.failed.push(DeliveryMiss {
+                        recipient: ChatId::try_from(recipient)
+                            .map_err(|_| corrupt("group_delivery.recipient"))?,
+                        name: name_or_unknown(row)?,
+                    });
+                }
+            }
+        }
         Ok((messages, more))
     }
 }
@@ -719,6 +749,7 @@ fn extras(row: &SqliteRow, me: Option<&str>) -> Result<MessageExtras, DbError> {
             .transpose()?,
         view_once: row.try_get("view_once")?,
         viewed: row.try_get("viewed")?,
+        group_delivery: None,
     })
 }
 
