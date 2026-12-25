@@ -103,6 +103,9 @@ pub(crate) async fn run(
                             if let Some(signal) = convert::call_signal(&content, me) {
                                 hand_over(&live, mirror::Side::Call(signal));
                             }
+                            if let Some(declined) = convert::group_call_declined(&content, me) {
+                                hand_over(&live, mirror::Side::GroupCallDeclined(declined));
+                            }
                             if let Some(typing) = convert::typing(&content, me) {
                                 typing_changed(&live, &account, &updates, &typists, typing).await;
                                 continue;

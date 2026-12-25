@@ -271,12 +271,70 @@ pub(crate) const MISSED_VIDEO_CALL: &str = "Missed video call";
 pub(crate) const DECLINED_VOICE_CALL: &str = "Declined voice call";
 /// See [`INCOMING_VOICE_CALL`].
 pub(crate) const DECLINED_VIDEO_CALL: &str = "Declined video call";
-/// A group call we started, here or on another of our devices.
+/// A group call we started, as Link & Sync history says (it names who started it).
 pub(crate) const GROUP_CALL_WE_STARTED: &str = "You started a group call";
+/// A group call whose first update we saw came from us: we joined it, here or on another
+/// of our devices. Maybe we started it too, but someone else's update may not have reached
+/// us (linked after it began, say), so the line says only what we know.
+pub(crate) const GROUP_CALL_WE_JOINED: &str = "You joined a group call";
 /// A group call that rang us and we missed (Link & Sync only: live, Lunfa can't tell).
 pub(crate) const MISSED_GROUP_CALL: &str = "Missed group call";
 /// A group call that rang us and we declined (Link & Sync only).
 pub(crate) const DECLINED_GROUP_CALL: &str = "Declined group call";
+
+/// The id our phone's call events give a group call: RingRTC's `RingId::from_era_id`
+/// (ringrtc `src/rust/src/core/group_call.rs`), as Signal Desktop's `getCallIdFromEra`
+/// uses it. Era ids are 16 hex digits; anything else is hashed.
+pub(crate) fn group_call_id(era: &str) -> u64 {
+    if era.len() == 16
+        && let Ok(id) = u64::from_str_radix(era, 16)
+    {
+        // RingRTC keeps 0 for "no id" and uses -1 for it.
+        return if id == 0 { u64::MAX } else { id };
+    }
+    use sha2::Digest as _;
+    let hash: [u8; 32] = sha2::Sha256::digest(era.as_bytes()).into();
+    let [a, b, c, d, e, f, g, h, ..] = hash;
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
+}
+
+/// What our phone's call event says about a group call (#32): we declined its ring.
+/// Group calls have no other ending we can see (their end is read from the call server).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GroupCallDeclined {
+    /// The group's chat.
+    pub(crate) chat: ChatId,
+    /// The call, as [`group_call_id`] names it.
+    pub(crate) call_id: u64,
+}
+
+/// The group call our phone declined, from its call event.
+pub(crate) fn group_call_declined(content: &Content, me: Aci) -> Option<GroupCallDeclined> {
+    use sync_message::call_event::{Direction, Event, Type};
+    let ContentBody::SynchronizeMessage(sync) = &content.body else {
+        return None;
+    };
+    if content.metadata.sender != ServiceId::Aci(me) {
+        return None;
+    }
+    let Some(sync_message::Content::CallEvent(event)) = &sync.content else {
+        return None;
+    };
+    if event.r#type() != Type::GroupCall
+        || event.direction() != Direction::Incoming
+        || event.event() != Event::NotAccepted
+    {
+        return None;
+    }
+    let group = event
+        .conversation_id
+        .as_deref()
+        .filter(|id| id.len() == 32)?;
+    Some(GroupCallDeclined {
+        chat: ChatId::try_from(format!("group:{}", hex(group))).ok()?,
+        call_id: event.call_id?,
+    })
+}
 
 /// The line for a group call someone else started (#32): "Ana started a group call", or
 /// "Someone …" when their name isn't known. A centred line shows no author, so the name
@@ -715,7 +773,7 @@ fn group_call(
         author,
         from_me,
         body: match from_me {
-            true => GROUP_CALL_WE_STARTED.to_owned(),
+            true => GROUP_CALL_WE_JOINED.to_owned(),
             false => group_call_started(None),
         },
         sent_at_ms,
@@ -1345,7 +1403,7 @@ pub(crate) mod tests {
         // Ours, synced from the phone that joined.
         let sent = sent_sync(None, group_call_update(Some("era-2"), 51));
         let ours = text(&content(aci(ME), sent), aci(ME)).unwrap();
-        assert_eq!(ours.body, GROUP_CALL_WE_STARTED);
+        assert_eq!(ours.body, GROUP_CALL_WE_JOINED);
         assert!(ours.from_me);
 
         // No era, or outside a group: nothing to keep it to one row by.
@@ -1366,6 +1424,54 @@ pub(crate) mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_group_calls_id_is_ringrtcs_from_its_era() {
+        assert_eq!(group_call_id("0123456789abcdef"), 0x0123_4567_89ab_cdef);
+        assert_eq!(group_call_id("0000000000000000"), u64::MAX);
+        // Not 16 hex digits: the first 8 bytes of its SHA-256, little-endian.
+        use sha2::Digest as _;
+        let hash = sha2::Sha256::digest(b"era-1");
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&hash[..8]);
+        assert_eq!(group_call_id("era-1"), u64::from_le_bytes(first));
+    }
+
+    #[test]
+    fn our_phone_declining_a_group_ring_names_the_group_and_call() {
+        use sync_message::call_event::{Direction, Event, Type};
+        let event = |r#type: Type, direction: Direction, what: Event| {
+            let mut e = sync_message::CallEvent {
+                conversation_id: Some(vec![0xab; 32]),
+                call_id: Some(77),
+                ..Default::default()
+            };
+            e.set_type(r#type);
+            e.set_direction(direction);
+            e.set_event(what);
+            content(
+                aci(ME),
+                ContentBody::SynchronizeMessage(SyncMessage {
+                    content: Some(sync_message::Content::CallEvent(e)),
+                    ..Default::default()
+                }),
+            )
+        };
+        let declined = group_call_declined(
+            &event(Type::GroupCall, Direction::Incoming, Event::NotAccepted),
+            aci(ME),
+        )
+        .unwrap();
+        assert_eq!(declined.call_id, 77);
+        assert_eq!(declined.chat.as_str(), format!("group:{}", "ab".repeat(32)));
+        for other in [
+            event(Type::GroupCall, Direction::Incoming, Event::Accepted),
+            event(Type::GroupCall, Direction::Outgoing, Event::NotAccepted),
+            event(Type::AudioCall, Direction::Incoming, Event::NotAccepted),
+        ] {
+            assert!(group_call_declined(&other, aci(ME)).is_none());
+        }
     }
 
     #[test]

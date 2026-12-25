@@ -59,6 +59,8 @@ pub(crate) enum Side {
     Change(Changed),
     /// A call to us rang or ended.
     Call(CallSignal),
+    /// Our phone declined a group call's ring.
+    GroupCallDeclined(convert::GroupCallDeclined),
     /// Another of our devices deleted these messages for us only.
     RemovedForMe(Vec<lunfa_core::MessageId>),
     /// Someone got or read these messages of ours: the status, the sender's direct
@@ -342,6 +344,23 @@ async fn side(
             Some(row) => push_updated(db, updates, account, &row).await,
             None => Ok(()),
         },
+        Side::GroupCallDeclined(declined) => {
+            let Some(row) = db
+                .group_call_by_id(&declined.chat, declined.call_id)
+                .await
+                .map_err(db_failed)?
+            else {
+                return Ok(());
+            };
+            if db
+                .set_call_text(&row, convert::DECLINED_GROUP_CALL)
+                .await
+                .map_err(db_failed)?
+            {
+                push_updated(db, updates, account, &row).await?;
+            }
+            Ok(())
+        }
         Side::Receipt(status, from, ids) => receipt(db, updates, account, status, &from, ids).await,
         Side::RemovedForMe(ids) => {
             for id in ids {
@@ -808,7 +827,7 @@ async fn save_text(
     // Only the first update seen for a group call makes its row.
     if let Some(era) = &text.group_call
         && !db
-            .claim_group_call(&chat, era, &id)
+            .claim_group_call(&chat, era, convert::group_call_id(era), &id)
             .await
             .map_err(db_failed)?
     {
@@ -1520,10 +1539,14 @@ mod tests {
             rows,
             [
                 ("Someone started a group call".to_owned(), false),
-                (convert::GROUP_CALL_WE_STARTED.to_owned(), true),
+                (convert::GROUP_CALL_WE_JOINED.to_owned(), true),
             ]
         );
         assert_eq!(f.db.group_call(&chat, "era-1").await.unwrap(), first.id());
+        // Our phone's call events name it by RingRTC's id for the era.
+        let by_id =
+            f.db.group_call_by_id(&chat, convert::group_call_id("era-1"));
+        assert_eq!(by_id.await.unwrap(), first.id());
         f.close().await;
     }
 

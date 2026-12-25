@@ -845,10 +845,33 @@ impl AppDb {
         .transpose()
     }
 
-    /// Makes `message` the row of the group call with era `era` in `chat`, unless another
-    /// message is already (#32): everyone who joins a call sends an update for it, and
-    /// only the first one seen is shown. Returns whether `message` is the call's row, so
-    /// claiming the same message again is harmless. `chat` must be saved.
+    /// The row of the group call our phone's call events name `call_id` in `chat`.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read.
+    pub async fn group_call_by_id(
+        &self,
+        chat: &ChatId,
+        call_id: u64,
+    ) -> Result<Option<MessageId>, DbError> {
+        let id: Option<String> =
+            sqlx::query_scalar("SELECT message FROM group_calls WHERE chat = ? AND call_id = ?")
+                .bind(chat.as_str())
+                .bind(i64::from_ne_bytes(call_id.to_ne_bytes()))
+                .fetch_optional(&self.pool)
+                .await?;
+        id.map(|id| {
+            MessageId::try_from(id).map_err(|_| super::read::corrupt("group_calls.message"))
+        })
+        .transpose()
+    }
+
+    /// Makes `message` the row of the group call with era `era` (and call id `call_id`,
+    /// derived from it) in `chat`, unless another message is already (#32): everyone who
+    /// joins a call sends an update for it, and only the first one seen is shown.
+    /// Returns whether `message` is the call's row, so claiming the same message again is
+    /// harmless. `chat` must be saved.
     ///
     /// # Errors
     ///
@@ -857,14 +880,16 @@ impl AppDb {
         &self,
         chat: &ChatId,
         era: &str,
+        call_id: u64,
         message: &MessageId,
     ) -> Result<bool, DbError> {
         sqlx::query(
-            "INSERT INTO group_calls (chat, era, message) VALUES (?, ?, ?) \
+            "INSERT INTO group_calls (chat, era, call_id, message) VALUES (?, ?, ?, ?) \
              ON CONFLICT (chat, era) DO NOTHING",
         )
         .bind(chat.as_str())
         .bind(era)
+        .bind(i64::from_ne_bytes(call_id.to_ne_bytes()))
         .bind(message.as_str())
         .execute(&self.pool)
         .await?;
