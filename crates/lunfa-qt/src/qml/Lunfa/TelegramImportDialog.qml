@@ -136,6 +136,7 @@ Dialog {
         anchors.centerIn: parent
         width: parent.width * 0.7
         visible: dialog.state_ === "opening" || dialog.state_ === "reading"
+            || dialog.state_ === "importing"
         spacing: 10
 
         Label {
