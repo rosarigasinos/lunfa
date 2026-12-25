@@ -21,7 +21,10 @@ Dialog {
     property var start: function (key) { return false }
     signal closed_()
 
-    anchors.centerIn: parent
+    // Centred across, but its top stays put as lines come and go, so the key field and
+    // the Import button don't move under the pointer.
+    x: parent ? Math.round((parent.width - width) / 2) : 0
+    y: parent ? Math.round(Math.max(24, parent.height * 0.18)) : 0
     modal: true
     width: Math.min(parent ? parent.width - 48 : 560, 560)
     padding: 20
