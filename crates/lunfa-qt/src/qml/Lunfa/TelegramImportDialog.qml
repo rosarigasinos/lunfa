@@ -114,34 +114,6 @@ Dialog {
             font.pixelSize: Theme.fontSmall
             text: qsTr("Nothing changes until you import: first you'll see each chat and choose where it goes. Imported messages stay on this computer; Signal and your phone don't get them.")
         }
-        // Choices for many chats at once; each button only while it would change a row.
-        Flow {
-            Layout.fillWidth: true
-            spacing: 6
-            Button {
-                readonly property int count: dialog.chats.filter(c => (c.suggestion || "").length > 0
-                    && !(c.to === "signal" && c.target === c.suggestion)).length
-                visible: count > 0
-                flat: true
-                text: qsTr("Use every suggested chat (%1)").arg(count)
-                onClicked: dialog.bulkChosen("accept_suggestions")
-            }
-            Button {
-                readonly property int count: dialog.chats.filter(c => (c.kind === "Group" || c.kind === "Channel")
-                    && c.to !== "skip").length
-                visible: count > 0
-                flat: true
-                text: qsTr("Skip groups and channels (%1)").arg(count)
-                onClicked: dialog.bulkChosen("skip_groups")
-            }
-            Button {
-                readonly property int count: dialog.chats.filter(c => c.to === "local").length
-                visible: count > 0
-                flat: true
-                text: qsTr("Skip chats with no Signal match (%1)").arg(count)
-                onClicked: dialog.bulkChosen("skip_unmatched")
-            }
-        }
         Label {
             Layout.fillWidth: true
             visible: dialog.problem.length > 0
@@ -237,6 +209,34 @@ Dialog {
             color: Theme.secondary
             font.pixelSize: Theme.fontSmall
             text: qsTr("Imported messages stay on this computer: Signal and your phone don't get them. You can remove an import later in Settings.")
+        }
+        // Choices for many chats at once; each button only while it would change a row.
+        Flow {
+            Layout.fillWidth: true
+            spacing: 6
+            Button {
+                readonly property int count: dialog.chats.filter(c => (c.suggestion || "").length > 0
+                    && !(c.to === "signal" && c.target === c.suggestion)).length
+                visible: count > 0
+                flat: true
+                text: qsTr("Use every suggested chat (%1)").arg(count)
+                onClicked: dialog.bulkChosen("accept_suggestions")
+            }
+            Button {
+                readonly property int count: dialog.chats.filter(c => (c.kind === "Group" || c.kind === "Channel")
+                    && c.to !== "skip").length
+                visible: count > 0
+                flat: true
+                text: qsTr("Skip groups and channels (%1)").arg(count)
+                onClicked: dialog.bulkChosen("skip_groups")
+            }
+            Button {
+                readonly property int count: dialog.chats.filter(c => c.to === "local").length
+                visible: count > 0
+                flat: true
+                text: qsTr("Skip chats with no Signal match (%1)").arg(count)
+                onClicked: dialog.bulkChosen("skip_unmatched")
+            }
         }
         Label {
             Layout.fillWidth: true
