@@ -102,3 +102,42 @@ async fn refresh(
         Err(err) => tracing::warn!(%account, error = %err, "could not read a group's row"),
     }
 }
+
+impl crate::PresageBackend {
+    /// A group's members but us, by name ([`lunfa_core::Backend::group_members`]), from
+    /// presage's store.
+    pub(crate) async fn list_group_members(
+        &self,
+        account: &AccountId,
+        chat: &lunfa_core::ChatId,
+    ) -> Result<Vec<lunfa_core::GroupMember>, lunfa_core::BackendError> {
+        use lunfa_core::BackendError;
+        let live = self.linked(account).await?;
+        let Some(crate::convert::Target::Group(id)) = crate::convert::parse_chat(chat) else {
+            return Err(BackendError::not_allowed("only groups have members"));
+        };
+        let no_group = || BackendError::not_found(format!("no group {chat}"));
+        let key = crate::send::group_key(live.store(), id)
+            .await
+            .ok_or_else(no_group)?;
+        let group = live
+            .store()
+            .group(key)
+            .await
+            .map_err(|err| BackendError::new(format!("could not read presage's store: {err}")))?
+            .ok_or_else(no_group)?;
+        let mut members = Vec::with_capacity(group.members.len());
+        for member in group.members.iter().filter(|m| m.aci != live.me) {
+            let person = member.aci.into();
+            let Some(recipient) = Chat::Direct(person).id() else {
+                continue;
+            };
+            let name = crate::history::person_name(live.store(), &person)
+                .await
+                .unwrap_or_else(|| "Unknown".to_owned());
+            members.push(lunfa_core::GroupMember { recipient, name });
+        }
+        members.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(members)
+    }
+}

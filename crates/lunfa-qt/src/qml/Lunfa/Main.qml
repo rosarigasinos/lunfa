@@ -195,6 +195,8 @@ ApplicationWindow {
                 onFileRemoved: (index) => window.hub.removeFile(index)
                 onFilesDropped: (urls) => window.hub.addFiles(urls)
                 editLast: function () { return window.hub.editLast() }
+                mentionMatches: function (query) { return window.hub.mentionMatches(query) }
+                pickMention: function (recipient) { return window.hub.pickMention(recipient) }
                 onEditCancelled: window.hub.cancelEdit()
                 replyingName: window.hub.replyingName
                 replyingText: window.hub.replyingText
@@ -521,7 +523,7 @@ ApplicationWindow {
                     window.hub.closeVideo()
             } else if (viewer.open)
                 window.hub.closeViewer()
-            else if (!conversation.closeError() && !conversation.cancelEdit() && !conversation.cancelReply()
+            else if (!conversation.closeMentions() && !conversation.closeError() && !conversation.cancelEdit() && !conversation.cancelReply()
                      && !chatList.clearSearch())
                 window.hub.closeChat()
         }
