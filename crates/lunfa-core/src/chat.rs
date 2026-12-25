@@ -482,6 +482,16 @@ pub struct Mention {
     pub recipient: Option<ChatId>,
 }
 
+/// A member of a group, as `list_group_members` gives them (#255): to pick whom to
+/// mention.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMember {
+    /// The id of their one-to-one chat: what [`OutgoingMention::recipient`] takes.
+    pub recipient: ChatId,
+    /// Their name as the UI shows it.
+    pub name: String,
+}
+
 /// Checks `mentions` against `text`: each range inside it and covering U+FFFC, sorted
 /// and apart (#255).
 ///

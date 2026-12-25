@@ -326,6 +326,19 @@ pub async fn dispatch<B: Backend>(
                 send_read_files(backend, allow, request_id, account, chat, text, read, quote).await
             }
         }
+        Command::ListGroupMembers {
+            request_id,
+            account,
+            chat,
+        } => match backend.group_members(&account, &chat).await {
+            Ok(members) => Event::GroupMembers {
+                request_id,
+                account,
+                chat,
+                members,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
         Command::RetrySend {
             request_id,
             account,

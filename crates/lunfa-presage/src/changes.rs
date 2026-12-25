@@ -10,18 +10,17 @@ use lunfa_core::{
     MessageKind, MessageStatus, Update,
 };
 use presage::libsignal_service::content::ContentBody;
-use presage::store::ContentsStore as _;
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage::proto::sync_message::{self, DeleteForMe, delete_for_me};
 use presage::proto::{
     AddressableMessage, ConversationIdentifier, DataMessage, EditMessage, GroupContextV2,
-    SyncMessage,
-    addressable_message, conversation_identifier, data_message,
+    SyncMessage, addressable_message, conversation_identifier, data_message,
 };
+use presage::store::ContentsStore as _;
 
+use crate::convert::Chat;
 use crate::convert::{self, Changed, RawQuote, Text};
 use crate::live::Handle;
-use crate::convert::Chat;
 use crate::send::quote_proto;
 use crate::timeline::read_failed;
 use crate::{PresageBackend, mirror, now_ms};
@@ -154,20 +153,20 @@ impl PresageBackend {
         if let Chat::Group(key) = to
             && let Some(data) = edit.data_message.as_mut()
         {
-            let revision = live.store().group(key).await.ok().flatten().map(|g| g.revision);
+            let revision = live
+                .store()
+                .group(key)
+                .await
+                .ok()
+                .flatten()
+                .map(|g| g.revision);
             data.group_v2 = Some(GroupContextV2 {
                 master_key: Some(key.to_vec()),
                 revision,
                 group_change: None,
             });
         }
-        Box::pin(live.deliver_in(
-            account,
-            &to,
-            ContentBody::EditMessage(edit),
-            sent_at_ms,
-        ))
-        .await?;
+        Box::pin(live.deliver_in(account, &to, ContentBody::EditMessage(edit), sent_at_ms)).await?;
         tracing::info!(%account, %chat, "sent an edit");
         let change = Changed::Edit {
             target_sent_at_ms: target.sent_at_ms,

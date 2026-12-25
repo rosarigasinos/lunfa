@@ -279,7 +279,8 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quote: Option<MessageId>,
         /// @mentions in a group (#255): each covers one U+FFFC in `text`. A range outside
-        /// the text, or ranges that overlap, answer `invalid`.
+        /// the text, or ranges that overlap, answer `invalid_command`; mentions outside a
+        /// group answer `not_allowed`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         mentions: Vec<crate::chat::OutgoingMention>,
     },
@@ -311,6 +312,16 @@ pub enum Command {
         /// otherwise). The sent message reads back `view_once` and `viewed`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         view_once: bool,
+    },
+    /// The members of a group, not us, to pick whom to @mention (#255). The answer is
+    /// [`Event::GroupMembers`]; a chat that isn't a group answers `not_allowed`.
+    ListGroupMembers {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose group.
+        account: AccountId,
+        /// Which group.
+        chat: ChatId,
     },
     /// Send our group message again to the members it missed (#255), as
     /// [`MessageExtras::group_delivery`](crate::MessageExtras::group_delivery) lists them.
@@ -791,6 +802,7 @@ impl Command {
             | Self::Search { request_id, .. }
             | Self::SendText { request_id, .. }
             | Self::SendFiles { request_id, .. }
+            | Self::ListGroupMembers { request_id, .. }
             | Self::RetrySend { request_id, .. }
             | Self::EditText { request_id, .. }
             | Self::React { request_id, .. }
@@ -1002,6 +1014,17 @@ pub enum Event {
         account: AccountId,
         /// The new message.
         message: Message,
+    },
+    /// Answer to [`Command::ListGroupMembers`], by name.
+    GroupMembers {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// Everyone in the group but us.
+        members: Vec<crate::chat::GroupMember>,
     },
     /// Answer to [`Command::RetrySend`]: the message with its delivery as it is now.
     SendRetried {
@@ -1378,6 +1401,7 @@ impl Event {
             | Self::Messages { request_id, .. }
             | Self::SearchResults { request_id, .. }
             | Self::MessageSent { request_id, .. }
+            | Self::GroupMembers { request_id, .. }
             | Self::SendRetried { request_id, .. }
             | Self::MessageEdited { request_id, .. }
             | Self::Reacted { request_id, .. }
@@ -1714,6 +1738,10 @@ impl CommandKind {
                 "Send files as one message with an optional caption; the upload follows as message_updated.",
                 EventKind::MessageSent,
             ),
+            Self::ListGroupMembers => (
+                "List a group's members, to pick whom to mention.",
+                EventKind::GroupMembers,
+            ),
             Self::RetrySend => (
                 "Send our group message again to the members it missed.",
                 EventKind::SendRetried,
@@ -1915,6 +1943,11 @@ impl CommandKind {
                 text: "el asado del sábado".to_owned(),
                 quote: None,
                 view_once: false,
+            },
+            Self::ListGroupMembers => Command::ListGroupMembers {
+                request_id,
+                account: example_account(),
+                chat: ChatId::new_unchecked("group-asado"),
             },
             Self::RetrySend => Command::RetrySend {
                 request_id,

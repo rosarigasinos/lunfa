@@ -541,6 +541,23 @@ pub trait Backend {
         Ok(())
     }
 
+    /// A group's members but us, by name (#255). The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account or chat;
+    /// [`BackendErrorKind::NotAllowed`] for a chat that isn't a group.
+    async fn group_members(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<Vec<crate::chat::GroupMember>, BackendError> {
+        let _ = (account, chat);
+        Err(BackendError::unsupported(
+            "this backend can't list group members yet",
+        ))
+    }
+
     /// Sends a text with @mentions (#255), replying to `quote` if given. The core has
     /// checked the ranges ([`check_mentions`](crate::chat::check_mentions)) and the send
     /// allow-list. The default answers `unsupported`.

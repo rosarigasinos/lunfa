@@ -5,19 +5,22 @@ use std::time::Duration;
 
 use lunfa_core::db::RecipientId;
 use lunfa_core::{
-    AccountId, BackendError, ChatId, ChatSummary, DeliveryMiss, GroupDelivery, Message,
-    MessageExtras, MessageId, MessageKind, MessageStatus, Quote, SendBlocked, Update,
+    AccountId, BackendError, ChatId, ChatSummary, DeliveryMiss, GroupDelivery, Mention, Message,
+    MessageExtras, MessageId, MessageKind, MessageStatus, OutgoingMention, Quote, SendBlocked,
+    Update,
 };
 use presage::libsignal_service::content::ContentBody;
 use presage::libsignal_service::groups_v2::Role;
 use presage::libsignal_service::prelude::MessageSenderError;
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
+use presage::proto::BodyRange;
+use presage::proto::body_range::AssociatedValue;
 use presage::proto::{DataMessage, data_message};
 use presage::store::ContentsStore as _;
 use presage_store_sqlite::SqliteStore;
 
-use crate::convert::{self, Chat, RawQuote, Target, Text};
+use crate::convert::{self, Chat, RawMention, RawQuote, Target, Text};
 use crate::live::Handle;
 use crate::{PresageBackend, history, mirror, now_ms};
 
@@ -199,8 +202,9 @@ impl Handle {
         }
     }
 
-    /// Who `chat` sends to. Groups are refused here: only texts and replies go to groups
-    /// yet ([`Handle::text_chat`]).
+    /// Who `chat` sends to, for what goes to one person or ourselves: typing, timers,
+    /// requests. Groups are refused here; messages and their changes go through
+    /// [`Handle::text_chat`].
     pub(crate) fn recipient(&self, chat: &ChatId) -> Result<Recipient, BackendError> {
         match convert::parse_chat(chat) {
             Some(Target::NoteToSelf) => Ok(Recipient {
@@ -215,9 +219,9 @@ impl Handle {
                 to: person,
                 chat: Chat::Direct(person),
             }),
-            Some(Target::Group(_)) => Err(BackendError::unsupported(
-                "only texts and replies can go to groups yet",
-            )),
+            Some(Target::Group(_)) => {
+                Err(BackendError::unsupported("this can't go to a group yet"))
+            }
             None => Err(BackendError::not_found(format!("no chat {chat}"))),
         }
     }
@@ -302,13 +306,16 @@ impl PresageBackend {
         account: &AccountId,
         chat: &ChatId,
         text: &str,
+        mentions: &[OutgoingMention],
     ) -> Result<Message, BackendError> {
         let live = self.linked(account).await?;
         let to = live.text_chat(chat).await?;
+        let tagged = tagged(&live, &to, mentions).await?;
         let sent_at_ms = now_ms()?;
         let message = DataMessage {
             body: Some(text.to_owned()),
             timestamp: Some(sent_at_ms),
+            body_ranges: tagged.ranges.clone(),
             ..Default::default()
         };
         let reached = Box::pin(live.deliver_in(account, &to, message, sent_at_ms)).await?;
@@ -316,6 +323,7 @@ impl PresageBackend {
         self.typing_ended(account, chat);
         let timer = live.chat_timer(&to).await;
         let mut message = sent_message(&live, chat, text, sent_at_ms, None, timer)?;
+        message.extras.mentions.clone_from(&tagged.shown);
         if let Some(reached) = &reached {
             message.extras.group_delivery = Some(delivery(live.store(), reached).await);
         }
@@ -339,7 +347,7 @@ impl PresageBackend {
                     sent_at_ms,
                     kind: MessageKind::Text,
                     quote: None,
-                    mentions: Vec::new(),
+                    mentions: tagged.raw,
                     attachments: Vec::new(),
                     expire_timer_s: timer,
                     view_once: false,
@@ -436,9 +444,11 @@ impl PresageBackend {
         chat: &ChatId,
         text: &str,
         quote: &MessageId,
+        mentions: &[OutgoingMention],
     ) -> Result<Message, BackendError> {
         let live = self.linked(account).await?;
         let to = live.text_chat(chat).await?;
+        let tagged = tagged(&live, &to, mentions).await?;
         let (raw, quoted) = self.quoted(account, &live, chat, quote).await?;
 
         let sent_at_ms = now_ms()?;
@@ -446,6 +456,7 @@ impl PresageBackend {
             body: Some(text.to_owned()),
             timestamp: Some(sent_at_ms),
             quote: Some(quote_proto(&raw, &quoted)),
+            body_ranges: tagged.ranges.clone(),
             ..Default::default()
         };
         let reached = Box::pin(live.deliver_in(account, &to, message, sent_at_ms)).await?;
@@ -455,6 +466,7 @@ impl PresageBackend {
         let shown = shown_quote(&raw, &quoted);
         let timer = live.chat_timer(&to).await;
         let mut message = sent_message(&live, chat, text, sent_at_ms, Some(shown), timer)?;
+        message.extras.mentions.clone_from(&tagged.shown);
         if let Some(reached) = &reached {
             message.extras.group_delivery = Some(delivery(live.store(), reached).await);
         }
@@ -476,7 +488,7 @@ impl PresageBackend {
             sent_at_ms,
             kind: MessageKind::Text,
             quote: Some(raw),
-            mentions: Vec::new(),
+            mentions: tagged.raw,
             attachments: Vec::new(),
             expire_timer_s: timer,
             group_call: None,
@@ -580,6 +592,69 @@ async fn hand_over(
     {
         tracing::warn!(%account, "could not hand a group message to the app database");
     }
+}
+
+/// A text's @mentions three ways (#255): for the wire, for the app database (by
+/// person), and for the answer (by name).
+struct Tagged {
+    ranges: Vec<BodyRange>,
+    raw: Vec<RawMention>,
+    shown: Vec<Mention>,
+}
+
+/// Reads `mentions` for a text in `chat`. Only groups take them, as in Signal.
+async fn tagged(
+    live: &Handle,
+    chat: &Chat,
+    mentions: &[OutgoingMention],
+) -> Result<Tagged, BackendError> {
+    let mut tagged = Tagged {
+        ranges: Vec::with_capacity(mentions.len()),
+        raw: Vec::with_capacity(mentions.len()),
+        shown: Vec::with_capacity(mentions.len()),
+    };
+    if mentions.is_empty() {
+        return Ok(tagged);
+    }
+    if !matches!(chat, Chat::Group(_)) {
+        return Err(BackendError::not_allowed("mentions only work in groups"));
+    }
+    for mention in mentions {
+        let Some(Target::Direct(ServiceId::Aci(who))) = convert::parse_chat(&mention.recipient)
+        else {
+            return Err(BackendError::not_found(format!(
+                "no person {} to mention",
+                mention.recipient
+            )));
+        };
+        let is_me = who == live.me;
+        tagged.ranges.push(BodyRange {
+            start: Some(mention.start),
+            length: Some(mention.length),
+            associated_value: Some(AssociatedValue::MentionAci(who.service_id_string())),
+        });
+        tagged.raw.push(RawMention {
+            start: mention.start,
+            length: mention.length,
+            who,
+            is_me,
+        });
+        let name = if is_me {
+            "You".to_owned()
+        } else {
+            history::person_name(live.store(), &who.into())
+                .await
+                .unwrap_or_else(|| "Unknown".to_owned())
+        };
+        tagged.shown.push(Mention {
+            start: mention.start,
+            length: mention.length,
+            name,
+            is_me,
+            recipient: Some(mention.recipient.clone()),
+        });
+    }
+    Ok(tagged)
 }
 
 /// A reply's quote as the UI shows it.

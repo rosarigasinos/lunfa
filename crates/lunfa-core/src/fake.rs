@@ -1910,6 +1910,71 @@ impl Backend for FakeBackend {
         Ok(edited)
     }
 
+    async fn group_members(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<Vec<crate::chat::GroupMember>, BackendError> {
+        self.check_account(account)?;
+        let chats = self.chats.borrow();
+        let c = chats
+            .iter()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        if c.summary.kind != ChatKind::Group {
+            return Err(BackendError::not_allowed("only groups have members"));
+        }
+        Ok(c.people
+            .iter()
+            .map(|name| crate::chat::GroupMember {
+                recipient: demo_person_chat(name),
+                name: (*name).to_owned(),
+            })
+            .collect())
+    }
+
+    async fn send_with_mentions(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<&MessageId>,
+        mentions: &[crate::chat::OutgoingMention],
+    ) -> Result<Message, BackendError> {
+        let people = Backend::group_members(self, account, chat).await?;
+        let mut shown = Vec::with_capacity(mentions.len());
+        for mention in mentions {
+            let person = people
+                .iter()
+                .find(|p| p.recipient == mention.recipient)
+                .ok_or_else(|| {
+                    BackendError::not_found(format!("no member {} to mention", mention.recipient))
+                })?;
+            shown.push(Mention {
+                start: mention.start,
+                length: mention.length,
+                name: person.name.clone(),
+                is_me: false,
+                recipient: Some(mention.recipient.clone()),
+            });
+        }
+        let mut sent = match quote {
+            Some(quote) => Backend::send_reply(self, account, chat, text, quote).await?,
+            None => Backend::send_text(self, account, chat, text).await?,
+        };
+        sent.extras.mentions = shown;
+        let mut chats = self.chats.borrow_mut();
+        if let Some(kept) = chats
+            .iter_mut()
+            .filter(|c| &c.account == account && &c.summary.id == chat)
+            .flat_map(|c| c.messages.iter_mut())
+            .find(|m| m.id == sent.id)
+        {
+            kept.extras.mentions.clone_from(&sent.extras.mentions);
+        }
+        Ok(sent)
+    }
+
     async fn retry_send(
         &self,
         account: &AccountId,
@@ -2196,6 +2261,25 @@ const LIVE_LINES: &[&str] = &[
 
 const REACTION_EMOJI: &[&str] = &["❤️", "😂", "👍", "🔥"];
 const REPLY_LINES: &[&str] = &["Dale 👍", "jaja sí", "Ahí te contesto", "Buenísimo", "Ok!"];
+
+/// The demo's one-to-one chat id for a person: `chat-` and their name in plain lower-case
+/// letters ("Martín" is `chat-martin`), whether or not that chat exists.
+fn demo_person_chat(name: &str) -> ChatId {
+    let plain: String = name
+        .chars()
+        .map(|c| match c {
+            'á' | 'Á' => 'a',
+            'é' | 'É' => 'e',
+            'í' | 'Í' => 'i',
+            'ó' | 'Ó' => 'o',
+            'ú' | 'Ú' | 'ü' => 'u',
+            'ñ' | 'Ñ' => 'n',
+            other => other.to_ascii_lowercase(),
+        })
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    ChatId::new_unchecked(&format!("chat-{plain}"))
+}
 
 pub(crate) fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
     ChatSummary {
