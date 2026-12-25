@@ -161,6 +161,7 @@ fn edits_go_through_the_list_too() {
         chat: chat(to),
         message: MessageId::try_from("m1").unwrap(),
         text: "hola de nuevo".into(),
+        mentions: Vec::new(),
     };
     let allow = SendAllowList::parse("note-to-self").unwrap();
     let refused = run(&backend, &allow, edit(1, "aci:someone-else"));

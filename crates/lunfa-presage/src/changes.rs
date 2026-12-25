@@ -133,8 +133,10 @@ impl PresageBackend {
         chat: &ChatId,
         message: &MessageId,
         text: &str,
+        mentions: &[lunfa_core::chat::OutgoingMention],
     ) -> Result<Message, BackendError> {
         let (live, to, db) = self.prepare_change(account, chat).await?;
+        let tagged = crate::send::tagged(&live, &to, mentions).await?;
         let target = target(&live, &db, chat, message).await?;
         let sent_at_ms = now_ms()?;
         check_ours(&target.message, sent_at_ms, EDIT_WINDOW_MS, "edited")?;
@@ -149,6 +151,9 @@ impl PresageBackend {
         }
         let quote = kept_quote(live.me, &target.message);
         let mut edit = edit_message(&target, text, quote.as_ref(), sent_at_ms);
+        if let Some(data) = edit.data_message.as_mut() {
+            data.body_ranges = tagged.ranges;
+        }
         // An edit in a group names the group inside, as the message it replaces did.
         if let Chat::Group(key) = to
             && let Some(data) = edit.data_message.as_mut()
@@ -178,7 +183,7 @@ impl PresageBackend {
                 sent_at_ms,
                 kind: MessageKind::Text,
                 quote,
-                mentions: Vec::new(),
+                mentions: tagged.raw,
                 attachments: Vec::new(),
                 // An edit keeps the timer the message already has.
                 expire_timer_s: None,

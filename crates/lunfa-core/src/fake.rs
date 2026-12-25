@@ -1991,6 +1991,8 @@ impl Backend for FakeBackend {
         }
         text.clone_into(&mut m.text);
         m.extras.edited_at_ms = Some(now);
+        // An edit replaces the mentions: ones it keeps come again (`edit_with_mentions`).
+        m.extras.mentions.clear();
         let edited = m.clone();
         if Some(index) == last {
             touch(&mut c.summary, &edited);
@@ -2077,6 +2079,48 @@ impl Backend for FakeBackend {
             touch(&mut c.summary, &sent);
         }
         Ok(sent)
+    }
+
+    async fn edit_with_mentions(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        text: &str,
+        mentions: &[crate::chat::OutgoingMention],
+    ) -> Result<Message, BackendError> {
+        let people = Backend::group_members(self, account, chat).await?;
+        let mut shown = Vec::with_capacity(mentions.len());
+        for mention in mentions {
+            let person = people
+                .iter()
+                .find(|p| p.recipient == mention.recipient)
+                .ok_or_else(|| {
+                    BackendError::not_allowed(format!("{} isn't in this group", mention.recipient))
+                })?;
+            shown.push(Mention {
+                start: mention.start,
+                length: mention.length,
+                name: person.name.clone(),
+                is_me: false,
+                recipient: Some(mention.recipient.clone()),
+            });
+        }
+        let mut edited = Backend::edit_text(self, account, chat, message, text).await?;
+        edited.extras.mentions = shown;
+        let mut chats = self.chats.borrow_mut();
+        if let Some(c) = chats
+            .iter_mut()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+        {
+            if let Some(kept) = c.messages.iter_mut().find(|m| m.id == edited.id) {
+                kept.extras.mentions.clone_from(&edited.extras.mentions);
+            }
+            if c.messages.last().is_some_and(|m| m.id == edited.id) {
+                touch(&mut c.summary, &edited);
+            }
+        }
+        Ok(edited)
     }
 
     async fn retry_send(
