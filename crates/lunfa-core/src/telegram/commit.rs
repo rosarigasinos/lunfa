@@ -73,6 +73,16 @@ struct Counts {
     messages: u64,
     media: u64,
     skipped_media: u64,
+    too_large_media: u64,
+}
+
+/// Why a media file was not copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Skipped {
+    /// Over [`TELEGRAM_MEDIA_MAX_BYTES`]: its real size.
+    TooLarge(u64),
+    /// Not in the export, missing, unreadable, not a regular file, or outside the folder.
+    Missing,
 }
 
 /// Why a commit stopped.
@@ -175,31 +185,45 @@ async fn export_folder(path: &Path) -> Option<PathBuf> {
 
 /// A media file's bytes, if it may be copied: inside `folder` once links are followed,
 /// a regular file, and not larger than [`TELEGRAM_MEDIA_MAX_BYTES`].
-async fn media_bytes(folder: &Path, relative: &Path) -> Option<Vec<u8>> {
+async fn media_bytes(folder: &Path, relative: &Path) -> Result<Vec<u8>, Skipped> {
     use tokio::io::AsyncReadExt as _;
-    let real = tokio::fs::canonicalize(folder.join(relative)).await.ok()?;
+    let missing = |_| Skipped::Missing;
+    let real = tokio::fs::canonicalize(folder.join(relative))
+        .await
+        .map_err(missing)?;
     if !real.starts_with(folder) {
         tracing::warn!("Telegram import: a media path leaves the export folder; skipped");
-        return None;
+        return Err(Skipped::Missing);
     }
     // Before opening: opening a named pipe for reading blocks until a writer comes, and
     // an export (a tar, say) can carry one.
-    if !tokio::fs::metadata(&real).await.ok()?.is_file() {
-        return None;
+    let before = tokio::fs::metadata(&real).await.map_err(missing)?;
+    if !before.is_file() {
+        return Err(Skipped::Missing);
     }
-    let file = tokio::fs::File::open(&real).await.ok()?;
+    if before.len() > TELEGRAM_MEDIA_MAX_BYTES {
+        return Err(Skipped::TooLarge(before.len()));
+    }
+    let file = tokio::fs::File::open(&real).await.map_err(missing)?;
     // Again on what was opened, in case the path changed in between.
-    let meta = file.metadata().await.ok()?;
-    if !meta.is_file() || meta.len() > TELEGRAM_MEDIA_MAX_BYTES {
-        return None;
+    let meta = file.metadata().await.map_err(missing)?;
+    if !meta.is_file() {
+        return Err(Skipped::Missing);
+    }
+    if meta.len() > TELEGRAM_MEDIA_MAX_BYTES {
+        return Err(Skipped::TooLarge(meta.len()));
     }
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     // Read at most one byte past the cap, in case it grew since.
     file.take(TELEGRAM_MEDIA_MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .await
-        .ok()?;
-    (u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= TELEGRAM_MEDIA_MAX_BYTES).then_some(bytes)
+        .map_err(missing)?;
+    let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if read > TELEGRAM_MEDIA_MAX_BYTES {
+        return Err(Skipped::TooLarge(read));
+    }
+    Ok(bytes)
 }
 
 /// Pushes progress at most every [`PROGRESS_EVERY`], and always at the end.
@@ -364,7 +388,7 @@ async fn save_staged<B: Backend>(
                 let message = messages.get(end).ok_or(DbError::Invalid("chunk"))?;
                 let data = match (&folder, message.file.as_ref().and_then(|f| f.path.as_ref())) {
                     (Some(folder), Some(path)) => media_bytes(folder, path).await,
-                    _ => None,
+                    _ => Err(Skipped::Missing),
                 };
                 let size = data
                     .as_ref()
@@ -398,23 +422,39 @@ async fn save_staged<B: Backend>(
                 let mut new = message.to_new_message(chat, target.id().clone(), author);
                 if let Some(attachment) = new.attachments.first_mut() {
                     match &data {
-                        Some(data) => {
+                        Ok(data) => {
                             attachment.state = AttachmentState::Ready;
                             attachment.size_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
                         }
-                        None => attachment.state = AttachmentState::Failed,
+                        // The real size, so the UI can say why it was left out; a file
+                        // that isn't there keeps the size the export gives.
+                        Err(Skipped::TooLarge(size)) => {
+                            attachment.state = AttachmentState::Failed;
+                            attachment.size_bytes = *size;
+                        }
+                        Err(Skipped::Missing) => attachment.state = AttachmentState::Failed,
                     }
                 }
                 let had_file = message.file.is_some();
+                let data = data.ok();
                 if tx
                     .save_imported(&new, batch, std::slice::from_ref(&data))
                     .await?
                 {
                     counts.messages += 1;
                     saved_any = true;
-                    match (had_file, data.is_some()) {
-                        (true, true) => counts.media += 1,
-                        (true, false) => counts.skipped_media += 1,
+                    match (had_file, &data) {
+                        (true, Some(_)) => counts.media += 1,
+                        (true, None) => {
+                            counts.skipped_media += 1;
+                            if new
+                                .attachments
+                                .first()
+                                .is_some_and(|a| a.size_bytes > TELEGRAM_MEDIA_MAX_BYTES)
+                            {
+                                counts.too_large_media += 1;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -479,8 +519,11 @@ async fn commit_memory<B: Backend>(
             .unwrap_or_default()
             .iter()
             .map(|m| {
-                if m.file.is_some() {
+                if let Some(file) = &m.file {
                     counts.skipped_media += 1;
+                    if file.size_bytes > TELEGRAM_MEDIA_MAX_BYTES {
+                        counts.too_large_media += 1;
+                    }
                 }
                 Message {
                     id: m.id_in(&chat),
@@ -622,6 +665,7 @@ pub(crate) async fn commit<B: Backend>(
                 messages: counts.messages,
                 media: counts.media,
                 skipped_media: counts.skipped_media,
+                too_large_media: counts.too_large_media,
             }
         }
         Err(stop) => stopped(request_id, stop),

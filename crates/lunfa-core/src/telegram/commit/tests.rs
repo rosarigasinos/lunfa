@@ -432,5 +432,68 @@ async fn a_named_pipe_in_the_export_is_skipped_without_waiting() {
     )
     .await
     .expect("opening a named pipe must not block");
-    assert_eq!(read, None);
+    assert_eq!(read, Err(Skipped::Missing));
+}
+
+#[tokio::test]
+async fn a_file_over_the_cap_keeps_its_real_size_and_counts_as_too_large() {
+    let export = r#"{
+  "personal_information": {"user_id": 9000, "first_name": "Demo", "last_name": ""},
+  "contacts": {"list": [
+    {"user_id": 9001, "first_name": "Sofía", "last_name": "", "phone_number": "+54 9 11 5555 0001"}
+  ]},
+  "chats": {"list": [
+    {"name": "Sofía", "type": "personal_chat", "id": 9001, "messages": [
+      {"id": 1, "type": "message", "date_unixtime": "1640995200", "from": "Sofía",
+       "from_id": "user9001", "file": "video_files/big.mp4", "file_size": 1000,
+       "media_type": "video_file", "mime_type": "video/mp4", "text": "la peli"},
+      {"id": 2, "type": "message", "date_unixtime": "1640995300", "from": "Sofía",
+       "from_id": "user9001", "file": "video_files/gone.mp4", "file_size": 2000,
+       "media_type": "video_file", "mime_type": "video/mp4", "text": "otra"}
+    ]}
+  ]}
+}"#;
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("result.json"), export).unwrap();
+    std::fs::create_dir(folder.path().join("video_files")).unwrap();
+    // Over the cap without writing 100 MiB: a sparse file.
+    let big = TELEGRAM_MEDIA_MAX_BYTES + 1;
+    std::fs::File::create(folder.path().join("video_files/big.mp4"))
+        .unwrap()
+        .set_len(big)
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let backend = FakeBackend::demo_static();
+    stage_in(&backend, &db, folder.path(), export, "tg-big").await;
+    let (answer, _) = commit_now(&backend, &db, "tg-big").await;
+    assert!(
+        matches!(
+            answer,
+            Event::TelegramImported {
+                messages: 2,
+                media: 0,
+                skipped_media: 2,
+                too_large_media: 1,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    let page = db.messages(&sofia(), None, 10).await.unwrap();
+    let sizes: Vec<_> = page
+        .messages
+        .iter()
+        .flat_map(|m| &m.attachments)
+        .map(|a| (a.size_bytes, a.state))
+        .collect();
+    // The big one by the file, the missing one by the export.
+    assert_eq!(
+        sizes,
+        [
+            (big, AttachmentState::Failed),
+            (2000, AttachmentState::Failed)
+        ]
+    );
+    db.close().await;
 }
