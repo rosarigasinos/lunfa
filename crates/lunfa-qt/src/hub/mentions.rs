@@ -105,7 +105,22 @@ pub(super) fn take_for_send(
     encode(text, &picked)
 }
 
-/// Forgets the picks (a caption or a schedule, which take no mentions).
+/// An edit of a message with `mentions` started: they count as picked, so the "@Name"s
+/// left in the edited text go as mentions again (edit_text replaces them all).
+pub(super) fn edit_started(hub: &mut UiHub, mentions: &[Mention]) {
+    hub.mentions.picked = mentions
+        .iter()
+        .filter_map(|m| {
+            Some(GroupMember {
+                recipient: m.recipient.clone()?,
+                name: m.name.clone(),
+            })
+        })
+        .collect();
+}
+
+/// Forgets the picks (a caption or a schedule, which take no mentions, or an edit that
+/// ended).
 pub(super) fn clear_picked(hub: &mut UiHub) {
     hub.mentions.picked.clear();
 }

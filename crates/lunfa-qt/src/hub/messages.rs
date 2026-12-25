@@ -232,7 +232,9 @@ pub(super) fn edit_last(hub: &mut UiHub) -> String {
     let Some(message) = hub.timeline.last_editable(hub.clock.now_ms()) else {
         return String::new();
     };
-    let (id, text) = (message.id.clone(), message.text.clone());
+    let (id, text) = (message.id.clone(), crate::timeline::plain_text(message));
+    let kept = message.extras.mentions.clone();
+    super::mentions::edit_started(hub, &kept);
     hub.editing = Some(id);
     update!(hub.editing_text = text.clone(), editing_changed);
     text
@@ -246,8 +248,10 @@ pub(super) fn start_edit(hub: &mut UiHub, key: String) -> String {
     else {
         return String::new();
     };
-    // edit_text takes no mentions: they come back as "@Name" text.
+    // Its mentions show as "@Name" and count as picked, so they go again with the edit.
     let (id, text) = (message.id.clone(), crate::timeline::plain_text(message));
+    let kept = message.extras.mentions.clone();
+    super::mentions::edit_started(hub, &kept);
     hub.cancel_reply();
     hub.editing = Some(id);
     update!(hub.editing_text = text.clone(), editing_changed);
@@ -553,6 +557,7 @@ fn copy_text(message: &Message) -> String {
 
 pub(super) fn cancel_edit(hub: &mut UiHub) {
     hub.editing = None;
+    super::mentions::clear_picked(hub);
     update!(hub.editing_text = String::new(), editing_changed);
 }
 
@@ -712,7 +717,12 @@ impl UiHub {
             );
             return false;
         }
-        let unchanged = self.timeline.find(&message).is_some_and(|m| m.text == text);
+        let unchanged = self
+            .timeline
+            .find(&message)
+            .is_some_and(|m| crate::timeline::plain_text(m) == text);
+        // An edit replaces the message's mentions: the ones it keeps go again (#255).
+        let (text, mentions, _) = super::mentions::take_for_send(self, text);
         self.cancel_edit();
         if unchanged {
             return true;
@@ -728,8 +738,8 @@ impl UiHub {
             account,
             chat,
             message,
-            text: text.to_owned(),
-            mentions: Vec::new(),
+            text,
+            mentions,
         });
         true
     }

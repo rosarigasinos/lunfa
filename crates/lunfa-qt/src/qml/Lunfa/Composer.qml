@@ -97,7 +97,7 @@ Rectangle {
     readonly property bool mentioning: mentionList.length > 0
 
     function updateMentions() {
-        const found = composer.mentionsAllowed && !composer.editing
+        const found = composer.mentionsAllowed
             ? field.text.substring(0, field.cursorPosition).match(/(^|\s)@([^\s@]{0,30})$/) : null
         if (found === null) {
             composer.closeMentions()

@@ -125,3 +125,35 @@ fn a_group_message_that_missed_someone_says_who_and_retry_reaches_them() {
     );
     rig.finish();
 }
+
+#[test]
+fn an_edit_keeps_the_mentions_left_in_its_text_and_takes_new_ones() {
+    let mut rig = open_asado();
+    rig.hub.pick_mention(String::from("chat-ana"));
+    assert!(rig.hub.send_text(String::from("@Ana ¿traés hielo?")));
+    rig.settle();
+    let ours = rig.models.newest().key.clone();
+    assert_eq!(rig.hub.start_edit(ours.clone()), "@Ana ¿traés hielo?");
+    assert_eq!(rig.hub.pick_mention(String::from("chat-lucia")), "Lucía");
+    assert!(
+        rig.hub
+            .send_text(String::from("@Ana y @Lucía ¿traen hielo?"))
+    );
+    rig.settle();
+    assert_eq!(rig.hub.last_error, "", "the core took both mentions");
+    let row = rig
+        .models
+        .messages
+        .borrow()
+        .iter()
+        .find(|r| r.key == ours)
+        .cloned()
+        .expect("the edited message");
+    assert_eq!(row.text, "\u{FFFC} y \u{FFFC} ¿traen hielo?");
+    assert!(
+        row.extras.contains("@Ana") && row.extras.contains("@Lucía"),
+        "{}",
+        row.extras
+    );
+    rig.finish();
+}
