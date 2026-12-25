@@ -1121,7 +1121,7 @@ impl AppDb {
     ///
     /// # Errors
     ///
-    /// [`DbError::Sql`] if the database cannot be read, [`DbError::Corrupt`] for a bad row.
+    /// [`DbError::Sql`] if the database cannot be read or a row holds a bad value.
     pub async fn open_group_calls(&self) -> Result<Vec<OpenGroupCall>, DbError> {
         let rows: Vec<(String, String, String, String, i64)> = sqlx::query_as(
             "SELECT g.chat, g.era, g.message, g.state, m.sent_at_ms \
