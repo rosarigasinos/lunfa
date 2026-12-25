@@ -44,6 +44,7 @@
 mod accounts;
 mod archive;
 mod attachments;
+mod calls;
 mod changes;
 mod convert;
 mod expire;
