@@ -257,16 +257,13 @@ pub(super) fn start_edit(hub: &mut UiHub, key: String) -> String {
 /// [`MessageActions`]). Every field is false for a message not in the window.
 pub(super) fn message_actions(hub: &UiHub, key: &str) -> String {
     let now = hub.clock.now_ms();
-    // Groups take text and replies only for now (#255): reactions, edits and deletes
-    // there come with the core's next part.
-    let text_only = hub.open_is_group();
     let actions = message_by_key(hub, key).map(|m| MessageActions {
         copy: !copy_text(m).is_empty(),
-        edit: !text_only && crate::timeline::can_edit(m, now) && !is_imported(m),
+        edit: crate::timeline::can_edit(m, now) && !is_imported(m),
         reply: can_reply(m),
-        react: !text_only && can_react(m),
-        delete: !text_only && is_stored(m) && !is_imported(m),
-        delete_for_everyone: !text_only && can_delete_for_everyone(m, now),
+        react: can_react(m),
+        delete: is_stored(m) && !is_imported(m),
+        delete_for_everyone: can_delete_for_everyone(m, now),
         reaction: our_reaction(m).unwrap_or_default().to_owned(),
     });
     serde_json::to_string(&actions.unwrap_or_default()).unwrap_or_default()
@@ -577,6 +574,8 @@ pub(super) fn send_text(hub: &mut UiHub, text: String) -> bool {
         return false;
     }
     if !hub.picked.is_empty() {
+        // A caption goes without mentions: send_files takes none.
+        super::mentions::clear_picked(hub);
         return hub.send_picked(text, None);
     }
     let (Some(account), Some(chat)) = (hub.account.clone(), hub.timeline.chat().cloned()) else {
@@ -585,10 +584,13 @@ pub(super) fn send_text(hub: &mut UiHub, text: String) -> bool {
     let Some(local) = hub.local_id() else {
         return false;
     };
+    let (text, mentions, shown) = super::mentions::take_for_send(hub, text);
+    let text = text.as_str();
     let quoted = hub.replying.as_ref().and_then(|id| hub.timeline.find(id));
     let quote = quoted.map(|m| m.id.clone());
     let extras = lunfa_core::MessageExtras {
         quote: quoted.map(echo_quote),
+        mentions: shown,
         ..Default::default()
     };
     hub.cancel_reply();
@@ -618,7 +620,7 @@ pub(super) fn send_text(hub: &mut UiHub, text: String) -> bool {
         chat,
         text: text.to_owned(),
         quote,
-        mentions: Vec::new(),
+        mentions,
     });
     true
 }

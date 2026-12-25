@@ -1,5 +1,5 @@
-//! Sending to groups, part 1 (#255): text goes, a closed group says why, and the rest
-//! (files, reactions, edits, deletes, schedules) waits for the core's next part.
+//! Sending to groups (#255): text goes, a closed group says why, a message that missed
+//! someone says who with a Retry, and @-mentions go as Signal mentions.
 
 use super::files::temp_file;
 use super::*;
@@ -38,44 +38,59 @@ fn an_admins_only_group_shows_why_instead_of_the_composer() {
 }
 
 #[test]
-fn a_group_takes_replies_but_no_files_reactions_or_schedules_yet() {
+fn a_group_takes_files_and_offers_every_action() {
     let mut rig = open_asado();
     let (dir, a) = temp_file("plan.pdf", 10);
     rig.hub.add_files(a);
-    assert_eq!(rig.hub.picked_files, "[]");
-    assert!(
-        rig.hub.last_error.contains("only text"),
-        "{}",
-        rig.hub.last_error
-    );
-    let key = rig
-        .models
-        .messages
-        .borrow()
-        .iter()
-        .rev()
-        .find(|r| r.kind == "text" && !r.text.is_empty())
-        .map(|r| r.key.clone())
-        .expect("a text message");
+    assert_ne!(rig.hub.picked_files, "[]");
+    assert_eq!(rig.hub.last_error, "");
+    let (ours, _) = super::compose::ours_and_theirs(&rig);
     let actions: serde_json::Value =
-        serde_json::from_str(&rig.hub.message_actions(key.clone())).expect("JSON");
-    assert_eq!(actions["reply"], true, "replies go to groups already");
-    for action in ["react", "edit", "delete", "delete_for_everyone"] {
-        assert_eq!(actions[action], false, "{action} waits for part 3");
+        serde_json::from_str(&rig.hub.message_actions(ours)).expect("JSON");
+    for action in ["reply", "react", "delete", "copy"] {
+        assert_eq!(actions[action], true, "{action} works in groups now");
     }
-    assert_eq!(actions["copy"], true, "copying needs nothing from the core");
-    assert!(rig.hub.start_reply(key));
-    rig.hub.cancel_reply();
-    assert!(
-        !rig.hub
-            .schedule_send(String::from("Mañana"), String::from("2099-01-01"), 20, 0)
-    );
-    assert!(
-        rig.hub.last_error.contains("schedule"),
-        "{}",
-        rig.hub.last_error
-    );
     let _ = std::fs::remove_dir_all(dir);
+    rig.finish();
+}
+
+#[test]
+fn the_picker_lists_members_and_a_picked_name_goes_as_a_mention() {
+    let mut rig = open_asado();
+    let matches = |rig: &mut Rig, q: &str| -> Vec<String> {
+        let list: Vec<serde_json::Value> =
+            serde_json::from_str(&rig.hub.mention_matches(q.into())).expect("JSON");
+        list.iter()
+            .map(|m| m["name"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    let all = matches(&mut rig, "");
+    assert!(all.contains(&String::from("Ana")), "{all:?}");
+    assert_eq!(matches(&mut rig, "mar"), ["Martín"]);
+    assert_eq!(rig.hub.pick_mention(String::from("chat-ana")), "Ana");
+    assert_eq!(rig.hub.pick_mention(String::from("chat-nobody")), "");
+    assert!(rig.hub.send_text(String::from("@Ana ¿traés hielo?")));
+    let echo = rig.models.newest();
+    assert_eq!(echo.text, "\u{FFFC} ¿traés hielo?");
+    assert!(echo.extras.contains("@Ana"), "{}", echo.extras);
+    rig.settle();
+    assert_eq!(rig.hub.last_error, "", "the core took the mention");
+    assert!(rig.hub.send_text(String::from("@Ana otra vez")));
+    assert_eq!(
+        rig.models.newest().text,
+        "@Ana otra vez",
+        "a pick goes with one send only"
+    );
+    rig.settle();
+    rig.finish();
+}
+
+#[test]
+fn a_one_to_one_chat_has_no_one_to_mention() {
+    let mut rig = Rig::demo();
+    rig.hub.open_chat(String::from("chat-ana"));
+    rig.settle();
+    assert_eq!(rig.hub.mention_matches(String::new()), "[]");
     rig.finish();
 }
 

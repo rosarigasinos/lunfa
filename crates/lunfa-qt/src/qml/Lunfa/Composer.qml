@@ -73,8 +73,6 @@ Rectangle {
     property var pickedFiles: []
     readonly property bool hasFiles: pickedFiles.length > 0
     signal attachRequested()
-    // Groups take text only for now (#255): no 📎 there.
-    property bool filesAllowed: true
     signal fileRemoved(int index)
     // View-once (#38): the picked photo or video goes once, and whether it may (one photo
     // or video in a one-to-one chat; hub.rs pickedOnce, pickedOnceAllowed).
@@ -86,6 +84,50 @@ Rectangle {
         field.text = text
         field.cursorPosition = Math.max(0, Math.min(cursor, field.length))
     }
+    // @-mentions in groups (#255). Typing @ and a name lists the group's members that
+    // match; picking one types "@Name " and the hub remembers whom, to send a mention.
+    // function(query) -> JSON [{recipient, name}]; function(recipient) -> the name.
+    property bool mentionsAllowed: false
+    property var mentionMatches: function (query) { return "[]" }
+    property var pickMention: function (recipient) { return "" }
+    property var mentionList: []
+    property int mentionIndex: 0
+    // Where the "@" being completed is in the text; -1 when not completing.
+    property int mentionAt: -1
+    readonly property bool mentioning: mentionList.length > 0
+
+    function updateMentions() {
+        const found = composer.mentionsAllowed && !composer.editing
+            ? field.text.substring(0, field.cursorPosition).match(/(^|\s)@([^\s@]{0,30})$/) : null
+        if (found === null) {
+            composer.closeMentions()
+            return
+        }
+        composer.mentionAt = field.cursorPosition - found[2].length - 1
+        composer.mentionList = JSON.parse(composer.mentionMatches(found[2]))
+        composer.mentionIndex = Math.min(composer.mentionIndex, Math.max(0, composer.mentionList.length - 1))
+    }
+    // Esc: closes the list if it shows. Returns whether it did.
+    function closeMentions() {
+        const was = composer.mentioning
+        composer.mentionList = []
+        composer.mentionAt = -1
+        composer.mentionIndex = 0
+        return was
+    }
+    function chooseMention(index) {
+        if (index < 0 || index >= composer.mentionList.length || composer.mentionAt < 0)
+            return
+        const name = composer.pickMention(composer.mentionList[index].recipient)
+        const at = composer.mentionAt
+        composer.closeMentions()
+        if (name.length === 0)
+            return
+        field.remove(at, field.cursorPosition)
+        field.insert(at, "@" + name + " ")
+        field.cursorPosition = at + name.length + 2
+    }
+
     function focusField() { field.forceActiveFocus() }
     readonly property alias text: field.text
     readonly property bool fieldFocused: field.activeFocus
@@ -305,7 +347,7 @@ Rectangle {
     Text {
         id: attachButton
         anchors { left: parent.left; leftMargin: 14; bottom: parent.bottom; bottomMargin: 17 }
-        visible: !composer.editing && composer.filesAllowed
+        visible: !composer.editing
         width: visible ? 24 : 0
         horizontalAlignment: Text.AlignHCenter
         text: "📎"
@@ -343,14 +385,49 @@ Rectangle {
             textFormat: TextArea.PlainText
             font.pixelSize: Theme.fontBody + 1
             selectByMouse: true
-            onTextChanged: if (!composer.editing) composer.draftEdited(text, cursorPosition)
-            onCursorPositionChanged: if (!composer.editing) composer.draftEdited(text, cursorPosition)
+            onTextChanged: {
+                if (!composer.editing)
+                    composer.draftEdited(text, cursorPosition)
+                composer.updateMentions()
+            }
+            onCursorPositionChanged: {
+                if (!composer.editing)
+                    composer.draftEdited(text, cursorPosition)
+                composer.updateMentions()
+            }
 
-            // Up in an empty field: edit our last message.
-            Keys.onUpPressed: (event) => { event.accepted = composer.startEditLast() }
+            // Up in an empty field: edit our last message. With the mention list open,
+            // Up and Down pick in it, and Enter or Tab takes the name.
+            Keys.onUpPressed: (event) => {
+                if (composer.mentioning) {
+                    composer.mentionIndex = Math.max(0, composer.mentionIndex - 1)
+                    event.accepted = true
+                } else {
+                    event.accepted = composer.startEditLast()
+                }
+            }
+            Keys.onDownPressed: (event) => {
+                if (composer.mentioning) {
+                    composer.mentionIndex = Math.min(composer.mentionList.length - 1, composer.mentionIndex + 1)
+                    event.accepted = true
+                } else {
+                    event.accepted = false
+                }
+            }
+            Keys.onTabPressed: (event) => {
+                if (composer.mentioning) {
+                    composer.chooseMention(composer.mentionIndex)
+                    event.accepted = true
+                } else {
+                    event.accepted = false
+                }
+            }
 
             Keys.onReturnPressed: (event) => {
-                if (event.modifiers & Qt.ShiftModifier) {
+                if (composer.mentioning && !(event.modifiers & Qt.ShiftModifier)) {
+                    composer.chooseMention(composer.mentionIndex)
+                    event.accepted = true
+                } else if (event.modifiers & Qt.ShiftModifier) {
                     event.accepted = false
                 } else {
                     composer.submit()
@@ -358,7 +435,10 @@ Rectangle {
                 }
             }
             Keys.onEnterPressed: (event) => {
-                if (event.modifiers & Qt.ShiftModifier) {
+                if (composer.mentioning && !(event.modifiers & Qt.ShiftModifier)) {
+                    composer.chooseMention(composer.mentionIndex)
+                    event.accepted = true
+                } else if (event.modifiers & Qt.ShiftModifier) {
                     event.accepted = false
                 } else {
                     composer.submit()
@@ -414,6 +494,66 @@ Rectangle {
                                           : qsTr("Schedule message…")
                 enabled: !composer.pickedOnce
                 onTriggered: composer.scheduleRequested(field.text)
+            }
+        }
+    }
+
+    // The mention list, above the composer, near the field's left edge.
+    Rectangle {
+        id: mentionPopup
+        visible: composer.mentioning
+        z: 10
+        x: scroll.x
+        anchors.bottom: parent.top
+        anchors.bottomMargin: 4
+        width: 260
+        height: mentionColumn.implicitHeight + 8
+        radius: 8
+        color: Theme.header
+        border.color: Theme.divider
+        Accessible.role: Accessible.List
+        Accessible.name: qsTr("People to mention")
+
+        Column {
+            id: mentionColumn
+            x: 4
+            y: 4
+            width: parent.width - 8
+            Repeater {
+                model: composer.mentionList
+                delegate: Rectangle {
+                    id: mentionRow
+                    required property var modelData
+                    required property int index
+                    width: mentionColumn.width
+                    height: 36
+                    radius: 6
+                    color: index === composer.mentionIndex ? Theme.hover : "transparent"
+                    Accessible.role: Accessible.ListItem
+                    Accessible.name: modelData.name
+                    Accessible.onPressAction: composer.chooseMention(index)
+                    Avatar {
+                        id: mentionAvatar
+                        anchors { left: parent.left; leftMargin: 6; verticalCenter: parent.verticalCenter }
+                        size: 24
+                        initials: mentionRow.modelData.initials
+                        tint: mentionRow.modelData.tint
+                    }
+                    Text {
+                        anchors { left: mentionAvatar.right; leftMargin: 8; right: parent.right; rightMargin: 6; verticalCenter: parent.verticalCenter }
+                        text: mentionRow.modelData.name
+                        color: Theme.text
+                        font.pixelSize: Theme.fontBody
+                        elide: Text.ElideRight
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onEntered: composer.mentionIndex = mentionRow.index
+                        onClicked: composer.chooseMention(mentionRow.index)
+                    }
+                }
             }
         }
     }
