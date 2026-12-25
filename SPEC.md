@@ -151,10 +151,11 @@ How imports work:
   the copy fails. Lunfa then shows the message failed though it arrived, and a retry
   sends it twice. A failed scheduled send says "it may have gone out"; the fix needs a
   presage patch.
-- **Silent sends.** Signal's protocol has no "notify without sound" flag. The only
-  lever is the `urgent=false` delivery hint, which delays the recipient's notification
-  instead of muting it. v1 offers this as **"quiet send"**, with that caveat shown in
-  the UI. No private extensions to the protocol (D4).
+- **Silent sends: not for now (D4, decided).** Signal's protocol has no "notify
+  without sound" flag. The only lever, the `urgent=false` delivery hint, delays the
+  recipient's notification instead of muting it, so Lunfa doesn't offer it. Scheduled
+  sends cover "don't wake them". Quiet sends wait until Signal adds a real flag (#40,
+  Later). No private extensions to the protocol.
 
 ## Voice-to-text and AI (opt-in)
 
@@ -332,7 +333,7 @@ keyring → open database → show UI from the database → connect → drain qu
 - **M2, write.**
   - Send text and attachments, replies, reactions, edits and deletes.
   - Read receipts, typing indicators, disappearing messages and view-once.
-  - Scheduled and quiet sends.
+  - Scheduled sends.
 - **M3, Telegram feel.**
   - The must-haves, first-class search, the account switcher and app lock.
   - Backup import and backup creation.
@@ -401,7 +402,7 @@ The aim is to beat Signal Desktop on all four.
     when one of these happens: more than about three patches, or patches in both
     crates at once; upstream refuses or sits on a change a milestone needs; or an
     upstream bump keeps breaking our patches.
-  - Known patches: our own user agent; `urgent=false` for quiet sends (D4); faro's
+  - Known patches: our own user agent; faro's
     fixes for contact lists from other presage clients and attachment `uploadLength`
     (its D151, D159) when we need them.
 - **D3, public name and app id: name decided 05/12/2026 → Lunfa.**
@@ -412,8 +413,9 @@ The aim is to beat Signal Desktop on all four.
     no domain to buy or renew. It names the `.desktop` file and icon, the Wayland app id,
     notifications' `desktop-entry` hint and the Windows AppUserModelID. Changing it after
     the first release would break pinned launchers and notification settings.
-- **D4, quiet send.** Ship "quiet send" with the `urgent=false` delivery hint and an
-  honest label, or drop silent sends until Signal adds a real flag?
+- **D4, quiet send: decided 25/12/2026 → not until Signal adds a real flag.**
+  `urgent=false` only delays the notification, and it still sounds. Scheduled sends
+  cover the case. #40 moved to Later.
 - **D5, where imported history lives.** presage's store, or Lunfa's app database (M1)?
   Recommended: the app database, with contacts' and groups' keys also written to
   presage's store, as faro does (`research/link-and-sync.md`).
