@@ -960,6 +960,7 @@ pub(crate) async fn rematch<B: Backend>(
         chat: key,
         moved_to: to,
         messages: moved.messages,
+        not_moved: moved.not_moved,
     }
 }
 

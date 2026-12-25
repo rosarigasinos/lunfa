@@ -1333,6 +1333,11 @@ pub enum Event {
         moved_to: Option<ChatId>,
         /// Messages moved (or removed).
         messages: u64,
+        /// Messages left where they were: their author already has a message at every
+        /// millisecond of that second in the new chat (rare). Removing the import still
+        /// removes them.
+        #[serde(default)]
+        not_moved: u64,
     },
     /// Answer to [`Command::CancelTelegramImport`]: the import is stopping, or was not
     /// saving.

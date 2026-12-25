@@ -52,6 +52,9 @@ pub struct RemovedImport {
     pub changed: Vec<ChatId>,
     /// Lunfa-only chats left empty, so removed too.
     pub removed: Vec<ChatId>,
+    /// Messages a move left where they were: their author already has a message at
+    /// every millisecond of that second in the new chat.
+    pub not_moved: u64,
 }
 
 impl AppDb {
@@ -395,8 +398,8 @@ impl AppDb {
         {
             tx.save_local_chat(&to.chat).await?;
         }
-        let rows: Vec<(i64, String, i64, String)> = sqlx::query_as(
-            "SELECT seq, id, from_me, author FROM messages \
+        let rows: Vec<(i64, String, i64, String, i64)> = sqlx::query_as(
+            "SELECT seq, id, from_me, author, sent_at_ms FROM messages \
              WHERE import_batch = ? AND chat = ? AND id LIKE 'tg:%:' || ? || ':%'",
         )
         .bind(batch)
@@ -406,7 +409,7 @@ impl AppDb {
         .await?;
         let in_chat = |id: &str| id.split(':').nth(2) == Some(key);
         let mut newest = 0i64;
-        for (seq, _, from_me, author) in rows.into_iter().filter(|(_, id, ..)| in_chat(id)) {
+        for (seq, _, from_me, author, sent) in rows.into_iter().filter(|(_, id, ..)| in_chat(id)) {
             let Some(to) = to else {
                 sqlx::query("DELETE FROM messages WHERE seq = ?")
                     .bind(seq)
@@ -429,25 +432,33 @@ impl AppDb {
                 tx.save_recipient(&person, &saved.name).await?;
                 person.as_str().to_owned()
             };
-            let done =
-                sqlx::query("UPDATE OR IGNORE messages SET chat = ?, author = ? WHERE seq = ?")
-                    .bind(to.chat.id.as_str())
-                    .bind(&author)
-                    .bind(seq)
-                    .execute(tx.conn())
-                    .await?;
-            if done.rows_affected() == 0 {
-                sqlx::query("DELETE FROM messages WHERE seq = ?")
-                    .bind(seq)
-                    .execute(tx.conn())
-                    .await?;
-            } else {
-                moved.messages += 1;
-                let sent: i64 = sqlx::query_scalar("SELECT sent_at_ms FROM messages WHERE seq = ?")
-                    .bind(seq)
-                    .fetch_one(tx.conn())
-                    .await?;
-                newest = newest.max(sent);
+            // As the commit does: when the author already has a message at that time,
+            // a millisecond later, within the second. Never dropped: if no time is free
+            // it stays where it was.
+            let mut placed = None;
+            for at in
+                (0..=SAME_SECOND_MS).filter_map(|ms| sent.checked_add(i64::try_from(ms).ok()?))
+            {
+                let done = sqlx::query(
+                    "UPDATE OR IGNORE messages SET chat = ?, author = ?, sent_at_ms = ? WHERE seq = ?",
+                )
+                .bind(to.chat.id.as_str())
+                .bind(&author)
+                .bind(at)
+                .bind(seq)
+                .execute(tx.conn())
+                .await?;
+                if done.rows_affected() > 0 {
+                    placed = Some(at);
+                    break;
+                }
+            }
+            match placed {
+                Some(at) => {
+                    moved.messages += 1;
+                    newest = newest.max(at);
+                }
+                None => moved.not_moved += 1,
             }
         }
         match to {
