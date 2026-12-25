@@ -233,6 +233,7 @@ pub async fn dispatch<B: Backend>(
             chat,
             text,
             quote,
+            mentions,
         } => {
             if let Some(refused) = quote.as_ref().and_then(|q| imported_stays(request_id, q)) {
                 return refused;
@@ -242,9 +243,17 @@ pub async fn dispatch<B: Backend>(
             {
                 return refused;
             }
-            let sent = match &quote {
-                Some(quote) => backend.send_reply(&account, &chat, &text, quote).await,
-                None => backend.send_text(&account, &chat, &text).await,
+            if let Err(why) = crate::chat::check_mentions(&text, &mentions) {
+                return invalid(request_id, why.to_owned());
+            }
+            let sent = match (&quote, mentions.is_empty()) {
+                (_, false) => {
+                    backend
+                        .send_with_mentions(&account, &chat, &text, quote.as_ref(), &mentions)
+                        .await
+                }
+                (Some(quote), true) => backend.send_reply(&account, &chat, &text, quote).await,
+                (None, true) => backend.send_text(&account, &chat, &text).await,
             };
             match sent {
                 Ok(message) => Event::MessageSent {
@@ -332,6 +341,19 @@ pub async fn dispatch<B: Backend>(
                 send_read_files(backend, allow, request_id, account, chat, text, read, quote).await
             }
         }
+        Command::ListGroupMembers {
+            request_id,
+            account,
+            chat,
+        } => match backend.group_members(&account, &chat).await {
+            Ok(members) => Event::GroupMembers {
+                request_id,
+                account,
+                chat,
+                members,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
         Command::RetrySend {
             request_id,
             account,

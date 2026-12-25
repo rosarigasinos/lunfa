@@ -103,6 +103,7 @@ fn send(request_id: u64, to: &str) -> Command {
         chat: chat(to),
         text: "hola".into(),
         quote: None,
+        mentions: Vec::new(),
     }
 }
 
@@ -219,6 +220,7 @@ fn files_replies_reactions_and_deletes_for_everyone_go_through_the_list() {
                 chat: chat(to),
                 text: "hola".into(),
                 quote: Some(message.clone()),
+                mentions: Vec::new(),
             },
             Command::React {
                 request_id: RequestId(2),
@@ -313,6 +315,7 @@ fn the_refusal_names_the_chat_but_never_the_text() {
         chat: chat("aci:x"),
         text: "marker-0d5c".into(),
         quote: None,
+        mentions: Vec::new(),
     };
     let Event::Error { message, .. } = run(&backend, &SendAllowList::default(), command) else {
         panic!("expected a refusal");
@@ -335,6 +338,7 @@ fn backends_with_no_server_are_not_guarded() {
         chat: chat(lunfa_core::DEMO_EXAMPLE_CHAT),
         text: "hola".into(),
         quote: None,
+        mentions: Vec::new(),
     };
     let event = rt.block_on(dispatch(
         &demo,

@@ -442,7 +442,7 @@ fn replies_reactions_deletes_and_edits_without_a_linked_account_are_not_found() 
     let chat = ChatId::try_from(convert::NOTE_TO_SELF).unwrap();
     let id = MessageId::try_from("1:x").unwrap();
     let kinds = [
-        block_on(b.send_reply(&account, &chat, "x", &id)).map(|_| ()),
+        block_on(b.send_reply(&account, &chat, "x", &id, &[])).map(|_| ()),
         block_on(b.react(&account, &chat, &id, "👍", false)).map(|_| ()),
         block_on(b.delete_message(&account, &chat, &id, true)),
         block_on(b.delete_message(&account, &chat, &id, false)),

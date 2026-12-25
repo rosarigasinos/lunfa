@@ -13,13 +13,15 @@ use presage::libsignal_service::content::ContentBody;
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage::proto::sync_message::{self, DeleteForMe, delete_for_me};
 use presage::proto::{
-    AddressableMessage, ConversationIdentifier, DataMessage, EditMessage, SyncMessage,
-    addressable_message, conversation_identifier, data_message,
+    AddressableMessage, ConversationIdentifier, DataMessage, EditMessage, GroupContextV2,
+    SyncMessage, addressable_message, conversation_identifier, data_message,
 };
+use presage::store::ContentsStore as _;
 
+use crate::convert::Chat;
 use crate::convert::{self, Changed, RawQuote, Text};
 use crate::live::Handle;
-use crate::send::{Recipient, quote_proto};
+use crate::send::quote_proto;
 use crate::timeline::read_failed;
 use crate::{PresageBackend, mirror, now_ms};
 
@@ -40,7 +42,7 @@ impl PresageBackend {
         emoji: &str,
         remove: bool,
     ) -> Result<Message, BackendError> {
-        let (live, recipient, db) = self.prepare_change(account, chat).await?;
+        let (live, to, db) = self.prepare_change(account, chat).await?;
         let target = target(&live, &db, chat, message).await?;
         if target.message.extras.deleted
             || matches!(
@@ -54,11 +56,10 @@ impl PresageBackend {
         }
         let sent_at_ms = now_ms()?;
         let reaction = reaction_message(&target, emoji, remove, sent_at_ms);
-        live.deliver(account, recipient.to, reaction, sent_at_ms)
-            .await?;
+        Box::pin(live.deliver_in(account, &to, reaction, sent_at_ms)).await?;
         tracing::info!(%account, %chat, remove, "sent a reaction");
         let change = Changed::Reaction {
-            chat: recipient.chat,
+            chat: to,
             target_author: target.author.into(),
             target_sent_at_ms: target.sent_at_ms,
             author: live.me.into(),
@@ -78,7 +79,7 @@ impl PresageBackend {
         message: &MessageId,
         for_everyone: bool,
     ) -> Result<(), BackendError> {
-        let (live, recipient, db) = self.prepare_change(account, chat).await?;
+        let (live, to, db) = self.prepare_change(account, chat).await?;
         let target = target(&live, &db, chat, message).await?;
         let sent_at_ms = now_ms()?;
         if for_everyone {
@@ -89,11 +90,10 @@ impl PresageBackend {
                 "deleted for everyone",
             )?;
             let delete = delete_message(&target, sent_at_ms);
-            live.deliver(account, recipient.to, delete, sent_at_ms)
-                .await?;
+            Box::pin(live.deliver_in(account, &to, delete, sent_at_ms)).await?;
             tracing::info!(%account, %chat, "deleted a message for everyone");
             let change = Changed::Delete {
-                chat: recipient.chat,
+                chat: to,
                 target_sent_at_ms: target.sent_at_ms,
                 author: live.me.into(),
                 sent_at_ms,
@@ -113,7 +113,7 @@ impl PresageBackend {
                 message: target.message.id.clone(),
             });
             self.push_row(account, &db, chat).await;
-            let sync = delete_for_me_sync(&recipient, &target);
+            let sync = delete_for_me_sync(&to, live.me, &target);
             if let Err(err) = live
                 .deliver(account, live.me.into(), sync, sent_at_ms)
                 .await
@@ -134,7 +134,7 @@ impl PresageBackend {
         message: &MessageId,
         text: &str,
     ) -> Result<Message, BackendError> {
-        let (live, recipient, db) = self.prepare_change(account, chat).await?;
+        let (live, to, db) = self.prepare_change(account, chat).await?;
         let target = target(&live, &db, chat, message).await?;
         let sent_at_ms = now_ms()?;
         check_ours(&target.message, sent_at_ms, EDIT_WINDOW_MS, "edited")?;
@@ -148,19 +148,30 @@ impl PresageBackend {
             ));
         }
         let quote = kept_quote(live.me, &target.message);
-        let edit = edit_message(&target, text, quote.as_ref(), sent_at_ms);
-        live.deliver(
-            account,
-            recipient.to,
-            ContentBody::EditMessage(edit),
-            sent_at_ms,
-        )
-        .await?;
+        let mut edit = edit_message(&target, text, quote.as_ref(), sent_at_ms);
+        // An edit in a group names the group inside, as the message it replaces did.
+        if let Chat::Group(key) = to
+            && let Some(data) = edit.data_message.as_mut()
+        {
+            let revision = live
+                .store()
+                .group(key)
+                .await
+                .ok()
+                .flatten()
+                .map(|g| g.revision);
+            data.group_v2 = Some(GroupContextV2 {
+                master_key: Some(key.to_vec()),
+                revision,
+                group_change: None,
+            });
+        }
+        Box::pin(live.deliver_in(account, &to, ContentBody::EditMessage(edit), sent_at_ms)).await?;
         tracing::info!(%account, %chat, "sent an edit");
         let change = Changed::Edit {
             target_sent_at_ms: target.sent_at_ms,
             text: Text {
-                chat: recipient.chat,
+                chat: to,
                 author: live.me.into(),
                 from_me: true,
                 body: text.to_owned(),
@@ -188,15 +199,16 @@ impl PresageBackend {
         &self,
         account: &AccountId,
         chat: &ChatId,
-    ) -> Result<(Handle, Recipient, AppDb), BackendError> {
+    ) -> Result<(Handle, Chat, AppDb), BackendError> {
         let live = self.linked(account).await?;
-        let recipient = live.recipient(chat)?;
+        // Groups too (#255), if we may write there.
+        let to = live.text_chat(chat).await?;
         let db = self.readable_db(account).ok_or_else(|| {
             BackendError::unsupported(
                 "changing messages needs the app database, which is still filling",
             )
         })?;
-        Ok((live, recipient, db))
+        Ok((live, to, db))
     }
 
     /// Reads the changed message back, pushes it and returns it.
@@ -374,12 +386,21 @@ fn edit_message(
 }
 
 /// The sync that tells our other devices we deleted `target` for ourselves.
-fn delete_for_me_sync(recipient: &Recipient, target: &Target) -> SyncMessage {
+fn delete_for_me_sync(chat: &Chat, me: Aci, target: &Target) -> SyncMessage {
+    let identifier = match chat {
+        Chat::NoteToSelf => {
+            conversation_identifier::Identifier::ThreadServiceId(me.service_id_string())
+        }
+        Chat::Direct(person) => {
+            conversation_identifier::Identifier::ThreadServiceId(person.service_id_string())
+        }
+        Chat::Group(key) => conversation_identifier::Identifier::ThreadGroupId(
+            convert::group_identifier(*key).to_vec(),
+        ),
+    };
     let deletes = delete_for_me::MessageDeletes {
         conversation: Some(ConversationIdentifier {
-            identifier: Some(conversation_identifier::Identifier::ThreadServiceId(
-                recipient.to.service_id_string(),
-            )),
+            identifier: Some(identifier),
         }),
         messages: vec![AddressableMessage {
             author: Some(addressable_message::Author::AuthorServiceId(
@@ -556,11 +577,7 @@ mod tests {
     #[test]
     fn a_delete_for_us_names_the_chat_and_the_message() {
         let theirs = target(false);
-        let recipient = Recipient {
-            to: aci(THEM).into(),
-            chat: Chat::Direct(aci(THEM).into()),
-        };
-        let sync = delete_for_me_sync(&recipient, &theirs);
+        let sync = delete_for_me_sync(&Chat::Direct(aci(THEM).into()), aci(ME), &theirs);
         let Some(sync_message::Content::DeleteForMe(delete)) = sync.content else {
             panic!("{sync:?}");
         };

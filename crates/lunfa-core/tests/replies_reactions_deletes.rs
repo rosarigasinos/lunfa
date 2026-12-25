@@ -92,6 +92,7 @@ fn reply(text: &str, quote: &MessageId) -> Command {
         chat: example_chat(),
         text: text.to_owned(),
         quote: Some(quote.clone()),
+        mentions: Vec::new(),
     }
 }
 

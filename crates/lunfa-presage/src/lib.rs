@@ -273,7 +273,7 @@ impl Backend for PresageBackend {
         chat: &ChatId,
         text: &str,
     ) -> Result<Message, BackendError> {
-        Box::pin(self.send(account, chat, text)).await
+        Box::pin(self.send(account, chat, text, &[])).await
     }
 
     async fn send_reply(
@@ -283,7 +283,42 @@ impl Backend for PresageBackend {
         text: &str,
         quote: &MessageId,
     ) -> Result<Message, BackendError> {
-        Box::pin(PresageBackend::send_reply(self, account, chat, text, quote)).await
+        Box::pin(PresageBackend::send_reply(
+            self,
+            account,
+            chat,
+            text,
+            quote,
+            &[],
+        ))
+        .await
+    }
+
+    async fn group_members(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<Vec<lunfa_core::GroupMember>, BackendError> {
+        Box::pin(self.list_group_members(account, chat)).await
+    }
+
+    async fn send_with_mentions(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<&MessageId>,
+        mentions: &[lunfa_core::OutgoingMention],
+    ) -> Result<Message, BackendError> {
+        match quote {
+            Some(quote) => {
+                Box::pin(PresageBackend::send_reply(
+                    self, account, chat, text, quote, mentions,
+                ))
+                .await
+            }
+            None => Box::pin(self.send(account, chat, text, mentions)).await,
+        }
     }
 
     async fn send_files(

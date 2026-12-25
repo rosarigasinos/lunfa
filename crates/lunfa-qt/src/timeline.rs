@@ -1005,6 +1005,7 @@ pub(crate) mod tests {
             length: 1,
             name: "Ana".into(),
             is_me: false,
+            recipient: None,
         }];
         let row = decorate(&CLOCK, true, &m, None);
         let extras: serde_json::Value = serde_json::from_str(&row.extras).unwrap();
@@ -1026,6 +1027,7 @@ pub(crate) mod tests {
             length: 1,
             name: "You <3".into(),
             is_me: true,
+            recipient: None,
         }];
         let row = decorate(&CLOCK, true, &m, None);
         let extras: serde_json::Value = serde_json::from_str(&row.extras).unwrap();

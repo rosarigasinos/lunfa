@@ -516,6 +516,10 @@ impl UiHub {
                 }
             }
             // The UI doesn't send edits yet (#41); the pushed MessageUpdated redraws it.
+            // The mention picker isn't built yet (#255, part 3).
+            Event::GroupMembers { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
             Event::MessageEdited {
                 request_id,
                 account,

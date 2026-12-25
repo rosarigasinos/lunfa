@@ -178,3 +178,115 @@ fn a_message_deleted_for_everyone_is_never_sent_again() {
         "{retry:?}"
     );
 }
+
+#[test]
+fn a_group_lists_its_members_and_a_text_mentions_one() {
+    let backend = FakeBackend::demo_static_two_accounts();
+    let Event::GroupMembers { members, .. } = run(
+        &backend,
+        json!({"type": "list_group_members", "request_id": 1, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP}),
+    ) else {
+        panic!("no members");
+    };
+    let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["Ana", "Martín", "Lucía"]);
+    let martin = members.get(1).unwrap().recipient.to_string();
+    assert_eq!(martin, "chat-martin");
+
+    let sent = run(
+        &backend,
+        json!({"type": "send_text", "request_id": 2, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP,
+               "text": "\u{FFFC} ¿traés carbón?", "mentions": [{"start": 0, "length": 1, "recipient": martin}]}),
+    );
+    let Event::MessageSent { message, .. } = sent else {
+        panic!("not sent: {sent:?}");
+    };
+    let [mention] = message.extras.mentions.as_slice() else {
+        panic!("one mention");
+    };
+    assert_eq!(mention.name, "Martín");
+    assert_eq!(
+        mention.recipient.as_ref().map(ToString::to_string),
+        Some(martin)
+    );
+}
+
+#[test]
+fn mentions_must_cover_a_placeholder_and_go_only_to_groups() {
+    let backend = FakeBackend::demo_static_two_accounts();
+    let send = |chat: &str, text: &str, start: u32| {
+        run(
+            &backend,
+            json!({"type": "send_text", "request_id": 1, "account": DEMO_ACCOUNT, "chat": chat,
+                   "text": text, "mentions": [{"start": start, "length": 1, "recipient": "chat-martin"}]}),
+        )
+    };
+    let code = |event: Event| match event {
+        Event::Error { code, .. } => Some(code),
+        _ => None,
+    };
+    assert_eq!(
+        code(send(OPEN_GROUP, "sin marca", 0)),
+        Some(ErrorCode::InvalidCommand)
+    );
+    assert_eq!(
+        code(send(OPEN_GROUP, "\u{FFFC}", 5)),
+        Some(ErrorCode::InvalidCommand)
+    );
+    assert_eq!(
+        code(send(lunfa_core::DEMO_EXAMPLE_CHAT, "\u{FFFC}", 0)),
+        Some(ErrorCode::NotAllowed)
+    );
+    assert_eq!(
+        code(run(
+            &backend,
+            json!({"type": "list_group_members", "request_id": 2, "account": DEMO_ACCOUNT, "chat": lunfa_core::DEMO_EXAMPLE_CHAT}),
+        )),
+        Some(ErrorCode::NotAllowed)
+    );
+}
+
+#[test]
+fn an_edited_message_is_never_sent_again_with_its_old_text() {
+    use lunfa_core::DEMO_RETRY_MESSAGE;
+    let backend = FakeBackend::demo_static_two_accounts();
+    let edited = run(
+        &backend,
+        json!({"type": "edit_text", "request_id": 1, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP, "message": DEMO_RETRY_MESSAGE, "text": "Yo no voy"}),
+    );
+    assert!(!matches!(edited, Event::Error { .. }), "{edited:?}");
+    let retry = run(
+        &backend,
+        json!({"type": "retry_send", "request_id": 2, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP, "message": DEMO_RETRY_MESSAGE}),
+    );
+    assert!(
+        matches!(
+            &retry,
+            Event::Error {
+                code: ErrorCode::NotAllowed,
+                ..
+            }
+        ),
+        "{retry:?}"
+    );
+}
+
+#[test]
+fn only_members_can_be_mentioned() {
+    let backend = FakeBackend::demo_static_two_accounts();
+    let sent = run(
+        &backend,
+        json!({"type": "send_text", "request_id": 1, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP,
+               "text": "\u{FFFC} hola", "mentions": [{"start": 0, "length": 1, "recipient": "chat-sofia"}]}),
+    );
+    assert!(
+        matches!(
+            &sent,
+            Event::Error {
+                code: ErrorCode::NotAllowed,
+                ..
+            }
+        ),
+        "{sent:?}"
+    );
+}
