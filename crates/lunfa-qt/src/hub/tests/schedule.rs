@@ -125,6 +125,7 @@ fn with_missed() -> FakeBackend {
         id: ScheduleId::try_from("missed-1").unwrap(),
         chat: ChatId::try_from(CHAT).unwrap(),
         text: String::from("Feliz cumple"),
+        files: Vec::new(),
         quote: None,
         send_at_ms: DEMO_STATIC_NOW_MS - 3_600_000,
         state: ScheduleState::Missed,
@@ -152,5 +153,70 @@ fn a_missed_schedule_is_reported_once_and_marked() {
     assert_eq!(rig.hub.chat_scheduled_attention, 1);
     let rows: serde_json::Value = serde_json::from_str(&rig.hub.chat_scheduled).unwrap_or_default();
     assert_eq!(rows[0]["state"], "missed");
+    rig.finish();
+}
+
+#[test]
+fn picked_files_are_scheduled_with_an_empty_caption_and_listed() {
+    let mut rig = open_ana();
+    // A file URL as the file dialog gives it, on Windows too (`file:///C:/...`).
+    let (dir, url) = super::files::temp_file("plan.pdf", 2048);
+    rig.hub.add_files(url);
+    assert!(
+        rig.hub
+            .schedule_send(String::new(), "2099-01-01".into(), 20, 0),
+        "files alone are enough"
+    );
+    assert_eq!(rig.hub.picked_files, "[]", "the composer is free at once");
+    rig.settle();
+    assert_eq!(rig.hub.last_error, "");
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(&rig.hub.chat_scheduled).unwrap_or_default();
+    let row = rows
+        .iter()
+        .find(|r| r["files"] != "")
+        .unwrap_or_else(|| panic!("no row with files: {rows:?}"));
+    assert_eq!(row["files"], "📎 plan.pdf · 2.0 KB");
+    assert_eq!(row["text"], "");
+    // The caption may stay empty in an edit: there are files to send.
+    let key = row["key"].as_str().unwrap().to_owned();
+    assert!(
+        rig.hub
+            .edit_scheduled(key, String::new(), "2099-01-02".into(), 9, 0)
+    );
+    rig.settle();
+    assert_eq!(rig.hub.last_error, "");
+    let _ = std::fs::remove_dir_all(dir);
+    rig.finish();
+}
+
+#[test]
+fn a_view_once_photo_is_not_scheduled() {
+    let mut rig = open_ana();
+    let (dir, url) = super::files::temp_file("beach.jpg", 2048);
+    rig.hub.add_files(url);
+    rig.hub.set_view_once(true);
+    assert!(
+        rig.hub.picked_once,
+        "a photo in a one-to-one chat can go view-once"
+    );
+    assert!(
+        !rig.hub
+            .schedule_send(String::new(), "2099-01-01".into(), 20, 0)
+    );
+    assert!(
+        rig.hub.last_error.contains("view-once"),
+        "{}",
+        rig.hub.last_error
+    );
+    assert_ne!(rig.hub.picked_files, "[]", "the photo stays picked");
+    rig.hub.set_view_once(false);
+    assert!(
+        rig.hub
+            .schedule_send(String::new(), "2099-01-01".into(), 20, 0),
+        "with view-once off it goes as a kept photo"
+    );
+    rig.settle();
+    let _ = std::fs::remove_dir_all(dir);
     rig.finish();
 }

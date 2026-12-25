@@ -138,7 +138,7 @@ impl SrgbTable {
 }
 
 /// An uncompressed 24-bit BMP of `pixels` (RGB, top row first).
-fn bmp(width: u32, height: u32, pixels: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn bmp(width: u32, height: u32, pixels: &[u8]) -> Option<Vec<u8>> {
     let row = width.checked_mul(3)?;
     let padded = row.checked_add(3)? / 4 * 4;
     let data = padded.checked_mul(height)?;
@@ -172,7 +172,7 @@ fn bmp(width: u32, height: u32, pixels: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Standard base64 with padding (RFC 4648, section 4).
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let sextet = |n: u32, shift: u32| {
         let index = usize::try_from((n >> shift) & 63).unwrap_or(0);
