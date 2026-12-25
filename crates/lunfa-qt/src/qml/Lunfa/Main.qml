@@ -223,6 +223,63 @@ ApplicationWindow {
                 }
             }
 
+            // A video (#237). Loaded only when one opens, so a Qt without Qt Multimedia
+            // loses the video viewer, not the window: the note below says what's missing.
+            Loader {
+                id: videoLoader
+                anchors.fill: parent
+                z: 11
+                active: window.hub.videoOpen
+                source: "VideoViewer.qml"
+                onLoaded: item.forceActiveFocus()
+            }
+            Binding {
+                target: videoLoader.item
+                property: "open"
+                value: window.hub.videoOpen
+                when: videoLoader.status === Loader.Ready
+            }
+            Binding {
+                target: videoLoader.item
+                property: "source"
+                value: window.hub.videoSource
+                when: videoLoader.status === Loader.Ready
+            }
+            Binding {
+                target: videoLoader.item
+                property: "problem"
+                value: window.hub.videoProblem
+                when: videoLoader.status === Loader.Ready
+            }
+            Connections {
+                target: videoLoader.item
+                ignoreUnknownSignals: true
+                function onCloseRequested() { window.hub.closeVideo() }
+            }
+            Rectangle {
+                anchors.fill: parent
+                z: 11
+                visible: window.hub.videoOpen && videoLoader.status === Loader.Error
+                color: "#f0000000"
+                focus: visible
+                Keys.onEscapePressed: window.hub.closeVideo()
+
+                Text {
+                    anchors.centerIn: parent
+                    width: Math.min(parent.width - 80, implicitWidth)
+                    text: qsTr("Playing videos needs Qt Multimedia with its FFmpeg backend, and this Qt has none. On Arch Linux that's the qt6-multimedia-ffmpeg package.")
+                    color: "white"
+                    wrapMode: Text.Wrap
+                    horizontalAlignment: Text.AlignHCenter
+                    font.pixelSize: Theme.fontBody
+                }
+                // a11y: backdrop (Esc closes it)
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: window.hub.closeVideo()
+                }
+            }
+
             // 📎: pick files to send in the open chat (#35).
             FileDialog {
                 id: attachDialog
@@ -559,6 +616,7 @@ ApplicationWindow {
         chatList: chatList
         conversation: conversation
         viewer: viewer
+        video: videoLoader
         settingsScreen: settingsScreen
         shortcutsSheet: shortcutsSheet
         path: window.screenshotPath

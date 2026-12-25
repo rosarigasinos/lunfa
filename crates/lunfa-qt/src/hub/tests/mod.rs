@@ -360,4 +360,5 @@ mod schedule;
 mod shortcuts;
 mod startup;
 mod typing;
+mod video;
 mod voice;

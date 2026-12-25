@@ -25,3 +25,4 @@ SettingsScreen 1.0 SettingsScreen.qml
 ShortcutsSheet 1.0 ShortcutsSheet.qml
 StartupScreen 1.0 StartupScreen.qml
 singleton Theme 1.0 Theme.qml
+VideoViewer 1.0 VideoViewer.qml

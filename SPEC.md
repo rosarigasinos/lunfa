@@ -316,6 +316,10 @@ keyring → open database → show UI from the database → connect → drain qu
 - **macOS:** a notarised DMG.
 - **Windows:** an MSIX through the Microsoft Store.
 - One CI pipeline builds every target on each tag, so nobody compiles locally.
+- **Qt Multimedia ships with the app** for videos (#237, Nico 25/12/2026): its FFmpeg
+  backend (LGPL, part of Qt's packages) plays H.264 and AAC on every OS. Arch needs
+  `qt6-multimedia-ffmpeg`; the bundles carry it (deployqt). Without it only the video
+  viewer is missing, never the window.
 
 ## Milestones
 

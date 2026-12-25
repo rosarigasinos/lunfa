@@ -16,6 +16,8 @@ Item {
     required property var chatList
     required property var conversation
     required property var viewer
+    // The video viewer's Loader (Main.qml).
+    required property var video
     required property var settingsScreen
     required property var shortcutsSheet
     // Empty: not a screenshot run, and nothing here runs.
@@ -67,6 +69,12 @@ Item {
             const parts = arg.split("/")
             run.appWindow.hub.openPicture(parts[0], parts[1] || "")
             pictureCheck.start()
+        },
+        // `--screenshot-video`: play the demo's clip, and fail unless it plays past 1 s
+        // (#237): proves Qt Multimedia and its FFmpeg backend decode H.264 and AAC here.
+        "video": (arg) => {
+            run.appWindow.hub.openDemoVideo()
+            videoCheck.start()
         },
     })
 
@@ -132,6 +140,32 @@ Item {
     }
 
     // Screenshot runs with a picture open: wait for the whole picture, then take the shot.
+    // `--screenshot-video`: wait until the clip has played a second, then pause it there.
+    Timer {
+        id: videoCheck
+        property int tries: 0
+        interval: 200
+        repeat: true
+        onTriggered: {
+            const v = run.video.item
+            const why = run.video.status === Loader.Error ? "VideoViewer.qml did not load (no Qt Multimedia?)"
+                : v === null ? ""
+                : v.problem.length > 0 ? v.problem
+                : v.playerError.length > 0 ? v.playerError
+                : ""
+            if (v !== null && v.playedMs >= 1000) {
+                stop()
+                v.togglePlay()
+                Qt.callLater(run.takeScreenshot)
+            } else if (why.length > 0 || ++tries > 75) {
+                stop()
+                console.error("the video did not play: " + (why.length > 0 ? why : "still at "
+                              + (v !== null ? v.playedMs : 0) + " ms after 15 s"))
+                Qt.exit(1)
+            }
+        }
+    }
+
     Timer {
         id: pictureCheck
         property int tries: 0
