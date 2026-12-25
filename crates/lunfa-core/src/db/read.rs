@@ -596,6 +596,29 @@ impl AppDb {
                 }
             }
         }
+        // Group calls (#32): whether each is running, and when it ended.
+        let call_rows = sqlx::query(
+            "SELECT m.seq, m.sent_at_ms, g.state, g.ended_at_ms \
+             FROM group_calls g JOIN messages m ON m.id = g.message \
+             WHERE m.seq IN (SELECT value FROM json_each(?))",
+        )
+        .bind(&seq_list)
+        .fetch_all(&mut *conn)
+        .await?;
+        for row in &call_rows {
+            let seq: i64 = row.try_get("seq")?;
+            let index = seqs.iter().position(|s| *s == seq);
+            if let Some(target) = index.and_then(|i| messages.get_mut(i)) {
+                let state: String = row.try_get("state")?;
+                target.extras.call_active = state == "active";
+                let ended: Option<i64> = row.try_get("ended_at_ms")?;
+                if let Some(ended) = ended {
+                    let ended = to_u64(ended, "group_calls.ended_at_ms")?;
+                    target.extras.call_ended_at_ms = Some(ended);
+                    target.text = crate::chat::group_call_ended_text(target.sent_at_ms, ended);
+                }
+            }
+        }
         Ok((messages, more))
     }
 }
@@ -757,6 +780,8 @@ fn extras(row: &SqliteRow, me: Option<&str>) -> Result<MessageExtras, DbError> {
         view_once: row.try_get("view_once")?,
         viewed: row.try_get("viewed")?,
         group_delivery: None,
+        call_active: false,
+        call_ended_at_ms: None,
         imported_from: imported_from(&row.try_get::<String, _>("id")?),
     })
 }

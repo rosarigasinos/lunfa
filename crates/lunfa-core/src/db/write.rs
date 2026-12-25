@@ -1104,8 +1104,8 @@ impl AppDb {
         message: &MessageId,
     ) -> Result<bool, DbError> {
         sqlx::query(
-            "INSERT INTO group_calls (chat, era, call_id, message) VALUES (?, ?, ?, ?) \
-             ON CONFLICT (chat, era) DO NOTHING",
+            "INSERT INTO group_calls (chat, era, call_id, message, state) \
+             VALUES (?, ?, ?, ?, 'unknown') ON CONFLICT (chat, era) DO NOTHING",
         )
         .bind(chat.as_str())
         .bind(era)
@@ -1115,6 +1115,116 @@ impl AppDb {
         .await?;
         Ok(self.group_call(chat, era).await?.as_ref() == Some(message))
     }
+
+    /// The group calls whose end we haven't seen yet (#32): running, or not asked about
+    /// yet. Oldest first.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read, [`DbError::Corrupt`] for a bad row.
+    pub async fn open_group_calls(&self) -> Result<Vec<OpenGroupCall>, DbError> {
+        let rows: Vec<(String, String, String, String, i64)> = sqlx::query_as(
+            "SELECT g.chat, g.era, g.message, g.state, m.sent_at_ms \
+             FROM group_calls g JOIN messages m ON m.id = g.message \
+             WHERE g.state IN ('unknown', 'active') ORDER BY m.sent_at_ms",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(chat, era, message, state, sent)| {
+                Ok(OpenGroupCall {
+                    chat: ChatId::try_from(chat)
+                        .map_err(|_| super::read::corrupt("group_calls.chat"))?,
+                    era,
+                    message: MessageId::try_from(message)
+                        .map_err(|_| super::read::corrupt("group_calls.message"))?,
+                    active: state == "active",
+                    started_at_ms: u64::try_from(sent)
+                        .map_err(|_| super::read::corrupt("messages.sent_at_ms"))?,
+                })
+            })
+            .collect()
+    }
+
+    /// Keeps what Signal's calling server said about the group call with era `era` in
+    /// `chat` (#32): still running, or ended. `ended_at_ms` is when we saw it end, if we
+    /// did: its row's text then says how long it lasted. Returns the call's row if
+    /// anything changed.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written.
+    pub async fn set_group_call_state(
+        &self,
+        chat: &ChatId,
+        era: &str,
+        running: GroupCallState,
+    ) -> Result<Option<MessageId>, DbError> {
+        let (state, ended) = match running {
+            GroupCallState::Active => ("active", None),
+            GroupCallState::Ended { at_ms } => ("ended", at_ms),
+        };
+        let ended = ended.map(|at| i64::try_from(at).unwrap_or(i64::MAX));
+        let mut tx = self.pool.begin().await?;
+        let row: Option<(String, i64)> = sqlx::query_as(
+            "UPDATE group_calls SET state = ?, ended_at_ms = ? \
+             WHERE chat = ? AND era = ? AND state IS NOT ? \
+             RETURNING message, (SELECT sent_at_ms FROM messages WHERE id = message)",
+        )
+        .bind(state)
+        .bind(ended)
+        .bind(chat.as_str())
+        .bind(era)
+        .bind(state)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((message, started)) = row else {
+            return Ok(None);
+        };
+        // The chat list shows the newest row's body: say there that it ended, too.
+        if let Some(ended) = ended {
+            let text = crate::chat::group_call_ended_text(
+                u64::try_from(started).unwrap_or(0),
+                u64::try_from(ended).unwrap_or(0),
+            );
+            sqlx::query("UPDATE messages SET body = ? WHERE id = ?")
+                .bind(text)
+                .bind(&message)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        MessageId::try_from(message)
+            .map(Some)
+            .map_err(|_| super::read::corrupt("group_calls.message"))
+    }
+}
+
+/// A group call whose end we haven't seen ([`AppDb::open_group_calls`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenGroupCall {
+    /// The group's chat.
+    pub chat: ChatId,
+    /// The call's era, as the calling server names it.
+    pub era: String,
+    /// The call's row.
+    pub message: MessageId,
+    /// Whether the calling server said it was running; `false` if not asked yet.
+    pub active: bool,
+    /// When its row was sent: about when the call started.
+    pub started_at_ms: u64,
+}
+
+/// What the calling server said about a group call ([`AppDb::set_group_call_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupCallState {
+    /// It is running.
+    Active,
+    /// It ended, at `at_ms` if we saw when (else it ended while we weren't looking).
+    Ended {
+        /// When we saw it end.
+        at_ms: Option<u64>,
+    },
 }
 
 /// Keeps a reaction (or removal) for `message` if the message is not saved yet.
