@@ -369,7 +369,11 @@ impl UnreadLine {
             return;
         }
         for message in messages {
-            if message.from_me {
+            // What the unread count leaves out: ours, centred lines and imported history.
+            if message.from_me
+                || !message.extras.kind.counts_as_unread()
+                || message.extras.imported_from.is_some()
+            {
                 continue;
             }
             self.seen = self.seen.saturating_add(1);
@@ -1472,6 +1476,18 @@ pub(crate) mod tests {
         assert_eq!(lines(&model), [("m2", "2 unread messages")]);
         play(&mut model, t.show_latest(&CLOCK, history(5), false));
         assert_eq!(lines(&model), [("m2", "2 unread messages")]);
+    }
+
+    #[test]
+    fn the_unread_line_skips_calls_and_imported_history_as_the_count_does() {
+        let (mut t, mut model) = opened_unread(1);
+        let mut call = msg("m1", Some("Ana"), NOW - 2 * MIN);
+        call.extras.kind = MessageKind::Call;
+        let mut imported = msg("m2", Some("Ana"), NOW - MIN);
+        imported.extras.imported_from = Some(String::from("telegram"));
+        let page = vec![msg("m0", Some("Ana"), NOW - 3 * MIN), call, imported];
+        play(&mut model, t.show_latest(&CLOCK, page, false));
+        assert_eq!(lines(&model), [("m0", "1 unread message")]);
     }
 
     #[test]

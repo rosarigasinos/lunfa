@@ -186,14 +186,18 @@ fn a_message_becomes_an_app_database_row_with_a_stable_id() {
         ChatId::try_from("aci:ana").unwrap(),
         RecipientId::try_from("aci:ana").unwrap(),
     );
-    assert_eq!(row.id.as_str(), "tg:2001:3");
+    assert_eq!(row.id.as_str(), "tg:1000:2001:3");
     assert_eq!(row.body, None);
     assert_eq!(row.sent_at_ms, 1_614_834_400_000);
     assert_eq!(row.attachments.len(), 1);
     assert_eq!(row.attachments[0].state, AttachmentState::NotDownloaded);
     assert_eq!(row.attachments[0].pointer, None);
     // A newer export of the same chat gives the same id.
-    assert_eq!(telegram_message_id(-1_001_234, 7).as_str(), "tg:-1001234:7");
+    assert_eq!(
+        telegram_message_id(Some(1000), -1_001_234, 7).as_str(),
+        "tg:1000:-1001234:7"
+    );
+    assert_eq!(telegram_message_id(None, 5, 7).as_str(), "tg:_:5:7");
 }
 
 #[test]
@@ -214,6 +218,8 @@ fn a_single_chat_export_and_an_old_export_without_unix_times_read_too() {
     // isn't us, whoever else wrote is.
     assert!(!chat.messages[0].from_me);
     assert!(chat.messages[1].from_me);
+    // Our own message says who exported it, for the ids.
+    assert_eq!(chat.owner, Some(9));
     // Read as UTC.
     assert_eq!(chat.messages[0].sent_at_ms, 1_614_834_367_000);
 }
