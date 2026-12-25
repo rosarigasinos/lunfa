@@ -579,6 +579,7 @@ pub(super) fn send_text(hub: &mut UiHub, text: String) -> bool {
         chat,
         text: text.to_owned(),
         quote,
+        mentions: Vec::new(),
     });
     true
 }

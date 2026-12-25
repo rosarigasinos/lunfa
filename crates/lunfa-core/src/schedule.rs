@@ -605,6 +605,7 @@ async fn send_one<B: Backend>(
         chat: send.chat.clone(),
         text: send.text.clone(),
         quote: send.quote.clone(),
+        mentions: Vec::new(),
     };
     dispatch(backend, allow, command, &mut |_| {}).await
 }

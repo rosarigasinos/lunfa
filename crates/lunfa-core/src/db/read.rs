@@ -558,6 +558,7 @@ impl AppDb {
                     length: range("length")?,
                     name: name_or_unknown(row)?,
                     is_me: me == Some(recipient.as_str()),
+                    recipient: ChatId::try_from(recipient).ok(),
                 });
             }
         }

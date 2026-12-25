@@ -2469,6 +2469,7 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
                 length: 1,
                 name: "You".to_owned(),
                 is_me: true,
+                recipient: None,
             }];
         })
         .say(Some("Martín"), "La mía está rota 😬", ago(24))

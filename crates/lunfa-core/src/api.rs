@@ -278,6 +278,10 @@ pub enum Command {
         /// it as `extras.quote`. A message not in the chat answers `not_found`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quote: Option<MessageId>,
+        /// @mentions in a group (#255): each covers one U+FFFC in `text`. A range outside
+        /// the text, or ranges that overlap, answer `invalid`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentions: Vec<crate::chat::OutgoingMention>,
     },
     /// Send files the person picked, as one message with an optional caption, like
     /// Signal (several pictures make an album). The answer is [`Event::MessageSent`] at
@@ -1901,6 +1905,7 @@ impl CommandKind {
                 chat: example_chat(),
                 text: "hola".to_owned(),
                 quote: Some(MessageId::new_unchecked(crate::fake::DEMO_EXAMPLE_MESSAGE)),
+                mentions: Vec::new(),
             },
             Self::SendFiles => Command::SendFiles {
                 request_id,

@@ -541,6 +541,28 @@ pub trait Backend {
         Ok(())
     }
 
+    /// Sends a text with @mentions (#255), replying to `quote` if given. The core has
+    /// checked the ranges ([`check_mentions`](crate::chat::check_mentions)) and the send
+    /// allow-list. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::send_text`]; [`BackendErrorKind::NotFound`] for a mentioned person
+    /// the backend doesn't know.
+    async fn send_with_mentions(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<&MessageId>,
+        mentions: &[crate::chat::OutgoingMention],
+    ) -> Result<Message, BackendError> {
+        let _ = (account, chat, text, quote, mentions);
+        Err(BackendError::unsupported(
+            "this backend can't send mentions yet",
+        ))
+    }
+
     /// Sends our group message `message` again to the members it missed (#255), and
     /// returns it with its [`group_delivery`](crate::MessageExtras::group_delivery) as it
     /// is now (also pushed as [`Update::MessageUpdated`]). Same message and time, so it

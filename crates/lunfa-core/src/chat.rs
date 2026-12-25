@@ -476,6 +476,48 @@ pub struct Mention {
     pub name: String,
     /// True when it mentions us: highlight it, and it may notify in a muted chat.
     pub is_me: bool,
+    /// Who, as the id of their one-to-one chat (#255), the same id
+    /// [`OutgoingMention::recipient`] takes. Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<ChatId>,
+}
+
+/// Checks `mentions` against `text`: each range inside it and covering U+FFFC, sorted
+/// and apart (#255).
+///
+/// # Errors
+///
+/// What is wrong, for an `invalid` answer.
+pub fn check_mentions(text: &str, mentions: &[OutgoingMention]) -> Result<(), &'static str> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut end = 0u32;
+    for mention in mentions {
+        if mention.start < end {
+            return Err("mentions must be in order and must not overlap");
+        }
+        let start = usize::try_from(mention.start).unwrap_or(usize::MAX);
+        let stop = start.saturating_add(usize::try_from(mention.length).unwrap_or(usize::MAX));
+        match units.get(start..stop) {
+            Some(range) if !range.is_empty() && range.contains(&0xFFFC) => {}
+            _ => return Err("each mention must cover a U+FFFC inside the text"),
+        }
+        end = mention.start.saturating_add(mention.length);
+    }
+    Ok(())
+}
+
+/// An @mention in a text we send (#255), as [`Command::SendText`](crate::Command::SendText)
+/// takes it. The text holds one U+FFFC (`\u{FFFC}`) where each mention goes, as Signal
+/// sends it; the range covers it, in UTF-16 code units like [`Mention`]'s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutgoingMention {
+    /// Where it starts in the text, in UTF-16 code units.
+    pub start: u32,
+    /// How long it is, in UTF-16 code units (1, for its U+FFFC).
+    pub length: u32,
+    /// Who: the id of their one-to-one chat, as [`Mention::recipient`] and
+    /// `list_group_members` give it.
+    pub recipient: ChatId,
 }
 
 /// Whether an attachment's bytes are on this device yet.
@@ -719,6 +761,7 @@ mod tests {
                     length: 1,
                     name: "Martín".into(),
                     is_me: false,
+                    recipient: None,
                 }],
                 ..MessageExtras::default()
             },

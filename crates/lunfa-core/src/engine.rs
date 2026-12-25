@@ -224,15 +224,24 @@ pub async fn dispatch<B: Backend>(
             chat,
             text,
             quote,
+            mentions,
         } => {
             if let Some(refused) =
                 check_outgoing(backend, allow, request_id, &account, &chat, &text).await
             {
                 return refused;
             }
-            let sent = match &quote {
-                Some(quote) => backend.send_reply(&account, &chat, &text, quote).await,
-                None => backend.send_text(&account, &chat, &text).await,
+            if let Err(why) = crate::chat::check_mentions(&text, &mentions) {
+                return invalid(request_id, why.to_owned());
+            }
+            let sent = match (&quote, mentions.is_empty()) {
+                (_, false) => {
+                    backend
+                        .send_with_mentions(&account, &chat, &text, quote.as_ref(), &mentions)
+                        .await
+                }
+                (Some(quote), true) => backend.send_reply(&account, &chat, &text, quote).await,
+                (None, true) => backend.send_text(&account, &chat, &text).await,
             };
             match sent {
                 Ok(message) => Event::MessageSent {
