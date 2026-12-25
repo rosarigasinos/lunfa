@@ -31,8 +31,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use lunfa_core::db::{
-    AppDb, Batch, DbError, NewAttachment, NewChat, NewExtras, NewMention, NewMessage, NewQuote,
-    RecipientId, Saved,
+    AppDb, Batch, Consent, DbError, NewAttachment, NewChat, NewExtras, NewMention, NewMessage,
+    NewQuote, RecipientId, Saved,
 };
 use lunfa_core::{AttachmentState, ChatId, ChatKind, MessageKind, MessageStatus};
 use presage::libsignal_service::protocol::{Aci, Pni, ServiceId};
@@ -204,12 +204,43 @@ impl Importer<'_> {
         }
     }
 
+    /// Keeps whether the phone had accepted (shared its profile with, or has in its
+    /// address book) or blocked this person (#208). Neither is kept as nothing: a request unless we wrote to them.
+    async fn consent(
+        &mut self,
+        id: ServiceId,
+        contact: &proto::Contact,
+    ) -> Result<(), ImportError> {
+        // Someone in the phone's address book counts as accepted, as on Android.
+        let in_contacts = [
+            &contact.system_given_name,
+            &contact.system_family_name,
+            &contact.system_nickname,
+        ]
+        .iter()
+        .any(|name| !name.trim().is_empty());
+        let consent = Consent {
+            accepted: contact.profile_sharing || in_contacts,
+            blocked: contact.blocked,
+        };
+        if consent == Consent::default() {
+            return Ok(());
+        }
+        if let Some(chat) = Chat::Direct(id).id() {
+            self.batch().await?.set_consent(&chat, consent).await?;
+        }
+        Ok(())
+    }
+
     async fn recipient(&mut self, recipient: proto::Recipient) -> Result<(), ImportError> {
         use proto::recipient::Destination;
         let who = match recipient.destination {
             Some(Destination::SelfRecipient(_)) => Who::Me,
             Some(Destination::Contact(contact)) => match service_id(&contact) {
-                Some(id) => Who::Person(id, contact_name(&contact)),
+                Some(id) => {
+                    self.consent(id, &contact).await?;
+                    Who::Person(id, contact_name(&contact))
+                }
                 None => Who::Other,
             },
             Some(Destination::Group(group)) => match <[u8; 32]>::try_from(group.master_key) {
@@ -253,6 +284,19 @@ impl Importer<'_> {
         // there, which leaves whatever this device knows.
         if let Some(until) = chat.mute_until_ms.filter(|ms| *ms > 0) {
             self.batch().await?.set_muted(&id, Some(until)).await?;
+        }
+        // The timer at its version (#38), so our first sends keep it: presage's store
+        // takes it from here before each send ([`crate::timers::reconcile`]). Only 1:1
+        // chats' timers are kept yet.
+        if matches!(target, Chat::Direct(_)) {
+            let timer = chat
+                .expiration_timer_ms
+                .map(|ms| u32::try_from(ms / 1000).unwrap_or(u32::MAX))
+                .filter(|s| *s > 0);
+            self.batch()
+                .await?
+                .set_chat_timer(&id, timer, chat.expire_timer_version)
+                .await?;
         }
         self.report.chats = self.report.chats.saturating_add(1);
         self.chats.insert(chat.id, (target, id));
@@ -421,6 +465,9 @@ impl Importer<'_> {
                     mentions: mentions.clone(),
                     // Disappearing messages are left out of imports (as Signal does).
                     expire_timer_s: None,
+                    // And view-once media (`ViewOnceMessage` items are skipped).
+                    view_once: false,
+                    viewed: false,
                 },
             })
             .await?;
@@ -790,6 +837,10 @@ mod proto {
         pub(super) pni: Option<Vec<u8>>,
         #[prost(string, optional, tag = "3")]
         pub(super) username: Option<String>,
+        #[prost(bool, tag = "5")]
+        pub(super) blocked: bool,
+        #[prost(bool, tag = "10")]
+        pub(super) profile_sharing: bool,
         #[prost(string, optional, tag = "11")]
         pub(super) profile_given_name: Option<String>,
         #[prost(string, optional, tag = "12")]
@@ -860,6 +911,12 @@ mod proto {
         /// Until when it's muted (ms since the epoch); `i64::MAX` for "always".
         #[prost(uint64, optional, tag = "6")]
         pub(super) mute_until_ms: Option<u64>,
+        /// Its disappearing-message timer, in ms; not set or 0 for off.
+        #[prost(uint64, optional, tag = "5")]
+        pub(super) expiration_timer_ms: Option<u64>,
+        /// Signal's version of that timer (#38).
+        #[prost(uint32, tag = "10")]
+        pub(super) expire_timer_version: u32,
     }
 
     #[derive(Clone, PartialEq, prost::Message)]

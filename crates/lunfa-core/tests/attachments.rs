@@ -27,6 +27,7 @@ impl Backend for Sized {
     async fn link_device(
         &self,
         _: &str,
+        _: bool,
         _: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError> {
         Err(BackendError::unsupported("not here"))
@@ -86,9 +87,10 @@ impl Backend for Plain {
     async fn link_device(
         &self,
         name: &str,
+        history: bool,
         on_url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError> {
-        self.0.link_device(name, on_url).await
+        self.0.link_device(name, history, on_url).await
     }
     async fn chats(&self, account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {
         self.0.chats(account).await
@@ -221,9 +223,10 @@ impl Backend for Slow {
     async fn link_device(
         &self,
         name: &str,
+        history: bool,
         url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError> {
-        self.0.link_device(name, url).await
+        self.0.link_device(name, history, url).await
     }
     async fn chats(&self, account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {
         self.0.chats(account).await
