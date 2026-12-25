@@ -93,6 +93,11 @@ Rectangle {
     // editing. function() -> the text to edit, or "" (hub.rs, editLast).
     property string editingText: ""
     property var editLast: function () { return "" }
+    // @-mentions in groups (#255): function(query) -> JSON, function(recipient) -> name.
+    property var mentionMatches: function (query) { return "[]" }
+    property var pickMention: function (recipient) { return "" }
+    // Esc: closes the mention list if it shows. Returns whether it did.
+    function closeMentions() { return composer.closeMentions() }
     signal editCancelled()
     // Esc: stops editing if it is. Returns whether it was.
     function cancelEdit() {
@@ -956,12 +961,14 @@ Rectangle {
         }
         pickedFiles: pane.pickedFiles
         onAttachRequested: pane.attachRequested()
-        filesAllowed: pane.kind !== "group"
         onFileRemoved: (index) => pane.fileRemoved(index)
         pickedOnce: pane.pickedOnce
         pickedOnceAllowed: pane.pickedOnceAllowed
         onViewOnceToggled: (on) => pane.viewOnceToggled(on)
         editLast: pane.editLast
+        mentionsAllowed: pane.kind === "group"
+        mentionMatches: pane.mentionMatches
+        pickMention: pane.pickMention
         onEditCancelled: pane.editCancelled()
         replyingName: pane.replyingName
         replyingText: pane.replyingText

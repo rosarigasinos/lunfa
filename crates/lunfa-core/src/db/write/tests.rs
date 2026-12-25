@@ -222,6 +222,112 @@ async fn a_group_message_keeps_who_it_reached_and_a_retry_updates_only_its_membe
     db.close().await;
 }
 
+#[tokio::test]
+async fn a_group_call_is_open_until_the_calling_server_says_it_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let group = chat_id("group:asado");
+    db.save_chat(&NewChat {
+        id: group.clone(),
+        kind: ChatKind::Group,
+        title: "Asado".into(),
+    })
+    .await
+    .unwrap();
+    let started = 1_000_000;
+    let call = NewMessage {
+        chat: group.clone(),
+        body: Some("Ana started a group call".into()),
+        extras: NewExtras {
+            kind: MessageKind::Call,
+            ..NewExtras::default()
+        },
+        ..from_ana(started, None)
+    };
+    assert!(
+        db.claim_group_call(&group, "era-1", 7, &call.id)
+            .await
+            .unwrap()
+    );
+    db.save_message(&call).await.unwrap();
+    let open = db.open_group_calls().await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert!(!open[0].active, "not asked yet");
+    assert_eq!(open[0].started_at_ms, started);
+    let row = || async { db.message(&call.id).await.unwrap().unwrap() };
+    assert!(!row().await.extras.call_active);
+
+    let running = GroupCallState::Active;
+    assert_eq!(
+        db.set_group_call_state(&group, "era-1", running)
+            .await
+            .unwrap(),
+        Some(call.id.clone())
+    );
+    assert!(row().await.extras.call_active);
+    assert!(db.open_group_calls().await.unwrap()[0].active);
+    assert_eq!(
+        db.set_group_call_state(&group, "era-1", running)
+            .await
+            .unwrap(),
+        None,
+        "nothing changed"
+    );
+
+    let ended = GroupCallState::Ended {
+        at_ms: Some(started + 12 * 60_000 - 5_000),
+    };
+    db.set_group_call_state(&group, "era-1", ended)
+        .await
+        .unwrap();
+    let after = row().await;
+    assert!(!after.extras.call_active);
+    assert_eq!(
+        after.extras.call_ended_at_ms,
+        Some(started + 12 * 60_000 - 5_000)
+    );
+    assert_eq!(after.text, "Group call, 12 min");
+    let chats = db.chats().await.unwrap();
+    assert_eq!(
+        chats[0].last_message_preview.as_deref(),
+        Some("Group call, 12 min")
+    );
+    assert!(db.open_group_calls().await.unwrap().is_empty());
+
+    // One that ended while we weren't looking keeps its words and has no end time.
+    let other = NewMessage {
+        chat: group.clone(),
+        body: Some("Beto started a group call".into()),
+        extras: NewExtras {
+            kind: MessageKind::Call,
+            ..NewExtras::default()
+        },
+        ..from_ana(started + 99_000_000, None)
+    };
+    db.claim_group_call(&group, "era-2", 8, &other.id)
+        .await
+        .unwrap();
+    db.save_message(&other).await.unwrap();
+    db.set_group_call_state(&group, "era-2", GroupCallState::Ended { at_ms: None })
+        .await
+        .unwrap();
+    let unseen = db.message(&other.id).await.unwrap().unwrap();
+    assert_eq!(unseen.text, "Beto started a group call");
+    assert_eq!(unseen.extras.call_ended_at_ms, None);
+    assert!(db.open_group_calls().await.unwrap().is_empty());
+    db.close().await;
+}
+
+#[test]
+fn a_group_call_says_how_long_it_lasted() {
+    use crate::chat::group_call_ended_text as text;
+    assert_eq!(text(0, 1_000), "Group call, 1 min");
+    assert_eq!(text(0, 12 * 60_000), "Group call, 12 min");
+    assert_eq!(text(0, 60 * 60_000), "Group call, 1 h");
+    assert_eq!(text(0, 65 * 60_000), "Group call, 1 h 5 min");
+    assert_eq!(text(5, 0), "Group call, 1 min", "a clock that went back");
+}
+
 #[test]
 fn kinds_and_states_are_stored_as_the_contract_spells_them() {
     for kind in [ChatKind::Direct, ChatKind::Group, ChatKind::NoteToSelf] {

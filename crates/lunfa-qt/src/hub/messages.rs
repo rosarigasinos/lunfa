@@ -232,7 +232,9 @@ pub(super) fn edit_last(hub: &mut UiHub) -> String {
     let Some(message) = hub.timeline.last_editable(hub.clock.now_ms()) else {
         return String::new();
     };
-    let (id, text) = (message.id.clone(), message.text.clone());
+    let (id, text) = (message.id.clone(), crate::timeline::plain_text(message));
+    let kept = message.extras.mentions.clone();
+    super::mentions::edit_started(hub, &kept);
     hub.editing = Some(id);
     update!(hub.editing_text = text.clone(), editing_changed);
     text
@@ -246,7 +248,10 @@ pub(super) fn start_edit(hub: &mut UiHub, key: String) -> String {
     else {
         return String::new();
     };
-    let (id, text) = (message.id.clone(), message.text.clone());
+    // Its mentions show as "@Name" and count as picked, so they go again with the edit.
+    let (id, text) = (message.id.clone(), crate::timeline::plain_text(message));
+    let kept = message.extras.mentions.clone();
+    super::mentions::edit_started(hub, &kept);
     hub.cancel_reply();
     hub.editing = Some(id);
     update!(hub.editing_text = text.clone(), editing_changed);
@@ -257,16 +262,13 @@ pub(super) fn start_edit(hub: &mut UiHub, key: String) -> String {
 /// [`MessageActions`]). Every field is false for a message not in the window.
 pub(super) fn message_actions(hub: &UiHub, key: &str) -> String {
     let now = hub.clock.now_ms();
-    // Groups take text and replies only for now (#255): reactions, edits and deletes
-    // there come with the core's next part.
-    let text_only = hub.open_is_group();
     let actions = message_by_key(hub, key).map(|m| MessageActions {
         copy: !copy_text(m).is_empty(),
-        edit: !text_only && crate::timeline::can_edit(m, now) && !is_imported(m),
+        edit: crate::timeline::can_edit(m, now) && !is_imported(m),
         reply: can_reply(m),
-        react: !text_only && can_react(m),
-        delete: !text_only && is_stored(m) && !is_imported(m),
-        delete_for_everyone: !text_only && can_delete_for_everyone(m, now),
+        react: can_react(m),
+        delete: is_stored(m) && !is_imported(m),
+        delete_for_everyone: can_delete_for_everyone(m, now),
         reaction: our_reaction(m).unwrap_or_default().to_owned(),
     });
     serde_json::to_string(&actions.unwrap_or_default()).unwrap_or_default()
@@ -368,6 +370,7 @@ pub(super) fn retry_send(hub: &mut UiHub, key: String) {
     let Some(message) = message_by_key(hub, &key).filter(|m| {
         m.from_me
             && !m.extras.deleted
+            && !m.extras.view_once
             && m.extras
                 .group_delivery
                 .as_ref()
@@ -425,9 +428,7 @@ pub(super) fn delete_message(hub: &mut UiHub, key: String, for_everyone: bool) {
 /// The text the message menu's Copy puts on the clipboard: what the bubble says, or ""
 /// when there is nothing to copy.
 pub(super) fn message_text(hub: &UiHub, key: &str) -> String {
-    message_by_key(hub, key)
-        .map(|m| copy_text(m).to_owned())
-        .unwrap_or_default()
+    message_by_key(hub, key).map(copy_text).unwrap_or_default()
 }
 
 /// What the message menu offers (see [`message_actions`]).
@@ -511,7 +512,7 @@ fn our_reaction(message: &Message) -> Option<&str> {
 fn quote_preview(message: &Message) -> String {
     use lunfa_core::MessageKind;
     if !message.text.is_empty() && message.extras.kind != MessageKind::Sticker {
-        return message.text.clone();
+        return crate::timeline::plain_text(message);
     }
     if message.extras.kind == MessageKind::Sticker {
         return String::from("Sticker");
@@ -547,16 +548,17 @@ fn message_by_key<'a>(hub: &'a UiHub, key: &str) -> Option<&'a Message> {
 
 /// A message's own text: none for a deleted message, a group change or a call (their
 /// text is the core's wording, not something anyone wrote), nor a sticker's emoji.
-fn copy_text(message: &Message) -> &str {
+fn copy_text(message: &Message) -> String {
     if message.extras.deleted || message.extras.kind != lunfa_core::MessageKind::Text {
-        ""
+        String::new()
     } else {
-        &message.text
+        crate::timeline::plain_text(message)
     }
 }
 
 pub(super) fn cancel_edit(hub: &mut UiHub) {
     hub.editing = None;
+    super::mentions::clear_picked(hub);
     update!(hub.editing_text = String::new(), editing_changed);
 }
 
@@ -577,6 +579,8 @@ pub(super) fn send_text(hub: &mut UiHub, text: String) -> bool {
         return false;
     }
     if !hub.picked.is_empty() {
+        // A caption goes without mentions: send_files takes none.
+        super::mentions::clear_picked(hub);
         return hub.send_picked(text, None);
     }
     let (Some(account), Some(chat)) = (hub.account.clone(), hub.timeline.chat().cloned()) else {
@@ -585,10 +589,13 @@ pub(super) fn send_text(hub: &mut UiHub, text: String) -> bool {
     let Some(local) = hub.local_id() else {
         return false;
     };
+    let (text, mentions, shown) = super::mentions::take_for_send(hub, text);
+    let text = text.as_str();
     let quoted = hub.replying.as_ref().and_then(|id| hub.timeline.find(id));
     let quote = quoted.map(|m| m.id.clone());
     let extras = lunfa_core::MessageExtras {
         quote: quoted.map(echo_quote),
+        mentions: shown,
         ..Default::default()
     };
     hub.cancel_reply();
@@ -618,6 +625,7 @@ pub(super) fn send_text(hub: &mut UiHub, text: String) -> bool {
         chat,
         text: text.to_owned(),
         quote,
+        mentions,
     });
     true
 }
@@ -710,7 +718,12 @@ impl UiHub {
             );
             return false;
         }
-        let unchanged = self.timeline.find(&message).is_some_and(|m| m.text == text);
+        let unchanged = self
+            .timeline
+            .find(&message)
+            .is_some_and(|m| crate::timeline::plain_text(m) == text);
+        // An edit replaces the message's mentions: the ones it keeps go again (#255).
+        let (text, mentions, _) = super::mentions::take_for_send(self, text);
         self.cancel_edit();
         if unchanged {
             return true;
@@ -726,7 +739,8 @@ impl UiHub {
             account,
             chat,
             message,
-            text: text.to_owned(),
+            text,
+            mentions,
         });
         true
     }

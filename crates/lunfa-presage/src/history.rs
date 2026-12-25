@@ -282,6 +282,7 @@ pub(crate) async fn message(
             length: mention.length,
             name: names.of(store, &ServiceId::Aci(mention.who)).await,
             is_me: mention.is_me,
+            recipient: Chat::Direct(mention.who.into()).id(),
         });
     }
     if text.kind == MessageKind::TimerChange {

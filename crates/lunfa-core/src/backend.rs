@@ -585,6 +585,45 @@ pub trait Backend {
         Ok(())
     }
 
+    /// A group's members but us, by name (#255). The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account or chat;
+    /// [`BackendErrorKind::NotAllowed`] for a chat that isn't a group.
+    async fn group_members(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<Vec<crate::chat::GroupMember>, BackendError> {
+        let _ = (account, chat);
+        Err(BackendError::unsupported(
+            "this backend can't list group members yet",
+        ))
+    }
+
+    /// Sends a text with @mentions (#255), replying to `quote` if given. The core has
+    /// checked the ranges ([`check_mentions`](crate::chat::check_mentions)) and the send
+    /// allow-list. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::send_text`]; [`BackendErrorKind::NotFound`] for a mentioned person
+    /// the backend doesn't know.
+    async fn send_with_mentions(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<&MessageId>,
+        mentions: &[crate::chat::OutgoingMention],
+    ) -> Result<Message, BackendError> {
+        let _ = (account, chat, text, quote, mentions);
+        Err(BackendError::unsupported(
+            "this backend can't send mentions yet",
+        ))
+    }
+
     /// Sends our group message `message` again to the members it missed (#255), and
     /// returns it with its [`group_delivery`](crate::MessageExtras::group_delivery) as it
     /// is now (also pushed as [`Update::MessageUpdated`]). Same message and time, so it
@@ -629,6 +668,28 @@ pub trait Backend {
         let _ = (account, chat, message, text);
         Err(BackendError::unsupported(
             "this backend can't edit messages yet",
+        ))
+    }
+
+    /// Edits one of our texts with @mentions in it (#255), as
+    /// [`Backend::edit_text`]. The core has checked the ranges. The default answers
+    /// `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::edit_text`]; [`BackendErrorKind::NotAllowed`] for a mention of
+    /// someone not in the group.
+    async fn edit_with_mentions(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        text: &str,
+        mentions: &[crate::chat::OutgoingMention],
+    ) -> Result<Message, BackendError> {
+        let _ = (account, chat, message, text, mentions);
+        Err(BackendError::unsupported(
+            "this backend can't edit messages with mentions yet",
         ))
     }
 

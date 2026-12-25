@@ -58,6 +58,7 @@ fn the_memory_log_keeps_lunfa_lines_but_no_text_or_key() {
             chat: ChatId::try_from("chat-ana").unwrap(),
             text: TEXT.into(),
             quote: None,
+            mentions: Vec::new(),
         })
         .unwrap();
     sender

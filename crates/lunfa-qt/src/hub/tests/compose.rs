@@ -7,7 +7,7 @@ fn actions(rig: &mut Rig, key: &str) -> serde_json::Value {
 }
 
 /// The keys of our newest message and of the newest one from someone else.
-fn ours_and_theirs(rig: &Rig) -> (String, String) {
+pub(super) fn ours_and_theirs(rig: &Rig) -> (String, String) {
     let rows = rig.models.messages.borrow();
     let ours = rows
         .iter()

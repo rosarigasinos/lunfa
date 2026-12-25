@@ -305,7 +305,10 @@ impl Notifications {
         if !self.prefs.reactions || chat.muted {
             return None;
         }
-        let quoted = one_line(&message.text, REACTION_QUOTE_MAX_CHARS);
+        let quoted = one_line(
+            &crate::timeline::plain_text(message),
+            REACTION_QUOTE_MAX_CHARS,
+        );
         let text = if quoted.is_empty() {
             format!("Reacted {} to your message", reaction.emoji)
         } else {
@@ -464,7 +467,7 @@ fn toast(
 ) -> Toast {
     let (title, body) = match privacy {
         Privacy::NameAndMessage => {
-            let text = one_line(&message.text, BODY_MAX_CHARS);
+            let text = one_line(&crate::timeline::plain_text(message), BODY_MAX_CHARS);
             let text = if !text.is_empty() {
                 text
             } else {

@@ -54,7 +54,7 @@ pub(crate) enum Side {
     FilesFailed(lunfa_core::MessageId),
     /// Files we just sent, uploaded: saved with their pointers, then pushed as `sent`.
     /// Their bytes are in memory already, so they are saved as here.
-    SentFiles(Text),
+    SentFiles(Text, Option<Vec<(RecipientId, bool)>>),
     /// A reaction, edit or delete for another message.
     Change(Changed),
     /// A call to us rang or ended.
@@ -338,7 +338,18 @@ async fn side(
             .await
             .map(|_| ())
             .map_err(db_failed),
-        Side::SentFiles(text) => sent_files(db, live.store(), names, updates, account, &text).await,
+        Side::SentFiles(text, delivery) => {
+            sent_files(
+                db,
+                live.store(),
+                names,
+                updates,
+                account,
+                &text,
+                delivery.as_deref(),
+            )
+            .await
+        }
         Side::Change(change) => {
             let Some(target) = change.target() else {
                 return Ok(());
@@ -575,10 +586,15 @@ async fn sent_files(
     updates: &mpsc::Sender<Update>,
     account: &AccountId,
     text: &Text,
+    delivery: Option<&[(RecipientId, bool)]>,
 ) -> Result<(), BackendError> {
     save_chat(db, store, &text.chat).await?;
     save_text(db, store, names, text).await?;
     let Some(id) = text.id() else { return Ok(()) };
+    // In a group, who it reached (#255), so the pushed row says "sent to 4 of 5".
+    if let Some(rows) = delivery {
+        db.set_group_delivery(&id, rows).await.map_err(db_failed)?;
+    }
     for position in 0..text.attachments.len() {
         let position = u32::try_from(position).unwrap_or(u32::MAX);
         db.set_attachment_state(&id, position, AttachmentState::Ready)
@@ -1391,7 +1407,7 @@ mod tests {
         assert!(sent.from_me);
         let (tx, mut rx) = mpsc::channel(4);
         let account = AccountId::try_from("acc-1").unwrap();
-        sent_files(&f.db, &f.store, &mut names, &tx, &account, &sent)
+        sent_files(&f.db, &f.store, &mut names, &tx, &account, &sent, None)
             .await
             .unwrap();
 
@@ -1408,6 +1424,42 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(stored.pointer, Some(sent.attachments[0].pointer.clone()));
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn sent_files_say_whom_in_the_group_they_reached() {
+        let f = fixture().await;
+        let mut names = history::Names::default();
+        let mut d = data("asado", 2000);
+        d.attachments = vec![crate::convert::tests::photo_pointer()];
+        let sent = convert::text(
+            &content_to(aci(ME), aci(THEM), ContentBody::DataMessage(d)),
+            aci(ME),
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let account = AccountId::try_from("acc-1").unwrap();
+        let them = recipient_id(aci(THEM).into()).unwrap();
+        let other = recipient_id(aci(ME).into()).unwrap();
+        let rows = [(them, true), (other, false)];
+        sent_files(
+            &f.db,
+            &f.store,
+            &mut names,
+            &tx,
+            &account,
+            &sent,
+            Some(&rows),
+        )
+        .await
+        .unwrap();
+        let Some(Update::MessageUpdated { message, .. }) = rx.recv().await else {
+            panic!("pushed");
+        };
+        let delivery = message.extras.group_delivery.expect("delivery");
+        assert_eq!((delivery.sent, delivery.total), (1, 2));
+        assert_eq!(delivery.failed.len(), 1);
         f.close().await;
     }
 
@@ -1443,7 +1495,7 @@ mod tests {
         // It went: the same row gets its pointer and turns sent.
         let (tx, mut rx) = mpsc::channel(4);
         let account = AccountId::try_from("acc-1").unwrap();
-        sent_files(&f.db, &f.store, &mut names, &tx, &account, &sent)
+        sent_files(&f.db, &f.store, &mut names, &tx, &account, &sent, None)
             .await
             .unwrap();
         let Some(Update::MessageUpdated { message, .. }) = rx.recv().await else {
