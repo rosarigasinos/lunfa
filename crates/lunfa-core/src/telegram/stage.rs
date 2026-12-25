@@ -6,11 +6,11 @@
 //! Saved Messages → Note to Self are pre-selected; a name-only match is only suggested;
 //! everything else, groups, channels and bots included, goes to a local read-only chat.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use super::commit::{self, ImportStore, TelegramMemory};
 use super::{
     TELEGRAM_EXPORT_MAX_BYTES, TelegramChat, TelegramChatKind, TelegramError, TelegramExport,
     TelegramMessage, TelegramPerson, parse_export,
@@ -64,6 +64,9 @@ pub struct StagedChat {
     pub name: String,
     /// Its kind in Telegram.
     pub kind: TelegramChatKind,
+    /// The Telegram account that exported it ([`TelegramChat::owner`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<i64>,
     /// How many messages would be imported.
     pub messages: u64,
     /// How many of them carry a photo or file.
@@ -127,7 +130,17 @@ pub fn stage(
     let mut skipped_messages = 0u64;
     for chat in export.chats {
         skipped_messages = skipped_messages.saturating_add(chat.skipped);
-        let (suggestion, suggested_by) = suggest(&chat, &export.contacts, signal, phones);
+        let (suggestion, suggested_by) = match suggest(&chat, &export.contacts, signal, phones) {
+            // Never a message request or a blocked chat: importing would accept it.
+            (Some(id), _)
+                if signal
+                    .iter()
+                    .any(|c| c.id == id && (c.request || c.blocked)) =>
+            {
+                (None, None)
+            }
+            found => found,
+        };
         let choice = match (suggested_by, &suggestion) {
             // Nothing to bring over: a local chat would only be an empty row.
             _ if chat.messages.is_empty() => TelegramChoice::Skip,
@@ -141,6 +154,7 @@ pub fn stage(
             key: key.clone(),
             name: chat.name.clone(),
             kind: chat.kind,
+            owner: chat.owner,
             messages: u64::try_from(chat.messages.len()).unwrap_or(u64::MAX),
             media: u64::try_from(chat.messages.iter().filter(|m| m.file.is_some()).count())
                 .unwrap_or(u64::MAX),
@@ -272,7 +286,17 @@ pub(crate) enum StagingStore<'a> {
     /// Encrypted, like the rest of the database.
     Db(&'a AppDb),
     /// The demo and fake backends.
-    Memory(&'a mut BTreeMap<AccountId, (StagedImport, StagedMessages)>),
+    Memory(&'a mut TelegramMemory),
+}
+
+impl<'a> StagingStore<'a> {
+    /// The same store, for saving and removing imports.
+    fn imports(self) -> ImportStore<'a> {
+        match self {
+            Self::Db(db) => ImportStore::Db(db),
+            Self::Memory(memory) => ImportStore::Memory(memory),
+        }
+    }
 }
 
 impl StagingStore<'_> {
@@ -285,8 +309,8 @@ impl StagingStore<'_> {
     ) -> Result<(), DbError> {
         match self {
             Self::Db(db) => db.save_telegram_staged(&staged, &data).await,
-            Self::Memory(map) => {
-                map.insert(account.clone(), (staged, data));
+            Self::Memory(memory) => {
+                memory.staged.insert(account.clone(), (staged, data));
                 Ok(())
             }
         }
@@ -296,7 +320,9 @@ impl StagingStore<'_> {
     pub(crate) async fn get(&self, account: &AccountId) -> Result<Option<StagedImport>, DbError> {
         match self {
             Self::Db(db) => db.telegram_staged().await,
-            Self::Memory(map) => Ok(map.get(account).map(|(staged, _)| staged.clone())),
+            Self::Memory(memory) => {
+                Ok(memory.staged.get(account).map(|(staged, _)| staged.clone()))
+            }
         }
     }
 
@@ -310,7 +336,8 @@ impl StagingStore<'_> {
     ) -> Result<Option<StagedChat>, DbError> {
         match self {
             Self::Db(db) => db.set_telegram_choice(batch, key, choice).await,
-            Self::Memory(map) => Ok(map
+            Self::Memory(memory) => Ok(memory
+                .staged
                 .get_mut(account)
                 .filter(|(staged, _)| staged.batch == batch)
                 .and_then(|(staged, _)| staged.chats.iter_mut().find(|c| c.key == key))
@@ -329,12 +356,13 @@ impl StagingStore<'_> {
     ) -> Result<(), DbError> {
         match self {
             Self::Db(db) => db.discard_telegram_staged(batch).await,
-            Self::Memory(map) => {
-                if map
+            Self::Memory(memory) => {
+                if memory
+                    .staged
                     .get(account)
                     .is_some_and(|(staged, _)| staged.batch == batch)
                 {
-                    map.remove(account);
+                    memory.staged.remove(account);
                 }
                 Ok(())
             }
@@ -426,10 +454,24 @@ pub(crate) async fn handle<B: Backend>(
             ..
         } => {
             if let TelegramChoice::Signal { chat: target } = &choice {
-                match backend.chats(&account).await {
-                    Ok(chats) if chats.iter().any(|c| c.id == *target) => {}
-                    Ok(_) => return error(ErrorCode::NotFound, format!("no chat {target}")),
+                let row = match backend.chats(&account).await {
+                    Ok(chats) => match chats.into_iter().find(|c| c.id == *target) {
+                        Some(row) => row,
+                        None => return error(ErrorCode::NotFound, format!("no chat {target}")),
+                    },
                     Err(err) => return error(ErrorCode::Backend, err.message),
+                };
+                let staged = match store.get(&account).await {
+                    Ok(staged) => staged,
+                    Err(err) => return db_error(err),
+                };
+                let clash = staged
+                    .as_ref()
+                    .filter(|s| s.batch == batch)
+                    .and_then(|s| s.chats.iter().find(|c| c.key == chat))
+                    .and_then(|c| super::commit::target_refused(&c.name, c.kind, &row));
+                if let Some(why) = clash {
+                    return error(ErrorCode::NotAllowed, why);
                 }
             }
             match store.set_choice(&account, &batch, &chat, &choice).await {
@@ -445,6 +487,52 @@ pub(crate) async fn handle<B: Backend>(
                 ),
                 Err(err) => db_error(err),
             }
+        }
+        Command::CommitTelegramImport { account, batch, .. } => {
+            commit::commit(
+                backend,
+                store.imports(),
+                request_id,
+                account,
+                batch,
+                progress,
+                // Alone, nothing can cancel it: the running core can.
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+        }
+        Command::ListTelegramImports { account, .. } => {
+            commit::list(store.imports(), request_id, account).await
+        }
+        Command::SetTelegramImportMatch {
+            account,
+            batch,
+            chat,
+            choice,
+            ..
+        } => {
+            commit::rematch(
+                backend,
+                store.imports(),
+                request_id,
+                account,
+                batch,
+                chat,
+                choice,
+                progress,
+            )
+            .await
+        }
+        Command::RemoveTelegramImport { account, batch, .. } => {
+            commit::remove(
+                backend,
+                store.imports(),
+                request_id,
+                account,
+                batch,
+                progress,
+            )
+            .await
         }
         Command::DiscardTelegramImport { account, batch, .. } => {
             match store.discard(&account, &batch).await {
@@ -469,6 +557,10 @@ pub(crate) fn account_of(command: &Command) -> Option<&AccountId> {
         Command::StageTelegramImport { account, .. }
         | Command::GetTelegramStaged { account, .. }
         | Command::SetTelegramMatch { account, .. }
+        | Command::CommitTelegramImport { account, .. }
+        | Command::SetTelegramImportMatch { account, .. }
+        | Command::ListTelegramImports { account, .. }
+        | Command::RemoveTelegramImport { account, .. }
         | Command::DiscardTelegramImport { account, .. } => Some(account),
         _ => None,
     }

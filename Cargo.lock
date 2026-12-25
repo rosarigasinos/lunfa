@@ -690,7 +690,7 @@ checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
  "serde",
  "termcolor",
- "unicode-width 0.2.3",
+ "unicode-width 0.1.14",
 ]
 
 [[package]]
@@ -2685,7 +2685,7 @@ dependencies = [
 [[package]]
 name = "libsignal-service"
 version = "0.1.0"
-source = "git+https://github.com/whisperfish/libsignal-service-rs?rev=bd40cb49a66c770c27f9f41fd3df029d068de025#bd40cb49a66c770c27f9f41fd3df029d068de025"
+source = "git+https://github.com/rosarigasinos/libsignal-service-rs?rev=eb0933e16eca93f44ff725c543725e2b73e1573a#eb0933e16eca93f44ff725c543725e2b73e1573a"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3689,7 +3689,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 [[package]]
 name = "presage"
 version = "0.8.0-dev"
-source = "git+https://github.com/whisperfish/presage?rev=529da9b18d96e3b7880bf66db45fa460d546dde3#529da9b18d96e3b7880bf66db45fa460d546dde3"
+source = "git+https://github.com/rosarigasinos/presage?rev=d30db42489b8a9ee2fe857460b3a1236a470c844#d30db42489b8a9ee2fe857460b3a1236a470c844"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3716,7 +3716,7 @@ dependencies = [
 [[package]]
 name = "presage-store-sqlite"
 version = "0.8.0-dev"
-source = "git+https://github.com/whisperfish/presage?rev=529da9b18d96e3b7880bf66db45fa460d546dde3#529da9b18d96e3b7880bf66db45fa460d546dde3"
+source = "git+https://github.com/rosarigasinos/presage?rev=d30db42489b8a9ee2fe857460b3a1236a470c844#d30db42489b8a9ee2fe857460b3a1236a470c844"
 dependencies = [
  "async-trait",
  "bytes",

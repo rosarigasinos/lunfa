@@ -35,14 +35,15 @@ use crate::api::{
     AccountSummary, ConnectionState, DELETE_WINDOW_MS, EDIT_WINDOW_MS, HistoryImport,
 };
 use crate::backend::{
-    AttachmentBytes, Backend, BackendError, CatchUp, ChatResponse, MessagePage, NewerPage,
-    OutgoingFile, ReadReceipts, Update,
+    AttachmentBytes, Backend, BackendError, CatchUp, ChatResponse, ImportedChat, MessagePage,
+    NewerPage, OutgoingFile, ReadReceipts, Update,
 };
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant, ChatId, ChatKind,
-    ChatSummary, Mention, Message, MessageExtras, MessageId, MessageKind, MessageStatus, Quote,
-    Reaction, ScheduleId,
+    ChatSummary, DeliveryMiss, GroupDelivery, Mention, Message, MessageExtras, MessageId,
+    MessageKind, MessageStatus, Quote, Reaction, ScheduleId,
 };
+use crate::db::RemovedImport;
 use crate::ids::AccountId;
 use crate::schedule::{ScheduleState, ScheduledSend};
 use crate::search::{
@@ -71,6 +72,9 @@ pub const DEMO_EXAMPLE_MESSAGE: &str = "chat-ana-0000";
 /// One of our own messages in [`DEMO_EXAMPLE_CHAT`], sent 10 minutes before the demo
 /// starts: recent enough to edit.
 pub const DEMO_EDITABLE_MESSAGE: &str = "chat-ana-0299";
+/// Our message in the demo group that missed one member (#255), for
+/// [`Command::RetrySend`](crate::Command::RetrySend).
+pub const DEMO_RETRY_MESSAGE: &str = "group-asado-0003";
 /// A scheduled send the demo starts with, to Ana, a day ahead.
 pub const DEMO_SCHEDULED: &str = "demo-scheduled-1";
 /// A second one, two days ahead.
@@ -85,12 +89,22 @@ pub const DEMO_ATTACHMENT: &str = "sofia-sunset";
 pub const DEMO_VIEW_ONCE_MESSAGE: &str = "chat-sofia-0005";
 /// How long the live demo's phone takes to scan the link code (#213).
 pub const DEMO_LINK_DELAY: Duration = Duration::from_secs(4);
+/// A demo message with a video: Sofía's, after her view-once photo.
+pub const DEMO_VIDEO_MESSAGE: &str = "chat-sofia-0006";
+/// The video in [`DEMO_VIDEO_MESSAGE`]: the UI's demo clip.
+pub const DEMO_VIDEO_ATTACHMENT: &str = "sofia-video";
+/// The demo's clip: 3 s of a test pattern and a 440 Hz tone, H.264 and AAC in MP4, 320 by
+/// 240 (how it was made: `lunfa-qt/src/hub/video.rs`).
+const DEMO_CLIP: &[u8] = include_bytes!("../../lunfa-qt/tests/data/demo-clip.mp4");
 /// How long the demo takes to "download" an attachment the first time.
 pub const DEMO_FETCH_DELAY: Duration = Duration::from_millis(400);
 /// How long the demo takes to load an attachment already "downloaded".
 const DEMO_LOAD_DELAY: Duration = Duration::from_millis(30);
 /// How long the demo takes to "upload" the files we send.
 pub const DEMO_UPLOAD_DELAY: Duration = Duration::from_millis(1_500);
+/// How many [`Update::UploadProgress`] steps the demo's upload pushes; a failing one stops
+/// halfway.
+const DEMO_UPLOAD_STEPS: u32 = 4;
 /// Every this many file sends, the demo's upload fails, so the failed state shows.
 pub const DEMO_UPLOAD_FAILS_EVERY: u64 = 5;
 /// The demo attachment whose first fetch fails.
@@ -230,6 +244,17 @@ pub struct FakeBackend {
     receipts_off: bool,
     /// Each account's read-receipt list (#85).
     receipt_people: RefCell<BTreeMap<AccountId, std::collections::BTreeSet<ChatId>>>,
+    /// Telegram imports (#81): each batch's messages, and the chats it made.
+    imported: RefCell<Vec<FakeImport>>,
+}
+
+/// What one demo Telegram import added (#81).
+#[derive(Debug, Clone)]
+struct FakeImport {
+    account: AccountId,
+    batch: String,
+    messages: Vec<MessageId>,
+    made: Vec<ChatId>,
 }
 
 /// How a [`FakeBackend`] catches up at startup.
@@ -836,8 +861,9 @@ impl FakeBackend {
     }
 
     /// Sends `text` and `files` to `chat`, quoting `quote`. With files, the message stays
-    /// `sending` for [`DEMO_UPLOAD_DELAY`], then is `sent`, or `failed` every
-    /// [`DEMO_UPLOAD_FAILS_EVERY`]th time.
+    /// `sending` for [`DEMO_UPLOAD_DELAY`], pushing its upload progress in
+    /// [`DEMO_UPLOAD_STEPS`], then is `sent`, or `failed` every
+    /// [`DEMO_UPLOAD_FAILS_EVERY`]th time (its progress stops halfway).
     fn send_with(
         &self,
         account: &AccountId,
@@ -923,6 +949,34 @@ impl FakeBackend {
         if uploading {
             self.uploads.set(self.uploads.get().wrapping_add(1));
             let fails = self.uploads.get().is_multiple_of(DEMO_UPLOAD_FAILS_EVERY);
+            let total_bytes = message
+                .attachments
+                .iter()
+                .map(|a| a.size_bytes)
+                .fold(0u64, u64::saturating_add);
+            let steps = if fails {
+                DEMO_UPLOAD_STEPS / 2
+            } else {
+                DEMO_UPLOAD_STEPS
+            };
+            for step in 1..=steps {
+                // The last step lands just before the upload ends, the status at its end.
+                let sent_bytes = total_bytes / u64::from(DEMO_UPLOAD_STEPS) * u64::from(step);
+                self.schedule(
+                    DEMO_UPLOAD_DELAY * step / (DEMO_UPLOAD_STEPS + 1),
+                    Pending::Ready(Box::new(Update::UploadProgress {
+                        account: account.clone(),
+                        chat: chat.clone(),
+                        message: message.id.clone(),
+                        sent_bytes: if step == DEMO_UPLOAD_STEPS {
+                            total_bytes
+                        } else {
+                            sent_bytes
+                        },
+                        total_bytes,
+                    })),
+                );
+            }
             self.schedule(
                 DEMO_UPLOAD_DELAY,
                 Pending::Status {
@@ -1780,6 +1834,87 @@ impl Backend for FakeBackend {
         })
     }
 
+    async fn add_imported(
+        &self,
+        account: &AccountId,
+        batch: &str,
+        chats: Vec<ImportedChat>,
+    ) -> Result<(), BackendError> {
+        self.check_account(account)?;
+        let mut import = FakeImport {
+            account: account.clone(),
+            batch: batch.to_owned(),
+            messages: Vec::new(),
+            made: Vec::new(),
+        };
+        let mut all = self.chats.borrow_mut();
+        for ImportedChat { chat, messages } in chats {
+            let found = all
+                .iter()
+                .position(|c| &c.account == account && c.summary.id == chat.id);
+            let index = if let Some(index) = found {
+                index
+            } else {
+                import.made.push(chat.id.clone());
+                all.push(FakeChat {
+                    account: account.clone(),
+                    summary: chat,
+                    messages: Vec::new(),
+                    people: Vec::new(),
+                });
+                all.len() - 1
+            };
+            let Some(target) = all.get_mut(index) else {
+                continue;
+            };
+            for message in messages {
+                if target.messages.iter().any(|m| m.id == message.id) {
+                    continue;
+                }
+                import.messages.push(message.id.clone());
+                target.messages.push(message);
+            }
+            target.messages.sort_by_key(|m| m.sent_at_ms);
+            refresh_row(target);
+        }
+        self.imported.borrow_mut().push(import);
+        Ok(())
+    }
+
+    async fn remove_imported(
+        &self,
+        account: &AccountId,
+        batch: &str,
+    ) -> Result<RemovedImport, BackendError> {
+        self.check_account(account)?;
+        let mut imports = self.imported.borrow_mut();
+        let Some(index) = imports
+            .iter()
+            .position(|i| &i.account == account && i.batch == batch)
+        else {
+            return Ok(RemovedImport::default());
+        };
+        let import = imports.remove(index);
+        let mut removed = RemovedImport::default();
+        let mut all = self.chats.borrow_mut();
+        for chat in all.iter_mut().filter(|c| &c.account == account) {
+            let before = chat.messages.len();
+            chat.messages.retain(|m| !import.messages.contains(&m.id));
+            let gone = before - chat.messages.len();
+            if gone > 0 {
+                removed.messages += u64::try_from(gone).unwrap_or(u64::MAX);
+                if import.made.contains(&chat.summary.id) && chat.messages.is_empty() {
+                    removed.removed.push(chat.summary.id.clone());
+                } else {
+                    refresh_row(chat);
+                    removed.changed.push(chat.summary.id.clone());
+                }
+            }
+        }
+        all.retain(|c| !(&c.account == account && removed.removed.contains(&c.summary.id)));
+        Ok(removed)
+    }
+
     /// The demo's Sofía has the number of the demo Telegram export's Sofía (#81).
     async fn contact_phones(
         &self,
@@ -1873,6 +2008,50 @@ impl Backend for FakeBackend {
             })),
         );
         Ok(edited)
+    }
+
+    async fn retry_send(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+    ) -> Result<Message, BackendError> {
+        self.check_account(account)?;
+        let mut chats = self.chats.borrow_mut();
+        let c = chats
+            .iter_mut()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        let m = c
+            .messages
+            .iter_mut()
+            .find(|m| &m.id == message)
+            .ok_or_else(|| BackendError::not_found(format!("no message {message} in {chat}")))?;
+        if m.extras.deleted {
+            return Err(BackendError::not_allowed(
+                "a deleted message can't be sent again",
+            ));
+        }
+        // The demo's retries always get through.
+        match &mut m.extras.group_delivery {
+            Some(delivery) if m.from_me && !delivery.failed.is_empty() => {
+                delivery.sent = delivery.total;
+                delivery.failed.clear();
+            }
+            _ => {
+                return Err(BackendError::not_allowed("this message didn't miss anyone"));
+            }
+        }
+        let retried = m.clone();
+        drop(chats);
+        self.schedule(
+            Duration::ZERO,
+            Pending::Ready(Box::new(Update::MessageUpdated {
+                account: account.clone(),
+                message: retried.clone(),
+            })),
+        );
+        Ok(retried)
     }
 
     async fn set_draft(
@@ -2004,6 +2183,26 @@ impl Backend for FakeBackend {
         Ok(media.bytes(variant))
     }
 
+    /// The demo's video message answers with the UI's clip; any other attachment is
+    /// refused as not a video.
+    async fn load_video(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<AttachmentBytes, BackendError> {
+        self.check_account(account)?;
+        let summary = self.attachment(account, chat, message, attachment)?;
+        if !summary.content_type.starts_with("video/") {
+            return Err(BackendError::unsupported(format!(
+                "{attachment} is not a video"
+            )));
+        }
+        self.load_attachment(account, chat, message, attachment, AttachmentVariant::Full)
+            .await
+    }
+
     async fn catch_up(&self, seen: Option<CatchUp>) -> Result<CatchUp, BackendError> {
         self.check()?;
         match self.catch_up {
@@ -2118,6 +2317,16 @@ const LIVE_LINES: &[&str] = &[
 const REACTION_EMOJI: &[&str] = &["❤️", "😂", "👍", "🔥"];
 const REPLY_LINES: &[&str] = &["Dale 👍", "jaja sí", "Ahí te contesto", "Buenísimo", "Ok!"];
 
+/// A demo chat's row after its messages changed: its newest message and time.
+fn refresh_row(chat: &mut FakeChat) {
+    if let Some(last) = chat.messages.last() {
+        chat.summary.last_message_preview = Some(last.text.clone());
+        chat.summary.last_activity_ms = last.sent_at_ms;
+    } else {
+        chat.summary.last_message_preview = None;
+    }
+}
+
 pub(crate) fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
     ChatSummary {
         id: ChatId::new_unchecked(id),
@@ -2132,6 +2341,8 @@ pub(crate) fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
         request: false,
         blocked: false,
         expire_timer_s: None,
+        send_blocked: None,
+        local_only: false,
     }
 }
 
@@ -2267,9 +2478,11 @@ fn second_account_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
     .build();
     let futbol = ChatBuilder::new(
         account,
-        // Muted for good, so the UI has a muted chat to draw (#70).
+        // Muted for good, so the UI has a muted chat to draw (#70), and only admins may
+        // send (#255), so it has a closed composer to draw too.
         ChatSummary {
             muted_until_ms: Some(crate::chat::MUTED_FOREVER_MS),
+            send_blocked: Some(crate::chat::SendBlocked::AdminsOnly),
             ..summary("two-futbol", ChatKind::Group, "Fútbol de los sábados")
         },
         &["Lucas", "Tomi", "Nacho"],
@@ -2358,6 +2571,15 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
                 reaction("👍", Some("Lucía"), ago(234)),
                 reaction("🎉", Some("Martín"), ago(233)),
             ];
+            // It missed Ana (#255): the UI's "Sent to 2 of 3" line and retry.
+            m.extras.group_delivery = Some(GroupDelivery {
+                sent: 2,
+                total: 3,
+                failed: vec![DeliveryMiss {
+                    recipient: ChatId::new_unchecked(DEMO_EXAMPLE_CHAT),
+                    name: "Ana".to_owned(),
+                }],
+            });
         })
         .say(Some("Martín"), "Voy, llevo el vino", ago(200))
         .with(|m| {
@@ -2370,7 +2592,7 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
             });
             m.extras.reactions = vec![reaction("🍷", None, ago(199))];
         })
-        .event(MessageKind::Call, "Missed group voice call", ago(120))
+        .event(MessageKind::Call, "Martín started a group call", ago(120))
         .say(Some("Ana"), "Yo llevo ensalada y postre", ago(30))
         .with(|m| m.extras.edited_at_ms = Some(ago(29)))
         .say(Some("Martín"), "", ago(27))
@@ -2412,6 +2634,8 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
     .say(Some("Sofía"), "", ago(60 * 48 + 10))
     .attach(&["sofia-plaza"])
     .with(|m| m.extras.view_once = true)
+    .say(Some("Sofía"), "Mirá las olas", ago(60 * 48 + 10))
+    .attach(&[DEMO_VIDEO_ATTACHMENT])
     .say(None, "La vista desde el cerro", ago(60 * 48))
     .attach(&[DEMO_FAILS_ONCE])
     .build();
@@ -2447,6 +2671,8 @@ enum Media {
         name: &'static str,
         text: &'static str,
     },
+    /// The demo clip.
+    Video,
 }
 
 const RECETA: &str = "Empanadas salteñas (12)\n\n\
@@ -2507,6 +2733,7 @@ fn demo_media(id: &str) -> Option<Media> {
             text: RECETA,
         }),
         "sofia-voice" => Some(Media::Voice { ms: 3_500 }),
+        DEMO_VIDEO_ATTACHMENT => Some(Media::Video),
         _ => None,
     }
 }
@@ -2518,17 +2745,25 @@ impl Media {
             Self::Picture(p) => ("image/png", p.png_len()),
             Self::Voice { ms } => ("audio/wav", media::wav_len(ms)),
             Self::File { text, .. } => ("text/plain", u64::try_from(text.len()).unwrap_or(0)),
+            Self::Video => ("video/mp4", u64::try_from(DEMO_CLIP.len()).unwrap_or(0)),
         };
         let picture = match self {
             Self::Picture(p) => Some(p),
             _ => None,
         };
+        let (width, height) = match self {
+            Self::Video => (Some(320), Some(240)),
+            _ => (
+                picture.filter(|_| id != DEMO_NO_SIZE).map(|p| p.width),
+                picture.filter(|_| id != DEMO_NO_SIZE).map(|p| p.height),
+            ),
+        };
         AttachmentSummary {
             id: AttachmentId::new_unchecked(id),
             content_type: content_type.to_owned(),
             size_bytes,
-            width: picture.filter(|_| id != DEMO_NO_SIZE).map(|p| p.width),
-            height: picture.filter(|_| id != DEMO_NO_SIZE).map(|p| p.height),
+            width,
+            height,
             blurhash: picture.map(|p| p.blurhash()),
             file_name: match self {
                 Self::File { name, .. } => Some(name.to_owned()),
@@ -2548,6 +2783,7 @@ impl Media {
             (Self::Picture(p), AttachmentVariant::Full) => ("image/png", p.png(u32::MAX)),
             (Self::Voice { ms }, _) => ("audio/wav", media::wav(ms)),
             (Self::File { text, .. }, _) => ("text/plain", text.as_bytes().to_vec()),
+            (Self::Video, _) => ("video/mp4", DEMO_CLIP.to_vec()),
         };
         AttachmentBytes {
             content_type: content_type.to_owned(),
@@ -2725,6 +2961,44 @@ mod tests {
     }
 
     #[test]
+    fn a_file_send_pushes_its_upload_progress_before_it_is_sent() {
+        let fake = FakeBackend::demo_static();
+        let rt = rt();
+        let sofia = chat("chat-sofia");
+        let file = |n: usize| OutgoingFile {
+            file_name: format!("notes-{n}.txt"),
+            content_type: "text/plain".to_owned(),
+            data: vec![b'a'; 1_000 * n],
+        };
+        let sent = rt
+            .block_on(fake.send_files(&account(), &sofia, "", vec![file(1), file(2)], None))
+            .unwrap();
+        assert_eq!(sent.status, Some(MessageStatus::Sending));
+        let mut seen = Vec::new();
+        loop {
+            match rt.block_on(fake.next_update()) {
+                Update::UploadProgress {
+                    message,
+                    sent_bytes,
+                    total_bytes,
+                    ..
+                } => {
+                    assert_eq!(message, sent.id);
+                    assert_eq!(total_bytes, 3_000);
+                    seen.push(sent_bytes);
+                }
+                Update::MessageUpdated { message, .. } => {
+                    assert_eq!(message.status, Some(MessageStatus::Sent));
+                    break;
+                }
+                Update::ChatUpdated { .. } => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(seen, [750, 1_500, 2_250, 3_000]);
+    }
+
+    #[test]
     fn mark_read_clears_what_was_read_and_pushes_the_row() {
         let fake = FakeBackend::demo_static();
         let rt = rt();
@@ -2843,6 +3117,7 @@ mod tests {
                     assert_eq!(name.as_deref(), Some("Martín"));
                     if *typing { "typing" } else { "stopped" }.to_owned()
                 }
+                Update::UploadProgress { .. } => "upload".to_owned(),
             });
         }
         assert_eq!(
@@ -2957,7 +3232,7 @@ mod tests {
         let fake = FakeBackend::demo_static();
         let rt = rt();
         let sofia = chat(DEMO_ATTACHMENT_CHAT);
-        let message = MessageId::try_from("chat-sofia-0006").unwrap();
+        let message = MessageId::try_from("chat-sofia-0007").unwrap();
         let panorama = AttachmentId::try_from(DEMO_FAILS_ONCE).unwrap();
         let load = || {
             rt.block_on(fake.load_attachment(

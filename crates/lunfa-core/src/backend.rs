@@ -6,10 +6,19 @@
 
 use crate::api::{AccountSummary, ConnectionState, HistoryImport};
 use crate::chat::{AttachmentId, AttachmentVariant, ChatId, ChatSummary, Message, MessageId};
-use crate::db::{AppDb, DbKey};
+use crate::db::{AppDb, DbKey, RemovedImport};
 use crate::ids::AccountId;
 use crate::search::{SearchRequest, SearchResults};
 use crate::server::Server;
+
+/// A chat's imported history (#81), for [`Backend::add_imported`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedChat {
+    /// Its row: a Signal chat's as it is, or a new Lunfa-only chat's.
+    pub chat: ChatSummary,
+    /// Its imported messages, oldest first.
+    pub messages: Vec<Message>,
+}
 
 /// How we answer a chat ([`Backend::respond_to_chat`]), as Signal's message request
 /// responses do.
@@ -198,6 +207,20 @@ pub enum Update {
         name: Option<String>,
         /// Typing now, or stopped.
         typing: bool,
+    },
+    /// A message's files are uploading; see
+    /// [`Event::UploadProgress`](crate::Event::UploadProgress).
+    UploadProgress {
+        /// Whose.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// Which message.
+        message: MessageId,
+        /// Bytes handed to the network so far.
+        sent_bytes: u64,
+        /// Bytes to send in all.
+        total_bytes: u64,
     },
     /// A chat-list row changed.
     ChatUpdated {
@@ -407,7 +430,7 @@ pub trait Backend {
     ) -> Result<Message, BackendError> {
         let _ = (account, chat, text, files, quote);
         Err(BackendError::unsupported(
-            "this backend can't send files yet",
+            "Sending files isn't available here yet.",
         ))
     }
 
@@ -494,6 +517,41 @@ pub trait Backend {
         ))
     }
 
+    /// Adds a Telegram import's chats and messages (#81), for a backend without app
+    /// databases (the demo). A running core with databases saves imports itself and
+    /// never calls this.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::Unsupported`] by default.
+    async fn add_imported(
+        &self,
+        account: &AccountId,
+        batch: &str,
+        chats: Vec<ImportedChat>,
+    ) -> Result<(), BackendError> {
+        let _ = (account, batch, chats);
+        Err(BackendError::unsupported(
+            "saving an import needs the app databases, which this run hasn't opened",
+        ))
+    }
+
+    /// Removes what [`Backend::add_imported`] added for `batch`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::Unsupported`] by default.
+    async fn remove_imported(
+        &self,
+        account: &AccountId,
+        batch: &str,
+    ) -> Result<RemovedImport, BackendError> {
+        let _ = (account, batch);
+        Err(BackendError::unsupported(
+            "removing an import needs the app databases, which this run hasn't opened",
+        ))
+    }
+
     /// The phone numbers of the account's contacts, by their direct chat, to match a
     /// Telegram import's chats (#81). Never logged or sent anywhere. The default has
     /// none, so matching falls back to names.
@@ -525,6 +583,30 @@ pub trait Backend {
     ) -> Result<(), BackendError> {
         let _ = (account, chat, typing);
         Ok(())
+    }
+
+    /// Sends our group message `message` again to the members it missed (#255), and
+    /// returns it with its [`group_delivery`](crate::MessageExtras::group_delivery) as it
+    /// is now (also pushed as [`Update::MessageUpdated`]). Same message and time, so it
+    /// shows once for everyone. The core has checked the send allow-list. The default
+    /// answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account, chat or message;
+    /// [`BackendErrorKind::NotAllowed`] when nobody is missing (someone else's message,
+    /// one sent from the phone, or one that reached everyone), and for a message deleted
+    /// for everyone; others on failure.
+    async fn retry_send(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+    ) -> Result<Message, BackendError> {
+        let _ = (account, chat, message);
+        Err(BackendError::unsupported(
+            "this backend can't retry group sends yet",
+        ))
     }
 
     /// Replaces the text of one of our sent messages and returns the message as it is
@@ -628,6 +710,30 @@ pub trait Backend {
         let _ = (account, chat, message, attachment, variant);
         Err(BackendError::unsupported(format!(
             "the {} backend cannot load attachments yet",
+            self.name()
+        )))
+    }
+
+    /// A video attachment's whole bytes, for [`Command::OpenVideo`](crate::Command::OpenVideo):
+    /// as [`Backend::load_attachment`] with [`AttachmentVariant::Full`], but up to
+    /// [`VIDEO_MAX_BYTES`](crate::chat::VIDEO_MAX_BYTES), and only for a `video/*`
+    /// attachment. Must never write the decrypted bytes to disk. The default answers
+    /// `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::load_attachment`]; [`BackendErrorKind::Unsupported`] for a
+    /// non-video.
+    async fn load_video(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<AttachmentBytes, BackendError> {
+        let _ = (account, chat, message, attachment);
+        Err(BackendError::unsupported(format!(
+            "the {} backend cannot play videos yet",
             self.name()
         )))
     }

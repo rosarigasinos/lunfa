@@ -34,6 +34,8 @@ pub(crate) struct ChatRow {
     pub(crate) request: bool,
     /// We blocked them (#208).
     pub(crate) blocked: bool,
+    /// Imported from Telegram, only in Lunfa (#87): a "Telegram" mark, read only.
+    pub(crate) imported: bool,
     /// Who is typing, in place of the preview: "typing…", "Ana is typing…"; "" for
     /// nobody (#37).
     pub(crate) typing: String,
@@ -71,6 +73,7 @@ fn row(clock: &dyn Clock, chat: &ChatSummary) -> ChatRow {
         muted: chat.is_muted(clock.now_ms()),
         request: chat.request,
         blocked: chat.blocked,
+        imported: chat.local_only,
         typing: String::new(),
     }
 }
@@ -390,6 +393,8 @@ pub(crate) mod tests {
             request: false,
             blocked: false,
             expire_timer_s: None,
+            send_blocked: None,
+            local_only: false,
         }
     }
 

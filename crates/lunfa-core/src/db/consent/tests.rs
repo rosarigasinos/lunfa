@@ -150,6 +150,8 @@ async fn rows_built_elsewhere_get_request_and_blocked_filled() {
         request: false,
         blocked: false,
         expire_timer_s: None,
+        send_blocked: None,
+        local_only: false,
     };
     db.local_state(&id("aci:ana")).await.unwrap().fill(&mut row);
     assert!(row.request && !row.blocked);

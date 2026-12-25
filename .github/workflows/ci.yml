@@ -99,6 +99,8 @@ jobs:
         uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: ${{ env.QT_VERSION }}
+          # Videos play with Qt Multimedia's FFmpeg backend (#237); the smoke run plays one.
+          modules: qtmultimedia
           cache: true
       - name: Retry Qt install, from download.qt.io
         if: steps.qt1.outcome == 'failure'
@@ -107,6 +109,8 @@ jobs:
         uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           version: ${{ env.QT_VERSION }}
+          # Videos play with Qt Multimedia's FFmpeg backend (#237); the smoke run plays one.
+          modules: qtmultimedia
           cache: true
           # aqt picks a random mirror; the retry uses Qt's own server.
           extra: --base https://download.qt.io/
@@ -248,7 +252,8 @@ jobs:
           version: ${{ env.QT_VERSION }}
           # The macOS control style draws its spinner from a WebP image: without the
           # image-format plugins QML fails to load it. Bundles must ship them too.
-          modules: qtimageformats
+          # Videos play with Qt Multimedia's FFmpeg backend (#237); the smoke run plays one.
+          modules: qtimageformats qtmultimedia
           cache: true
       - name: Retry Qt install, from download.qt.io
         if: steps.qt2.outcome == 'failure'
@@ -259,7 +264,8 @@ jobs:
           version: ${{ env.QT_VERSION }}
           # The macOS control style draws its spinner from a WebP image: without the
           # image-format plugins QML fails to load it. Bundles must ship them too.
-          modules: qtimageformats
+          # Videos play with Qt Multimedia's FFmpeg backend (#237); the smoke run plays one.
+          modules: qtimageformats qtmultimedia
           cache: true
           # aqt picks a random mirror; the retry uses Qt's own server.
           extra: --base https://download.qt.io/

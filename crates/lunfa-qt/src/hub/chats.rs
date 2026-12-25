@@ -86,6 +86,15 @@ pub(super) fn open_first_match(hub: &mut UiHub) -> bool {
 }
 
 impl UiHub {
+    /// Whether the open chat is a group. Groups take text only for now (#255): files,
+    /// reactions, edits, deletes and schedules there wait for the core.
+    pub(super) fn open_is_group(&self) -> bool {
+        self.timeline
+            .chat()
+            .and_then(|chat| self.chats.get(chat))
+            .is_some_and(|c| c.kind == ChatKind::Group)
+    }
+
     /// Copies the open chat's list row into the header properties.
     pub(super) fn sync_header(&mut self) {
         let (id, title, kind, initials, tint) = match self.timeline.chat() {

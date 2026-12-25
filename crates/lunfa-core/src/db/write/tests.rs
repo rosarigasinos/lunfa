@@ -103,6 +103,125 @@ async fn saving_a_chat_twice_updates_its_title_and_keeps_its_kind() {
     db.close().await;
 }
 
+#[tokio::test]
+async fn why_a_group_takes_no_sends_is_kept_and_read_back() {
+    use crate::chat::SendBlocked;
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let group = chat_id("group:asado");
+    db.save_chat(&NewChat {
+        id: group.clone(),
+        kind: ChatKind::Group,
+        title: "Asado".into(),
+    })
+    .await
+    .unwrap();
+    db.save_message(&NewMessage {
+        chat: group.clone(),
+        ..from_ana(10, Some("hola"))
+    })
+    .await
+    .unwrap();
+    let blocked = || async { db.chat(&group).await.unwrap().unwrap().send_blocked };
+    assert_eq!(blocked().await, None);
+
+    assert!(
+        db.set_send_blocked(&group, Some(SendBlocked::NotMember))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.set_send_blocked(&group, Some(SendBlocked::NotMember))
+            .await
+            .unwrap(),
+        "no change, nothing to push"
+    );
+    assert_eq!(blocked().await, Some(SendBlocked::NotMember));
+    assert_eq!(
+        db.chat(&group).await.unwrap().unwrap().closed_to_sends(),
+        Some("you're not a member of this group")
+    );
+    assert!(db.set_send_blocked(&group, None).await.unwrap());
+    assert_eq!(blocked().await, None);
+    assert!(
+        !db.set_send_blocked(&chat_id("group:none"), None)
+            .await
+            .unwrap()
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_group_message_keeps_who_it_reached_and_a_retry_updates_only_its_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let group = chat_id("group:asado");
+    db.save_chat(&NewChat {
+        id: group.clone(),
+        kind: ChatKind::Group,
+        title: "Asado".into(),
+    })
+    .await
+    .unwrap();
+    let sent = NewMessage {
+        chat: group.clone(),
+        ..mine(10, Some(MessageStatus::Sent))
+    };
+    db.save_message(&sent).await.unwrap();
+    let delivery = || async {
+        db.message(&sent.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .extras
+            .group_delivery
+    };
+    assert_eq!(delivery().await, None, "nothing known: from the phone");
+
+    db.set_group_delivery(
+        &sent.id,
+        &[
+            (who("aci:ana"), false),
+            (who("aci:beto"), true),
+            (who("aci:caro"), false),
+        ],
+    )
+    .await
+    .unwrap();
+    let first = delivery().await.unwrap();
+    assert_eq!((first.sent, first.total), (1, 3));
+    assert_eq!(
+        first
+            .failed
+            .iter()
+            .map(|m| m.recipient.as_str())
+            .collect::<Vec<_>>(),
+        ["aci:ana", "aci:caro"]
+    );
+
+    // The retry went to Ana and Caro; only Caro got it.
+    db.set_group_delivery(
+        &sent.id,
+        &[(who("aci:ana"), false), (who("aci:caro"), true)],
+    )
+    .await
+    .unwrap();
+    let after = delivery().await.unwrap();
+    assert_eq!((after.sent, after.total), (2, 3));
+    assert_eq!(after.failed.len(), 1);
+
+    assert!(matches!(
+        db.set_group_delivery(&msg_id("nope"), &[]).await,
+        Err(DbError::NotFound(_))
+    ));
+
+    // Whether only admins send: unknown until the group server says.
+    assert_eq!(db.announcements_only(&group).await.unwrap(), None);
+    db.set_announcements_only(&group, true).await.unwrap();
+    assert_eq!(db.announcements_only(&group).await.unwrap(), Some(true));
+    db.close().await;
+}
+
 #[test]
 fn kinds_and_states_are_stored_as_the_contract_spells_them() {
     for kind in [ChatKind::Direct, ChatKind::Group, ChatKind::NoteToSelf] {

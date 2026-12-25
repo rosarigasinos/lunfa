@@ -20,6 +20,8 @@ Rectangle {
     // says so instead.
     required property bool request
     required property bool blocked
+    // Imported from Telegram, only in Lunfa (chats.rs, ChatRow::imported).
+    required property bool imported
     readonly property string gateText: row.blocked ? qsTr("Blocked")
         : row.request ? qsTr("Message request") : ""
     // "typing…" or "Ana is typing…" in place of the preview; "" for nobody (#37).
@@ -76,15 +78,17 @@ Rectangle {
             font.pixelSize: Theme.fontSmall
         }
 
-        // Telegram's mark for a muted chat, beside the time.
+        // Telegram's mark for a muted chat, beside the time; and "Telegram" for a chat
+        // imported from there that only Lunfa has (#87).
         Text {
             id: muteMark
             anchors { right: timeText.left; rightMargin: 6; baseline: titleText.baseline }
-            visible: row.muted
-            text: "🔕"
+            visible: row.muted || row.imported
+            text: (row.imported ? qsTr("Telegram") : "") + (row.imported && row.muted ? " " : "")
+                + (row.muted ? "🔕" : "")
             color: row.faint
             font.pixelSize: Theme.fontSmall
-            Accessible.name: qsTr("Muted")
+            Accessible.name: row.imported ? qsTr("Imported from Telegram") : qsTr("Muted")
         }
 
         Text {
