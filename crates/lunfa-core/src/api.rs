@@ -19,7 +19,9 @@ use crate::chat::{
 use crate::ids::{AccountId, RequestId};
 use crate::passphrase::Passphrase;
 use crate::schedule::ScheduledSend;
+use crate::search::{SEARCH_LIMIT_DEFAULT, SearchChat, SearchHit, SearchKind};
 use crate::server::Server;
+use crate::telegram::stage::{StagedChat, TelegramChoice};
 
 /// Version of the JSON command protocol. Bump it when a change would break a script or an
 /// agent written against the previous version.
@@ -155,10 +157,14 @@ pub enum Command {
         /// Echoed back in the answer.
         request_id: RequestId,
     },
-    /// Link Lunfa to a Signal account as a secondary device.
+    /// Link Lunfa to a Signal account as a secondary device (#213).
     ///
     /// The core first sends [`Event::LinkUrl`] with the URL to show as a QR code, then
-    /// waits for the phone to scan it. While it waits, the core answers no other command.
+    /// waits for the phone to scan it, beside the other commands: the app stays usable
+    /// while it waits. One link at a time: a second answers `busy`. Stop it with
+    /// [`Command::CancelLink`]. The answer is [`Event::Linked`], or `timeout`,
+    /// `cancelled`, `not_allowed` (production servers, for now) or `backend`. A link that
+    /// did not finish leaves no account behind.
     LinkDevice {
         /// Echoed back in the answer.
         request_id: RequestId,
@@ -167,6 +173,22 @@ pub enum Command {
         /// Give up after this many seconds, at most [`LINK_TIMEOUT_MAX_SECS`].
         #[serde(default = "default_link_timeout")]
         timeout_secs: u32,
+        /// Ask the phone for its message history (Link & Sync). The phone still asks the
+        /// person; its progress comes as [`Event::HistoryImport`]. `false` links with no
+        /// history.
+        #[serde(default = "default_true")]
+        history: bool,
+    },
+    /// Stop a running [`Command::LinkDevice`]: it answers `cancelled`, and nothing of it
+    /// is kept. The answer is [`Event::LinkCancelled`]; `not_found` if that link is not
+    /// running (it already ended). If the phone had linked the account just as the
+    /// cancel came, it is kept: the link answers [`Event::Linked`] and the cancel
+    /// `not_found`.
+    CancelLink {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The `request_id` of the link to stop.
+        link: RequestId,
     },
     /// List an account's chats, most recent activity first.
     ListChats {
@@ -199,6 +221,46 @@ pub enum Command {
         around: Option<MessageId>,
         /// How many, 1 to [`LOAD_MESSAGES_MAX`].
         #[serde(default = "default_load_limit")]
+        limit: u32,
+    },
+    /// Search messages and chat titles (#42), across every account or one, from the
+    /// local databases (works offline). Every word must start some word of the message,
+    /// ignoring case and accents; a quoted part must match as a phrase. An empty `query`
+    /// with a filter lists every message the filters match. Messages come newest first,
+    /// [`SEARCH_LIMIT_MAX`](crate::SEARCH_LIMIT_MAX) at most a page; pass the answer's
+    /// `next` as `before` for the next page. Open a hit with [`Command::LoadMessages`]
+    /// `around` it. Deleted messages, expired disappearing messages, view-once media,
+    /// calls and group changes never show; message requests and blocked chats do.
+    Search {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// What was typed, up to [`SEARCH_QUERY_MAX_CHARS`](crate::SEARCH_QUERY_MAX_CHARS)
+        /// characters.
+        #[serde(default)]
+        query: String,
+        /// Only this account's messages; every account's when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<AccountId>,
+        /// Only this chat (with `account`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat: Option<ChatId>,
+        /// Only this person's messages, by their direct chat's id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<ChatId>,
+        /// Only messages of this kind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<SearchKind>,
+        /// Sent at or after this time (ms since the epoch).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_ms: Option<u64>,
+        /// Sent at or before this time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_ms: Option<u64>,
+        /// The `next` of the page before; absent for the first page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+        /// How many messages, 1 to [`SEARCH_LIMIT_MAX`](crate::SEARCH_LIMIT_MAX).
+        #[serde(default = "default_search_limit")]
         limit: u32,
     },
     /// Send a text message. The answer carries the message as stored (usually `sending`
@@ -380,6 +442,30 @@ pub enum Command {
         #[serde(default)]
         seconds: Option<u32>,
     },
+    /// Ask an account's read-receipt list (#85) and its Signal setting. The answer is
+    /// [`Event::ReadReceipts`].
+    GetReadReceipts {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose list.
+        account: AccountId,
+    },
+    /// Put a person on the account's read-receipt list (#85), or take them off. With
+    /// Signal's read-receipt setting off, people on the list still get read receipts
+    /// for what we read in Lunfa, and we see their read ticks; with it on, everyone
+    /// does and the list changes nothing. Only what is read in Lunfa: the phone follows
+    /// Signal's setting. The answer is [`Event::ReadReceiptsSet`]. A group or Note to
+    /// Self answers `not_allowed`: the list holds people.
+    SetReadReceipts {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose list.
+        account: AccountId,
+        /// The person, by their direct chat.
+        chat: ChatId,
+        /// On the list or off it.
+        on: bool,
+    },
     /// Schedule a text for later (#39). Lunfa sends it itself at `send_at_ms`, while it
     /// runs: Signal's servers can't hold it. The answer is [`Event::Scheduled`]; when it
     /// goes out, [`Event::ScheduledSent`] is pushed with the message. A send that comes due
@@ -401,6 +487,13 @@ pub enum Command {
         /// When, in Unix milliseconds: at least
         /// [`SCHEDULE_MIN_AHEAD_MS`](crate::SCHEDULE_MIN_AHEAD_MS) from now.
         send_at_ms: u64,
+        /// Files to send with it, as [`Command::SendFiles`]'s (absolute paths, the same
+        /// limits); `text` is then their caption and may be empty. They are read now and
+        /// kept encrypted in the account's database until the send goes out or is
+        /// cancelled; all of an account's scheduled files together take at most
+        /// [`SCHEDULED_FILES_MAX_BYTES`](crate::SCHEDULED_FILES_MAX_BYTES).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
     },
     /// List an account's scheduled sends, soonest first: [`Event::ScheduledSends`].
     ListScheduled {
@@ -418,7 +511,8 @@ pub enum Command {
         account: AccountId,
         /// Which.
         id: ScheduleId,
-        /// The new text.
+        /// The new text: a caption, which may be empty, if it has files. Its files
+        /// stay as they are.
         text: String,
         /// The new time, as in [`Command::ScheduleSend`].
         send_at_ms: u64,
@@ -529,6 +623,51 @@ pub enum Command {
         /// The view-once message.
         message: MessageId,
     },
+    /// Read a Telegram Desktop export (#81) into the account's staging area and suggest
+    /// where each Telegram chat goes. Nothing shows in any chat until it is committed.
+    /// Reading pushes [`Event::TelegramStaging`]; staging again replaces the account's
+    /// staged import. Answers [`Event::TelegramStaged`].
+    StageTelegramImport {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The account to import into.
+        account: AccountId,
+        /// The export folder (the one with `result.json`), a plain local path. The demo
+        /// takes [`DEMO_TELEGRAM_PATH`](crate::telegram::stage::DEMO_TELEGRAM_PATH).
+        path: String,
+    },
+    /// The account's staged Telegram import, to reopen the import screen. Answers
+    /// [`Event::TelegramStaged`], or `not_found` when nothing is staged.
+    GetTelegramStaged {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+    },
+    /// Choose where one staged Telegram chat goes. Answers [`Event::TelegramMatchSet`];
+    /// a Signal chat the account doesn't have answers `not_found`.
+    SetTelegramMatch {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+        /// From [`Event::TelegramStaged`].
+        batch: String,
+        /// The staged chat's `key`.
+        chat: String,
+        /// Where it goes.
+        choice: TelegramChoice,
+    },
+    /// Drop a staged Telegram import. Quietly done when it is already gone. Answers
+    /// [`Event::TelegramImportDiscarded`].
+    DiscardTelegramImport {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+        /// From [`Event::TelegramStaged`].
+        batch: String,
+    },
 }
 
 /// The default for [`Command::LoadMessages`]'s `limit`.
@@ -569,6 +708,10 @@ fn default_load_limit() -> u32 {
     LOAD_MESSAGES_DEFAULT
 }
 
+fn default_search_limit() -> u32 {
+    SEARCH_LIMIT_DEFAULT
+}
+
 /// The default for [`Command::GetLog`]'s `limit`.
 pub const LOG_LINES_DEFAULT: u32 = 200;
 /// The most lines one [`Command::GetLog`] returns, and how many the core keeps.
@@ -597,6 +740,10 @@ fn default_link_timeout() -> u32 {
     LINK_TIMEOUT_DEFAULT_SECS
 }
 
+fn default_true() -> bool {
+    true
+}
+
 impl Command {
     /// The id the answer will carry.
     #[must_use]
@@ -617,8 +764,10 @@ impl Command {
             | Self::GetConnectionState { request_id, .. }
             | Self::ListAccounts { request_id }
             | Self::LinkDevice { request_id, .. }
+            | Self::CancelLink { request_id, .. }
             | Self::ListChats { request_id, .. }
             | Self::LoadMessages { request_id, .. }
+            | Self::Search { request_id, .. }
             | Self::SendText { request_id, .. }
             | Self::SendFiles { request_id, .. }
             | Self::EditText { request_id, .. }
@@ -630,6 +779,8 @@ impl Command {
             | Self::DeleteChat { request_id, .. }
             | Self::SetTyping { request_id, .. }
             | Self::SetChatTimer { request_id, .. }
+            | Self::GetReadReceipts { request_id, .. }
+            | Self::SetReadReceipts { request_id, .. }
             | Self::ScheduleSend { request_id, .. }
             | Self::ListScheduled { request_id, .. }
             | Self::EditScheduled { request_id, .. }
@@ -639,7 +790,11 @@ impl Command {
             | Self::SetDraft { request_id, .. }
             | Self::SetScrollAnchor { request_id, .. }
             | Self::LoadAttachment { request_id, .. }
-            | Self::OpenViewOnce { request_id, .. } => *request_id,
+            | Self::OpenViewOnce { request_id, .. }
+            | Self::StageTelegramImport { request_id, .. }
+            | Self::GetTelegramStaged { request_id, .. }
+            | Self::SetTelegramMatch { request_id, .. }
+            | Self::DiscardTelegramImport { request_id, .. } => *request_id,
         }
     }
 
@@ -766,6 +921,11 @@ pub enum Event {
         /// A `sgnl://linkdevice` URL. It holds a one-time public key, no secret.
         url: String,
     },
+    /// Answer to [`Command::CancelLink`]: the link stopped, and answered `cancelled`.
+    LinkCancelled {
+        /// From the command.
+        request_id: RequestId,
+    },
     /// Answer to [`Command::LinkDevice`]: the phone accepted the link.
     Linked {
         /// From the command.
@@ -798,6 +958,19 @@ pub enum Event {
         /// and `around` windows can have them; absent means `false`.
         #[serde(default, skip_serializing_if = "is_false")]
         has_newer: bool,
+    },
+    /// Answer to [`Command::Search`].
+    SearchResults {
+        /// From the command.
+        request_id: RequestId,
+        /// Chats whose title matches every word, on the first page only, at most
+        /// [`SEARCH_CHATS_MAX`](crate::SEARCH_CHATS_MAX); empty with no words.
+        chats: Vec<SearchChat>,
+        /// Messages found, newest first.
+        messages: Vec<SearchHit>,
+        /// Pass as `before` for the next page; absent on the last.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
     },
     /// Answer to [`Command::SendText`] and [`Command::SendFiles`]: the message as stored.
     MessageSent {
@@ -889,6 +1062,30 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seconds: Option<u32>,
     },
+    /// Answer to [`Command::GetReadReceipts`].
+    ReadReceipts {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// The account's Signal read-receipt setting, as the phone last said; `None`
+        /// until Lunfa has heard it. When it is on, the list changes nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal: Option<bool>,
+        /// The people on the list, by their direct chat.
+        people: Vec<ChatId>,
+    },
+    /// Answer to [`Command::SetReadReceipts`]: the list is saved.
+    ReadReceiptsSet {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// From the command.
+        on: bool,
+    },
     /// Answer to [`Command::SetTyping`].
     TypingSent {
         /// From the command.
@@ -963,6 +1160,52 @@ pub enum Event {
         account: AccountId,
         /// From the command.
         chat: ChatId,
+    },
+    /// Answer to [`Command::StageTelegramImport`] and [`Command::GetTelegramStaged`].
+    TelegramStaged {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// This staged import's id: opaque, echo it back.
+        batch: String,
+        /// The Telegram chats, newest activity first.
+        chats: Vec<StagedChat>,
+        /// Messages that won't be imported: unreadable, or nothing Lunfa can show
+        /// (polls, locations, games).
+        skipped_messages: u64,
+        /// Chats that could not be read at all.
+        skipped_chats: u64,
+    },
+    /// Pushed while [`Command::StageTelegramImport`] reads the export, about every
+    /// 250 ms; reading is followed by a short parse with no progress.
+    TelegramStaging {
+        /// Whose.
+        account: AccountId,
+        /// Bytes of `result.json` read so far.
+        done_bytes: u64,
+        /// Its size.
+        total_bytes: u64,
+    },
+    /// Answer to [`Command::SetTelegramMatch`]: the chat with its new choice.
+    TelegramMatchSet {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        batch: String,
+        /// The staged chat as it is now.
+        chat: StagedChat,
+    },
+    /// Answer to [`Command::DiscardTelegramImport`].
+    TelegramImportDiscarded {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        batch: String,
     },
     /// Answer to [`Command::LoadAttachment`]: the bytes, in memory.
     AttachmentData {
@@ -1081,8 +1324,10 @@ impl Event {
             | Self::Info { request_id, .. }
             | Self::Accounts { request_id, .. }
             | Self::Linked { request_id, .. }
+            | Self::LinkCancelled { request_id }
             | Self::Chats { request_id, .. }
             | Self::Messages { request_id, .. }
+            | Self::SearchResults { request_id, .. }
             | Self::MessageSent { request_id, .. }
             | Self::MessageEdited { request_id, .. }
             | Self::Reacted { request_id, .. }
@@ -1093,6 +1338,8 @@ impl Event {
             | Self::ChatDeleted { request_id, .. }
             | Self::TypingSent { request_id, .. }
             | Self::ChatTimerSet { request_id, .. }
+            | Self::ReadReceipts { request_id, .. }
+            | Self::ReadReceiptsSet { request_id, .. }
             | Self::Scheduled { request_id, .. }
             | Self::ScheduledSends { request_id, .. }
             | Self::ScheduleCancelled { request_id, .. }
@@ -1100,6 +1347,9 @@ impl Event {
             | Self::ChatStateSaved { request_id, .. }
             | Self::AttachmentData { request_id, .. }
             | Self::ViewOnceOpened { request_id, .. }
+            | Self::TelegramStaged { request_id, .. }
+            | Self::TelegramMatchSet { request_id, .. }
+            | Self::TelegramImportDiscarded { request_id, .. }
             | Self::Log { request_id, .. } => Some(*request_id),
             Self::StartupState { request_id, .. }
             | Self::AppLock { request_id, .. }
@@ -1115,7 +1365,8 @@ impl Event {
             | Self::ScheduledUpdated { .. }
             | Self::ChatUpdated { .. }
             | Self::AccountUpdated { .. }
-            | Self::HistoryImport { .. } => None,
+            | Self::HistoryImport { .. }
+            | Self::TelegramStaging { .. } => None,
         }
     }
 
@@ -1308,6 +1559,8 @@ pub enum ErrorCode {
     /// Another Lunfa is running on the same data: startup waits, and goes on by itself
     /// once that one quits.
     AlreadyRunning,
+    /// Stopped on request: a link stopped by [`Command::CancelLink`].
+    Cancelled,
 }
 
 /// What the registry says about one command.
@@ -1386,6 +1639,10 @@ impl CommandKind {
                 "Link to a Signal account as a secondary device (sends link_url first).",
                 EventKind::Linked,
             ),
+            Self::CancelLink => (
+                "Stop a running link; it answers cancelled and leaves nothing behind.",
+                EventKind::LinkCancelled,
+            ),
             Self::ListChats => (
                 "List an account's chats, most recent activity first.",
                 EventKind::Chats,
@@ -1393,6 +1650,10 @@ impl CommandKind {
             Self::LoadMessages => (
                 "Load a window of a chat's messages, oldest first (`before`/`after` scroll, `around` jumps).",
                 EventKind::Messages,
+            ),
+            Self::Search => (
+                "Search messages and chat titles across accounts, offline, newest first.",
+                EventKind::SearchResults,
             ),
             Self::SendText => (
                 "Send a text message, optionally replying to one; progress follows as message_updated.",
@@ -1438,6 +1699,14 @@ impl CommandKind {
                 "Set or turn off a chat's disappearing-message timer.",
                 EventKind::ChatTimerSet,
             ),
+            Self::GetReadReceipts => (
+                "Ask an account's read-receipt list and its Signal read-receipt setting.",
+                EventKind::ReadReceipts,
+            ),
+            Self::SetReadReceipts => (
+                "Put a person on the read-receipt list (they get receipts with Signal's setting off), or take them off.",
+                EventKind::ReadReceiptsSet,
+            ),
             Self::ScheduleSend => (
                 "Schedule a text for later; Lunfa sends it while running (scheduled_sent is pushed then).",
                 EventKind::Scheduled,
@@ -1474,6 +1743,22 @@ impl CommandKind {
             Self::OpenViewOnce => (
                 "Open a view-once photo or video, once (base64); then it is gone.",
                 EventKind::ViewOnceOpened,
+            ),
+            Self::StageTelegramImport => (
+                "Read a Telegram Desktop export into staging and suggest a Signal chat for each of its chats.",
+                EventKind::TelegramStaged,
+            ),
+            Self::GetTelegramStaged => (
+                "Show the account's staged Telegram import again.",
+                EventKind::TelegramStaged,
+            ),
+            Self::SetTelegramMatch => (
+                "Choose where one staged Telegram chat goes: a Signal chat, a local chat, or nowhere.",
+                EventKind::TelegramMatchSet,
+            ),
+            Self::DiscardTelegramImport => (
+                "Drop a staged Telegram import.",
+                EventKind::TelegramImportDiscarded,
             ),
         };
         CommandInfo {
@@ -1528,6 +1813,11 @@ impl CommandKind {
                 request_id,
                 device_name: "Lunfa".to_owned(),
                 timeout_secs: 60,
+                history: true,
+            },
+            Self::CancelLink => Command::CancelLink {
+                request_id,
+                link: RequestId(request_id.0.saturating_sub(1)),
             },
             Self::ListChats => Command::ListChats {
                 request_id,
@@ -1540,6 +1830,18 @@ impl CommandKind {
                 before: None,
                 after: None,
                 around: None,
+                limit: 20,
+            },
+            Self::Search => Command::Search {
+                request_id,
+                query: "asado".to_owned(),
+                account: None,
+                chat: None,
+                sender: None,
+                kind: None,
+                from_ms: None,
+                to_ms: None,
+                before: None,
                 limit: 20,
             },
             Self::SendText => Command::SendText {
@@ -1612,6 +1914,16 @@ impl CommandKind {
                 chat: example_chat(),
                 seconds: Some(CHAT_TIMER_EXAMPLE_S),
             },
+            Self::GetReadReceipts => Command::GetReadReceipts {
+                request_id,
+                account: example_account(),
+            },
+            Self::SetReadReceipts => Command::SetReadReceipts {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                on: true,
+            },
             Self::ScheduleSend => Command::ScheduleSend {
                 request_id,
                 account: example_account(),
@@ -1619,6 +1931,7 @@ impl CommandKind {
                 text: "feliz cumple 🎂".to_owned(),
                 quote: None,
                 send_at_ms: EXAMPLE_SEND_AT_MS,
+                files: Vec::new(),
             },
             Self::ListScheduled => Command::ListScheduled {
                 request_id,
@@ -1673,6 +1986,29 @@ impl CommandKind {
                 account: example_account(),
                 chat: ChatId::new_unchecked(crate::fake::DEMO_ATTACHMENT_CHAT),
                 message: MessageId::new_unchecked(crate::fake::DEMO_VIEW_ONCE_MESSAGE),
+            },
+            Self::StageTelegramImport => Command::StageTelegramImport {
+                request_id,
+                account: example_account(),
+                path: crate::telegram::stage::DEMO_TELEGRAM_PATH.to_owned(),
+            },
+            Self::GetTelegramStaged => Command::GetTelegramStaged {
+                request_id,
+                account: example_account(),
+            },
+            Self::SetTelegramMatch => Command::SetTelegramMatch {
+                request_id,
+                account: example_account(),
+                batch: crate::telegram::stage::DEMO_TELEGRAM_BATCH.to_owned(),
+                chat: "9002".to_owned(),
+                choice: TelegramChoice::Signal {
+                    chat: ChatId::new_unchecked("chat-martin"),
+                },
+            },
+            Self::DiscardTelegramImport => Command::DiscardTelegramImport {
+                request_id,
+                account: example_account(),
+                batch: crate::telegram::stage::DEMO_TELEGRAM_BATCH.to_owned(),
             },
         }
     }

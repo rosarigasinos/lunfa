@@ -31,12 +31,16 @@ use zeroize::Zeroizing;
 mod consent;
 mod history;
 mod read;
+mod receipts;
 mod schedule;
+mod search;
+mod telegram;
 mod write;
 
 pub use consent::Consent;
 pub use history::PendingHistory;
 pub use read::{ChatLocalState, PREVIEW_MAX_CHARS, StoredAttachment};
+pub use search::{FoundMessage, SearchFrom};
 pub use write::{
     Batch, Change, Expired, NewAttachment, NewChat, NewExtras, NewMention, NewMessage, NewQuote,
     PENDING_CHANGE_MAX_AGE_MS, RecipientId, Saved,
@@ -345,7 +349,7 @@ mod tests {
     async fn a_new_database_is_created_with_the_schema() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_new(&dir).await;
-        assert_eq!(db.schema_version().await.unwrap(), 20_261_224_170_000);
+        assert_eq!(db.schema_version().await.unwrap(), 20_261_224_210_000);
         sample(&db).await;
         db.close().await;
     }
@@ -367,7 +371,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(applied, 11);
+        assert_eq!(applied, 15);
         db.close().await;
     }
 

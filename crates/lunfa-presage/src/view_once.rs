@@ -131,7 +131,11 @@ pub(crate) async fn viewed_elsewhere(
     message: &MessageId,
 ) -> Result<(), BackendError> {
     let Some(found) = db.message(message).await.map_err(mirror::db_failed)? else {
-        return Ok(());
+        // The sync came first: the message arrives opened ([`opened_before_arrival`]).
+        return db
+            .note_early_view(message, crate::now_ms()?)
+            .await
+            .map_err(mirror::db_failed);
     };
     if !db.mark_viewed(message).await.map_err(mirror::db_failed)? {
         return Ok(());
@@ -147,6 +151,40 @@ pub(crate) async fn viewed_elsewhere(
         }
     }
     mirror::push_updated(db, updates, account, message).await
+}
+
+/// View-once media that just arrived but was opened on another of our devices before
+/// it came: it arrives opened, with no attachment, so nothing openable is ever pushed
+/// to the UI or saved (QA on #229). Called before the text is handed to the mirror.
+pub(crate) async fn opened_before_arrival(
+    live: &Handle,
+    account: &AccountId,
+    mut text: convert::Text,
+) -> convert::Text {
+    if !text.view_once || text.from_me {
+        return text;
+    }
+    let (Some(id), Some(db)) = (text.id(), live.app_db.borrow().clone()) else {
+        return text;
+    };
+    match db.take_early_view(&id).await {
+        Ok(true) => {}
+        Ok(false) => return text,
+        Err(err) => {
+            tracing::warn!(%account, error = %err, "could not check for an early view-once open");
+            return text;
+        }
+    }
+    tracing::info!(%account, "view-once media arrived already opened elsewhere");
+    // No attachment on view-once media means opened ([`convert::Text::attachments`]).
+    text.attachments.clear();
+    use presage::store::ContentsStore as _;
+    let mut store = live.store().clone();
+    let thread = text.chat.thread(live.me);
+    if let Err(err) = store.delete_message(&thread, text.sent_at_ms).await {
+        tracing::warn!(%account, error = %err, "could not delete opened view-once media from the store");
+    }
+    text
 }
 
 #[cfg(test)]
