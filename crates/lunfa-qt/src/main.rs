@@ -93,6 +93,10 @@ struct Args {
     /// fail unless its chats show (`cargo smoke`, #87).
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_telegram: bool,
+    /// With --screenshot: import the demo's made-up Signal backup, and fail unless it
+    /// finishes (`cargo smoke`, #45).
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_backup: bool,
     /// With --screenshot: open the settings screen, waiting for new keys for search
     /// (`cargo smoke`). Changes nothing.
     #[arg(long, requires = "screenshot", hide = true)]
@@ -522,6 +526,7 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
         .or_else(|| text(&args.screenshot_open_picture, "open-picture"))
         .or_else(|| text(&args.screenshot_video, "video"))
         .or_else(|| flag(args.screenshot_telegram, "telegram"))
+        .or_else(|| flag(args.screenshot_backup, "backup"))
         .unwrap_or(("", ""))
 }
 
@@ -613,6 +618,7 @@ mod tests {
         assert_eq!(mode(&["--screenshot-compose"]), m("compose", ""));
         assert_eq!(mode(&["--screenshot-shortcuts"]), m("shortcuts", ""));
         assert_eq!(mode(&["--screenshot-telegram"]), m("telegram", ""));
+        assert_eq!(mode(&["--screenshot-backup"]), m("backup", ""));
         assert_eq!(
             mode(&["--demo-fail-sends", "--screenshot-failed-send", "hi"]),
             m("failed-send", "hi")

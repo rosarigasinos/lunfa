@@ -136,6 +136,7 @@ ApplicationWindow {
                 onSearchHitOpened: (index) => window.hub.openSearchHit(index)
                 onSettingsRequested: settingsScreen.open()
                 onTelegramImportRequested: window.openTelegramImport()
+                onBackupImportRequested: window.openBackupImport()
                 onAddAccountRequested: linkDialog.begin()
             }
 
@@ -344,6 +345,29 @@ ApplicationWindow {
 
                 onAccepted: window.hub.saveAttachment(saveDialog.messageKey, saveDialog.attachmentKey,
                                                       saveDialog.selectedFile.toString())
+            }
+
+            // Import a Signal backup (#45): the SignalBackups folder and the recovery key.
+            FolderDialog {
+                id: backupFolder
+                title: qsTr("SignalBackups folder")
+                onAccepted: window.hub.chooseBackupFolder(backupFolder.selectedFolder.toString())
+            }
+            BackupImportDialog {
+                id: backupDialog
+                state_: window.hub.backupState
+                folder: window.hub.backupFolder
+                progress: window.hub.backupProgress
+                problem: window.hub.backupProblem
+                // The demo has no backup on disk: it takes its own made-up one.
+                onFolderRequested: {
+                    if (window.hub.backend.startsWith("demo"))
+                        window.hub.chooseBackupFolder("demo:backup")
+                    else
+                        backupFolder.open()
+                }
+                start: function (key) { return window.hub.startBackupImport(key) }
+                onClosed_: window.hub.closeBackup()
             }
 
             // Import from Telegram (#87): the export's folder, then where each chat goes.
@@ -697,6 +721,12 @@ ApplicationWindow {
     }
 
     // Screenshot runs (`cargo smoke`): the mode's steps, then the picture.
+    // Import a Signal backup (#45).
+    function openBackupImport() {
+        window.hub.openBackup()
+        backupDialog.open()
+    }
+
     // Import from Telegram (#87): the staged import, or the folder step.
     function openTelegramImport() {
         window.hub.openTelegram()
