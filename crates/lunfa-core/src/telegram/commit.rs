@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 
 use super::stage::{StagedImport, StagedMessages, TelegramChoice};
 use super::{TelegramChat, TelegramChatKind, TelegramMessage};
+use tokio_util::sync::CancellationToken;
+
 use crate::api::{ErrorCode, Event};
 use crate::backend::{Backend, ImportedChat};
 use crate::chat::{
@@ -316,6 +318,7 @@ async fn commit_db<B: Backend>(
     account: &AccountId,
     batch: &str,
     push: &mut dyn FnMut(Event),
+    stop: &CancellationToken,
 ) -> Result<Counts, Stop> {
     let staged = db
         .telegram_staged()
@@ -330,9 +333,9 @@ async fn commit_db<B: Backend>(
     // What an interrupted commit of this batch left behind (the app was closed
     // halfway): its staging is still here, so it starts again from nothing.
     db.remove_telegram_import(batch).await?;
-    let saved = save_staged(backend, db, account, &staged, push).await;
+    let saved = save_staged(backend, db, account, &staged, push, stop).await;
     if saved.is_err() {
-        // All or nothing.
+        // All or nothing, cancelled included.
         if let Err(err) = db.remove_telegram_import(batch).await {
             tracing::warn!(error = %err, "Telegram import: could not undo a failed commit");
         }
@@ -347,6 +350,7 @@ async fn save_staged<B: Backend>(
     account: &AccountId,
     staged: &StagedImport,
     push: &mut dyn FnMut(Event),
+    stop: &CancellationToken,
 ) -> Result<Counts, Stop> {
     let batch = staged.batch.as_str();
     let signal = backend
@@ -380,6 +384,13 @@ async fn save_staged<B: Backend>(
         let mut saved_any = false;
         let mut start = 0;
         while start < messages.len() {
+            // Between chunks: a cancel undoes everything saved so far (in commit_db).
+            if stop.is_cancelled() {
+                return Err(Stop::Refused(
+                    ErrorCode::Cancelled,
+                    "the Telegram import was cancelled".to_owned(),
+                ));
+            }
             // A chunk: up to CHUNK_MESSAGES, and up to CHUNK_MEDIA_BYTES of media.
             let mut end = start;
             let mut bytes = 0u64;
@@ -628,9 +639,10 @@ pub(crate) async fn commit<B: Backend>(
     account: AccountId,
     batch: String,
     push: &mut dyn FnMut(Event),
+    stop: &CancellationToken,
 ) -> Event {
     let done = match store {
-        ImportStore::Db(db) => match commit_db(backend, db, &account, &batch, push).await {
+        ImportStore::Db(db) => match commit_db(backend, db, &account, &batch, push, stop).await {
             Ok(counts) => {
                 for chat in &counts.chats {
                     match db.chat(chat).await {

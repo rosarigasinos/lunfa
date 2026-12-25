@@ -86,6 +86,7 @@ proptest! {
                     CommandKind::GetTelegramStaged,
                     CommandKind::SetTelegramMatch,
                     CommandKind::CommitTelegramImport,
+                    CommandKind::CancelTelegramImport,
                     CommandKind::ListTelegramImports,
                     CommandKind::RemoveTelegramImport,
                     CommandKind::DiscardTelegramImport,

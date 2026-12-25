@@ -220,6 +220,9 @@ impl UiHub {
             Event::TelegramImportDiscarded { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
+            Event::TelegramImportCancelled { request_id } => {
+                self.pending.remove(&request_id);
+            }
             Event::TelegramCommitting {
                 account,
                 batch,
