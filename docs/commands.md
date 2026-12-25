@@ -21,14 +21,23 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `get_connection_state` | `connection_state` | Ask whether an account is offline, connecting, catching up or connected. |
 | `list_accounts` | `accounts` | List the Signal accounts Lunfa has linked. |
 | `link_device` | `linked` | Link to a Signal account as a secondary device (sends link_url first). |
+| `cancel_link` | `link_cancelled` | Stop a running link; it answers cancelled and leaves nothing behind. |
 | `list_chats` | `chats` | List an account's chats, most recent activity first. |
 | `load_messages` | `messages` | Load a window of a chat's messages, oldest first (`before`/`after` scroll, `around` jumps). |
+| `search` | `search_results` | Search messages and chat titles across accounts, offline, newest first. |
 | `send_text` | `message_sent` | Send a text message, optionally replying to one; progress follows as message_updated. |
 | `send_files` | `message_sent` | Send files as one message with an optional caption; the upload follows as message_updated. |
 | `edit_text` | `message_edited` | Edit one of our sent text messages (within 24 hours of sending). |
 | `react` | `reacted` | React to a message with an emoji, or take our reaction off. |
 | `delete_message` | `message_deleted` | Delete a message for us, or one of ours for everyone (within 24 hours). |
+| `accept_chat` | `chat_accepted` | Accept a message request: they get receipts, typing and our profile from now on. |
+| `block_chat` | `chat_blocked` | Block the person in a direct chat; the chat stays, marked blocked. |
+| `unblock_chat` | `chat_unblocked` | Unblock the person in a direct chat. |
+| `delete_chat` | `chat_deleted` | Delete a chat and its messages from this device (chat_removed is pushed). |
 | `set_typing` | `typing_sent` | Say whether we are typing in a chat (the core throttles it). |
+| `set_chat_timer` | `chat_timer_set` | Set or turn off a chat's disappearing-message timer. |
+| `get_read_receipts` | `read_receipts` | Ask an account's read-receipt list and its Signal read-receipt setting. |
+| `set_read_receipts` | `read_receipts_set` | Put a person on the read-receipt list (they get receipts with Signal's setting off), or take them off. |
 | `schedule_send` | `scheduled` | Schedule a text for later; Lunfa sends it while running (scheduled_sent is pushed then). |
 | `list_scheduled` | `scheduled_sends` | List an account's scheduled sends, soonest first. |
 | `edit_scheduled` | `scheduled` | Change a scheduled send's text and time; a missed or failed one waits again. |
@@ -40,6 +49,11 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `load_attachment` | `attachment_data` | Load an attachment's thumbnail or whole file, in memory (base64). |
 | `open_video` | `video_ready` | Serve a video attachment to the player on a loopback URL, from memory. |
 | `close_video` | `video_closed` | Stop serving a video opened with open_video. |
+| `open_view_once` | `view_once_opened` | Open a view-once photo or video, once (base64); then it is gone. |
+| `stage_telegram_import` | `telegram_staged` | Read a Telegram Desktop export into staging and suggest a Signal chat for each of its chats. |
+| `get_telegram_staged` | `telegram_staged` | Show the account's staged Telegram import again. |
+| `set_telegram_match` | `telegram_match_set` | Choose where one staged Telegram chat goes: a Signal chat, a local chat, or nowhere. |
+| `discard_telegram_import` | `telegram_import_discarded` | Drop a staged Telegram import. |
 
 ## Examples
 
@@ -58,15 +72,24 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"get_log","request_id":1,"limit":50}
 {"type":"get_connection_state","request_id":1,"account":"demo-1"}
 {"type":"list_accounts","request_id":1}
-{"type":"link_device","request_id":1,"device_name":"Lunfa","timeout_secs":60}
+{"type":"link_device","request_id":1,"device_name":"Lunfa","timeout_secs":60,"history":true}
+{"type":"cancel_link","request_id":1,"link":0}
 {"type":"list_chats","request_id":1,"account":"demo-1"}
 {"type":"load_messages","request_id":1,"account":"demo-1","chat":"chat-ana","before":null,"limit":20}
+{"type":"search","request_id":1,"query":"asado","limit":20}
 {"type":"send_text","request_id":1,"account":"demo-1","chat":"chat-ana","text":"hola","quote":"chat-ana-0000"}
 {"type":"send_files","request_id":1,"account":"demo-1","chat":"chat-ana","files":["/home/ana/Pictures/asado.jpg"],"text":"el asado del sábado"}
 {"type":"edit_text","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0299","text":"hola de nuevo"}
 {"type":"react","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0000","emoji":"👍"}
 {"type":"delete_message","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0299","for_everyone":true}
+{"type":"accept_chat","request_id":1,"account":"demo-1","chat":"chat-request-diego"}
+{"type":"block_chat","request_id":1,"account":"demo-1","chat":"chat-request-diego"}
+{"type":"unblock_chat","request_id":1,"account":"demo-1","chat":"chat-request-diego"}
+{"type":"delete_chat","request_id":1,"account":"demo-1","chat":"chat-request-diego"}
 {"type":"set_typing","request_id":1,"account":"demo-1","chat":"chat-ana","typing":true}
+{"type":"set_chat_timer","request_id":1,"account":"demo-1","chat":"chat-ana","seconds":604800}
+{"type":"get_read_receipts","request_id":1,"account":"demo-1"}
+{"type":"set_read_receipts","request_id":1,"account":"demo-1","chat":"chat-ana","on":true}
 {"type":"schedule_send","request_id":1,"account":"demo-1","chat":"chat-ana","text":"feliz cumple 🎂","send_at_ms":4102444800000}
 {"type":"list_scheduled","request_id":1,"account":"demo-1"}
 {"type":"edit_scheduled","request_id":1,"account":"demo-1","id":"demo-scheduled-1","text":"¡feliz cumple! 🎂","send_at_ms":4102444800000}
@@ -76,8 +99,13 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"set_draft","request_id":1,"account":"demo-1","chat":"chat-ana","text":"nos vemos el sáb"}
 {"type":"set_scroll_anchor","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0000","offset":-24}
 {"type":"load_attachment","request_id":1,"account":"demo-1","chat":"chat-sofia","message":"chat-sofia-0000","attachment":"sofia-sunset","variant":"thumbnail"}
-{"type":"open_video","request_id":1,"account":"demo-1","chat":"chat-sofia","message":"chat-sofia-0005","attachment":"sofia-video"}
+{"type":"open_video","request_id":1,"account":"demo-1","chat":"chat-sofia","message":"chat-sofia-0006","attachment":"sofia-video"}
 {"type":"close_video","request_id":1,"url":"http://127.0.0.1:1/v/0"}
+{"type":"open_view_once","request_id":1,"account":"demo-1","chat":"chat-sofia","message":"chat-sofia-0005"}
+{"type":"stage_telegram_import","request_id":1,"account":"demo-1","path":"demo:telegram"}
+{"type":"get_telegram_staged","request_id":1,"account":"demo-1"}
+{"type":"set_telegram_match","request_id":1,"account":"demo-1","batch":"tg-demo","chat":"9002","choice":{"to":"signal","chat":"chat-martin"}}
+{"type":"discard_telegram_import","request_id":1,"account":"demo-1","batch":"tg-demo"}
 ```
 
 Try them: `echo '<line>' | lunfa-cli session`.

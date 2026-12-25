@@ -1,0 +1,428 @@
+//! The Telegram import screen (#87, on the core's #81): read an export, show its chats
+//! and where each one goes, and let the person change that. The core keeps the staged
+//! import (in the app DB); this side only shows it and sends the choices.
+
+use lunfa_core::ErrorCode;
+use lunfa_core::telegram::TelegramChatKind;
+use lunfa_core::telegram::stage::{MatchReason, StagedChat, TelegramChoice};
+use serde::Serialize;
+
+use super::*;
+use crate::attachments::size_text;
+
+/// What the screen shows: nothing, reading the export, the staged chats, or why not.
+#[derive(Debug, Default)]
+pub(super) struct Telegram {
+    /// The account the screen is about.
+    account: Option<AccountId>,
+    batch: Option<String>,
+    chats: Vec<StagedChat>,
+    skipped_messages: u64,
+    skipped_chats: u64,
+    /// The latest stage or get: older answers are dropped.
+    latest: Option<RequestId>,
+}
+
+/// One row of the screen's list, for QML.
+#[derive(Serialize)]
+struct ChatJson<'a> {
+    key: &'a str,
+    name: &'a str,
+    /// "Person", "Bot", "Saved Messages", "Group", "Channel".
+    kind: &'static str,
+    /// `1,204 messages · 87 photos and files (45.2 MB)`.
+    counts: String,
+    /// `Mar 2019 – Dec 2026`, or "" with no dated message.
+    dates: String,
+    preview: &'a [String],
+    /// "signal", "local" or "skip".
+    to: &'static str,
+    /// The Signal chat it goes to, with "signal".
+    target: &'a str,
+    target_name: String,
+    /// The suggested Signal chat, if any, and why.
+    suggestion: &'a str,
+    suggestion_name: String,
+    suggested_by: &'static str,
+}
+
+/// A Signal chat it can go to, for the picker.
+#[derive(Serialize)]
+struct TargetJson<'a> {
+    chat: &'a str,
+    title: &'a str,
+    /// "direct", "group" or "note": a person's chat goes to a direct chat or notes.
+    kind: &'static str,
+}
+
+/// Opens the screen: the staged import if there is one, else the folder picker asks.
+pub(super) fn open_telegram(hub: &mut UiHub) {
+    let Some(account) = hub.account.clone() else {
+        return;
+    };
+    hub.telegram = Telegram {
+        account: Some(account.clone()),
+        ..Telegram::default()
+    };
+    let request_id = hub.request_id();
+    hub.telegram.latest = Some(request_id);
+    hub.pending.insert(request_id, Pending::TelegramGet);
+    hub.submit(Command::GetTelegramStaged {
+        request_id,
+        account,
+    });
+    hub.telegram_state = String::from("opening");
+    hub.telegram_problem.clear();
+    hub.sync_telegram();
+}
+
+/// Reads the export in `folder` (a `file:` URL from the folder picker, or a path).
+pub(super) fn stage_telegram(hub: &mut UiHub, folder: String) {
+    let Some(account) = hub.telegram.account.clone().or_else(|| hub.account.clone()) else {
+        return;
+    };
+    let path = if folder.starts_with("file:") {
+        match crate::save::path_from_file_url(&folder) {
+            Some(path) => path.to_string_lossy().into_owned(),
+            None => return,
+        }
+    } else {
+        folder
+    };
+    hub.telegram = Telegram {
+        account: Some(account.clone()),
+        ..Telegram::default()
+    };
+    let request_id = hub.request_id();
+    hub.telegram.latest = Some(request_id);
+    hub.pending.insert(request_id, Pending::TelegramStage);
+    hub.submit(Command::StageTelegramImport {
+        request_id,
+        account,
+        path,
+    });
+    hub.telegram_state = String::from("reading");
+    hub.telegram_progress = -1.0;
+    hub.telegram_problem.clear();
+    hub.sync_telegram();
+}
+
+/// Where the staged chat `key` goes: `to` is "signal" (into `chat`), "local" or "skip".
+pub(super) fn set_telegram_match(hub: &mut UiHub, key: String, to: String, chat: String) {
+    let (Some(account), Some(batch)) = (hub.telegram.account.clone(), hub.telegram.batch.clone())
+    else {
+        return;
+    };
+    let choice = match to.as_str() {
+        "signal" => match ChatId::try_from(chat) {
+            Ok(chat) => TelegramChoice::Signal { chat },
+            Err(_) => return,
+        },
+        "local" => TelegramChoice::Local,
+        "skip" => TelegramChoice::Skip,
+        _ => return,
+    };
+    let request_id = hub.request_id();
+    hub.pending.insert(request_id, Pending::TelegramMatch);
+    hub.submit(Command::SetTelegramMatch {
+        request_id,
+        account,
+        batch,
+        chat: key,
+        choice,
+    });
+}
+
+/// Drops the staged import; the screen goes back to picking a folder.
+pub(super) fn discard_telegram(hub: &mut UiHub) {
+    let (Some(account), Some(batch)) = (hub.telegram.account.clone(), hub.telegram.batch.take())
+    else {
+        return;
+    };
+    let request_id = hub.request_id();
+    hub.pending.insert(request_id, Pending::TelegramDiscard);
+    hub.submit(Command::DiscardTelegramImport {
+        request_id,
+        account,
+        batch,
+    });
+    hub.telegram.chats.clear();
+    hub.telegram_state = String::new();
+    hub.sync_telegram();
+}
+
+/// The screen closed: the staged import stays in the core, for next time.
+pub(super) fn close_telegram(hub: &mut UiHub) {
+    hub.telegram = Telegram::default();
+    hub.telegram_state = String::new();
+    hub.telegram_problem.clear();
+    hub.sync_telegram();
+}
+
+impl UiHub {
+    /// The core staged an import (or showed the staged one again).
+    pub(super) fn telegram_staged(
+        &mut self,
+        request_id: RequestId,
+        account: AccountId,
+        batch: String,
+        chats: Vec<StagedChat>,
+        skipped: (u64, u64),
+    ) {
+        if self.telegram.latest != Some(request_id)
+            || self.telegram.account.as_ref() != Some(&account)
+        {
+            return;
+        }
+        self.telegram.batch = Some(batch);
+        self.telegram.chats = chats;
+        (self.telegram.skipped_messages, self.telegram.skipped_chats) = skipped;
+        self.telegram_state = String::from("ready");
+        self.sync_telegram();
+    }
+
+    /// Reading the export: `done` of `total` bytes.
+    pub(super) fn telegram_reading(&mut self, account: &AccountId, done: u64, total: u64) {
+        if self.telegram_state != "reading" || self.telegram.account.as_ref() != Some(account) {
+            return;
+        }
+        let progress = done
+            .saturating_mul(1000)
+            .checked_div(total)
+            .and_then(|permille| u32::try_from(permille.min(1000)).ok())
+            .map_or(-1.0, |permille| f64::from(permille) / 1000.0);
+        update!(self.telegram_progress = progress, telegram_changed);
+    }
+
+    /// One chat's choice, as the core keeps it now.
+    pub(super) fn telegram_match_set(
+        &mut self,
+        account: &AccountId,
+        batch: &str,
+        chat: StagedChat,
+    ) {
+        if self.telegram.account.as_ref() != Some(account)
+            || self.telegram.batch.as_deref() != Some(batch)
+        {
+            return;
+        }
+        if let Some(row) = self.telegram.chats.iter_mut().find(|c| c.key == chat.key) {
+            *row = chat;
+            self.sync_telegram();
+        }
+    }
+
+    /// A Telegram command failed: the screen says why. Returns the error bar's text
+    /// instead when the screen has nothing to show it on.
+    pub(super) fn telegram_failed(&mut self, pending: &Pending, code: ErrorCode, message: &str) {
+        match pending {
+            // Nothing staged yet: the screen asks for a folder.
+            Pending::TelegramGet if code == ErrorCode::NotFound => {
+                if self.telegram_state == "opening" {
+                    self.telegram_state = String::new();
+                    self.sync_telegram();
+                }
+            }
+            Pending::TelegramGet | Pending::TelegramStage => {
+                self.telegram_state = String::new();
+                self.telegram_problem = match code {
+                    ErrorCode::NotFound => String::from(
+                        "That folder has no result.json. Pick the folder Telegram Desktop exported to, with “Machine-readable JSON” chosen as the format.",
+                    ),
+                    ErrorCode::InvalidCommand => String::from(
+                        "That isn't a Telegram Desktop export Lunfa can read. Export again as “Machine-readable JSON”.",
+                    ),
+                    ErrorCode::TooLarge => String::from(
+                        "That export is too large for Lunfa to read. Export fewer chats at a time.",
+                    ),
+                    _ => format!("Couldn't read the export: {message}"),
+                };
+                self.sync_telegram();
+            }
+            Pending::TelegramMatch => {
+                self.telegram_problem = if code == ErrorCode::NotFound {
+                    String::from("That Signal chat is gone. Pick another one.")
+                } else {
+                    format!("Couldn't change where it goes: {message}")
+                };
+                self.sync_telegram();
+            }
+            // Discarding is quiet: the screen already moved on.
+            _ => tracing::debug!(?code, "discard_telegram_import failed"),
+        }
+    }
+
+    /// Builds the screen's properties from `self.telegram`.
+    pub(super) fn sync_telegram(&mut self) {
+        let title = |chat: &ChatId| {
+            self.chats
+                .get(chat)
+                .map(|c| c.title.clone())
+                .unwrap_or_default()
+        };
+        let rows: Vec<ChatJson<'_>> = self
+            .telegram
+            .chats
+            .iter()
+            .map(|c| {
+                let (to, target) = match &c.choice {
+                    TelegramChoice::Signal { chat } => ("signal", chat.as_str()),
+                    TelegramChoice::Local => ("local", ""),
+                    TelegramChoice::Skip => ("skip", ""),
+                };
+                ChatJson {
+                    key: &c.key,
+                    name: &c.name,
+                    kind: kind_text(c.kind),
+                    counts: counts_text(c),
+                    dates: dates_text(&*self.clock, c.first_ms, c.last_ms),
+                    preview: &c.preview,
+                    to,
+                    target,
+                    target_name: match &c.choice {
+                        TelegramChoice::Signal { chat } => title(chat),
+                        _ => String::new(),
+                    },
+                    suggestion: c.suggestion.as_ref().map_or("", ChatId::as_str),
+                    suggestion_name: c.suggestion.as_ref().map(title).unwrap_or_default(),
+                    suggested_by: match c.suggested_by {
+                        Some(MatchReason::Phone) => "same phone number",
+                        Some(MatchReason::Name) => "same name",
+                        Some(MatchReason::NoteToSelf) => "your notes",
+                        None => "",
+                    },
+                }
+            })
+            .collect();
+        self.telegram_chats = serde_json::to_string(&rows).unwrap_or_else(|_| String::from("[]"));
+        self.telegram_summary = summary_text(
+            &self.telegram.chats,
+            self.telegram.skipped_messages,
+            self.telegram.skipped_chats,
+        );
+        let ids = self.chats.all_ids();
+        let mut targets: Vec<TargetJson<'_>> = ids
+            .iter()
+            .filter_map(|id| self.chats.get(id))
+            .map(|c| TargetJson {
+                chat: c.id.as_str(),
+                title: &c.title,
+                kind: match c.kind {
+                    lunfa_core::ChatKind::Direct => "direct",
+                    lunfa_core::ChatKind::Group => "group",
+                    lunfa_core::ChatKind::NoteToSelf => "note",
+                },
+            })
+            .collect();
+        targets.sort_by_key(|t| crate::chats::fold(t.title));
+        self.telegram_targets =
+            serde_json::to_string(&targets).unwrap_or_else(|_| String::from("[]"));
+        self.telegram_changed();
+    }
+}
+
+fn kind_text(kind: TelegramChatKind) -> &'static str {
+    match kind {
+        TelegramChatKind::Personal => "Person",
+        TelegramChatKind::Bot => "Bot",
+        TelegramChatKind::Saved => "Saved Messages",
+        TelegramChatKind::Group => "Group",
+        TelegramChatKind::Channel => "Channel",
+    }
+}
+
+/// `1 message`, `1,204 messages · 87 photos and files (45.2 MB)`.
+fn counts_text(chat: &StagedChat) -> String {
+    let messages = match chat.messages {
+        1 => String::from("1 message"),
+        n => format!("{} messages", thousands(n)),
+    };
+    match chat.media {
+        0 => messages,
+        1 => format!(
+            "{messages} · 1 photo or file ({})",
+            size_text(chat.media_bytes)
+        ),
+        n => format!(
+            "{messages} · {} photos and files ({})",
+            thousands(n),
+            size_text(chat.media_bytes)
+        ),
+    }
+}
+
+/// `1204` as `1,204`.
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `Mar 2019 – Dec 2026`, `Dec 2026` when both are that month, "" with no dates.
+fn dates_text(clock: &dyn Clock, first: Option<u64>, last: Option<u64>) -> String {
+    let month = |ms: u64| format::day_of(clock, ms).map(|d| d.strftime("%b %Y").to_string());
+    match (first.and_then(month), last.and_then(month)) {
+        (Some(a), Some(b)) if a == b => a,
+        (Some(a), Some(b)) => format!("{a} – {b}"),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => String::new(),
+    }
+}
+
+/// `3 chats into Signal chats, 5 into Lunfa-only chats, 2 skipped.` plus what can't be
+/// read.
+fn summary_text(chats: &[StagedChat], skipped_messages: u64, skipped_chats: u64) -> String {
+    if chats.is_empty() {
+        return String::new();
+    }
+    let count = |want: &str| {
+        chats
+            .iter()
+            .filter(|c| match &c.choice {
+                TelegramChoice::Signal { .. } => want == "signal",
+                TelegramChoice::Local => want == "local",
+                TelegramChoice::Skip => want == "skip",
+            })
+            .count()
+    };
+    let plural = |n: usize, one: &str, many: &str| {
+        if n == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{n} {many}")
+        }
+    };
+    let mut parts = vec![
+        format!(
+            "{} into Signal chats",
+            plural(count("signal"), "chat", "chats")
+        ),
+        format!("{} into Lunfa-only chats", count("local")),
+        format!("{} not imported", count("skip")),
+    ];
+    if skipped_messages > 0 {
+        parts.push(format!(
+            "{} {} Lunfa can't show (polls, locations, games…)",
+            thousands(skipped_messages),
+            if skipped_messages == 1 {
+                "message"
+            } else {
+                "messages"
+            }
+        ));
+    }
+    if skipped_chats > 0 {
+        parts.push(plural(
+            usize::try_from(skipped_chats).unwrap_or(usize::MAX),
+            "chat couldn't be read",
+            "chats couldn't be read",
+        ));
+    }
+    parts.join(" · ")
+}

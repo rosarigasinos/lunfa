@@ -8,7 +8,22 @@ use crate::api::{AccountSummary, ConnectionState, HistoryImport};
 use crate::chat::{AttachmentId, AttachmentVariant, ChatId, ChatSummary, Message, MessageId};
 use crate::db::{AppDb, DbKey};
 use crate::ids::AccountId;
+use crate::search::{SearchRequest, SearchResults};
 use crate::server::Server;
+
+/// How we answer a chat ([`Backend::respond_to_chat`]), as Signal's message request
+/// responses do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatResponse {
+    /// Accept a message request.
+    Accept,
+    /// Block the person.
+    Block,
+    /// Unblock them.
+    Unblock,
+    /// Delete the chat from this device.
+    Delete,
+}
 
 /// What kind of failure a [`BackendError`] is, so the core can pick the right
 /// [`ErrorCode`](crate::ErrorCode).
@@ -184,12 +199,33 @@ pub enum Update {
         /// Typing now, or stopped.
         typing: bool,
     },
+    /// A message's files are uploading; see
+    /// [`Event::UploadProgress`](crate::Event::UploadProgress).
+    UploadProgress {
+        /// Whose.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// Which message.
+        message: MessageId,
+        /// Bytes handed to the network so far.
+        sent_bytes: u64,
+        /// Bytes to send in all.
+        total_bytes: u64,
+    },
     /// A chat-list row changed.
     ChatUpdated {
         /// Whose.
         account: AccountId,
         /// The row as it is now.
         chat: ChatSummary,
+    },
+    /// A chat left this device: deleted here or on another of our devices (#208).
+    ChatRemoved {
+        /// Whose.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
     },
     /// A history import moved on; see [`Event::HistoryImport`](crate::Event::HistoryImport).
     HistoryImport {
@@ -224,6 +260,16 @@ pub enum CatchUp {
     Drained,
 }
 
+/// What [`Backend::read_receipts`] answers (#85).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadReceipts {
+    /// The account's Signal read-receipt setting, as the phone last said; `None` until
+    /// it has been heard.
+    pub signal: Option<bool>,
+    /// The people on the list, by their direct chat.
+    pub people: Vec<ChatId>,
+}
+
 /// Everything the core needs from a Signal implementation.
 ///
 /// Implementations may be `!Send`: presage's store is. The core owns its backend on one
@@ -247,17 +293,29 @@ pub trait Backend {
     async fn accounts(&self) -> Result<Vec<AccountSummary>, BackendError>;
 
     /// Links a new account as a secondary device. Calls `on_url` once with the
-    /// `sgnl://linkdevice` URL to show as a QR code, then waits for the phone. The core
-    /// applies the timeout; implementations just wait.
+    /// `sgnl://linkdevice` URL to show as a QR code, then waits for the phone. With
+    /// `history`, the URL asks the phone for its message history (Link & Sync), whose
+    /// progress the backend pushes as [`Update::HistoryImport`]. The core applies the
+    /// timeout and may drop the future to cancel it (then calls
+    /// [`Backend::link_abandoned`]); implementations just wait.
     ///
     /// # Errors
     ///
-    /// Returns [`BackendError`] if linking is refused or fails.
+    /// Returns [`BackendError`] if linking is refused (`not_allowed`) or fails.
     async fn link_device(
         &self,
         device_name: &str,
+        history: bool,
         on_url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError>;
+
+    /// A [`Backend::link_device`] was cancelled or timed out and its future dropped:
+    /// remove whatever it began (a half-made store), so no account is left behind.
+    /// If the phone had already linked the account, it is kept and returned instead,
+    /// and the core reports it as linked. The default does nothing and returns `None`.
+    async fn link_abandoned(&self) -> Option<AccountSummary> {
+        None
+    }
 
     /// An account's chats, most recent activity first.
     ///
@@ -363,7 +421,28 @@ pub trait Backend {
     ) -> Result<Message, BackendError> {
         let _ = (account, chat, text, files, quote);
         Err(BackendError::unsupported(
-            "this backend can't send files yet",
+            "Sending files isn't available here yet.",
+        ))
+    }
+
+    /// Sends one photo or video as view-once media (#38), as [`Backend::send_files`] sends
+    /// files: the returned message reads `view_once` and `viewed` (we can't open our own)
+    /// and has no attachments. The core has already checked that it is one photo or
+    /// video. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::send_files`].
+    async fn send_view_once(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        file: OutgoingFile,
+        quote: Option<&MessageId>,
+    ) -> Result<Message, BackendError> {
+        let _ = (account, chat, file, quote);
+        Err(BackendError::unsupported(
+            "this backend can't send view-once media yet",
         ))
     }
 
@@ -414,6 +493,34 @@ pub trait Backend {
         Err(BackendError::unsupported(
             "this backend can't delete messages yet",
         ))
+    }
+
+    /// Searches messages without app databases (#42). A running core with databases
+    /// searches them itself and never calls this; the demo backend answers from memory.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::Unsupported`] by default.
+    async fn search(&self, request: &SearchRequest) -> Result<SearchResults, BackendError> {
+        let _ = request;
+        Err(BackendError::unsupported(
+            "search needs the app databases, which this run hasn't opened",
+        ))
+    }
+
+    /// The phone numbers of the account's contacts, by their direct chat, to match a
+    /// Telegram import's chats (#81). Never logged or sent anywhere. The default has
+    /// none, so matching falls back to names.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account; others on failure.
+    async fn contact_phones(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<(ChatId, String)>, BackendError> {
+        let _ = account;
+        Ok(Vec::new())
     }
 
     /// Says whether we are typing in `chat`; the backend throttles repeats
@@ -563,6 +670,32 @@ pub trait Backend {
         )))
     }
 
+    /// Opens someone's view-once media once (#38): its bytes, fetched first if need be.
+    /// On success the backend forgets them and the attachment's pointer, marks the
+    /// message viewed (pushed as [`Update::MessageUpdated`] with no attachments) and tells
+    /// our other devices. A failed fetch, or media over
+    /// [`ATTACHMENT_DATA_MAX_BYTES`](crate::chat::ATTACHMENT_DATA_MAX_BYTES)
+    /// (`too_large`), leaves it unopened: refuse it before marking anything, as the
+    /// core can't give the bytes back. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` for no such message, one already viewed or one of ours;
+    /// `not_allowed` for one that isn't view-once; otherwise as
+    /// [`Backend::load_attachment`].
+    async fn open_view_once(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+    ) -> Result<AttachmentBytes, BackendError> {
+        let _ = (account, chat, message);
+        Err(BackendError::unsupported(format!(
+            "the {} backend cannot open view-once media yet",
+            self.name()
+        )))
+    }
+
     /// Where the backend is in catching up: at once when it differs from `seen` (always
     /// for `None`), otherwise when it next changes. A backend with no account to connect
     /// answers [`CatchUp::Drained`]. The core asks until it gets `Drained`, then never
@@ -605,6 +738,90 @@ pub trait Backend {
     /// The default never returns: a backend with nothing to push.
     async fn next_update(&self) -> Update {
         std::future::pending().await
+    }
+
+    /// Why nothing may be sent to `chat` now, if so: it is a message request not yet
+    /// accepted, or blocked (#208). The core asks before every send, reply, edit,
+    /// reaction, delete for everyone and schedule, and answers `not_allowed` with this.
+    /// The default is `None`: a backend with no requests.
+    async fn closed_to_sends(&self, account: &AccountId, chat: &ChatId) -> Option<&'static str> {
+        let _ = (account, chat);
+        None
+    }
+
+    /// Sets `chat`'s disappearing-message timer (#38), `None` for off, and tells the
+    /// chat. Pushes [`crate::Event::MessageAdded`] with the
+    /// [`crate::MessageKind::TimerChange`] notice and [`crate::Event::ChatUpdated`]
+    /// before returning. The core has checked the value and that the chat takes sends.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendError`] `not_found` for an unknown chat; `unsupported` by default, and
+    /// for groups.
+    async fn set_chat_timer(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        seconds: Option<u32>,
+    ) -> Result<(), BackendError> {
+        let _ = (account, chat, seconds);
+        Err(BackendError::unsupported(
+            "chat timers are not built for this backend",
+        ))
+    }
+
+    /// An account's read-receipt list (#85) and its Signal read-receipt setting. The
+    /// default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendError`] `not_found` for an unknown account; others on failure.
+    async fn read_receipts(&self, account: &AccountId) -> Result<ReadReceipts, BackendError> {
+        let _ = account;
+        Err(BackendError::unsupported(
+            "read-receipt lists are not built for this backend",
+        ))
+    }
+
+    /// Puts `chat`'s person on the account's read-receipt list (#85), or takes them
+    /// off. From then on, with Signal's setting off, what we read of theirs in Lunfa
+    /// gets a read receipt, and their read receipts become ticks. The default answers
+    /// `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendError`] `not_found` for an unknown account or chat; `not_allowed` for a
+    /// group or Note to Self.
+    async fn set_read_receipts(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        on: bool,
+    ) -> Result<(), BackendError> {
+        let _ = (account, chat, on);
+        Err(BackendError::unsupported(
+            "read-receipt lists are not built for this backend",
+        ))
+    }
+
+    /// Answers a chat (#208): accept a message request, block or unblock its person, or
+    /// delete it from this device. Pushes what changed ([`crate::Event::ChatUpdated`],
+    /// or [`crate::Event::ChatRemoved`] for a delete) before returning.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendError`] `not_found` for an unknown chat; `unsupported` by default, and
+    /// for groups.
+    async fn respond_to_chat(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        response: ChatResponse,
+    ) -> Result<(), BackendError> {
+        let _ = (account, chat, response);
+        Err(BackendError::unsupported(
+            "message requests are not built for this backend",
+        ))
     }
 
     /// The account id the next [`Backend::link_device`] will use, if the backend knows

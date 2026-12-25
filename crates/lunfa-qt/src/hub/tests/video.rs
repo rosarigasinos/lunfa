@@ -24,7 +24,7 @@ fn opened(rig: &mut Rig) -> String {
     rig.hub.open_chat(String::from("chat-sofia"));
     rig.settle();
     rig.hub
-        .open_video(String::from("chat-sofia-0005"), String::from("sofia-video"));
+        .open_video(String::from("chat-sofia-0006"), String::from("sofia-video"));
     assert!(rig.hub.video_open, "the viewer opens at once");
     assert_eq!(rig.hub.video_source, "", "a spinner until the core answers");
     assert!(
@@ -62,7 +62,7 @@ fn a_video_that_arrives_after_the_viewer_closed_is_let_go() {
     rig.hub.open_chat(String::from("chat-sofia"));
     rig.settle();
     rig.hub
-        .open_video(String::from("chat-sofia-0005"), String::from("sofia-video"));
+        .open_video(String::from("chat-sofia-0006"), String::from("sofia-video"));
     rig.hub.close_video();
     rig.settle();
     assert!(!rig.hub.video_open);

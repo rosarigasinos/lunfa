@@ -67,6 +67,7 @@ impl UiHub {
             self.others.insert(previous, list);
         }
         self.account = account.clone();
+        self.sync_uploads();
         self.close_viewer();
         video::close_video(self);
         self.stop_voice();

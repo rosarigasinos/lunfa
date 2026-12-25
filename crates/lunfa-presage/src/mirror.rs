@@ -59,8 +59,14 @@ pub(crate) enum Side {
     Change(Changed),
     /// A call to us rang or ended.
     Call(CallSignal),
+    /// Our phone declined a group call's ring.
+    GroupCallDeclined(convert::GroupCallDeclined),
     /// Another of our devices deleted these messages for us only.
     RemovedForMe(Vec<lunfa_core::MessageId>),
+    /// Another of our devices deleted these whole chats for us.
+    ChatsRemovedForMe(Vec<convert::ChatDeletedForMe>),
+    /// Another of our devices opened this view-once media (#38).
+    ViewedElsewhere(lunfa_core::MessageId),
     /// Someone got or read these messages of ours: the status, the sender's direct
     /// chat, and the messages.
     Receipt(
@@ -272,14 +278,16 @@ pub(crate) async fn run(
                 saved
             }
             // Connection state and account names live in the backend, an import writes
-            // the app database itself, and a removed message is gone from it before the
-            // update is pushed: nothing to keep.
+            // the app database itself, a removed message is gone from it before the
+            // update is pushed, and upload progress is only shown: nothing to keep.
             Job::Update(
                 Update::ConnectionState { .. }
                 | Update::HistoryImport { .. }
                 | Update::AccountUpdated { .. }
                 | Update::MessageRemoved { .. }
-                | Update::Typing { .. },
+                | Update::ChatRemoved { .. }
+                | Update::Typing { .. }
+                | Update::UploadProgress { .. },
             ) => Ok(()),
         };
         if let Err(err) = saved {
@@ -319,8 +327,7 @@ async fn side(
     match item {
         Side::Text(text) => {
             save_chat(db, live.store(), &text.chat).await?;
-            save_text(db, live.store(), names, &text).await?;
-            Ok(())
+            save_text(db, live.store(), names, &text).await.map(|_| ())
         }
         Side::SendingFiles(text) => sending_files(db, live.store(), &text).await,
         Side::FilesFailed(id) => db
@@ -342,6 +349,23 @@ async fn side(
             Some(row) => push_updated(db, updates, account, &row).await,
             None => Ok(()),
         },
+        Side::GroupCallDeclined(declined) => {
+            let Some(row) = db
+                .group_call_by_id(&declined.chat, declined.call_id)
+                .await
+                .map_err(db_failed)?
+            else {
+                return Ok(());
+            };
+            if db
+                .set_call_text(&row, convert::DECLINED_GROUP_CALL)
+                .await
+                .map_err(db_failed)?
+            {
+                push_updated(db, updates, account, &row).await?;
+            }
+            Ok(())
+        }
         Side::Receipt(status, from, ids) => receipt(db, updates, account, status, &from, ids).await,
         Side::RemovedForMe(ids) => {
             for id in ids {
@@ -349,7 +373,107 @@ async fn side(
             }
             Ok(())
         }
+        Side::ChatsRemovedForMe(chats) => {
+            for chat in chats {
+                remove_chat_for_me(db, live, updates, account, chat).await?;
+            }
+            Ok(())
+        }
+        Side::ViewedElsewhere(id) => {
+            crate::view_once::viewed_elsewhere(db, live, updates, account, &id).await
+        }
     }
+}
+
+/// What a whole-chat delete from another of our devices takes here ([`chat_delete_plan`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChatDeletePlan {
+    /// We have none of the messages it names: we can't tell where it stopped.
+    Nothing,
+    /// The whole chat goes, as when we delete it here.
+    WholeChat,
+    /// These messages go; newer ones (sent since) stay, with the chat.
+    Messages(Vec<lunfa_core::MessageId>),
+}
+
+/// Plans a whole-chat delete as Signal Desktop applies it: everything up to the newest
+/// named message we have goes; if that is everything and it was a full delete, the
+/// chat goes too.
+pub(crate) async fn chat_delete_plan(
+    db: &AppDb,
+    delete: &convert::ChatDeletedForMe,
+) -> Result<ChatDeletePlan, BackendError> {
+    let mut newest = None;
+    for id in &delete.newest {
+        if let Some(m) = db.message(id).await.map_err(db_failed)?
+            && m.chat == delete.chat
+        {
+            newest = newest.max(Some(m.sent_at_ms));
+        }
+    }
+    let Some(up_to) = newest else {
+        return Ok(ChatDeletePlan::Nothing);
+    };
+    let (ids, later) = db
+        .messages_through(&delete.chat, up_to)
+        .await
+        .map_err(db_failed)?;
+    Ok(if delete.full && !later {
+        ChatDeletePlan::WholeChat
+    } else {
+        ChatDeletePlan::Messages(ids)
+    })
+}
+
+/// Applies a whole-chat delete from another of our devices ([`chat_delete_plan`]).
+async fn remove_chat_for_me(
+    db: &AppDb,
+    live: &Handle,
+    updates: &mpsc::Sender<Update>,
+    account: &AccountId,
+    delete: convert::ChatDeletedForMe,
+) -> Result<(), BackendError> {
+    match chat_delete_plan(db, &delete).await? {
+        ChatDeletePlan::Nothing => {
+            tracing::info!(%account, "a chat deleted on another device names nothing we have");
+        }
+        ChatDeletePlan::WholeChat => {
+            if crate::requests::forget_chat(live, db, &delete.chat).await? {
+                let update = Update::ChatRemoved {
+                    account: account.clone(),
+                    chat: delete.chat,
+                };
+                if updates.try_send(update).is_err() {
+                    tracing::warn!("dropped an update: the update queue is full");
+                }
+            }
+            tracing::info!(%account, "removed a chat deleted on another device");
+        }
+        ChatDeletePlan::Messages(ids) => {
+            // One transaction, then every update waits for room in the queue: past
+            // ~1000 a dropped tail would lose the chat row with its new preview (QA).
+            let removed = db.remove_messages(&ids).await.map_err(db_failed)?;
+            tracing::info!(%account, messages = removed.len(), "removed messages of a chat deleted on another device");
+            for message in removed {
+                let update = Update::MessageRemoved {
+                    account: account.clone(),
+                    chat: delete.chat.clone(),
+                    message,
+                };
+                if updates.send(update).await.is_err() {
+                    return Ok(());
+                }
+            }
+            if let Some(chat) = db.chat(&delete.chat).await.map_err(db_failed)? {
+                let update = Update::ChatUpdated {
+                    account: account.clone(),
+                    chat,
+                };
+                let _ = updates.send(update).await;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Removes a message another of our devices deleted for us, and tells the UI: the
@@ -589,6 +713,10 @@ fn new_extras(text: &Text) -> NewExtras {
         }),
         mentions: new_mentions(&text.mentions),
         expire_timer_s: text.expire_timer_s,
+        view_once: text.view_once,
+        // Ours can't be opened, nor one opened on another device before it came
+        // (`view_once::opened_before_arrival`): viewed from the start, no attachments.
+        viewed: text.view_once && (text.from_me || text.attachments.is_empty()),
     }
 }
 
@@ -726,12 +854,18 @@ async fn read_mark(db: &AppDb, marks: &Marks, row: &ChatSummary) -> Result<(), B
 async fn save_chat(db: &AppDb, store: &SqliteStore, chat: &Chat) -> Result<(), BackendError> {
     let Some(id) = chat.id() else { return Ok(()) };
     db.save_chat(&NewChat {
-        id,
+        id: id.clone(),
         kind: chat.kind(),
         title: history::chat_title(store, chat).await,
     })
     .await
-    .map_err(db_failed)
+    .map_err(db_failed)?;
+    // The chat's timer (#38), the newer of presage's and ours (Link & Sync's).
+    // Only 1:1 chats' timers are kept yet.
+    if let Chat::Direct(person) = chat {
+        crate::timers::reconcile(store, db, *person).await;
+    }
+    Ok(())
 }
 
 /// Whether a message's chat is in the database already.
@@ -773,6 +907,8 @@ async fn save_message(db: &AppDb, me: Aci, message: &Message) -> Result<(), Back
             extras: NewExtras {
                 kind: message.extras.kind,
                 expire_timer_s: message.extras.expire_timer_s,
+                view_once: message.extras.view_once,
+                viewed: message.extras.viewed,
                 ..NewExtras::default()
             },
         })
@@ -805,6 +941,16 @@ async fn save_text(
         let name = names.of(store, &text.author).await;
         db.save_recipient(&author, &name).await.map_err(db_failed)?;
     }
+    // Only the first update seen for a group call makes its row.
+    if let Some(era) = &text.group_call
+        && !db
+            .claim_group_call(&chat, era, convert::group_call_id(era), &id)
+            .await
+            .map_err(db_failed)?
+    {
+        return Ok(None);
+    }
+    let body = history::line_text(store, text).await;
     let saved = db
         .save_message(&NewMessage {
             id,
@@ -814,7 +960,7 @@ async fn save_text(
             sent_at_ms: text.sent_at_ms,
             // presage's store doesn't keep when it arrived.
             received_at_ms: text.sent_at_ms,
-            body: Some(text.body.clone()).filter(|b| !b.is_empty()),
+            body: Some(body).filter(|b| !b.is_empty()),
             // No receipts in presage's store yet: ours stay "sent", as the UI shows them.
             status: text.from_me.then_some(MessageStatus::Sent),
             attachments: text.attachments.iter().map(new_attachment).collect(),
@@ -874,6 +1020,19 @@ mod tests {
     use super::*;
     use crate::PresageBackend;
     use crate::convert::tests::{ME, THEM, aci, content, content_to, data};
+
+    #[test]
+    fn view_once_media_with_nothing_to_open_is_saved_opened() {
+        // Opened on another device before it came: the receive loop drops its
+        // attachment (`view_once::opened_before_arrival`), so nothing openable is saved.
+        let mut d = data("x", 5);
+        d.is_view_once = Some(true);
+        let text =
+            convert::text(&content(aci(THEM), ContentBody::DataMessage(d)), aci(ME)).unwrap();
+        assert!(text.view_once && text.attachments.is_empty());
+        let extras = new_extras(&text);
+        assert!(extras.view_once && extras.viewed);
+    }
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -1469,6 +1628,55 @@ mod tests {
         assert!(deleted.extras.deleted && deleted.text.is_empty());
         assert!(deleted.extras.reactions.is_empty());
         assert_eq!(deleted.chat, them_chat());
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_group_call_keeps_one_row_however_many_join() {
+        let f = fixture().await;
+        let mut names = history::Names::default();
+        let update = |from: Aci, era: &str, ms: u64| {
+            let mut d = data("", ms);
+            d.body = None;
+            d.group_v2 = Some(presage::proto::GroupContextV2 {
+                master_key: Some(vec![7; 32]),
+                revision: Some(1),
+                group_change: None,
+            });
+            d.group_call_update = Some(presage::proto::data_message::GroupCallUpdate {
+                era_id: Some(era.to_owned()),
+            });
+            convert::text(&content(from, ContentBody::DataMessage(d)), aci(ME)).unwrap()
+        };
+        // They start one and we join; then we start another.
+        let first = update(aci(THEM), "era-1", 70);
+        let joined = update(aci(ME), "era-1", 71);
+        let ours = update(aci(ME), "era-2", 72);
+        save_chat(&f.db, &f.store, &first.chat).await.unwrap();
+        for text in [&first, &joined, &ours, &first] {
+            save_text(&f.db, &f.store, &mut names, text).await.unwrap();
+        }
+        let chat = first.chat.id().unwrap();
+        let rows: Vec<_> =
+            f.db.messages(&chat, None, 10)
+                .await
+                .unwrap()
+                .messages
+                .into_iter()
+                .map(|m| (m.text, m.from_me))
+                .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Someone started a group call".to_owned(), false),
+                (convert::GROUP_CALL_WE_JOINED.to_owned(), true),
+            ]
+        );
+        assert_eq!(f.db.group_call(&chat, "era-1").await.unwrap(), first.id());
+        // Our phone's call events name it by RingRTC's id for the era.
+        let by_id =
+            f.db.group_call_by_id(&chat, convert::group_call_id("era-1"));
+        assert_eq!(by_id.await.unwrap(), first.id());
         f.close().await;
     }
 

@@ -208,6 +208,11 @@ impl PresageBackend {
                 "attachments load once the account's database is open; try again in a moment",
             ));
         };
+        if db.is_view_once(message).await.map_err(read_failed)? {
+            return Err(BackendError::not_allowed(
+                "view-once media opens only with open_view_once",
+            ));
+        }
         let stored = db
             .attachment(chat, message, attachment)
             .await
@@ -262,6 +267,44 @@ impl PresageBackend {
                 })
             }
         }
+    }
+
+    /// View-once media's bytes (#38), fetched and never cached: [`crate::view_once`]
+    /// forgets them once answered.
+    pub(crate) async fn view_once_bytes(
+        &self,
+        account: &AccountId,
+        db: &lunfa_core::db::AppDb,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<AttachmentBytes, BackendError> {
+        let stored = db
+            .attachment(chat, message, attachment)
+            .await
+            .map_err(read_failed)?
+            .ok_or_else(|| BackendError::not_found(format!("no attachment {attachment}")))?;
+        if stored.summary.size_bytes > ATTACHMENT_DATA_MAX_BYTES {
+            return Err(BackendError::too_large(format!(
+                "this view-once media is {} MiB; at most {} MiB open here",
+                stored.summary.size_bytes >> 20,
+                ATTACHMENT_DATA_MAX_BYTES >> 20
+            )));
+        }
+        let bytes = self
+            .fetch(
+                account,
+                db,
+                message,
+                attachment,
+                &stored,
+                ATTACHMENT_DATA_MAX_BYTES,
+            )
+            .await?;
+        Ok(AttachmentBytes {
+            content_type: stored.summary.content_type.clone(),
+            data: bytes.to_vec(),
+        })
     }
 
     /// Downloads, checks and decrypts an attachment, and records the outcome in its row

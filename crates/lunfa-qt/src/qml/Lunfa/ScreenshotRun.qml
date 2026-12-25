@@ -51,6 +51,15 @@ Item {
         // to the newest message from someone else and react to it, and fail unless the
         // menu opened, the reply bar shows and our reaction is drawn (#36).
         "compose": (arg) => composeCheck.start(),
+        // `--screenshot-telegram`: Import from Telegram on the demo's made-up export, and
+        // fail unless its chats show (#87).
+        "telegram": (arg) => {
+            // The dialog is a popup, drawn above the page: grab the whole window.
+            run.grabbed = run.appWindow.contentItem.parent.parent
+            run.appWindow.openTelegramImport()
+            run.appWindow.hub.stageTelegram("demo:telegram")
+            telegramCheck.start()
+        },
         // `--screenshot-shortcuts`: open the cheat sheet.
         "shortcuts": (arg) => {
             run.shortcutsSheet.open()
@@ -103,6 +112,24 @@ Item {
         onTriggered: {
             run.settingsScreen.scrollToEnd()
             Qt.callLater(run.takeScreenshot)
+        }
+    }
+
+    Timer {
+        id: telegramCheck
+        property int tries: 0
+        interval: 100
+        repeat: true
+        onTriggered: {
+            if (run.appWindow.hub.telegramState === "ready"
+                    && JSON.parse(run.appWindow.hub.telegramChats).length > 0) {
+                stop()
+                Qt.callLater(run.takeScreenshot)
+            } else if (++tries > 50) {
+                stop()
+                console.error("the Telegram import's chats did not show")
+                Qt.exit(1)
+            }
         }
     }
 
@@ -311,8 +338,10 @@ Item {
         }
     }
 
+    // What the picture shows: the page, or the whole window with its popups.
+    property Item grabbed: run.page
     function takeScreenshot() {
-        const started = run.page.grabToImage(function (result) {
+        const started = run.grabbed.grabToImage(function (result) {
             const saved = result.saveToFile(run.path)
             if (!saved)
                 console.error("could not save the screenshot to " + run.path)

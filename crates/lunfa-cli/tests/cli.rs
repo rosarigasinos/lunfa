@@ -190,7 +190,15 @@ fn commands_table() {
 #[test]
 fn commands_json_examples_are_accepted_by_session() {
     let list: serde_json::Value = serde_json::from_str(&run(&["commands", "--json"], "")).unwrap();
-    let list = list.as_array().unwrap();
+    // cancel_link's example names a link that already ended (answered `not_found`): the
+    // core's tests/linking.rs covers it.
+    let list: Vec<serde_json::Value> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["name"] != "cancel_link")
+        .cloned()
+        .collect();
     assert!(!list.is_empty());
 
     // Feed every example back through a session: each must be answered by its reply.
@@ -278,7 +286,7 @@ fn demo_lists_chats_and_pages_messages() {
         .count();
     let events: Vec<&serde_json::Value> =
         all.iter().filter(|e| !e["request_id"].is_null()).collect();
-    assert_eq!(events[0]["chats"].as_array().unwrap().len(), 5);
+    assert_eq!(events[0]["chats"].as_array().unwrap().len(), 6);
     assert_eq!(
         events[1]["messages"].as_array().unwrap().len(),
         300 + backlog
@@ -475,4 +483,29 @@ fn receive_stops_after_the_given_seconds() {
     let started = std::time::Instant::now();
     run(&["--backend", "demo", "receive", "--seconds", "1"], "");
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[test]
+fn video_prints_the_demo_clip_s_loopback_url() {
+    let out = run(
+        &[
+            "--backend",
+            "demo",
+            "video",
+            "--chat",
+            "chat-sofia",
+            "--message",
+            "chat-sofia-0006",
+            "--attachment",
+            "sofia-video",
+            "--seconds",
+            "1",
+        ],
+        "",
+    );
+    let fields: Vec<&str> = out.trim_end().split('\t').collect();
+    assert_eq!(fields.len(), 3, "{out}");
+    assert!(fields[0].starts_with("http://127.0.0.1:"), "{out}");
+    assert_eq!(fields[1], "video/mp4");
+    assert!(fields[2].parse::<u64>().unwrap() > 0);
 }
