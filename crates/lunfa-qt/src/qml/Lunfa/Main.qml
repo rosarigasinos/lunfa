@@ -101,7 +101,8 @@ ApplicationWindow {
                 width: visible ? 64 : 0
                 accounts: parsed
                 onAccountPicked: (accountId) => window.hub.switchAccount(accountId)
-            onRetryRequested: window.hub.retryStartup()
+                onRetryRequested: window.hub.retryStartup()
+                onAddRequested: linkDialog.begin()
             }
 
             ChatListPane {
