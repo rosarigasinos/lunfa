@@ -301,6 +301,36 @@ impl AppDb {
         Ok(())
     }
 
+    /// Keeps whether only admins may send in the group `chat`, as the group server said
+    /// (#255). Nothing for an unknown chat.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written.
+    pub async fn set_announcements_only(&self, chat: &ChatId, only: bool) -> Result<(), DbError> {
+        sqlx::query("UPDATE chats SET announcements_only = ? WHERE id = ?")
+            .bind(only)
+            .bind(chat.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Whether only admins may send in the group `chat`, as last kept; `None` if never
+    /// read.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read.
+    pub async fn announcements_only(&self, chat: &ChatId) -> Result<Option<bool>, DbError> {
+        let only: Option<Option<bool>> =
+            sqlx::query_scalar("SELECT announcements_only FROM chats WHERE id = ?")
+                .bind(chat.as_str())
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(only.flatten())
+    }
+
     /// Saves why a group takes no messages from us (#255), or that it does (`None`).
     /// `true` if that changed, so the row is pushed again; `false` too for an unknown
     /// chat.

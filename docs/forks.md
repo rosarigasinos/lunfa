@@ -1,12 +1,17 @@
 # Lunfa's forks of presage and libsignal-service-rs
 
 Lunfa pins presage by git rev (`SPEC.md`, D2). Since 25/12/2026 it pins it from its own
-forks, because one feature needs small patches that upstream doesn't have yet.
+forks, because two features (upload progress, group sends) need small patches that
+upstream doesn't have yet.
+
+**Fork patches must not change presage's store schema** (coordinator, 25/12/2026): a
+migration ties a user's database to the fork, and an older Lunfa build or upstream presage
+would refuse to open it. Keep anything new in Lunfa's app database instead.
 
 | Fork | Upstream | Base rev (upstream) | Lunfa pins | Patches |
 |---|---|---|---|---|
-| [rosarigasinos/presage](https://github.com/rosarigasinos/presage) | whisperfish/presage | `529da9b` | `d63cb73` | 1 |
-| [rosarigasinos/libsignal-service-rs](https://github.com/rosarigasinos/libsignal-service-rs) | whisperfish/libsignal-service-rs | `bd40cb4` | `516ff48` | 1 |
+| [rosarigasinos/presage](https://github.com/rosarigasinos/presage) | whisperfish/presage | `529da9b` | `d30db42` | 2 |
+| [rosarigasinos/libsignal-service-rs](https://github.com/rosarigasinos/libsignal-service-rs) | whisperfish/libsignal-service-rs | `bd40cb4` | `eb0933e` | 2 |
 
 Both pinned commits are on the forks' `lunfa/2026-12-25` branch (Nico, 25/12/2026). Never
 rewrite a `lunfa/` branch: a bump gets a new one.
@@ -27,8 +32,10 @@ every upstream bump.
 |---|---|---|---|---|---|
 | 1 | libsignal-service-rs | `516ff48` "Report attachment upload progress" | `MessageSender::upload_attachment_with_progress` and `push_service::UploadProgress`: an optional callback hears the encrypted bytes handed to the HTTP client so far, and the upload's total. CDN2/CDN3 bodies stream in 64 KiB pieces only when a callback is given. `upload_attachment` is unchanged. Has a unit test (`push_service::cdn::tests`). | `lunfa-presage/src/send_files.rs` | upstream has an upload progress hook |
 | 2 | presage | `d63cb73` "Add Manager::upload_attachment_with_progress" | Passes the callback through `Manager`. Needs patch 1. | `lunfa-presage/src/send_files.rs` | upstream presage exposes it, or exposes `new_message_sender` |
+| 3 | libsignal-service-rs | `eb0933e` "Let a group send leave out the sent transcript" | `MessageSender::send_message_to_group_with_sync(…, sync: bool)`; `send_message_to_group` passes `true` as before. | group retries, `lunfa-presage/src/send.rs` | upstream lets a group send skip the transcript |
+| 4 | presage | `e0e7e5d` + `d30db42` "Keep announcements_only and report each member's group send", "Leave the store schema alone" (a bump can squash them into one) | `Manager::send_message_to_group_members` → `GroupSendReport` (each member's result; with `only`, a retry to those members, no transcript, no second save), `Manager::fetch_group` (fresh from the group server, saves nothing). Needs patch 3. Net change: `presage/src/manager/` only. | group delivery and admins-only groups (#255), `lunfa-presage/src/send.rs`, `groups.rs` | upstream has per-member group results and a group fetch |
 
-Lunfa's side of both is upload progress for sent files (#35): `Event::UploadProgress`.
+Lunfa's side of patches 1 and 2 is upload progress for sent files (#35): `Event::UploadProgress`.
 The research is in `research/upload-progress.md`.
 
 ## Bumping presage
@@ -41,14 +48,14 @@ Do this whenever Lunfa wants a newer upstream presage.
    ```sh
    git fetch upstream            # https://github.com/whisperfish/libsignal-service-rs
    git checkout -b lunfa/<date> L
-   git cherry-pick 516ff48       # every patch in the table, in order
+   git cherry-pick 516ff48 eb0933e   # every patch in the table, in order
    cargo test --lib push_service::cdn
    git push origin lunfa/<date>
    ```
    On a conflict, redo the patch by hand: it only touches `src/push_service/cdn.rs` and
    `src/sender.rs`. If upstream changed the upload path a lot, check that the callback is
    still called from the body that goes on the network, not from the copy into memory.
-3. presage fork, the same way: branch from `P`, cherry-pick `d63cb73`, then check it
+3. presage fork, the same way: branch from `P`, cherry-pick `d63cb73 e0e7e5d d30db42`, then check it
    builds against the patched libsignal-service-rs. Add to presage's root `Cargo.toml`,
    for the check only (don't commit it):
    ```toml

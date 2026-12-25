@@ -136,7 +136,7 @@ impl Handle {
             _ => None,
         };
         if let Some(key) = group {
-            row.send_blocked = crate::send::send_blocked(self.store(), self.me, key).await;
+            row.send_blocked = self.group_blocked(key).await;
         }
         let Some(db) = self.app_db.borrow().clone() else {
             return;

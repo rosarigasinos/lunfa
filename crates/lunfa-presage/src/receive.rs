@@ -85,6 +85,7 @@ pub(crate) async fn run(
                             if !mutes_read {
                                 mutes_read = true;
                                 read_mutes(&live, &account, &updates);
+                                crate::groups::refresh_all(&live, &account, &updates);
                             }
                             drained.send_replace(true);
                             if !report.set(ConnectionState::Connected).await {
@@ -121,6 +122,14 @@ pub(crate) async fn run(
                                 Some(text) if !group_calls.first(&live, &text).await => true,
                                 Some(text) => {
                                     texts += 1;
+                                    // A group changed: who may send there may have too.
+                                    if let (
+                                        lunfa_core::MessageKind::GroupUpdate,
+                                        Chat::Group(key),
+                                    ) = (text.kind, &text.chat)
+                                    {
+                                        crate::groups::refresh_one(&live, &account, &updates, *key);
+                                    }
                                     // A message ends its sender's typing.
                                     if let (Some(chat), Some(person)) =
                                         (text.chat.id(), Chat::Direct(text.author).id())

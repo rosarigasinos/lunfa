@@ -47,6 +47,7 @@ mod attachments;
 mod changes;
 mod convert;
 mod expire;
+mod groups;
 mod history;
 mod import;
 mod live;
@@ -356,6 +357,15 @@ impl Backend for PresageBackend {
         text: &str,
     ) -> Result<Message, BackendError> {
         Box::pin(self.send_edit(account, chat, message, text)).await
+    }
+
+    async fn retry_send(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+    ) -> Result<Message, BackendError> {
+        Box::pin(self.retry_group_send(account, chat, message)).await
     }
 
     async fn contact_phones(

@@ -6,3 +6,8 @@ CREATE TABLE group_delivery (
     delivered INTEGER NOT NULL CHECK (delivered IN (0, 1)),
     PRIMARY KEY (message, recipient)
 ) STRICT, WITHOUT ROWID;
+
+-- Whether only admins may send in a group, as the group server last said (#255): presage's
+-- store doesn't keep it. NULL until first read; kept when the server can't be reached.
+ALTER TABLE chats ADD COLUMN announcements_only INTEGER
+    CHECK (announcements_only IS NULL OR announcements_only IN (0, 1));

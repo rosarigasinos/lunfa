@@ -459,7 +459,7 @@ pub(crate) async fn chat_title(store: &SqliteStore, chat: &Chat) -> String {
 }
 
 /// A contact's name from presage's store (synced from the phone), if it has a usable one.
-async fn person_name(store: &SqliteStore, person: &ServiceId) -> Option<String> {
+pub(crate) async fn person_name(store: &SqliteStore, person: &ServiceId) -> Option<String> {
     match store.contact_by_id(person).await {
         Ok(contact) => contact.and_then(|c| convert::display_name(&c.name)),
         Err(error) => {

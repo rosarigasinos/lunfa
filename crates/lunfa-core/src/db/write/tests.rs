@@ -214,6 +214,11 @@ async fn a_group_message_keeps_who_it_reached_and_a_retry_updates_only_its_membe
         db.set_group_delivery(&msg_id("nope"), &[]).await,
         Err(DbError::NotFound(_))
     ));
+
+    // Whether only admins send: unknown until the group server says.
+    assert_eq!(db.announcements_only(&group).await.unwrap(), None);
+    db.set_announcements_only(&group, true).await.unwrap();
+    assert_eq!(db.announcements_only(&group).await.unwrap(), Some(true));
     db.close().await;
 }
 

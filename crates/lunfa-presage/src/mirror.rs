@@ -67,6 +67,9 @@ pub(crate) enum Side {
     ChatsRemovedForMe(Vec<convert::ChatDeletedForMe>),
     /// Another of our devices opened this view-once media (#38).
     ViewedElsewhere(lunfa_core::MessageId),
+    /// Which members our group message reached (#255), after its [`Side::Text`]. A
+    /// retry's members only.
+    GroupDelivery(lunfa_core::MessageId, Vec<(RecipientId, bool)>),
     /// Someone got or read these messages of ours: the status, the sender's direct
     /// chat, and the messages.
     Receipt(
@@ -382,6 +385,7 @@ async fn side(
         Side::ViewedElsewhere(id) => {
             crate::view_once::viewed_elsewhere(db, live, updates, account, &id).await
         }
+        Side::GroupDelivery(id, rows) => db.set_group_delivery(&id, &rows).await.map_err(db_failed),
     }
 }
 
