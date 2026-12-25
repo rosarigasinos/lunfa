@@ -44,6 +44,7 @@
 mod accounts;
 mod archive;
 mod attachments;
+mod calls;
 mod changes;
 mod convert;
 mod expire;
@@ -391,7 +392,18 @@ impl Backend for PresageBackend {
         message: &MessageId,
         text: &str,
     ) -> Result<Message, BackendError> {
-        Box::pin(self.send_edit(account, chat, message, text)).await
+        Box::pin(self.send_edit(account, chat, message, text, &[])).await
+    }
+
+    async fn edit_with_mentions(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        text: &str,
+        mentions: &[lunfa_core::chat::OutgoingMention],
+    ) -> Result<Message, BackendError> {
+        Box::pin(self.send_edit(account, chat, message, text, mentions)).await
     }
 
     async fn retry_send(

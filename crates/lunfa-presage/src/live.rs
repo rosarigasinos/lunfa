@@ -44,6 +44,10 @@ pub(crate) struct Handle {
     /// Whether the account's privacy settings came from the phone ([`settings_sync`]).
     /// Until then no read receipt or typing message goes out.
     pub(crate) settings_known: watch::Receiver<bool>,
+    /// Signal's calling server, asked whether group calls still run ([`calls`]).
+    ///
+    /// [`calls`]: crate::calls
+    pub(crate) sfu: &'static str,
 }
 
 impl std::fmt::Debug for Handle {
@@ -138,6 +142,7 @@ impl PresageBackend {
             store_path: file,
             app_db: self.app_db_watch(&account).subscribe(),
             settings_known,
+            sfu: crate::calls::sfu_url(self.server),
         };
         let task = tokio::task::spawn_local(receive::run(
             handle.clone(),
@@ -146,6 +151,7 @@ impl PresageBackend {
             drained_tx,
             connection_tx,
         ));
+        crate::calls::watch(handle.clone(), account.clone(), self.updates_tx.clone());
         // Our own profile name, for the account list: fetched once per run and kept in
         // presage's store, where `accounts` reads it. Not awaited: no network on startup.
         // When the name is new or changed, push it so the account list shows it live.

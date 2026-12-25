@@ -729,6 +729,7 @@ impl UiHub {
             chat,
             message,
             text: text.to_owned(),
+            mentions: Vec::new(),
         });
         true
     }

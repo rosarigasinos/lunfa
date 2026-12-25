@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 
 use crate::convert::{self, Chat, RawAttachment, RawQuote, Text};
 use crate::live::Handle;
+use crate::send::Reached;
 use crate::send::{quote_proto, sent_message, shown_quote};
 use crate::{PresageBackend, history, mirror, now_ms};
 
@@ -160,7 +161,7 @@ impl Background {
         )
         .await;
         match outcome {
-            Ok(saved) => {
+            Ok((saved, reached)) => {
                 tracing::info!(%account, chat = %message.chat, view_once, "sent files");
                 if view_once {
                     // presage keeps what it sent, pointer and key included: not ours to
@@ -168,13 +169,19 @@ impl Background {
                     forget_sent(&live, &recipient, message.sent_at_ms).await;
                 }
                 message.status = Some(MessageStatus::Sent);
+                // In a group, who it reached (#255), as for a text.
+                if let Some(reached) = &reached {
+                    message.extras.group_delivery =
+                        Some(crate::send::delivery(live.store(), reached).await);
+                }
+                let rows = reached.as_ref().map(crate::send::delivery_rows);
                 // With an app database, the mirror saves it with its pointers (so it
                 // loads after a restart too), then pushes it.
                 // This task can wait for room in the queue: a full one must not lose
                 // the saved copy.
                 let has_db = live.app_db.borrow().is_some();
                 if has_db {
-                    match live.side.send(mirror::Side::SentFiles(saved)).await {
+                    match live.side.send(mirror::Side::SentFiles(saved, rows)).await {
                         Ok(()) => return,
                         Err(_) => tracing::warn!(
                             %account,
@@ -218,7 +225,7 @@ async fn send(
     quote: Option<&(RawQuote, presage::proto::data_message::Quote)>,
     uploads: Vec<Upload>,
     updates: &mpsc::Sender<Update>,
-) -> Result<Text, BackendError> {
+) -> Result<(Text, Option<Reached>), BackendError> {
     // Set on the message when it was made, before the upload started.
     let view_once = message.extras.view_once;
     let (specs, kept): (Vec<_>, Vec<_>) = uploads
@@ -262,8 +269,8 @@ async fn send(
         is_view_once: view_once.then_some(true),
         ..Default::default()
     };
-    Box::pin(live.deliver_in(account, recipient, data, message.sent_at_ms)).await?;
-    Ok(Text {
+    let reached = Box::pin(live.deliver_in(account, recipient, data, message.sent_at_ms)).await?;
+    let text = Text {
         chat: *recipient,
         author: live.me.into(),
         from_me: true,
@@ -276,7 +283,8 @@ async fn send(
         expire_timer_s: message.extras.expire_timer_s,
         group_call: None,
         view_once,
-    })
+    };
+    Ok((text, reached))
 }
 
 /// Watches the uploads of one message's files and pushes [`Update::UploadProgress`].

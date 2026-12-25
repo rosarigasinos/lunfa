@@ -355,6 +355,11 @@ pub enum Command {
         message: MessageId,
         /// The new text, with the same rules as [`Command::SendText`]'s.
         text: String,
+        /// The new text's @mentions, as for [`Command::SendText`] (#255). An edit
+        /// replaces the message's mentions with these, so an edit that keeps a mention
+        /// passes it again.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentions: Vec<crate::chat::OutgoingMention>,
     },
     /// React to a message with an emoji, or take our reaction off with `remove`. Signal
     /// keeps one reaction per person: a new emoji replaces ours. The answer is
@@ -2210,6 +2215,7 @@ impl CommandKind {
                 chat: example_chat(),
                 message: MessageId::new_unchecked(crate::fake::DEMO_EDITABLE_MESSAGE),
                 text: "hola de nuevo".to_owned(),
+                mentions: Vec::new(),
             },
             Self::React => Command::React {
                 request_id,
