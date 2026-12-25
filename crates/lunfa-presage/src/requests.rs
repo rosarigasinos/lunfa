@@ -192,7 +192,11 @@ async fn answer_here(
 }
 
 /// Deletes `chat` from presage's store and the app database. `false` if it wasn't here.
-async fn forget_chat(live: &Handle, db: &AppDb, chat: &ChatId) -> Result<bool, BackendError> {
+pub(crate) async fn forget_chat(
+    live: &Handle,
+    db: &AppDb,
+    chat: &ChatId,
+) -> Result<bool, BackendError> {
     let (_, thread) = live.resolve(chat).await?;
     // presage's store first: the next start's backfill would bring the chat back.
     live.store()

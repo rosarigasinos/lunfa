@@ -54,6 +54,8 @@ mod mark_read;
 mod marks;
 mod mirror;
 mod mutes;
+mod phones;
+mod receipts;
 mod receive;
 mod requests;
 mod send;
@@ -148,6 +150,8 @@ pub struct PresageBackend {
     /// Accounts linked in this run. Their stores stay plain until the next start: the
     /// link's manager and history transfer may still hold them open.
     linked_this_run: RefCell<HashSet<AccountId>>,
+    /// The slot a link is filling now, so a cancelled one can be cleaned up (#213).
+    linking_now: RefCell<Option<accounts::Linking>>,
     /// When we last told each chat we were typing ([`typing`]).
     typing_sent: typing::TypingSent,
     /// Per account, keeps the app database in step ([`mirror`]) once it and the account
@@ -183,6 +187,7 @@ impl PresageBackend {
             app_dbs: RefCell::new(HashMap::new()),
             store_keys: RefCell::new(HashMap::new()),
             linked_this_run: RefCell::new(HashSet::new()),
+            linking_now: RefCell::new(None),
             typing_sent: RefCell::default(),
             mirrors: RefCell::new(HashMap::new()),
             sides: RefCell::new(HashMap::new()),
@@ -227,9 +232,14 @@ impl Backend for PresageBackend {
     async fn link_device(
         &self,
         device_name: &str,
+        history: bool,
         on_url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError> {
-        Box::pin(self.link(device_name, on_url)).await
+        Box::pin(self.link(device_name, history, on_url)).await
+    }
+
+    async fn link_abandoned(&self) -> Option<AccountSummary> {
+        Box::pin(self.forget_link()).await
     }
 
     async fn chats(&self, account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {
@@ -348,6 +358,13 @@ impl Backend for PresageBackend {
         Box::pin(self.send_edit(account, chat, message, text)).await
     }
 
+    async fn contact_phones(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<(ChatId, String)>, BackendError> {
+        Box::pin(self.phones(account)).await
+    }
+
     async fn set_typing(
         &self,
         account: &AccountId,
@@ -368,6 +385,22 @@ impl Backend for PresageBackend {
 
     async fn closed_to_sends(&self, account: &AccountId, chat: &ChatId) -> Option<&'static str> {
         Box::pin(self.closed_chat(account, chat)).await
+    }
+
+    async fn read_receipts(
+        &self,
+        account: &AccountId,
+    ) -> Result<lunfa_core::ReadReceipts, BackendError> {
+        Box::pin(self.receipt_list(account)).await
+    }
+
+    async fn set_read_receipts(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        on: bool,
+    ) -> Result<(), BackendError> {
+        Box::pin(self.set_receipt_person(account, chat, on)).await
     }
 
     async fn respond_to_chat(

@@ -36,7 +36,7 @@ use crate::api::{
 };
 use crate::backend::{
     AttachmentBytes, Backend, BackendError, CatchUp, ChatResponse, MessagePage, NewerPage,
-    OutgoingFile, Update,
+    OutgoingFile, ReadReceipts, Update,
 };
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant, ChatId, ChatKind,
@@ -45,6 +45,10 @@ use crate::chat::{
 };
 use crate::ids::AccountId;
 use crate::schedule::{ScheduleState, ScheduledSend};
+use crate::search::{
+    SearchChat, SearchHit, SearchKind, SearchPage, SearchRequest, SearchResults, mark_words,
+    opening, text_matches, title_matches, words,
+};
 use crate::server::Server;
 
 /// The URL the fake hands out. It is not a real link: nothing can scan it.
@@ -79,6 +83,8 @@ pub const DEMO_ATTACHMENT_MESSAGE: &str = "chat-sofia-0000";
 pub const DEMO_ATTACHMENT: &str = "sofia-sunset";
 /// Sofía's view-once photo (#38), not opened yet.
 pub const DEMO_VIEW_ONCE_MESSAGE: &str = "chat-sofia-0005";
+/// How long the live demo's phone takes to scan the link code (#213).
+pub const DEMO_LINK_DELAY: Duration = Duration::from_secs(4);
 /// How long the demo takes to "download" an attachment the first time.
 pub const DEMO_FETCH_DELAY: Duration = Duration::from_millis(400);
 /// How long the demo takes to load an attachment already "downloaded".
@@ -133,6 +139,8 @@ enum LinkBehaviour {
     Succeed,
     /// Hand out [`FAKE_LINK_URL`], then wait forever, like a phone that never scans.
     Hang,
+    /// Like `Hang`, but a cancel finds the phone had linked the account just then.
+    LinkedAsCancelled,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +157,8 @@ struct FakeChat {
 enum Pending {
     /// Ready to hand out as is.
     Ready(Box<Update>),
+    /// A demo history import's chats arrive.
+    Imported { chats: Vec<FakeChat> },
     /// A message arrives from someone.
     Incoming {
         chat: ChatId,
@@ -215,6 +225,11 @@ pub struct FakeBackend {
     /// The demo account's starting scheduled sends, in place of the demo's two
     /// ([`FakeBackend::with_scheduled`]).
     scheduled: Option<Vec<ScheduledSend>>,
+    /// The demo's Signal read-receipt setting is off ([`FakeBackend::with_read_receipts_off`]):
+    /// only people on the list (#85) send read ticks.
+    receipts_off: bool,
+    /// Each account's read-receipt list (#85).
+    receipt_people: RefCell<BTreeMap<AccountId, std::collections::BTreeSet<ChatId>>>,
 }
 
 /// How a [`FakeBackend`] catches up at startup.
@@ -260,6 +275,16 @@ impl FakeBackend {
     pub fn hanging_link() -> Self {
         Self {
             link: LinkBehaviour::Hang,
+            ..Self::default()
+        }
+    }
+
+    /// A fake whose links never finish on their own, and whose cancel comes too late:
+    /// the phone had just linked the account, so it is kept.
+    #[must_use]
+    pub fn linked_as_cancelled() -> Self {
+        Self {
+            link: LinkBehaviour::LinkedAsCancelled,
             ..Self::default()
         }
     }
@@ -411,6 +436,14 @@ impl FakeBackend {
         self
     }
 
+    /// This backend, with the demo's Signal read-receipt setting off: read ticks come
+    /// only from people on the read-receipt list (#85).
+    #[must_use]
+    pub fn with_read_receipts_off(mut self) -> Self {
+        self.receipts_off = true;
+        self
+    }
+
     /// The demo chats at fixed times ([`DEMO_STATIC_NOW_MS`]), with nothing arriving and
     /// no ticks or replies: the same output every run.
     #[must_use]
@@ -461,6 +494,22 @@ impl FakeBackend {
         }
     }
 
+    /// A new account in the next slot, as a link makes.
+    fn add_linked_account(&self) -> Result<AccountSummary, BackendError> {
+        let mut accounts = self.accounts.borrow_mut();
+        let slot = format!("fake-{}", accounts.len().saturating_add(1));
+        let id = AccountId::try_from(slot)
+            .map_err(|_| BackendError::new("the fake ran out of account slots"))?;
+        let name = Some(format!("Fake account {}", accounts.len().saturating_add(1)));
+        let account = AccountSummary {
+            id,
+            name,
+            problem: None,
+        };
+        accounts.push(account.clone());
+        Ok(account)
+    }
+
     fn check(&self) -> Result<(), BackendError> {
         match &self.fail_with {
             Some(message) => Err(BackendError::new(message.clone())),
@@ -506,6 +555,12 @@ impl FakeBackend {
     /// apart. The numbers are for show; the new account has no chats.
     fn schedule_history_import(&self, account: &AccountId) {
         const MB: u64 = 1024 * 1024;
+        // What the "phone" sends: the second demo account's chats, under ids of this
+        // account's own, so the numbers the banner shows are the chats that appear.
+        let imported = imported_chats(account, self.now_ms());
+        let chats = u64::try_from(imported.len()).unwrap_or(u64::MAX);
+        let messages = imported.iter().map(|c| c.messages.len()).sum::<usize>();
+        let messages = u64::try_from(messages).unwrap_or(u64::MAX);
         let total = Some(3 * MB);
         let steps = [
             HistoryImport::WaitingForPhone,
@@ -522,16 +577,22 @@ impl FakeBackend {
                 total_bytes: total,
             },
             HistoryImport::Importing { messages: 0 },
-            HistoryImport::Importing { messages: 1200 },
+            HistoryImport::Importing {
+                messages: messages / 2,
+            },
             HistoryImport::Done {
-                chats: 12,
-                messages: 2400,
-                skipped: 7,
+                chats,
+                messages,
+                skipped: 0,
             },
         ];
-        for (n, progress) in (0_u64..).zip(steps) {
+        let last = steps.len().saturating_sub(1);
+        let step = |n: usize| HISTORY_STEP * u32::try_from(n).unwrap_or(u32::MAX);
+        // The chats land just before Done, as a real import's do.
+        self.schedule(step(last), Pending::Imported { chats: imported });
+        for (n, progress) in steps.into_iter().enumerate() {
             self.schedule(
-                HISTORY_STEP * u32::try_from(n).unwrap_or(u32::MAX),
+                step(n),
                 Pending::Ready(Box::new(Update::HistoryImport {
                     account: account.clone(),
                     progress,
@@ -637,6 +698,17 @@ impl FakeBackend {
     fn fire(&self, pending: Pending) -> Vec<Update> {
         match pending {
             Pending::Ready(update) => vec![*update],
+            Pending::Imported { chats } => {
+                let updates = chats
+                    .iter()
+                    .map(|c| Update::ChatUpdated {
+                        account: c.account.clone(),
+                        chat: c.summary.clone(),
+                    })
+                    .collect();
+                self.chats.borrow_mut().extend(chats);
+                updates
+            }
             Pending::Incoming { chat, sender, text } => {
                 let connected = self
                     .chats
@@ -726,6 +798,17 @@ impl FakeBackend {
                     return Vec::new();
                 };
                 let account = c.account.clone();
+                // As in Signal: with read receipts off, only the list's read ticks show.
+                if status == MessageStatus::Read
+                    && self.receipts_off
+                    && !self
+                        .receipt_people
+                        .borrow()
+                        .get(&account)
+                        .is_some_and(|people| people.contains(&chat))
+                {
+                    return Vec::new();
+                }
                 let Some(m) = c.messages.iter_mut().find(|m| m.id == message) else {
                     return Vec::new();
                 };
@@ -1102,29 +1185,32 @@ impl Backend for FakeBackend {
     async fn link_device(
         &self,
         _device_name: &str,
+        history: bool,
         on_url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError> {
         self.check()?;
         on_url(FAKE_LINK_URL.to_owned());
-        if self.link == LinkBehaviour::Hang {
+        if self.link != LinkBehaviour::Succeed {
             std::future::pending::<()>().await;
         }
-        let mut accounts = self.accounts.borrow_mut();
-        let slot = format!("fake-{}", accounts.len().saturating_add(1));
-        let id = AccountId::try_from(slot)
-            .map_err(|_| BackendError::new("the fake ran out of account slots"))?;
-        let name = Some(format!("Fake account {}", accounts.len().saturating_add(1)));
-        let account = AccountSummary {
-            id,
-            name,
-            problem: None,
-        };
-        accounts.push(account.clone());
-        drop(accounts);
         if self.live {
+            // As long as a person takes to scan the code, so the UI's waiting screen and
+            // its Cancel button can be seen.
+            tokio::time::sleep(DEMO_LINK_DELAY).await;
+        }
+        let account = self.add_linked_account()?;
+        if self.live && history {
             self.schedule_history_import(&account.id);
         }
         Ok(account)
+    }
+
+    async fn link_abandoned(&self) -> Option<AccountSummary> {
+        if self.link == LinkBehaviour::LinkedAsCancelled {
+            self.add_linked_account().ok()
+        } else {
+            None
+        }
     }
 
     async fn chats(&self, account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {
@@ -1243,6 +1329,7 @@ impl Backend for FakeBackend {
                 id: ScheduleId::new_unchecked(id),
                 chat: ChatId::new_unchecked(DEMO_EXAMPLE_CHAT),
                 text: text.to_owned(),
+                files: Vec::new(),
                 quote: None,
                 send_at_ms: now.saturating_add(days * DAY_MS),
                 state: ScheduleState::Waiting,
@@ -1508,6 +1595,48 @@ impl Backend for FakeBackend {
         c.summary.closed_to_sends()
     }
 
+    async fn read_receipts(&self, account: &AccountId) -> Result<ReadReceipts, BackendError> {
+        self.check_account(account)?;
+        Ok(ReadReceipts {
+            signal: Some(!self.receipts_off),
+            people: self
+                .receipt_people
+                .borrow()
+                .get(account)
+                .map(|people| people.iter().cloned().collect())
+                .unwrap_or_default(),
+        })
+    }
+
+    async fn set_read_receipts(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        on: bool,
+    ) -> Result<(), BackendError> {
+        self.check_account(account)?;
+        let kind = self
+            .chats
+            .borrow()
+            .iter()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .map(|c| c.summary.kind)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        if kind != ChatKind::Direct {
+            return Err(BackendError::not_allowed(
+                "the read-receipt list holds people, not groups or Note to Self",
+            ));
+        }
+        let mut lists = self.receipt_people.borrow_mut();
+        let people = lists.entry(account.clone()).or_default();
+        if on {
+            people.insert(chat.clone());
+        } else {
+            people.remove(chat);
+        }
+        Ok(())
+    }
+
     async fn respond_to_chat(
         &self,
         account: &AccountId,
@@ -1550,8 +1679,117 @@ impl Backend for FakeBackend {
             }
         };
         drop(chats);
+        // Blocking or deleting someone takes them off the read-receipt list (#85).
+        if matches!(response, ChatResponse::Block | ChatResponse::Delete)
+            && let Some(people) = self.receipt_people.borrow_mut().get_mut(account)
+        {
+            people.remove(chat);
+        }
         self.schedule(Duration::ZERO, Pending::Ready(Box::new(update)));
         Ok(())
+    }
+
+    /// The demo's search: plain word-prefix matching over the chats in memory, newest
+    /// first; `next` is how many hits came before.
+    async fn search(&self, request: &SearchRequest) -> Result<SearchResults, BackendError> {
+        let skip: usize = match &request.before {
+            Some(text) => text.parse().map_err(|_| {
+                BackendError::not_found("before is not a next from an earlier page")
+            })?,
+            None => 0,
+        };
+        let query = words(&request.query);
+        if query.is_empty() && request.filters.is_empty() {
+            return Ok(SearchResults::default());
+        }
+        let filters = &request.filters;
+        let now = self.now_ms();
+        let chats = self.chats.borrow();
+        let wanted = chats.iter().filter(|c| {
+            request.account.as_ref().is_none_or(|a| *a == c.account)
+                && filters.chat.as_ref().is_none_or(|id| *id == c.summary.id)
+        });
+        let mut hits: Vec<SearchHit> = Vec::new();
+        for chat in wanted.clone() {
+            for m in &chat.messages {
+                let kind_ok = match filters.kind {
+                    None => true,
+                    Some(SearchKind::Media) => m.attachments.iter().any(|a| {
+                        a.content_type.starts_with("image/") || a.content_type.starts_with("video/")
+                    }),
+                    Some(SearchKind::Voice) => m.attachments.iter().any(|a| a.voice_note),
+                    Some(SearchKind::Files) => m.attachments.iter().any(|a| {
+                        !a.voice_note
+                            && !a.content_type.starts_with("image/")
+                            && !a.content_type.starts_with("video/")
+                    }),
+                    Some(SearchKind::Links) => {
+                        m.text.contains("http://") || m.text.contains("https://")
+                    }
+                };
+                let shown = !m.extras.deleted
+                    && !m.extras.view_once
+                    && !matches!(m.extras.kind, MessageKind::GroupUpdate | MessageKind::Call)
+                    && m.extras.expires_at_ms.is_none_or(|at| at > now)
+                    && kind_ok
+                    && filters.sender.as_ref().is_none_or(|person| {
+                        !m.from_me
+                            && chat.summary.kind == ChatKind::Direct
+                            && *person == chat.summary.id
+                    })
+                    && filters.from_ms.is_none_or(|t| m.sent_at_ms >= t)
+                    && filters.to_ms.is_none_or(|t| m.sent_at_ms <= t)
+                    && (query.is_empty() || text_matches(&m.text, &query));
+                if !shown {
+                    continue;
+                }
+                let snippet = opening(&m.text);
+                hits.push(SearchHit {
+                    account: chat.account.clone(),
+                    chat: chat.summary.id.clone(),
+                    chat_title: chat.summary.title.clone(),
+                    message: m.id.clone(),
+                    sender_name: m.sender_name.clone().filter(|_| !m.from_me),
+                    from_me: m.from_me,
+                    sent_at_ms: m.sent_at_ms,
+                    highlights: mark_words(&snippet, &query),
+                    snippet,
+                });
+            }
+        }
+        hits.sort_by_key(|hit| std::cmp::Reverse(hit.sent_at_ms));
+        let limit = usize::try_from(request.limit).unwrap_or(usize::MAX);
+        let more = hits.len() > skip.saturating_add(limit);
+        let hits: Vec<SearchHit> = hits.into_iter().skip(skip).take(limit).collect();
+        let next = more.then(|| (skip + hits.len()).to_string());
+        let found = if skip == 0 && !query.is_empty() {
+            wanted
+                .filter(|c| title_matches(&c.summary.title, &query))
+                .take(crate::SEARCH_CHATS_MAX)
+                .map(|c| SearchChat {
+                    account: c.account.clone(),
+                    chat: c.summary.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(SearchResults {
+            chats: found,
+            page: SearchPage { hits, next },
+        })
+    }
+
+    /// The demo's Sofía has the number of the demo Telegram export's Sofía (#81).
+    async fn contact_phones(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<(ChatId, String)>, BackendError> {
+        Ok(if account.as_str() == DEMO_ACCOUNT {
+            crate::telegram::stage::demo_phones()
+        } else {
+            Vec::new()
+        })
     }
 
     async fn set_typing(
@@ -1880,7 +2118,7 @@ const LIVE_LINES: &[&str] = &[
 const REACTION_EMOJI: &[&str] = &["❤️", "😂", "👍", "🔥"];
 const REPLY_LINES: &[&str] = &["Dale 👍", "jaja sí", "Ahí te contesto", "Buenísimo", "Ok!"];
 
-fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
+pub(crate) fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
     ChatSummary {
         id: ChatId::new_unchecked(id),
         kind,
@@ -1991,6 +2229,22 @@ fn reaction(emoji: &str, from: Option<&str>, at_ms: u64) -> Reaction {
 
 /// The second demo account's chats. Their ids differ from the first account's, so the
 /// demo can find a chat by id alone.
+/// The chats a demo history import brings to a newly linked `account`: the second demo
+/// account's, under ids of its own.
+fn imported_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
+    let mut chats = second_account_chats(account, now);
+    for c in &mut chats {
+        c.summary.id = ChatId::new_unchecked(&format!("{account}-{}", c.summary.id));
+        for m in &mut c.messages {
+            m.chat = c.summary.id.clone();
+            m.id = MessageId::new_unchecked(&format!("{account}-{}", m.id));
+        }
+        // Quiet: an import brings no new messages to answer.
+        c.people.clear();
+    }
+    chats
+}
+
 fn second_account_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
     let ago = |minutes: u64| now.saturating_sub(minutes.saturating_mul(MINUTE_MS));
     let notes = ChatBuilder::new(

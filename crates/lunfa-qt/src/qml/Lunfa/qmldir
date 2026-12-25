@@ -10,6 +10,7 @@ Composer 1.0 Composer.qml
 ConversationPane 1.0 ConversationPane.qml
 FocusRing 1.0 FocusRing.qml
 HistoryBanner 1.0 HistoryBanner.qml
+LinkDialog 1.0 LinkDialog.qml
 LockScreen 1.0 LockScreen.qml
 Main 1.0 Main.qml
 MessageDelegate 1.0 MessageDelegate.qml
@@ -22,7 +23,10 @@ RequestBar 1.0 RequestBar.qml
 ScheduleDialog 1.0 ScheduleDialog.qml
 ScheduledPanel 1.0 ScheduledPanel.qml
 ScreenshotRun 1.0 ScreenshotRun.qml
+SearchResults 1.0 SearchResults.qml
 SettingsScreen 1.0 SettingsScreen.qml
 ShortcutsSheet 1.0 ShortcutsSheet.qml
 StartupScreen 1.0 StartupScreen.qml
+TelegramImportDialog 1.0 TelegramImportDialog.qml
 singleton Theme 1.0 Theme.qml
+WelcomeScreen 1.0 WelcomeScreen.qml
