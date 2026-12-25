@@ -98,3 +98,39 @@ fn a_picture_is_not_a_video_and_the_viewer_says_so() {
     );
     rig.finish();
 }
+
+#[test]
+fn a_streaming_video_fills_the_seek_bar_as_it_arrives() {
+    let mut rig = Rig::demo();
+    let url = opened(&mut rig);
+    // The demo's clip arrives over about 1.5 s.
+    let first = rig.hub.video_arrived;
+    assert!(
+        first < 1.0,
+        "it starts before the whole clip is in: {first}"
+    );
+    // Another video's progress, or a step back, changes nothing.
+    rig.hub.apply(Event::VideoProgress {
+        url: String::from("http://127.0.0.1:1/other"),
+        have_bytes: 10,
+        size_bytes: 10,
+    });
+    assert!((rig.hub.video_arrived - first).abs() < f64::EPSILON);
+    rig.hub.apply(Event::VideoProgress {
+        url: url.clone(),
+        have_bytes: 0,
+        size_bytes: 10,
+    });
+    assert!(
+        (rig.hub.video_arrived - first).abs() < f64::EPSILON,
+        "never back"
+    );
+    assert!(
+        rig.pump_until(Duration::from_secs(5), |hub| hub.video_arrived >= 1.0),
+        "all in: {}",
+        rig.hub.video_arrived
+    );
+    rig.hub.close_video();
+    rig.settle();
+    rig.finish();
+}
