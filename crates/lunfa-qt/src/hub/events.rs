@@ -228,10 +228,11 @@ impl UiHub {
                 account,
                 moved_to,
                 messages,
+                not_moved,
                 ..
             } => {
                 self.pending.remove(&request_id);
-                self.telegram_import_rematched(&account, moved_to.as_ref(), messages);
+                self.telegram_import_rematched(&account, moved_to.as_ref(), messages, not_moved);
             }
             Event::TelegramCommitting {
                 account,

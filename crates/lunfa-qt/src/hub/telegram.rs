@@ -503,16 +503,25 @@ impl UiHub {
         account: &AccountId,
         moved_to: Option<&ChatId>,
         messages: u64,
+        not_moved: u64,
     ) {
         if self.account.as_ref() != Some(account) {
             return;
         }
         let what = plural(messages, "message", "messages");
-        self.notice(match moved_to.and_then(|id| self.chats.get(id)) {
+        let mut text = match moved_to.and_then(|id| self.chats.get(id)) {
             None if moved_to.is_none() => format!("Removed {what} imported from Telegram."),
             Some(chat) if !chat.local_only => format!("Moved {what} into {}.", chat.title),
             _ => format!("Moved {what} into a Lunfa-only chat."),
-        });
+        };
+        // Rare: their author had no free millisecond there, so they stayed.
+        if not_moved > 0 {
+            text.push_str(&format!(
+                " {} stayed in the old chat.",
+                plural(not_moved, "message", "messages")
+            ));
+        }
+        self.notice(text);
         list_telegram_imports(self);
     }
 
@@ -608,6 +617,8 @@ impl UiHub {
             Pending::TelegramRematch => {
                 let why = if code == ErrorCode::NotFound {
                     String::from("Couldn't move it: that chat or import is gone.")
+                } else if code == ErrorCode::NotAllowed {
+                    message.to_owned()
                 } else {
                     format!("Couldn't move the Telegram chat: {message}")
                 };

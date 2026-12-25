@@ -674,11 +674,14 @@ Item {
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                 model: {
                     const q = moveFilter.text.trim().toLowerCase()
-                    // A person's or bot's chat goes to a direct chat or your notes.
+                    // A person's or bot's chat goes to a direct chat or your notes; a group
+                    // or channel to a group.
                     const oneToOne = movePicker.saved.kind === "Person" || movePicker.saved.kind === "Bot"
+                    const group = movePicker.saved.kind === "Group" || movePicker.saved.kind === "Channel"
                     return JSON.parse(settings.hub.telegramTargets).filter(t => !t.local
                         && t.chat !== movePicker.saved.chat
                         && (!oneToOne || t.kind !== "group")
+                        && (!group || t.kind === "group")
                         && (q.length === 0 || t.title.toLowerCase().includes(q)))
                 }
                 delegate: ItemDelegate {
