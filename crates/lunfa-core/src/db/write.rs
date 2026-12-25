@@ -402,8 +402,9 @@ impl AppDb {
     }
 
     /// Marks view-once media viewed (#38) and deletes its attachments, pointers and all:
-    /// it can't be opened again. Returns false if it is unknown, not view-once or already
-    /// viewed.
+    /// it can't be opened again. Any text it came with goes too (body, quote, mentions),
+    /// as Signal Desktop erases a viewed message's contents. Returns false if it is
+    /// unknown, not view-once or already viewed.
     ///
     /// # Errors
     ///
@@ -424,6 +425,7 @@ impl AppDb {
             .bind(seq)
             .execute(&mut *tx)
             .await?;
+        erase_viewed(&mut tx, seq).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -1136,6 +1138,18 @@ async fn save_message(conn: &mut SqliteConnection, message: &NewMessage) -> Resu
         }
     };
 
+    // Viewed view-once media keeps no text, also when it arrives viewed (opened on the
+    // phone first) or is seen again (a backfill, a re-delivery).
+    if message.extras.view_once || message.extras.viewed {
+        let seq: i64 =
+            sqlx::query_scalar("SELECT seq FROM messages WHERE author = ? AND sent_at_ms = ?")
+                .bind(message.author.as_str())
+                .bind(sent_at)
+                .fetch_one(&mut *tx)
+                .await?;
+        erase_viewed(&mut tx, seq).await?;
+    }
+
     sqlx::query("UPDATE chats SET last_activity_ms = max(last_activity_ms, ?) WHERE id = ?")
         .bind(sent_at)
         .bind(message.chat.as_str())
@@ -1143,6 +1157,27 @@ async fn save_message(conn: &mut SqliteConnection, message: &NewMessage) -> Resu
         .await?;
     tx.commit().await?;
     Ok(saved)
+}
+
+/// Erases the text of message `seq` if it is viewed view-once media (#38): its body
+/// (and so its search entry), quote and mentions. Signal Desktop does the same
+/// (`eraseMessageContents` in `ts/services/MessageUpdater.preload.ts`).
+async fn erase_viewed(tx: &mut Transaction<'_, Sqlite>, seq: i64) -> Result<(), DbError> {
+    let erased = sqlx::query(
+        "UPDATE messages SET body = NULL, quote_author = NULL, quote_sent_at_ms = NULL, \
+             quote_text = NULL, quote_has_attachments = 0 \
+         WHERE seq = ? AND view_once = 1 AND viewed = 1",
+    )
+    .bind(seq)
+    .execute(&mut **tx)
+    .await?;
+    if erased.rows_affected() > 0 {
+        sqlx::query("DELETE FROM mentions WHERE message = ?")
+            .bind(seq)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
 }
 
 /// [`AppDb::save_reaction`] on one connection (a savepoint inside a [`Batch`]).
