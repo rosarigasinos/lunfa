@@ -85,3 +85,61 @@ async fn a_view_once_seen_first_as_plain_is_marked_on_merge() {
     assert!(merged.attachments.is_empty());
     db.close().await;
 }
+
+#[tokio::test]
+async fn viewed_media_keeps_none_of_its_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = with_chat(&dir).await;
+    let mut theirs = view_once(from_ana(1000, Some("solo para vos")));
+    theirs.extras.quote = Some(NewQuote {
+        author: Some(who("aci:me")),
+        sent_at_ms: 500,
+        text: "¿me mandás la foto?".into(),
+        has_attachments: false,
+    });
+    theirs.extras.mentions = vec![NewMention {
+        start: 0,
+        length: 4,
+        recipient: who("aci:me"),
+    }];
+    db.save_message(&theirs).await.unwrap();
+    let id = MessageId::try_from("1000:aci:ana").unwrap();
+    let indexed = |db: &AppDb| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'vos'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(indexed(&db).await, 1);
+
+    assert!(db.mark_viewed(&id).await.unwrap());
+    let viewed = db.message(&id).await.unwrap().unwrap();
+    assert_eq!(viewed.text, "");
+    assert!(viewed.extras.quote.is_none());
+    assert!(viewed.extras.mentions.is_empty());
+    assert_eq!(indexed(&db).await, 0, "gone from search too");
+
+    // Seen again (a backfill, a re-delivery): the text doesn't come back.
+    db.save_message(&theirs).await.unwrap();
+    let again = db.message(&id).await.unwrap().unwrap();
+    assert_eq!(again.text, "");
+    assert!(again.extras.quote.is_none() && again.extras.mentions.is_empty());
+    assert_eq!(indexed(&db).await, 0);
+
+    // Opened on the phone before it arrived: saved without its text.
+    let mut early = view_once(from_ana(2000, Some("otra")));
+    early.extras.viewed = true;
+    db.save_message(&early).await.unwrap();
+    let early = db
+        .message(&MessageId::try_from("2000:aci:ana").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(early.text, "");
+    db.close().await;
+}

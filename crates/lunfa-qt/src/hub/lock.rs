@@ -137,6 +137,7 @@ impl UiHub {
     /// The window was just covered: let go of what it showed that's private.
     fn covered(&mut self) {
         self.close_viewer();
+        video::close_video(self);
         self.stop_voice();
         let ops = self.notifications.set_locked(true);
         self.notifier.apply(ops);

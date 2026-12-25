@@ -86,12 +86,22 @@ pub const DEMO_ATTACHMENT: &str = "sofia-sunset";
 pub const DEMO_VIEW_ONCE_MESSAGE: &str = "chat-sofia-0005";
 /// How long the live demo's phone takes to scan the link code (#213).
 pub const DEMO_LINK_DELAY: Duration = Duration::from_secs(4);
+/// A demo message with a video: Sofía's, after her view-once photo.
+pub const DEMO_VIDEO_MESSAGE: &str = "chat-sofia-0006";
+/// The video in [`DEMO_VIDEO_MESSAGE`]: the UI's demo clip.
+pub const DEMO_VIDEO_ATTACHMENT: &str = "sofia-video";
+/// The demo's clip: 3 s of a test pattern and a 440 Hz tone, H.264 and AAC in MP4, 320 by
+/// 240 (how it was made: `lunfa-qt/src/hub/video.rs`).
+const DEMO_CLIP: &[u8] = include_bytes!("../../lunfa-qt/tests/data/demo-clip.mp4");
 /// How long the demo takes to "download" an attachment the first time.
 pub const DEMO_FETCH_DELAY: Duration = Duration::from_millis(400);
 /// How long the demo takes to load an attachment already "downloaded".
 const DEMO_LOAD_DELAY: Duration = Duration::from_millis(30);
 /// How long the demo takes to "upload" the files we send.
 pub const DEMO_UPLOAD_DELAY: Duration = Duration::from_millis(1_500);
+/// How many [`Update::UploadProgress`] steps the demo's upload pushes; a failing one stops
+/// halfway.
+const DEMO_UPLOAD_STEPS: u32 = 4;
 /// Every this many file sends, the demo's upload fails, so the failed state shows.
 pub const DEMO_UPLOAD_FAILS_EVERY: u64 = 5;
 /// The demo attachment whose first fetch fails.
@@ -848,8 +858,9 @@ impl FakeBackend {
     }
 
     /// Sends `text` and `files` to `chat`, quoting `quote`. With files, the message stays
-    /// `sending` for [`DEMO_UPLOAD_DELAY`], then is `sent`, or `failed` every
-    /// [`DEMO_UPLOAD_FAILS_EVERY`]th time.
+    /// `sending` for [`DEMO_UPLOAD_DELAY`], pushing its upload progress in
+    /// [`DEMO_UPLOAD_STEPS`], then is `sent`, or `failed` every
+    /// [`DEMO_UPLOAD_FAILS_EVERY`]th time (its progress stops halfway).
     fn send_with(
         &self,
         account: &AccountId,
@@ -935,6 +946,34 @@ impl FakeBackend {
         if uploading {
             self.uploads.set(self.uploads.get().wrapping_add(1));
             let fails = self.uploads.get().is_multiple_of(DEMO_UPLOAD_FAILS_EVERY);
+            let total_bytes = message
+                .attachments
+                .iter()
+                .map(|a| a.size_bytes)
+                .fold(0u64, u64::saturating_add);
+            let steps = if fails {
+                DEMO_UPLOAD_STEPS / 2
+            } else {
+                DEMO_UPLOAD_STEPS
+            };
+            for step in 1..=steps {
+                // The last step lands just before the upload ends, the status at its end.
+                let sent_bytes = total_bytes / u64::from(DEMO_UPLOAD_STEPS) * u64::from(step);
+                self.schedule(
+                    DEMO_UPLOAD_DELAY * step / (DEMO_UPLOAD_STEPS + 1),
+                    Pending::Ready(Box::new(Update::UploadProgress {
+                        account: account.clone(),
+                        chat: chat.clone(),
+                        message: message.id.clone(),
+                        sent_bytes: if step == DEMO_UPLOAD_STEPS {
+                            total_bytes
+                        } else {
+                            sent_bytes
+                        },
+                        total_bytes,
+                    })),
+                );
+            }
             self.schedule(
                 DEMO_UPLOAD_DELAY,
                 Pending::Status {
@@ -2097,6 +2136,26 @@ impl Backend for FakeBackend {
         Ok(media.bytes(variant))
     }
 
+    /// The demo's video message answers with the UI's clip; any other attachment is
+    /// refused as not a video.
+    async fn load_video(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<AttachmentBytes, BackendError> {
+        self.check_account(account)?;
+        let summary = self.attachment(account, chat, message, attachment)?;
+        if !summary.content_type.starts_with("video/") {
+            return Err(BackendError::unsupported(format!(
+                "{attachment} is not a video"
+            )));
+        }
+        self.load_attachment(account, chat, message, attachment, AttachmentVariant::Full)
+            .await
+    }
+
     async fn catch_up(&self, seen: Option<CatchUp>) -> Result<CatchUp, BackendError> {
         self.check()?;
         match self.catch_up {
@@ -2474,7 +2533,7 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
             });
             m.extras.reactions = vec![reaction("🍷", None, ago(199))];
         })
-        .event(MessageKind::Call, "Missed group voice call", ago(120))
+        .event(MessageKind::Call, "Martín started a group call", ago(120))
         .say(Some("Ana"), "Yo llevo ensalada y postre", ago(30))
         .with(|m| m.extras.edited_at_ms = Some(ago(29)))
         .say(Some("Martín"), "", ago(27))
@@ -2516,6 +2575,8 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
     .say(Some("Sofía"), "", ago(60 * 48 + 10))
     .attach(&["sofia-plaza"])
     .with(|m| m.extras.view_once = true)
+    .say(Some("Sofía"), "Mirá las olas", ago(60 * 48 + 10))
+    .attach(&[DEMO_VIDEO_ATTACHMENT])
     .say(None, "La vista desde el cerro", ago(60 * 48))
     .attach(&[DEMO_FAILS_ONCE])
     .build();
@@ -2551,6 +2612,8 @@ enum Media {
         name: &'static str,
         text: &'static str,
     },
+    /// The demo clip.
+    Video,
 }
 
 const RECETA: &str = "Empanadas salteñas (12)\n\n\
@@ -2611,6 +2674,7 @@ fn demo_media(id: &str) -> Option<Media> {
             text: RECETA,
         }),
         "sofia-voice" => Some(Media::Voice { ms: 3_500 }),
+        DEMO_VIDEO_ATTACHMENT => Some(Media::Video),
         _ => None,
     }
 }
@@ -2622,17 +2686,25 @@ impl Media {
             Self::Picture(p) => ("image/png", p.png_len()),
             Self::Voice { ms } => ("audio/wav", media::wav_len(ms)),
             Self::File { text, .. } => ("text/plain", u64::try_from(text.len()).unwrap_or(0)),
+            Self::Video => ("video/mp4", u64::try_from(DEMO_CLIP.len()).unwrap_or(0)),
         };
         let picture = match self {
             Self::Picture(p) => Some(p),
             _ => None,
         };
+        let (width, height) = match self {
+            Self::Video => (Some(320), Some(240)),
+            _ => (
+                picture.filter(|_| id != DEMO_NO_SIZE).map(|p| p.width),
+                picture.filter(|_| id != DEMO_NO_SIZE).map(|p| p.height),
+            ),
+        };
         AttachmentSummary {
             id: AttachmentId::new_unchecked(id),
             content_type: content_type.to_owned(),
             size_bytes,
-            width: picture.filter(|_| id != DEMO_NO_SIZE).map(|p| p.width),
-            height: picture.filter(|_| id != DEMO_NO_SIZE).map(|p| p.height),
+            width,
+            height,
             blurhash: picture.map(|p| p.blurhash()),
             file_name: match self {
                 Self::File { name, .. } => Some(name.to_owned()),
@@ -2652,6 +2724,7 @@ impl Media {
             (Self::Picture(p), AttachmentVariant::Full) => ("image/png", p.png(u32::MAX)),
             (Self::Voice { ms }, _) => ("audio/wav", media::wav(ms)),
             (Self::File { text, .. }, _) => ("text/plain", text.as_bytes().to_vec()),
+            (Self::Video, _) => ("video/mp4", DEMO_CLIP.to_vec()),
         };
         AttachmentBytes {
             content_type: content_type.to_owned(),
@@ -2829,6 +2902,44 @@ mod tests {
     }
 
     #[test]
+    fn a_file_send_pushes_its_upload_progress_before_it_is_sent() {
+        let fake = FakeBackend::demo_static();
+        let rt = rt();
+        let sofia = chat("chat-sofia");
+        let file = |n: usize| OutgoingFile {
+            file_name: format!("notes-{n}.txt"),
+            content_type: "text/plain".to_owned(),
+            data: vec![b'a'; 1_000 * n],
+        };
+        let sent = rt
+            .block_on(fake.send_files(&account(), &sofia, "", vec![file(1), file(2)], None))
+            .unwrap();
+        assert_eq!(sent.status, Some(MessageStatus::Sending));
+        let mut seen = Vec::new();
+        loop {
+            match rt.block_on(fake.next_update()) {
+                Update::UploadProgress {
+                    message,
+                    sent_bytes,
+                    total_bytes,
+                    ..
+                } => {
+                    assert_eq!(message, sent.id);
+                    assert_eq!(total_bytes, 3_000);
+                    seen.push(sent_bytes);
+                }
+                Update::MessageUpdated { message, .. } => {
+                    assert_eq!(message.status, Some(MessageStatus::Sent));
+                    break;
+                }
+                Update::ChatUpdated { .. } => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(seen, [750, 1_500, 2_250, 3_000]);
+    }
+
+    #[test]
     fn mark_read_clears_what_was_read_and_pushes_the_row() {
         let fake = FakeBackend::demo_static();
         let rt = rt();
@@ -2947,6 +3058,7 @@ mod tests {
                     assert_eq!(name.as_deref(), Some("Martín"));
                     if *typing { "typing" } else { "stopped" }.to_owned()
                 }
+                Update::UploadProgress { .. } => "upload".to_owned(),
             });
         }
         assert_eq!(
@@ -3061,7 +3173,7 @@ mod tests {
         let fake = FakeBackend::demo_static();
         let rt = rt();
         let sofia = chat(DEMO_ATTACHMENT_CHAT);
-        let message = MessageId::try_from("chat-sofia-0006").unwrap();
+        let message = MessageId::try_from("chat-sofia-0007").unwrap();
         let panorama = AttachmentId::try_from(DEMO_FAILS_ONCE).unwrap();
         let load = || {
             rt.block_on(fake.load_attachment(
