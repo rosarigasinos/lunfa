@@ -2132,6 +2132,7 @@ pub(crate) fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
         request: false,
         blocked: false,
         expire_timer_s: None,
+        send_blocked: None,
     }
 }
 
@@ -2267,9 +2268,11 @@ fn second_account_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
     .build();
     let futbol = ChatBuilder::new(
         account,
-        // Muted for good, so the UI has a muted chat to draw (#70).
+        // Muted for good, so the UI has a muted chat to draw (#70), and only admins may
+        // send (#255), so it has a closed composer to draw too.
         ChatSummary {
             muted_until_ms: Some(crate::chat::MUTED_FOREVER_MS),
+            send_blocked: Some(crate::chat::SendBlocked::AdminsOnly),
             ..summary("two-futbol", ChatKind::Group, "Fútbol de los sábados")
         },
         &["Lucas", "Tomi", "Nacho"],

@@ -49,7 +49,7 @@ impl PresageBackend {
             None => None,
         };
         let sent_at_ms = now_ms()?;
-        let timer = live.chat_timer(&recipient).await;
+        let timer = live.chat_timer(&recipient.chat).await;
         let mut message = sent_message(
             &live,
             chat,

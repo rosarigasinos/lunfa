@@ -103,6 +103,54 @@ async fn saving_a_chat_twice_updates_its_title_and_keeps_its_kind() {
     db.close().await;
 }
 
+#[tokio::test]
+async fn why_a_group_takes_no_sends_is_kept_and_read_back() {
+    use crate::chat::SendBlocked;
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let group = chat_id("group:asado");
+    db.save_chat(&NewChat {
+        id: group.clone(),
+        kind: ChatKind::Group,
+        title: "Asado".into(),
+    })
+    .await
+    .unwrap();
+    db.save_message(&NewMessage {
+        chat: group.clone(),
+        ..from_ana(10, Some("hola"))
+    })
+    .await
+    .unwrap();
+    let blocked = || async { db.chat(&group).await.unwrap().unwrap().send_blocked };
+    assert_eq!(blocked().await, None);
+
+    assert!(
+        db.set_send_blocked(&group, Some(SendBlocked::NotMember))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.set_send_blocked(&group, Some(SendBlocked::NotMember))
+            .await
+            .unwrap(),
+        "no change, nothing to push"
+    );
+    assert_eq!(blocked().await, Some(SendBlocked::NotMember));
+    assert_eq!(
+        db.chat(&group).await.unwrap().unwrap().closed_to_sends(),
+        Some("you're not a member of this group")
+    );
+    assert!(db.set_send_blocked(&group, None).await.unwrap());
+    assert_eq!(blocked().await, None);
+    assert!(
+        !db.set_send_blocked(&chat_id("group:none"), None)
+            .await
+            .unwrap()
+    );
+    db.close().await;
+}
+
 #[test]
 fn kinds_and_states_are_stored_as_the_contract_spells_them() {
     for kind in [ChatKind::Direct, ChatKind::Group, ChatKind::NoteToSelf] {

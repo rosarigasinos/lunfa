@@ -112,6 +112,7 @@ fn chat_updates_reorder_the_list_and_refresh_the_header() {
             request: false,
             blocked: false,
             expire_timer_s: None,
+            send_blocked: None,
         },
     }]);
     assert_eq!(rig.models.chat_titles()[0], "Sofía R.");

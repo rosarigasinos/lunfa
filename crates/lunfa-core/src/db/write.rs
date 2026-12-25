@@ -268,6 +268,28 @@ impl AppDb {
         save_chat(&mut *self.pool.acquire().await?, chat).await
     }
 
+    /// Saves why a group takes no messages from us (#255), or that it does (`None`).
+    /// `true` if that changed, so the row is pushed again; `false` too for an unknown
+    /// chat.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written.
+    pub async fn set_send_blocked(
+        &self,
+        chat: &ChatId,
+        blocked: Option<crate::chat::SendBlocked>,
+    ) -> Result<bool, DbError> {
+        let done = sqlx::query(
+            "UPDATE chats SET send_blocked = ?1 WHERE id = ?2 AND send_blocked IS NOT ?1",
+        )
+        .bind(blocked.map(crate::chat::SendBlocked::as_str))
+        .bind(chat.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     /// Saves the name to show for a person or group, replacing any older one.
     ///
     /// # Errors

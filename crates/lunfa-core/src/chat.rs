@@ -159,11 +159,48 @@ pub struct ChatSummary {
     /// [`Command::SetChatTimer`](crate::Command::SetChatTimer). Left out when off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expire_timer_s: Option<u32>,
+    /// Why we can't write in this group now (#255), if so: show the composer off with
+    /// the reason. Left out of the JSON when `None`, which every 1:1 chat is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_blocked: Option<SendBlocked>,
+}
+
+/// Why a group takes no messages from us ([`ChatSummary::send_blocked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendBlocked {
+    /// We aren't a member: we left or were removed, or the group ended. Also a group we
+    /// were only invited to.
+    NotMember,
+    /// Only admins may send, and we aren't one.
+    AdminsOnly,
+}
+
+impl SendBlocked {
+    /// The name in the database and on the wire.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotMember => "not_member",
+            Self::AdminsOnly => "admins_only",
+        }
+    }
+
+    /// From [`SendBlocked::as_str`].
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "not_member" => Some(Self::NotMember),
+            "admins_only" => Some(Self::AdminsOnly),
+            _ => None,
+        }
+    }
 }
 
 impl ChatSummary {
-    /// Why nothing may be sent to this chat now, if so (#208): it is a message request
-    /// not yet accepted, or its person is blocked.
+    /// Why nothing may be sent to this chat now, if so: it is a message request not yet
+    /// accepted, or its person is blocked (#208), or a group that takes no messages from
+    /// us (#255).
     #[must_use]
     pub fn closed_to_sends(&self) -> Option<&'static str> {
         if self.blocked {
@@ -171,7 +208,13 @@ impl ChatSummary {
         } else if self.request {
             Some("this is a message request: accept it to send")
         } else {
-            None
+            match self.send_blocked {
+                Some(SendBlocked::NotMember) => Some("you're not a member of this group"),
+                Some(SendBlocked::AdminsOnly) => {
+                    Some("only admins can send messages to this group")
+                }
+                None => None,
+            }
         }
     }
 }

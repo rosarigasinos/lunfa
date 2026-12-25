@@ -6,7 +6,7 @@ use lunfa_core::{AccountId, BackendError, ChatId, ChatSummary, MessageId, Messag
 
 use crate::accounts::slot_number;
 
-use crate::convert::Chat;
+use crate::convert::{self, Chat, Target};
 use crate::live::Handle;
 use crate::{PresageBackend, history};
 
@@ -129,9 +129,23 @@ impl Handle {
     /// doesn't: the mute, the draft and the scroll anchor. Left empty before the database
     /// is attached, or if it can't be read (logged).
     pub(crate) async fn fill_local(&self, row: &mut ChatSummary) {
+        // Whether we may write in a group (#255) is in presage's store: kept in the app
+        // database too, so its chat list says it.
+        let group = match convert::parse_chat(&row.id) {
+            Some(Target::Group(id)) => crate::send::group_key(self.store(), id).await,
+            _ => None,
+        };
+        if let Some(key) = group {
+            row.send_blocked = crate::send::send_blocked(self.store(), self.me, key).await;
+        }
         let Some(db) = self.app_db.borrow().clone() else {
             return;
         };
+        if group.is_some()
+            && let Err(err) = db.set_send_blocked(&row.id, row.send_blocked).await
+        {
+            tracing::warn!(error = %err, "could not save whether we may write in a group");
+        }
         match db.local_state(&row.id).await {
             Ok(state) => state.fill(row),
             Err(err) => tracing::warn!(error = %err, "could not read a chat's local state"),

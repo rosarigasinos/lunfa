@@ -5,12 +5,14 @@ use std::time::Duration;
 
 use lunfa_core::{
     AccountId, BackendError, ChatId, ChatSummary, Message, MessageExtras, MessageId, MessageKind,
-    MessageStatus, Quote, Update,
+    MessageStatus, Quote, SendBlocked, Update,
 };
 use presage::libsignal_service::content::ContentBody;
-use presage::libsignal_service::protocol::ServiceId;
+use presage::libsignal_service::protocol::{Aci, ServiceId};
+use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
 use presage::proto::{DataMessage, data_message};
 use presage::store::ContentsStore as _;
+use presage_store_sqlite::SqliteStore;
 
 use crate::convert::{self, Chat, RawQuote, Target, Text};
 use crate::live::Handle;
@@ -32,9 +34,9 @@ pub(crate) struct Recipient {
 impl Handle {
     /// The chat's disappearing timer, if on. presage gives every message we send the
     /// same one, so our own copy disappears with it (#38).
-    pub(crate) async fn chat_timer(&self, recipient: &Recipient) -> Option<u32> {
+    pub(crate) async fn chat_timer(&self, chat: &Chat) -> Option<u32> {
         self.store()
-            .expire_timer(&recipient.chat.thread(self.me))
+            .expire_timer(&chat.thread(self.me))
             .await
             .ok()
             .flatten()
@@ -42,7 +44,71 @@ impl Handle {
             .filter(|t| *t > 0)
     }
 
-    /// Who `chat` sends to. Groups are refused: sending to groups is not built yet.
+    /// The chat a text or a reply goes to: a person, Note to Self, or a group we may
+    /// write in (#255). A group we aren't a member of is refused with `not_allowed`.
+    pub(crate) async fn text_chat(&self, chat: &ChatId) -> Result<Chat, BackendError> {
+        let Some(Target::Group(id)) = convert::parse_chat(chat) else {
+            return Ok(self.recipient(chat)?.chat);
+        };
+        let key = group_key(self.store(), id)
+            .await
+            .ok_or_else(|| BackendError::not_found(format!("no group {chat}")))?;
+        match send_blocked(self.store(), self.me, key).await {
+            Some(SendBlocked::NotMember) => Err(BackendError::not_allowed(
+                "you're not a member of this group",
+            )),
+            Some(SendBlocked::AdminsOnly) => Err(BackendError::not_allowed(
+                "only admins can send messages to this group",
+            )),
+            None => Ok(Chat::Group(key)),
+        }
+    }
+
+    /// Sends `body` in `chat` ([`Handle::text_chat`]) at `sent_at_ms`: to the person, or
+    /// to every member of the group. presage sends the copy our other devices see.
+    pub(crate) async fn deliver_in(
+        &self,
+        account: &AccountId,
+        chat: &Chat,
+        body: impl Into<ContentBody>,
+        sent_at_ms: u64,
+    ) -> Result<(), BackendError> {
+        let key = match chat {
+            Chat::NoteToSelf => {
+                return self
+                    .deliver(account, self.me.into(), body, sent_at_ms)
+                    .await;
+            }
+            Chat::Direct(person) => {
+                return Box::pin(self.deliver(account, *person, body, sent_at_ms)).await;
+            }
+            Chat::Group(key) => *key,
+        };
+        self.catch_up(account).await;
+        let mut sender = self.manager.clone();
+        // presage sends to every member and reports the first failure, except for
+        // members whose account is gone (#255). Per-member results need a patch.
+        Box::pin(sender.send_message_to_group(&key, body, sent_at_ms))
+            .await
+            .map_err(|err| BackendError::new(format!("sending failed: {err}")))?;
+        Ok(())
+    }
+
+    /// Waits a while for the receive loop to bring in queued messages.
+    async fn catch_up(&self, account: &AccountId) {
+        // presage advises sending only after the queued messages are in, so sessions and
+        // keys are current. Do not wait forever: the send itself reports a dead network.
+        let mut drained = self.drained.clone();
+        if tokio::time::timeout(SEND_CATCH_UP, drained.wait_for(|caught_up| *caught_up))
+            .await
+            .is_err()
+        {
+            tracing::warn!(%account, "sending before catching up with queued messages");
+        }
+    }
+
+    /// Who `chat` sends to. Groups are refused here: only texts and replies go to groups
+    /// yet ([`Handle::text_chat`]).
     pub(crate) fn recipient(&self, chat: &ChatId) -> Result<Recipient, BackendError> {
         match convert::parse_chat(chat) {
             Some(Target::NoteToSelf) => Ok(Recipient {
@@ -58,7 +124,7 @@ impl Handle {
                 chat: Chat::Direct(person),
             }),
             Some(Target::Group(_)) => Err(BackendError::unsupported(
-                "sending to groups on presage is not built yet",
+                "only texts and replies can go to groups yet",
             )),
             None => Err(BackendError::not_found(format!("no chat {chat}"))),
         }
@@ -73,15 +139,7 @@ impl Handle {
         body: impl Into<ContentBody>,
         sent_at_ms: u64,
     ) -> Result<(), BackendError> {
-        // presage advises sending only after the queued messages are in, so sessions and
-        // keys are current. Do not wait forever: the send itself reports a dead network.
-        let mut drained = self.drained.clone();
-        if tokio::time::timeout(SEND_CATCH_UP, drained.wait_for(|caught_up| *caught_up))
-            .await
-            .is_err()
-        {
-            tracing::warn!(%account, "sending before catching up with queued messages");
-        }
+        self.catch_up(account).await;
         // The chat's timer, at its version, as Link & Sync brought it (#38).
         let db = self.app_db.borrow().clone();
         if to != ServiceId::from(self.me)
@@ -97,6 +155,44 @@ impl Handle {
     }
 }
 
+/// The master key of the stored group whose public identifier is `id`.
+pub(crate) async fn group_key(store: &SqliteStore, id: [u8; 32]) -> Option<GroupMasterKeyBytes> {
+    let groups = match store.groups().await {
+        Ok(groups) => groups,
+        Err(error) => {
+            tracing::warn!(%error, "could not read the groups from the store");
+            return None;
+        }
+    };
+    groups
+        .filter_map(Result::ok)
+        .map(|(key, _)| key)
+        .find(|key| convert::group_identifier(*key) == id)
+}
+
+/// Why the group `key` takes no messages from `me`, from presage's store (#255): we left
+/// it, were removed, or are only invited. `None` for a group not in the store: the send
+/// fetches it, and the server refuses it if we aren't a member.
+///
+/// Admins-only groups aren't found yet: presage doesn't keep `announcements_only`.
+pub(crate) async fn send_blocked(
+    store: &SqliteStore,
+    me: Aci,
+    key: GroupMasterKeyBytes,
+) -> Option<SendBlocked> {
+    if store.is_group_left(key).await.unwrap_or(false) {
+        return Some(SendBlocked::NotMember);
+    }
+    match store.group(key).await {
+        Ok(Some(group)) if !group.is_member(&me) => Some(SendBlocked::NotMember),
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(%error, "could not read a group from the store");
+            None
+        }
+    }
+}
+
 impl PresageBackend {
     /// Sends a text ([`lunfa_core::Backend::send_text`]).
     pub(crate) async fn send(
@@ -106,23 +202,22 @@ impl PresageBackend {
         text: &str,
     ) -> Result<Message, BackendError> {
         let live = self.linked(account).await?;
-        let recipient = live.recipient(chat)?;
+        let to = live.text_chat(chat).await?;
         let sent_at_ms = now_ms()?;
         let message = DataMessage {
             body: Some(text.to_owned()),
             timestamp: Some(sent_at_ms),
             ..Default::default()
         };
-        live.deliver(account, recipient.to, message, sent_at_ms)
-            .await?;
+        Box::pin(live.deliver_in(account, &to, message, sent_at_ms)).await?;
         tracing::info!(%account, %chat, "sent a message");
         self.typing_ended(account, chat);
-        let timer = live.chat_timer(&recipient).await;
+        let timer = live.chat_timer(&to).await;
         let message = sent_message(&live, chat, text, sent_at_ms, None, timer)?;
         self.push_chat_row(
             account,
             &live,
-            &recipient.chat,
+            &to,
             chat,
             convert::preview(text),
             sent_at_ms,
@@ -142,7 +237,7 @@ impl PresageBackend {
         quote: &MessageId,
     ) -> Result<Message, BackendError> {
         let live = self.linked(account).await?;
-        let recipient = live.recipient(chat)?;
+        let to = live.text_chat(chat).await?;
         let (raw, quoted) = self.quoted(account, &live, chat, quote).await?;
 
         let sent_at_ms = now_ms()?;
@@ -152,18 +247,17 @@ impl PresageBackend {
             quote: Some(quote_proto(&raw, &quoted)),
             ..Default::default()
         };
-        live.deliver(account, recipient.to, message, sent_at_ms)
-            .await?;
+        Box::pin(live.deliver_in(account, &to, message, sent_at_ms)).await?;
         tracing::info!(%account, %chat, "sent a reply");
         self.typing_ended(account, chat);
 
         let shown = shown_quote(&raw, &quoted);
-        let timer = live.chat_timer(&recipient).await;
+        let timer = live.chat_timer(&to).await;
         let message = sent_message(&live, chat, text, sent_at_ms, Some(shown), timer)?;
         self.push_chat_row(
             account,
             &live,
-            &recipient.chat,
+            &to,
             chat,
             convert::preview(text),
             sent_at_ms,
@@ -171,7 +265,7 @@ impl PresageBackend {
         .await;
         // The mirror saves it with its quote by person, as a reply synced from our phone.
         let saved = Text {
-            chat: recipient.chat,
+            chat: to,
             author: live.me.into(),
             from_me: true,
             body: text.to_owned(),
@@ -236,6 +330,7 @@ impl PresageBackend {
             request: false,
             blocked: false,
             expire_timer_s: None,
+            send_blocked: None,
         };
         live.fill_local(&mut row).await;
         // We just wrote there: not a request, even before the mirror saves our message
@@ -343,5 +438,84 @@ pub(crate) fn quote_proto(raw: &RawQuote, quoted: &Message) -> data_message::Quo
             .collect(),
         r#type: Some(data_message::quote::Type::Normal.into()),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lunfa_core::SendBlocked;
+    use presage::libsignal_service::groups_v2::Role;
+    use presage::libsignal_service::prelude::ProfileKey;
+    use presage::model::groups::{Group, Member};
+    use presage::store::ContentsStore as _;
+
+    use super::{group_key, send_blocked};
+    use crate::PresageBackend;
+    use crate::convert::tests::{ME, THEM, aci};
+    use crate::convert::{self, Chat};
+
+    fn group(members: &[&str]) -> Group {
+        Group {
+            title: "Asado".into(),
+            avatar: String::new(),
+            disappearing_messages_timer: None,
+            access_control: None,
+            revision: 1,
+            members: members
+                .iter()
+                .map(|who| Member {
+                    aci: aci(who),
+                    role: Role::Default,
+                    profile_key: ProfileKey::create([1; 32]),
+                    joined_at_revision: 0,
+                    label: None,
+                    label_emoji: None,
+                })
+                .collect(),
+            pending_members: vec![],
+            requesting_members: vec![],
+            invite_link_password: vec![],
+            description: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn we_may_write_only_in_groups_we_are_a_member_of() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PresageBackend::open_store(&dir.path().join("presage.sqlite"))
+            .await
+            .unwrap();
+        let (ours, theirs, left, unknown) = ([1; 32], [2; 32], [3; 32], [4; 32]);
+        store.save_group(ours, group(&[ME, THEM])).await.unwrap();
+        store.save_group(theirs, group(&[THEM])).await.unwrap();
+        store.mark_group_left(left).await.unwrap();
+
+        assert_eq!(send_blocked(&store, aci(ME), ours).await, None);
+        assert_eq!(
+            send_blocked(&store, aci(ME), theirs).await,
+            Some(SendBlocked::NotMember),
+            "removed, or only invited"
+        );
+        assert_eq!(
+            send_blocked(&store, aci(ME), left).await,
+            Some(SendBlocked::NotMember)
+        );
+        assert_eq!(
+            send_blocked(&store, aci(ME), unknown).await,
+            None,
+            "the send fetches a group it doesn't know"
+        );
+
+        // A chat id names a group by its public identifier: the key is found from it.
+        let Some(convert::Target::Group(id)) = Chat::Group(ours)
+            .id()
+            .as_ref()
+            .and_then(convert::parse_chat)
+        else {
+            panic!("a group chat id");
+        };
+        assert_eq!(group_key(&store, id).await, Some(ours));
+        assert_eq!(group_key(&store, [9; 32]).await, None);
+        presage::store::Store::close(&store).await.unwrap();
     }
 }

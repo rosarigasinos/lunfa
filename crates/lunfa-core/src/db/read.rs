@@ -16,7 +16,7 @@ use super::{AppDb, DbError};
 use crate::backend::{MessagePage, NewerPage};
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, ChatId, ChatKind, ChatSummary, Mention,
-    Message, MessageExtras, MessageId, MessageKind, MessageStatus, Quote, Reaction,
+    Message, MessageExtras, MessageId, MessageKind, MessageStatus, Quote, Reaction, SendBlocked,
 };
 
 /// What [`AppDb::local_state`] reads: the [`ChatSummary`] fields this device keeps
@@ -63,7 +63,7 @@ macro_rules! chat_rows {
                     AND u.kind NOT IN ('group_update', 'call')) \
                      AS unread, \
                  m.seq AS last_seq, m.body, m.view_once, a.content_type, a.voice_note, \
-                 coalesce(k.blocked, 0) AS blocked, c.expire_timer_s, \
+                 coalesce(k.blocked, 0) AS blocked, c.expire_timer_s, c.send_blocked, \
                  (c.kind = 'direct' AND NOT coalesce(k.accepted, 0) AND NOT EXISTS ( \
                      SELECT 1 FROM messages s WHERE s.chat = c.id AND s.from_me = 1 \
                        AND s.kind != 'group_update')) AS request \
@@ -600,6 +600,10 @@ fn chat_summary(row: &SqliteRow) -> Result<ChatSummary, DbError> {
         expire_timer_s: row
             .try_get::<Option<i64>, _>("expire_timer_s")?
             .map(|v| u32::try_from(v).map_err(|_| corrupt("chats.expire_timer_s")))
+            .transpose()?,
+        send_blocked: row
+            .try_get::<Option<String>, _>("send_blocked")?
+            .map(|v| SendBlocked::parse(&v).ok_or_else(|| corrupt("chats.send_blocked")))
             .transpose()?,
     })
 }

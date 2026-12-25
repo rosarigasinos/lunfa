@@ -390,6 +390,7 @@ pub(crate) mod tests {
             request: false,
             blocked: false,
             expire_timer_s: None,
+            send_blocked: None,
         }
     }
 
