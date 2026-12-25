@@ -948,6 +948,7 @@ Rectangle {
         }
         pickedFiles: pane.pickedFiles
         onAttachRequested: pane.attachRequested()
+        filesAllowed: pane.kind !== "group"
         onFileRemoved: (index) => pane.fileRemoved(index)
         pickedOnce: pane.pickedOnce
         pickedOnceAllowed: pane.pickedOnceAllowed

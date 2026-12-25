@@ -37,7 +37,11 @@ Rectangle {
             wrapMode: Text.Wrap
             color: Theme.secondary
             font.pixelSize: Theme.fontBody
-            text: bar.gate === "blocked"
+            text: bar.gate === "not_member"
+                ? qsTr("You're no longer in this group, so you can't send messages to it.")
+                : bar.gate === "admins_only"
+                ? qsTr("Only admins can send messages to this group.")
+                : bar.gate === "blocked"
                 ? qsTr("You blocked %1. They can't message or call you.").arg(bar.name)
                 : qsTr("%1 wants to message you. Accept to reply: they won't know you've seen this until then.").arg(bar.name)
         }
@@ -45,6 +49,8 @@ Rectangle {
         Row {
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: 8
+            // A group's gate is a line only: nothing to accept or block.
+            visible: bar.gate === "request" || bar.gate === "blocked"
 
             Button {
                 text: qsTr("Delete")

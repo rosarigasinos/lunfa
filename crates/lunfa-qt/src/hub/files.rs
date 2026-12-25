@@ -31,6 +31,13 @@ pub(super) fn add_files(hub: &mut UiHub, urls: String) {
     if hub.editing.is_some() || hub.timeline.chat().is_none() {
         return;
     }
+    if hub.open_is_group() {
+        hub.report_error(
+            None,
+            String::from("Lunfa can't send files to groups yet: only text."),
+        );
+        return;
+    }
     let mut problem = None;
     for url in urls.lines().map(str::trim).filter(|u| !u.is_empty()) {
         let Some(path) = crate::save::path_from_file_url(url) else {

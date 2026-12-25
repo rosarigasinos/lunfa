@@ -354,6 +354,7 @@ mod basics;
 mod chats;
 mod compose;
 mod files;
+mod groups;
 mod link;
 mod lock;
 mod messages;
