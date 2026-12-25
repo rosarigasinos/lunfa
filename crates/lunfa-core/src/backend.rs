@@ -573,7 +573,8 @@ pub trait Backend {
     ///
     /// [`BackendErrorKind::NotFound`] for an unknown account, chat or message;
     /// [`BackendErrorKind::NotAllowed`] when nobody is missing (someone else's message,
-    /// one sent from the phone, or one that reached everyone); others on failure.
+    /// one sent from the phone, or one that reached everyone), and for a message deleted
+    /// for everyone; others on failure.
     async fn retry_send(
         &self,
         account: &AccountId,

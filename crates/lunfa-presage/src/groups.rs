@@ -53,9 +53,8 @@ async fn refresh(
     let Some(chat) = Chat::Group(key).id() else {
         return;
     };
-    if live.store().is_group_left(key).await.unwrap_or(false) {
-        return;
-    }
+    // Groups marked left are asked too: the server also answers 403 for a passing auth
+    // failure, and a group it serves again heals here.
     let before = live.group_blocked(key).await;
     match Box::pin(live.manager.fetch_group(&key)).await {
         Ok(group) => {
@@ -65,6 +64,10 @@ async fn refresh(
             {
                 tracing::warn!(%account, error = %err, "could not keep whether only admins send");
                 return;
+            }
+            // Its current state, which also clears a left mark.
+            if let Err(error) = live.store().clone().save_group(key, group).await {
+                tracing::warn!(%account, %error, "could not save a group");
             }
         }
         // The server refuses a group we're no longer in: presage forgets it as left.

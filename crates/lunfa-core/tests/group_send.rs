@@ -153,3 +153,28 @@ fn a_group_message_that_missed_someone_names_them_and_a_retry_reaches_them() {
         "nobody left to reach: {again:?}"
     );
 }
+
+#[test]
+fn a_message_deleted_for_everyone_is_never_sent_again() {
+    use lunfa_core::DEMO_RETRY_MESSAGE;
+    let backend = FakeBackend::demo_static_two_accounts();
+    let deleted = run(
+        &backend,
+        json!({"type": "delete_message", "request_id": 1, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP, "message": DEMO_RETRY_MESSAGE, "for_everyone": true}),
+    );
+    assert!(!matches!(deleted, Event::Error { .. }), "{deleted:?}");
+    let retry = run(
+        &backend,
+        json!({"type": "retry_send", "request_id": 2, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP, "message": DEMO_RETRY_MESSAGE}),
+    );
+    assert!(
+        matches!(
+            &retry,
+            Event::Error {
+                code: ErrorCode::NotAllowed,
+                ..
+            }
+        ),
+        "{retry:?}"
+    );
+}

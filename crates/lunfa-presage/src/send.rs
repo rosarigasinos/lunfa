@@ -391,6 +391,12 @@ impl PresageBackend {
         if !stored.from_me || missed.is_empty() {
             return Err(BackendError::not_allowed("this message didn't miss anyone"));
         }
+        // presage's store keeps a message deleted for everyone: never send it again.
+        if stored.extras.deleted {
+            return Err(BackendError::not_allowed(
+                "a deleted message can't be sent again",
+            ));
+        }
         let sent = live
             .store()
             .message(&Chat::Group(key).thread(live.me), stored.sent_at_ms)
