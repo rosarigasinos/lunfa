@@ -156,7 +156,6 @@ impl Background {
             quote.as_ref(),
             uploads,
             &updates,
-            view_once,
         )
         .await;
         match outcome {
@@ -218,8 +217,9 @@ async fn send(
     quote: Option<&(RawQuote, presage::proto::data_message::Quote)>,
     uploads: Vec<Upload>,
     updates: &mpsc::Sender<Update>,
-    view_once: bool,
 ) -> Result<Text, BackendError> {
+    // Set on the message when it was made, before the upload started.
+    let view_once = message.extras.view_once;
     let (specs, kept): (Vec<_>, Vec<_>) = uploads
         .into_iter()
         .map(|u| ((u.spec, u.data), u.summary))
