@@ -1,5 +1,5 @@
 //! Sending to groups, part 1 (#255): text goes, a closed group says why, and the rest
-//! (files, replies, reactions, edits, deletes, schedules) waits for the core's next part.
+//! (files, reactions, edits, deletes, schedules) waits for the core's next part.
 
 use super::files::temp_file;
 use super::*;
@@ -38,7 +38,7 @@ fn an_admins_only_group_shows_why_instead_of_the_composer() {
 }
 
 #[test]
-fn a_group_takes_no_files_replies_reactions_or_schedules_yet() {
+fn a_group_takes_replies_but_no_files_reactions_or_schedules_yet() {
     let mut rig = open_asado();
     let (dir, a) = temp_file("plan.pdf", 10);
     rig.hub.add_files(a);
@@ -59,11 +59,13 @@ fn a_group_takes_no_files_replies_reactions_or_schedules_yet() {
         .expect("a text message");
     let actions: serde_json::Value =
         serde_json::from_str(&rig.hub.message_actions(key.clone())).expect("JSON");
-    for action in ["reply", "react", "edit", "delete", "delete_for_everyone"] {
+    assert_eq!(actions["reply"], true, "replies go to groups already");
+    for action in ["react", "edit", "delete", "delete_for_everyone"] {
         assert_eq!(actions[action], false, "{action} waits for part 3");
     }
     assert_eq!(actions["copy"], true, "copying needs nothing from the core");
-    assert!(!rig.hub.start_reply(key));
+    assert!(rig.hub.start_reply(key));
+    rig.hub.cancel_reply();
     assert!(
         !rig.hub
             .schedule_send(String::from("Mañana"), String::from("2099-01-01"), 20, 0)

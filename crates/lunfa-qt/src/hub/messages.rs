@@ -257,13 +257,13 @@ pub(super) fn start_edit(hub: &mut UiHub, key: String) -> String {
 /// [`MessageActions`]). Every field is false for a message not in the window.
 pub(super) fn message_actions(hub: &UiHub, key: &str) -> String {
     let now = hub.clock.now_ms();
-    // Groups take text only for now (#255): replies, reactions, edits and deletes there
-    // come with the core's next part.
+    // Groups take text and replies only for now (#255): reactions, edits and deletes
+    // there come with the core's next part.
     let text_only = hub.open_is_group();
     let actions = message_by_key(hub, key).map(|m| MessageActions {
         copy: !copy_text(m).is_empty(),
         edit: !text_only && crate::timeline::can_edit(m, now),
-        reply: !text_only && can_reply(m),
+        reply: can_reply(m),
         react: !text_only && can_react(m),
         delete: !text_only && is_stored(m),
         delete_for_everyone: !text_only && can_delete_for_everyone(m, now),
@@ -273,9 +273,6 @@ pub(super) fn message_actions(hub: &UiHub, key: &str) -> String {
 }
 
 pub(super) fn start_reply(hub: &mut UiHub, key: String) -> bool {
-    if hub.open_is_group() {
-        return false;
-    }
     let Some(message) = message_by_key(hub, &key).filter(|m| can_reply(m)) else {
         return false;
     };
@@ -303,9 +300,6 @@ pub(super) fn start_reply(hub: &mut UiHub, key: String) -> bool {
 /// reply to, starting from the newest. Returns its row to show, or -1 when nothing was
 /// picked (Ctrl+Down past the newest stops replying).
 pub(super) fn step_reply(hub: &mut UiHub, older: bool) -> i32 {
-    if hub.open_is_group() {
-        return -1;
-    }
     let rows: Vec<(usize, String)> = hub
         .timeline
         .messages()

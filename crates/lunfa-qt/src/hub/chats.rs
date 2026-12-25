@@ -87,7 +87,7 @@ pub(super) fn open_first_match(hub: &mut UiHub) -> bool {
 
 impl UiHub {
     /// Whether the open chat is a group. Groups take text only for now (#255): files,
-    /// replies, reactions, edits, deletes and schedules there wait for the core.
+    /// reactions, edits, deletes and schedules there wait for the core.
     pub(super) fn open_is_group(&self) -> bool {
         self.timeline
             .chat()
