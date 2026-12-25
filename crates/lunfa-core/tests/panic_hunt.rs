@@ -74,8 +74,8 @@ proptest! {
         prop_assert!(
             event.kind() == expected
                 || matches!(event, Event::Error { code: ErrorCode::Backend, .. })
-                // Schedules and videos are kept by the running core, not by dispatch
-                // alone.
+                // Schedules, staged Telegram imports and videos are kept by the running
+                // core, not by dispatch alone.
                 || ([
                     CommandKind::ScheduleSend,
                     CommandKind::ListScheduled,
@@ -84,9 +84,17 @@ proptest! {
                     CommandKind::CancelScheduled,
                     CommandKind::OpenVideo,
                     CommandKind::CloseVideo,
+                    CommandKind::StageTelegramImport,
+                    CommandKind::GetTelegramStaged,
+                    CommandKind::SetTelegramMatch,
+                    CommandKind::DiscardTelegramImport,
                 ]
                 .contains(&kind)
-                    && matches!(event, Event::Error { code: ErrorCode::Unavailable, .. })),
+                    && matches!(event, Event::Error { code: ErrorCode::Unavailable, .. }))
+                // Links run beside the loop in the running core: dispatch alone has none
+                // to cancel.
+                || (kind == CommandKind::CancelLink
+                    && matches!(event, Event::Error { code: ErrorCode::NotFound, .. })),
             "{:?} got {:?}", kind, event
         );
     }

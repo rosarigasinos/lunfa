@@ -60,12 +60,13 @@ this file adds the Claude-specific parts.
   - A panic in a slot can abort the app: no `unwrap` in slots, and errors go to QML
     as signals.
   Only `lunfa-qt` knows the binding, so switching later touches one crate.
-- **Backend: presage directly** (D2, 06/12/2026), pinned by git rev, behind the
+- **Backend: presage directly** (D2, 06/12/2026), pinned by git rev from Lunfa's fork, behind the
   `Backend` trait in `lunfa-core` and implemented only in `lunfa-presage`. Never
   reimplement the Signal protocol.
   - Copy from faro, vernam, Flare and gurk whatever works, and credit it.
-  - Patches: a `gilgamezh/` fork applied with `[patch]`. Vendor into `vendor/` only on
-    the triggers in `SPEC.md` (D2).
+  - Patches: Lunfa's forks `rosarigasinos/presage` and `rosarigasinos/libsignal-service-rs`
+    (pinned since 25/12/2026, upload progress). Carry them at every bump as
+    `docs/forks.md` says. Vendor into `vendor/` only on the triggers in `SPEC.md` (D2).
 - **Servers:** debug builds use Signal's **staging** servers by default; release builds
   use production. Each server has its own data directory, guarded by a marker file.
   Until the keyring lands (M1) the account store is unencrypted, so `lunfa-presage`
@@ -87,6 +88,9 @@ this file adds the Claude-specific parts.
   - Audit log and kill switch; local transport only.
   - v1 ships `reader` and `drafter`.
   - Details are in `SPEC.md`.
+- **No quiet sends for now** (D4, Nico, 25/12/2026). Signal has no "send without
+  sound" flag, and `urgent=false` only delays the notification. Wait until Signal adds a
+  real one (#40, Later).
 - **Name: Lunfa.** The EUIPO/USPTO trademark search is still to do (classes 9, 38
   and 42).
 - **App id: `io.github.rosarigasinos.Lunfa`** (D3, Nico, 23/12/2026). Flathub accepts
@@ -98,8 +102,6 @@ this file adds the Claude-specific parts.
 
 ## Open decisions (in `SPEC.md`)
 
-- **D4:** "quiet send" with `urgent=false`. This needs a patch: libsignal-service-rs
-  hard-codes `urgent: true` in `src/websocket/sender.rs`.
 - **D5:** where Link & Sync history is imported: presage's store, or Lunfa's app
   database (M1). See `research/link-and-sync.md`.
 

@@ -34,9 +34,10 @@ impl Backend for FailingSends {
     async fn link_device(
         &self,
         device_name: &str,
+        history: bool,
         on_url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError> {
-        self.0.link_device(device_name, on_url).await
+        self.0.link_device(device_name, history, on_url).await
     }
 
     async fn chats(&self, account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {
