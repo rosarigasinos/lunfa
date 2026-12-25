@@ -55,6 +55,7 @@ mod marks;
 mod mirror;
 mod mutes;
 mod receive;
+mod requests;
 mod send;
 mod send_files;
 mod settings_sync;
@@ -326,6 +327,19 @@ impl Backend for PresageBackend {
         Box::pin(self.send_typing(account, chat, typing)).await
     }
 
+    async fn closed_to_sends(&self, account: &AccountId, chat: &ChatId) -> Option<&'static str> {
+        Box::pin(self.closed_chat(account, chat)).await
+    }
+
+    async fn respond_to_chat(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        response: lunfa_core::ChatResponse,
+    ) -> Result<(), BackendError> {
+        Box::pin(self.answer_chat(account, chat, response)).await
+    }
+
     async fn set_draft(
         &self,
         account: &AccountId,
@@ -410,6 +424,7 @@ impl Backend for PresageBackend {
             | Update::HistoryImport { .. }
             | Update::AccountUpdated { .. }
             | Update::MessageRemoved { .. }
+            | Update::ChatRemoved { .. }
             | Update::Typing { .. } => {}
         }
         update

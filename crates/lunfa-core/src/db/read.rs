@@ -29,6 +29,11 @@ pub struct ChatLocalState {
     pub draft: Option<String>,
     /// As [`ChatSummary::scroll_anchor`].
     pub scroll_anchor: Option<(MessageId, i32)>,
+    /// As [`ChatSummary::request`], if the chat is a direct one (#208): nobody accepted
+    /// it and we sent nothing there.
+    pub request: bool,
+    /// As [`ChatSummary::blocked`], if the chat is a direct one.
+    pub blocked: bool,
 }
 
 impl ChatLocalState {
@@ -37,6 +42,9 @@ impl ChatLocalState {
         row.muted_until_ms = self.muted_until_ms;
         row.draft = self.draft;
         row.scroll_anchor = self.scroll_anchor;
+        let direct = row.kind == ChatKind::Direct;
+        row.blocked = direct && self.blocked;
+        row.request = direct && self.request && !self.blocked;
     }
 }
 
@@ -51,8 +59,13 @@ macro_rules! chat_rows {
                   WHERE u.chat = c.id AND u.from_me = 0 AND u.sent_at_ms > c.read_up_to_ms \
                     AND u.kind NOT IN ('group_update', 'call')) \
                      AS unread, \
-                 m.seq AS last_seq, m.body, a.content_type, a.voice_note \
+                 m.seq AS last_seq, m.body, a.content_type, a.voice_note, \
+                 coalesce(k.blocked, 0) AS blocked, \
+                 (c.kind = 'direct' AND NOT coalesce(k.accepted, 0) AND NOT EXISTS ( \
+                     SELECT 1 FROM messages s WHERE s.chat = c.id AND s.from_me = 1 \
+                       AND s.kind != 'group_update')) AS request \
              FROM chats c \
+             LEFT JOIN chat_consent k ON k.chat = c.id \
              LEFT JOIN messages m ON m.seq = ( \
                  SELECT seq FROM messages WHERE chat = c.id \
                  ORDER BY sent_at_ms DESC, seq DESC LIMIT 1) \
@@ -205,8 +218,16 @@ impl AppDb {
         .bind(chat.as_str())
         .fetch_optional(&self.pool)
         .await?;
+        // Kept per person, so known before the chat's row is saved (a stranger's first
+        // message is pushed before the mirror saves it).
+        let consent = self.consent(chat).await?;
+        let request = !consent.accepted && !self.has_sent_in(chat).await?;
         let Some(row) = row else {
-            return Ok(ChatLocalState::default());
+            return Ok(ChatLocalState {
+                request,
+                blocked: consent.blocked,
+                ..ChatLocalState::default()
+            });
         };
         Ok(ChatLocalState {
             muted_until_ms: row
@@ -215,6 +236,8 @@ impl AppDb {
                 .transpose()?,
             draft: row.try_get("draft")?,
             scroll_anchor: scroll_anchor(&row)?,
+            request,
+            blocked: consent.blocked,
         })
     }
 
@@ -511,6 +534,9 @@ fn chat_summary(row: &SqliteRow) -> Result<ChatSummary, DbError> {
             .transpose()?,
         draft: row.try_get("draft")?,
         scroll_anchor: scroll_anchor(row)?,
+        // A blocked chat isn't a request any more: blocking answers it.
+        request: row.try_get::<bool, _>("request")? && !row.try_get::<bool, _>("blocked")?,
+        blocked: row.try_get("blocked")?,
     })
 }
 

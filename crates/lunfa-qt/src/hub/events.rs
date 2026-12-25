@@ -113,6 +113,13 @@ impl UiHub {
             } => self.app_lock_reported(request_id, enabled, locked),
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}
+            // Message requests (#208): the request bar is UI work still to come. The
+            // chat_updated push redraws the row.
+            Event::ChatAccepted { .. }
+            | Event::ChatBlocked { .. }
+            | Event::ChatUnblocked { .. }
+            | Event::ChatDeleted { .. }
+            | Event::ChatRemoved { .. } => {}
             Event::Scheduled {
                 request_id,
                 account,
