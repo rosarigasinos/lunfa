@@ -302,3 +302,76 @@ fn only_members_can_be_mentioned() {
         "{sent:?}"
     );
 }
+
+#[test]
+fn an_edit_carries_its_mentions_and_replaces_the_old_ones() {
+    let backend = FakeBackend::demo_static_two_accounts();
+    let sent = run(
+        &backend,
+        json!({"type": "send_text", "request_id": 1, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP,
+               "text": "\u{FFFC} traé hielo", "mentions": [{"start": 0, "length": 1, "recipient": "chat-martin"}]}),
+    );
+    let Event::MessageSent { message, .. } = sent else {
+        panic!("not sent: {sent:?}");
+    };
+    let edit = |text: &str, mentions: serde_json::Value| {
+        run(
+            &backend,
+            json!({"type": "edit_text", "request_id": 2, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP,
+                   "message": message.id, "text": text, "mentions": mentions}),
+        )
+    };
+    let edited = edit(
+        "\u{FFFC} y \u{FFFC}, traigan hielo",
+        json!([{"start": 0, "length": 1, "recipient": "chat-martin"},
+               {"start": 4, "length": 1, "recipient": "chat-ana"}]),
+    );
+    let Event::MessageEdited { message: after, .. } = edited else {
+        panic!("not edited: {edited:?}");
+    };
+    let names: Vec<&str> = after
+        .extras
+        .mentions
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect();
+    assert_eq!(names, ["Martín", "Ana"]);
+
+    let plain = edit("traigan hielo", json!([]));
+    let Event::MessageEdited { message: plain, .. } = plain else {
+        panic!("not edited: {plain:?}");
+    };
+    assert!(
+        plain.extras.mentions.is_empty(),
+        "an edit replaces the mentions"
+    );
+
+    let outsider = edit(
+        "\u{FFFC} hielo",
+        json!([{"start": 0, "length": 1, "recipient": "chat-sofia"}]),
+    );
+    assert!(
+        matches!(
+            &outsider,
+            Event::Error {
+                code: ErrorCode::NotAllowed,
+                ..
+            }
+        ),
+        "{outsider:?}"
+    );
+    let unplaced = edit(
+        "sin marca",
+        json!([{"start": 0, "length": 1, "recipient": "chat-martin"}]),
+    );
+    assert!(
+        matches!(
+            &unplaced,
+            Event::Error {
+                code: ErrorCode::InvalidCommand,
+                ..
+            }
+        ),
+        "{unplaced:?}"
+    );
+}

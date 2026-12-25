@@ -37,6 +37,7 @@ fn edit(chat: &ChatId, message: &MessageId, text: &str) -> Command {
         chat: chat.clone(),
         message: message.clone(),
         text: text.to_owned(),
+        mentions: Vec::new(),
     }
 }
 
