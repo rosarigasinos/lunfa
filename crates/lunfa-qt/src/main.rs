@@ -14,11 +14,13 @@ mod format;
 mod history;
 mod hub;
 mod identity;
+mod linking;
 mod links;
 mod lock;
 mod models;
 mod notify;
 mod save;
+mod searching;
 mod settings;
 mod shortcuts;
 mod startup;
@@ -87,6 +89,10 @@ struct Args {
     /// With --screenshot: open the keyboard cheat sheet for the picture (`cargo smoke`).
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_shortcuts: bool,
+    /// With --screenshot: open Import from Telegram on the demo's made-up export, and
+    /// fail unless its chats show (`cargo smoke`, #87).
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_telegram: bool,
     /// With --screenshot: open the settings screen, waiting for new keys for search
     /// (`cargo smoke`). Changes nothing.
     #[arg(long, requires = "screenshot", hide = true)]
@@ -139,6 +145,14 @@ struct Args {
     /// switcher.
     #[arg(long)]
     demo_two_accounts: bool,
+    /// With the demo backend: no account linked, and a link whose QR code stays up (the
+    /// phone never scans it), to see the first-run screen and the link dialog (#213).
+    #[arg(long, hide = true)]
+    demo_first_run: bool,
+    /// With the demo backend: Signal's read-receipt setting off, to see the ✓✓ switch
+    /// for a few people (#85).
+    #[arg(long, hide = true)]
+    demo_receipts_off: bool,
 }
 
 /// The history import states `--preview-history` can show. Made up, like the demo's.
@@ -342,9 +356,19 @@ fn run(args: &Args) -> Result<ExitCode> {
         BackendChoice::Demo if args.demo_two_accounts => {
             Core::spawn(FakeBackend::demo_two_accounts)
         }
+        BackendChoice::Demo if args.demo_first_run => Core::spawn(FakeBackend::hanging_link),
+        BackendChoice::Demo if args.demo_receipts_off => {
+            Core::spawn(|| FakeBackend::demo().with_read_receipts_off())
+        }
         BackendChoice::Demo => Core::spawn(FakeBackend::demo),
+        BackendChoice::Presage if args.demo_receipts_off => {
+            anyhow::bail!("--demo-receipts-off needs the demo backend (--backend demo)")
+        }
         BackendChoice::Presage if args.demo_fail_sends => {
             anyhow::bail!("--demo-fail-sends needs the demo backend (--backend demo)")
+        }
+        BackendChoice::Presage if args.demo_first_run => {
+            anyhow::bail!("--demo-first-run needs the demo backend (--backend demo)")
         }
         BackendChoice::Presage if args.demo_two_accounts => {
             anyhow::bail!("--demo-two-accounts needs the demo backend (--backend demo)")
@@ -497,6 +521,7 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
         .or_else(|| text(&args.screenshot_failed_send, "failed-send"))
         .or_else(|| text(&args.screenshot_open_picture, "open-picture"))
         .or_else(|| flag(args.screenshot_video, "video"))
+        .or_else(|| flag(args.screenshot_telegram, "telegram"))
         .unwrap_or(("", ""))
 }
 
@@ -587,6 +612,7 @@ mod tests {
         assert_eq!(mode(&["--screenshot-edit-jump"]), m("edit-jump", ""));
         assert_eq!(mode(&["--screenshot-compose"]), m("compose", ""));
         assert_eq!(mode(&["--screenshot-shortcuts"]), m("shortcuts", ""));
+        assert_eq!(mode(&["--screenshot-telegram"]), m("telegram", ""));
         assert_eq!(
             mode(&["--demo-fail-sends", "--screenshot-failed-send", "hi"]),
             m("failed-send", "hi")

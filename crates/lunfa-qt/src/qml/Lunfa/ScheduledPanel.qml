@@ -45,6 +45,7 @@ Popup {
             height: column.implicitHeight + 16
             Accessible.role: Accessible.ListItem
             Accessible.name: row.modelData.when + ": " + row.modelData.text
+                + (row.modelData.files.length > 0 ? ". " + row.modelData.files : "")
                 + (row.modelData.problem.length > 0 ? ". " + row.modelData.problem : "")
 
             Rectangle {
@@ -67,6 +68,7 @@ Popup {
                     font.weight: Font.DemiBold
                 }
                 Text {
+                    visible: text.length > 0
                     width: parent.width
                     text: row.modelData.text
                     textFormat: Text.PlainText
@@ -75,6 +77,20 @@ Popup {
                     elide: Text.ElideRight
                     color: Theme.text
                     font.pixelSize: Theme.fontBody
+                }
+                // The files it sends (#39): kept by Lunfa, so moving the originals is fine.
+                Text {
+                    visible: row.modelData.files.length > 0
+                    width: parent.width
+                    text: row.modelData.files
+                    textFormat: Text.PlainText
+                    elide: Text.ElideMiddle
+                    color: Theme.secondary
+                    font.pixelSize: Theme.fontSmall
+                    ToolTip.visible: filesHover.hovered && row.modelData.file_names.indexOf("\n") > 0
+                    ToolTip.text: row.modelData.file_names
+                    ToolTip.delay: 400
+                    HoverHandler { id: filesHover }
                 }
                 Text {
                     visible: row.modelData.problem.length > 0

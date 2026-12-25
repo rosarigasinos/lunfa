@@ -127,7 +127,15 @@ ApplicationWindow {
                 onFilterEdited: (text) => window.hub.setChatFilter(text)
                 onListHovered: (hovered) => window.hub.setChatListHovered(hovered)
                 onFilterAccepted: window.hub.openFirstMatch()
+                searchHits: JSON.parse(window.hub.searchHits)
+                searchState: window.hub.searchState
+                searchMore: window.hub.searchMore
+                onSearchRequested: (text, kind) => window.hub.searchMessages(text, kind)
+                onSearchMoreRequested: window.hub.searchMoreHits()
+                onSearchHitOpened: (index) => window.hub.openSearchHit(index)
                 onSettingsRequested: settingsScreen.open()
+                onTelegramImportRequested: window.openTelegramImport()
+                onAddAccountRequested: linkDialog.begin()
             }
 
             ConversationPane {
@@ -135,6 +143,7 @@ ApplicationWindow {
                 anchors { left: chatList.right; right: parent.right; top: parent.top; bottom: parent.bottom }
                 model: window.messages
                 chatId: window.hub.currentChatId
+                uploads: JSON.parse(window.hub.uploadProgress)
                 title: window.hub.currentChatTitle
                 kind: window.hub.currentChatKind
                 initials: window.hub.currentChatInitials
@@ -142,6 +151,18 @@ ApplicationWindow {
                 typing: window.hub.currentChatTyping
                 unreadBadge: window.hub.currentChatBadge
                 muted: window.hub.currentChatMuted
+                timer: window.hub.currentChatTimer
+                timerText: window.hub.currentChatTimerText
+                timerChoices: window.hub.timerChoices()
+                onTimerChosen: (seconds) => window.hub.setChatTimer(seconds)
+                receipts: window.hub.currentChatReceipts
+                onReceiptsToggled: (on) => window.hub.setChatReceipts(on)
+                gate: window.hub.currentChatGate
+                account: window.hub.currentAccount
+                onAcceptRequested: (account, chat) => window.hub.acceptChat(account, chat)
+                onBlockRequested: (account, chat) => window.hub.blockChat(account, chat)
+                onUnblockRequested: (account, chat) => window.hub.unblockChat(account, chat)
+                onDeleteChatRequested: (account, chat) => window.hub.deleteChat(account, chat)
                 hasOlder: window.hub.hasOlder
                 loadingOlder: window.hub.loadingOlder
                 atLatest: window.hub.atLatest
@@ -167,6 +188,9 @@ ApplicationWindow {
                 onCancelScheduled: (key) => window.hub.cancelScheduled(key)
                 pickedFiles: JSON.parse(window.hub.pickedFiles)
                 onAttachRequested: attachDialog.open()
+                pickedOnce: window.hub.pickedOnce
+                pickedOnceAllowed: window.hub.pickedOnceAllowed
+                onViewOnceToggled: (on) => window.hub.setViewOnce(on)
                 onFileRemoved: (index) => window.hub.removeFile(index)
                 onFilesDropped: (urls) => window.hub.addFiles(urls)
                 editLast: function () { return window.hub.editLast() }
@@ -185,6 +209,7 @@ ApplicationWindow {
                 problem: function (message, attachment) { return window.hub.attachmentProblem(message, attachment) }
                 onRetryRequested: (message, attachment) => window.hub.retryAttachment(message, attachment)
                 onPictureOpened: (message, attachment) => window.hub.openPicture(message, attachment)
+                onViewOnceRequested: (message) => window.hub.openViewOnce(message)
                 onSaveRequested: (message, attachment) => saveDialog.ask(message, attachment)
                 voiceKey: window.hub.voiceKey
                 voiceState: window.hub.voiceState
@@ -214,6 +239,7 @@ ApplicationWindow {
                 pictureWidth: window.hub.viewerWidth
                 pictureHeight: window.hub.viewerHeight
                 placeholder: window.hub.viewerColor
+                once: window.hub.viewerOnce
                 onCloseRequested: window.hub.closeViewer()
                 onOpenChanged: if (open) forceActiveFocus()
                 onSaveRequested: {
@@ -317,9 +343,55 @@ ApplicationWindow {
                                                       saveDialog.selectedFile.toString())
             }
 
+            // Import from Telegram (#87): the export's folder, then where each chat goes.
+            FolderDialog {
+                id: telegramFolder
+                title: qsTr("Telegram export folder")
+                onAccepted: window.hub.stageTelegram(telegramFolder.selectedFolder.toString())
+            }
+            TelegramImportDialog {
+                id: telegramDialog
+                state_: window.hub.telegramState
+                progress: window.hub.telegramProgress
+                problem: window.hub.telegramProblem
+                chats: JSON.parse(window.hub.telegramChats)
+                summary: window.hub.telegramSummary
+                targets: JSON.parse(window.hub.telegramTargets)
+                // The demo has no export on disk: it reads its own made-up one.
+                onFolderRequested: {
+                    if (window.hub.backend.startsWith("demo"))
+                        window.hub.stageTelegram("demo:telegram")
+                    else
+                        telegramFolder.open()
+                }
+                onMatchChosen: (key, to, chat) => window.hub.setTelegramMatch(key, to, chat)
+                onDiscardRequested: window.hub.discardTelegram()
+                onClosed: window.hub.closeTelegram()
+            }
+
             SettingsScreen {
                 id: settingsScreen
                 hub: window.hub
+            }
+
+            // Linking an account from the window (#213): the welcome screen on first run,
+            // and the dialog it and "Add account" open.
+            WelcomeScreen {
+                anchors.fill: parent
+                visible: window.hub.accounts === "none linked" && !window.hub.startupBlocking
+                staging: window.hub.server === "staging"
+                onLinkRequested: linkDialog.begin()
+            }
+
+            LinkDialog {
+                id: linkDialog
+                phase: window.hub.linkState
+                qr: window.hub.linkQr
+                problem: window.hub.linkProblem
+                countdown: window.hub.linkCountdown
+                onStartRequested: (deviceName, history) => window.hub.startLink(deviceName, history)
+                onCancelRequested: window.hub.cancelLink()
+                onTicked: window.hub.linkTick()
             }
 
             // Covers the window while there is nothing to show yet, or startup failed. A fast
@@ -610,6 +682,12 @@ ApplicationWindow {
     }
 
     // Screenshot runs (`cargo smoke`): the mode's steps, then the picture.
+    // Import from Telegram (#87): the staged import, or the folder step.
+    function openTelegramImport() {
+        window.hub.openTelegram()
+        telegramDialog.open()
+    }
+
     ScreenshotRun {
         appWindow: window
         page: frame

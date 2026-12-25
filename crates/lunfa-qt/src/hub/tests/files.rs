@@ -3,7 +3,7 @@
 use super::*;
 
 /// A file of `len` bytes in a fresh temp dir: (the dir, to remove after; the file's URL).
-fn temp_file(name: &str, len: usize) -> (std::path::PathBuf, String) {
+pub(super) fn temp_file(name: &str, len: usize) -> (std::path::PathBuf, String) {
     // Tests run in parallel: each file gets its own dir.
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -135,5 +135,104 @@ fn files_wait_while_editing() {
     rig.hub.add_files(a);
     assert!(picked(&rig).is_empty(), "an edit changes only text");
     let _ = std::fs::remove_dir_all(dir);
+    rig.finish();
+}
+
+#[test]
+fn an_upload_reports_how_far_it_is_until_the_message_is_sent() {
+    let mut rig = Rig::demo();
+    rig.hub.open_chat(String::from("chat-ana"));
+    rig.settle();
+    let (dir, a) = temp_file("plan.pdf", 2048);
+    rig.hub.add_files(a);
+    assert!(rig.hub.send_text(String::new()));
+    let seen = std::cell::RefCell::new(Vec::<f64>::new());
+    let progress = |hub: &UiHub| -> Option<f64> {
+        let map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&hub.upload_progress).unwrap();
+        assert!(map.len() <= 1, "{map:?}");
+        map.values().next().and_then(serde_json::Value::as_f64)
+    };
+    let got = rig.pump_until(Duration::from_secs(5), |hub| {
+        if let Some(f) = progress(hub) {
+            seen.borrow_mut().push(f);
+        }
+        !seen.borrow().is_empty() && hub.upload_progress == "{}"
+    });
+    assert!(got, "the message was sent: {:?}", seen.borrow());
+    let seen = seen.into_inner();
+    assert!(seen.iter().all(|f| (0.0..=1.0).contains(f)), "{seen:?}");
+    assert!(
+        seen.windows(2).all(|w| w[0] <= w[1]),
+        "never back: {seen:?}"
+    );
+    assert_eq!(rig.hub.upload_progress, "{}", "gone once sent");
+    let _ = std::fs::remove_dir_all(dir);
+    rig.finish();
+}
+
+#[test]
+fn one_photo_can_go_view_once_without_a_caption() {
+    let mut rig = Rig::demo();
+    rig.hub.open_chat(String::from("chat-ana"));
+    rig.settle();
+    let (dir, pdf) = temp_file("plan.pdf", 10);
+    rig.hub.add_files(pdf);
+    rig.hub.set_view_once(true);
+    assert!(!rig.hub.picked_once_allowed, "a PDF can't go view-once");
+    assert!(!rig.hub.picked_once);
+    rig.hub.remove_file(0);
+    let (dir2, photo) = temp_file("foto.jpg", 10);
+    rig.hub.add_files(photo.clone());
+    assert!(rig.hub.picked_once_allowed);
+    rig.hub.set_view_once(true);
+    assert!(rig.hub.picked_once);
+    assert!(
+        !rig.hub.send_text(String::from("mirá")),
+        "no caption with view-once"
+    );
+    assert!(
+        rig.hub.last_error.contains("without a caption"),
+        "{}",
+        rig.hub.last_error
+    );
+    assert_eq!(picked(&rig).len(), 1, "the photo stays picked");
+    let count = rig.models.message_count();
+    assert!(rig.hub.send_text(String::new()));
+    assert!(!rig.hub.picked_once, "the switch goes with the files");
+    rig.settle();
+    assert_eq!(rig.models.message_count(), count + 1);
+    let sent = rig.models.newest();
+    let extras: serde_json::Value = serde_json::from_str(&sent.extras).unwrap();
+    assert_eq!(
+        extras["viewOnce"]["state"], "viewed",
+        "ours can't be opened: {extras}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir2);
+    rig.finish();
+}
+
+#[test]
+fn view_once_is_for_one_photo_in_a_one_to_one_chat() {
+    let mut rig = Rig::demo();
+    rig.hub.open_chat(String::from("chat-ana"));
+    rig.settle();
+    let (dir, a) = temp_file("a.jpg", 10);
+    let (dir2, b) = temp_file("b.mp4", 10);
+    rig.hub.add_files(a.clone());
+    rig.hub.set_view_once(true);
+    rig.hub.add_files(b.clone());
+    assert!(!rig.hub.picked_once_allowed, "two files: not view-once");
+    assert!(!rig.hub.picked_once, "adding a second file turns it off");
+    rig.hub.remove_file(0);
+    assert!(rig.hub.picked_once_allowed, "one video may");
+    assert!(!rig.hub.picked_once, "but stays off until asked again");
+    rig.hub.open_chat(String::from("group-asado"));
+    rig.settle();
+    rig.hub.add_files(a);
+    assert!(!rig.hub.picked_once_allowed, "not in groups yet");
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir2);
     rig.finish();
 }

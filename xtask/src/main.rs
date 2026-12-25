@@ -598,6 +598,7 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("startup-failed", DEMO_SMOKE_CHAT, "1500", &["--preview-startup", "failed"]),
     ("startup-keyring", DEMO_SMOKE_CHAT, "1500", &["--preview-startup", "keyring"]),
     ("startup-keyring-failed", DEMO_SMOKE_CHAT, "1500", &["--preview-startup", "keyring-failed"]),
+    ("telegram", DEMO_SMOKE_CHAT, "1500", &["--screenshot-telegram"]),
     // The demo's clip in the video viewer: the app fails unless it plays past 1 s, so
     // this proves Qt Multimedia decodes H.264 and AAC on each OS (#237).
     ("video", DEMO_SMOKE_CHAT, "1500", &["--screenshot-video"]),
