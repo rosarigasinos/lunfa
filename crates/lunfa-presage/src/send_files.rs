@@ -2,15 +2,19 @@
 //! the upload and the send run in the background, then the message is pushed as `sent`
 //! or `failed`.
 //!
-//! presage's upload reports no progress, so there is none to show. A failed message is
-//! not kept: it shows `failed` until the next start, and the bytes are not kept for a
-//! retry.
+//! While the files upload, [`Update::UploadProgress`] says how far they have gone, at most
+//! every [`UPLOAD_PROGRESS_EVERY_MS`] (the hook is a patch in Lunfa's forks of presage and
+//! libsignal-service-rs: docs/forks.md). A failed message is not kept: it shows `failed`
+//! until the next start, and the bytes are not kept for a retry.
 
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use lunfa_core::{
     AccountId, AttachmentId, AttachmentState, AttachmentSummary, BackendError, ChatId, Message,
-    MessageId, MessageKind, MessageStatus, OutgoingFile, Update,
+    MessageId, MessageKind, MessageStatus, OutgoingFile, UPLOAD_PROGRESS_EVERY_MS, Update,
 };
 use presage::libsignal_service::sender::AttachmentSpec;
 use presage::proto::DataMessage;
@@ -151,7 +155,7 @@ impl Background {
             &message,
             quote.as_ref(),
             uploads,
-            view_once,
+            &updates,
         )
         .await;
         match outcome {
@@ -212,20 +216,36 @@ async fn send(
     message: &Message,
     quote: Option<&(RawQuote, presage::proto::data_message::Quote)>,
     uploads: Vec<Upload>,
-    view_once: bool,
+    updates: &mpsc::Sender<Update>,
 ) -> Result<Text, BackendError> {
+    // Set on the message when it was made, before the upload started.
+    let view_once = message.extras.view_once;
     let (specs, kept): (Vec<_>, Vec<_>) = uploads
         .into_iter()
         .map(|u| ((u.spec, u.data), u.summary))
         .unzip();
-    let pointers = live
-        .manager
-        .upload_attachments(specs)
+    let watch = Arc::new(UploadWatch::new(
+        account,
+        &message.chat,
+        &message.id,
+        specs.iter().map(|(spec, _)| spec.length),
+        updates.clone(),
+    ));
+    // One upload per file, all at once, as presage's own upload_attachments does.
+    let pointers =
+        futures::future::join_all(specs.into_iter().enumerate().map(|(n, (spec, data))| {
+            live.manager
+                .upload_attachment_with_progress(spec, data, watch.hook(n))
+        }))
         .await
-        .map_err(|err| BackendError::new(format!("uploading failed: {err}")))?
         .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| BackendError::new(format!("uploading failed: {err}")))?;
+        .map(|upload| match upload {
+            Ok(Ok(pointer)) => Ok(pointer),
+            Ok(Err(err)) => Err(BackendError::new(format!("uploading failed: {err}"))),
+            Err(err) => Err(BackendError::new(format!("uploading failed: {err}"))),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    watch.done().await;
     let raw: Vec<RawAttachment> = pointers
         .iter()
         .filter_map(convert::raw_attachment)
@@ -254,8 +274,109 @@ async fn send(
         mentions: Vec::new(),
         attachments: raw,
         expire_timer_s: message.extras.expire_timer_s,
+        group_call: None,
         view_once,
     })
+}
+
+/// Watches the uploads of one message's files and pushes [`Update::UploadProgress`].
+///
+/// libsignal-service-rs calls the hooks from inside the HTTP client, maybe on another
+/// thread, so this only stores counts and `try_send`s: it never waits.
+struct UploadWatch {
+    account: AccountId,
+    chat: ChatId,
+    message: MessageId,
+    /// Each file's upload: the bytes handed on so far, and the bytes it sends in all.
+    /// Until its upload starts, a file counts its own size; the upload's total is a
+    /// little more (padded and encrypted).
+    files: Vec<(AtomicU64, AtomicU64)>,
+    started: Instant,
+    /// When the last update was pushed, in ms after `started`; `u64::MAX` before the first.
+    pushed_at_ms: AtomicU64,
+    updates: mpsc::Sender<Update>,
+}
+
+impl UploadWatch {
+    fn new(
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        sizes: impl Iterator<Item = usize>,
+        updates: mpsc::Sender<Update>,
+    ) -> Self {
+        Self {
+            account: account.clone(),
+            chat: chat.clone(),
+            message: message.clone(),
+            files: sizes
+                .map(|size| {
+                    let size = u64::try_from(size).unwrap_or(u64::MAX);
+                    (AtomicU64::new(0), AtomicU64::new(size))
+                })
+                .collect(),
+            started: Instant::now(),
+            pushed_at_ms: AtomicU64::new(u64::MAX),
+            updates,
+        }
+    }
+
+    /// The hook for file `n`'s upload.
+    fn hook(
+        self: &Arc<Self>,
+        n: usize,
+    ) -> presage::libsignal_service::push_service::UploadProgress {
+        let watch = Arc::clone(self);
+        Arc::new(move |sent, total| watch.heard(n, sent, total))
+    }
+
+    /// File `n` has handed on `sent` of its `total` bytes: push the sum, unless one went
+    /// out lately.
+    fn heard(&self, n: usize, sent: u64, total: u64) {
+        if let Some((file_sent, file_total)) = self.files.get(n) {
+            file_sent.store(sent, Ordering::Relaxed);
+            file_total.store(total, Ordering::Relaxed);
+        }
+        let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+        let last = self.pushed_at_ms.load(Ordering::Relaxed);
+        let due = last == u64::MAX || now.saturating_sub(last) >= UPLOAD_PROGRESS_EVERY_MS;
+        // Only one hook pushes for each slot, if two hear at once.
+        if due
+            && self
+                .pushed_at_ms
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            // A full queue drops this one: the next, or the message's own update, follows.
+            let _ = self.updates.try_send(self.update(false));
+        }
+    }
+
+    /// All the files are uploaded: say so once, before the message goes out.
+    async fn done(&self) {
+        if self.updates.send(self.update(true)).await.is_err() {
+            tracing::debug!("the core stopped while files were uploading");
+        }
+    }
+
+    /// The progress of all the files together; `done` counts all of it as sent.
+    fn update(&self, done: bool) -> Update {
+        let sum = |pick: fn(&(AtomicU64, AtomicU64)) -> &AtomicU64| {
+            self.files
+                .iter()
+                .map(|f| pick(f).load(Ordering::Relaxed))
+                .fold(0u64, u64::saturating_add)
+        };
+        let total = sum(|f| &f.1);
+        let sent = if done { total } else { sum(|f| &f.0) };
+        Update::UploadProgress {
+            account: self.account.clone(),
+            chat: self.chat.clone(),
+            message: self.message.clone(),
+            sent_bytes: sent.min(total),
+            total_bytes: total,
+        }
+    }
 }
 
 /// Deletes our sent view-once media from presage's store.
@@ -299,6 +420,7 @@ fn text_of(
             })
             .collect(),
         expire_timer_s: None,
+        group_call: None,
         view_once: false,
     }
 }
@@ -395,6 +517,86 @@ mod tests {
         assert_eq!(notes.spec.length, 4);
         assert_eq!(notes.summary.id.as_str(), "1");
         assert_eq!(notes.summary.width, None);
+    }
+
+    fn watch(sizes: &[usize]) -> (Arc<UploadWatch>, mpsc::Receiver<Update>) {
+        let (tx, rx) = mpsc::channel(16);
+        let watch = UploadWatch::new(
+            &AccountId::try_from("acc-1").unwrap(),
+            &ChatId::try_from("chat-1").unwrap(),
+            &MessageId::try_from("msg-1").unwrap(),
+            sizes.iter().copied(),
+            tx,
+        );
+        (Arc::new(watch), rx)
+    }
+
+    fn progress(update: Update) -> (u64, u64) {
+        match update {
+            Update::UploadProgress {
+                sent_bytes,
+                total_bytes,
+                message,
+                ..
+            } => {
+                assert_eq!(message.as_str(), "msg-1");
+                (sent_bytes, total_bytes)
+            }
+            other => panic!("expected upload progress, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_progress_sums_the_files_and_waits_between_pushes() {
+        let (watch, mut rx) = watch(&[1_000, 2_000]);
+        let (first, second) = (watch.hook(0), watch.hook(1));
+        // The first push goes at once, before the second file's upload has started: it
+        // still counts its own size.
+        first(100, 1_100);
+        assert_eq!(progress(rx.try_recv().unwrap()), (100, 3_100));
+        // The next ones wait their turn.
+        second(200, 2_100);
+        first(300, 1_100);
+        assert!(rx.try_recv().is_err(), "pushed again too soon");
+        watch.done().await;
+        assert_eq!(progress(rx.try_recv().unwrap()), (3_200, 3_200));
+    }
+
+    #[tokio::test]
+    async fn upload_progress_never_shows_more_than_all_of_it() {
+        let (watch, mut rx) = watch(&[10]);
+        watch.hook(0)(900, 600);
+        assert_eq!(progress(rx.try_recv().unwrap()), (600, 600));
+    }
+
+    #[tokio::test]
+    async fn upload_progress_pushes_again_after_the_pause() {
+        let (watch, mut rx) = watch(&[100_000]);
+        let hook = watch.hook(0);
+        hook(10, 100_100);
+        assert_eq!(progress(rx.try_recv().unwrap()).0, 10);
+        tokio::time::sleep(std::time::Duration::from_millis(
+            UPLOAD_PROGRESS_EVERY_MS + 20,
+        ))
+        .await;
+        hook(20, 100_100);
+        assert_eq!(progress(rx.try_recv().unwrap()).0, 20);
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_drops_progress_without_waiting() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let watch = Arc::new(UploadWatch::new(
+            &AccountId::try_from("acc-1").unwrap(),
+            &ChatId::try_from("chat-1").unwrap(),
+            &MessageId::try_from("msg-1").unwrap(),
+            [10].into_iter(),
+            tx.clone(),
+        ));
+        tx.try_send(watch.update(false)).unwrap();
+        watch.hook(0)(5, 600);
+        assert_eq!(progress(rx.try_recv().unwrap()).0, 0);
+        assert!(rx.try_recv().is_err(), "the progress was dropped");
     }
 
     #[test]
