@@ -362,6 +362,33 @@ pub(super) fn react(hub: &mut UiHub, key: String, emoji: String) {
     });
 }
 
+/// Retry on our group message that missed someone: the core sends it again to them and
+/// answers with the message as it is now (`SendRetried`), which redraws its row.
+pub(super) fn retry_send(hub: &mut UiHub, key: String) {
+    let Some(message) = message_by_key(hub, &key).filter(|m| {
+        m.from_me
+            && !m.extras.deleted
+            && m.extras
+                .group_delivery
+                .as_ref()
+                .is_some_and(|d| !d.failed.is_empty())
+    }) else {
+        return;
+    };
+    let id = message.id.clone();
+    let (Some(account), Some(chat)) = (hub.account.clone(), hub.timeline.chat().cloned()) else {
+        return;
+    };
+    let request_id = hub.request_id();
+    hub.pending.insert(request_id, Pending::Retry);
+    hub.submit(Command::RetrySend {
+        request_id,
+        account,
+        chat,
+        message: id,
+    });
+}
+
 pub(super) fn delete_message(hub: &mut UiHub, key: String, for_everyone: bool) {
     let now = hub.clock.now_ms();
     let Some(message) = message_by_key(hub, &key).filter(|m| {

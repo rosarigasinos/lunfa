@@ -583,6 +583,7 @@ impl UiHub {
                     }
                     Some(Pending::SendFiles) => send_failure_text(code, message),
                     Some(Pending::React) => format!("Couldn't react: {message}"),
+                    Some(Pending::Retry) => format!("Couldn't send it again: {message}"),
                     Some(Pending::Delete { for_everyone: true })
                         if code == ErrorCode::NotAllowed =>
                     {

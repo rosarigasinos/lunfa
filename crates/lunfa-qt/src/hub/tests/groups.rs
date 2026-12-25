@@ -78,3 +78,35 @@ fn a_group_takes_replies_but_no_files_reactions_or_schedules_yet() {
     let _ = std::fs::remove_dir_all(dir);
     rig.finish();
 }
+
+#[test]
+fn a_group_message_that_missed_someone_says_who_and_retry_reaches_them() {
+    use lunfa_core::DEMO_RETRY_MESSAGE;
+    let mut rig = open_asado();
+    let delivery = |rig: &Rig| -> serde_json::Value {
+        let row = rig
+            .models
+            .messages
+            .borrow()
+            .iter()
+            .find(|r| r.key == DEMO_RETRY_MESSAGE)
+            .cloned()
+            .expect("the message that missed Ana");
+        if row.extras.is_empty() {
+            return serde_json::Value::Null;
+        }
+        serde_json::from_str::<serde_json::Value>(&row.extras).expect("JSON")["delivery"].clone()
+    };
+    assert_eq!(delivery(&rig)["missed"], "Ana");
+    assert_eq!(delivery(&rig)["sent"], 2);
+    rig.hub.retry_send(DEMO_RETRY_MESSAGE.to_owned());
+    rig.settle();
+    assert_eq!(rig.hub.last_error, "");
+    assert!(delivery(&rig).is_null(), "it reached everyone: no line");
+    rig.hub.retry_send(DEMO_RETRY_MESSAGE.to_owned());
+    assert!(
+        rig.hub.pending.is_empty(),
+        "nothing left to retry, nothing sent"
+    );
+    rig.finish();
+}

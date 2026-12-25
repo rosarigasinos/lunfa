@@ -158,6 +158,8 @@ Rectangle {
         messageMenu.openFor(key, pane.actions(key), item, x, y)
     }
     function react(key, emoji) { pane.reactRequested(key, emoji) }
+    signal sendRetryRequested(string key)
+    function retrySend(key) { pane.sendRetryRequested(key) }
     function reply(key) {
         if (pane.startReply(key))
             composer.focusField()

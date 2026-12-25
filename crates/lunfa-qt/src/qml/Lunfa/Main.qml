@@ -209,6 +209,7 @@ ApplicationWindow {
                 onRetryRequested: (message, attachment) => window.hub.retryAttachment(message, attachment)
                 onPictureOpened: (message, attachment) => window.hub.openPicture(message, attachment)
                 onViewOnceRequested: (message) => window.hub.openViewOnce(message)
+                onSendRetryRequested: (key) => window.hub.retrySend(key)
                 onSaveRequested: (message, attachment) => saveDialog.ask(message, attachment)
                 voiceKey: window.hub.voiceKey
                 voiceState: window.hub.voiceState

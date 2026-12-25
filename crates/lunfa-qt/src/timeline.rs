@@ -162,6 +162,22 @@ fn extras_json(message: &Message) -> String {
             }),
         );
     }
+    // Our group message that missed someone (#255): who, and a Retry.
+    if let Some(delivery) = extras
+        .group_delivery
+        .as_ref()
+        .filter(|d| message.from_me && !extras.deleted && !d.failed.is_empty())
+    {
+        let names: Vec<&str> = delivery.failed.iter().map(|m| m.name.as_str()).collect();
+        out.insert(
+            "delivery".into(),
+            serde_json::json!({
+                "missed": format::names_list(&names),
+                "sent": delivery.sent,
+                "total": delivery.total,
+            }),
+        );
+    }
     // It disappears (#38): a ⏱ beside its time.
     if extras.expire_timer_s.is_some() && extras.kind != MessageKind::TimerChange {
         out.insert("disappears".into(), true.into());

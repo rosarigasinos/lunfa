@@ -84,6 +84,8 @@ enum Pending {
     Typing,
     /// A reaction (or taking ours off).
     React,
+    /// Sending our group message again to the members it missed (#255).
+    Retry,
     /// A delete, for everyone or only for us.
     Delete {
         for_everyone: bool,
@@ -1278,6 +1280,12 @@ impl UiHub {
         self.pending
             .insert(request_id, Pending::Ping(Instant::now()));
         self.submit(Command::Ping { request_id });
+    }
+
+    /// Sends our group message again to the members it missed (#255).
+    #[qslot]
+    fn retry_send(&mut self, key: String) {
+        messages::retry_send(self, key);
     }
 
     /// Opens a view-once photo in the viewer, this once (#38). Closing the viewer forgets it.

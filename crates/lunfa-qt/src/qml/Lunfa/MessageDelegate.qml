@@ -215,6 +215,7 @@ Item {
                                                            onceRow.visible ? onceRow.implicitWidth : 0,
                                                            quote.visible ? quote.implicitWidth : 0,
                                                            reactionRow.visible ? reactionRow.implicitWidth : 0,
+                                                           deliveryRow.visible ? deliveryRow.implicitWidth : 0,
                                                            meta.implicitWidth) + 2 * Theme.bubblePadding)
                 height: content.implicitHeight + content.y + (message.mediaOnly ? message.mediaInset : Theme.bubblePadding)
                 radius: Theme.bubbleRadius
@@ -411,6 +412,39 @@ Item {
                         status: message.status
                         mine: message.mine
                         disappears: message.more.disappears === true
+                    }
+
+                    // Our group message that missed someone (#255): who, and Retry.
+                    Row {
+                        id: deliveryRow
+                        readonly property var delivery: message.more.delivery === undefined ? null : message.more.delivery
+                        visible: delivery !== null
+                        x: Theme.bubblePadding
+                        spacing: 6
+                        Text {
+                            text: deliveryRow.delivery === null ? ""
+                                : qsTr("Didn't reach %1").arg(deliveryRow.delivery.missed)
+                            color: Theme.dangerMine
+                            font.pixelSize: Theme.fontSmall
+                            width: Math.min(implicitWidth, message.maxBubble - 2 * Theme.bubblePadding - retryText.implicitWidth - 6)
+                            elide: Text.ElideRight
+                        }
+                        Text {
+                            id: retryText
+                            text: qsTr("Retry")
+                            color: Theme.accentMine
+                            font.pixelSize: Theme.fontSmall
+                            font.bold: true
+                            Accessible.role: Accessible.Button
+                            Accessible.name: qsTr("Send again to the people it missed")
+                            Accessible.onPressAction: if (message.media !== null) message.media.retrySend(message.key)
+                            MouseArea {
+                                anchors.fill: parent
+                                anchors.margins: -6
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: if (message.media !== null) message.media.retrySend(message.key)
+                            }
+                        }
                     }
                 }
             }
