@@ -78,7 +78,7 @@ impl PresageBackend {
 
 impl PresageBackend {
     /// Whether `chat` is accepted, so its people may get read receipts and typing: we
-    /// sent something there (Signal's message requests; Lunfa has no accept step yet).
+    /// accepted it or sent something there, and its person isn't blocked (#208).
     /// `false` when Lunfa can't tell, such as before the app database is readable.
     pub(crate) async fn accepted(&self, account: &AccountId, chat: &ChatId) -> bool {
         if chat.as_str() == convert::NOTE_TO_SELF {
@@ -87,7 +87,7 @@ impl PresageBackend {
         let Some(db) = self.readable_db(account) else {
             return false;
         };
-        match db.has_sent_in(chat).await {
+        match db.is_accepted(chat).await {
             Ok(sent) => sent,
             Err(err) => {
                 tracing::warn!(error = %err, "could not tell whether a chat is accepted");
@@ -99,8 +99,8 @@ impl PresageBackend {
 
 impl Handle {
     /// Tells our other devices these texts were read and, if `accepted` (see
-    /// [`PresageBackend::accepted`]) and the account's Signal setting allows read
-    /// receipts, tells their senders too.
+    /// [`PresageBackend::accepted`]), tells the senders who take read receipts: everyone
+    /// when the account's Signal setting is on, those on its list (#85) when it is off.
     ///
     /// presage has no public call for this (its `mark_story_viewed` does the same for
     /// stories with private helpers), so it goes through `send_message`. Sent to our own
@@ -140,26 +140,27 @@ impl Handle {
                 .map_err(failed)?;
         }
 
-        // Only once the phone's settings are known: presage's default is "on".
-        let receipts =
-            accepted && *self.settings_known.borrow() && manager.settings().read_receipts;
-        if receipts {
-            for (sender, times) in &by_sender {
-                for batch in times.chunks(READ_BATCH) {
-                    let receipt = ReceiptMessage {
-                        r#type: Some(receipt_message::Type::Read.into()),
-                        timestamp: batch.to_vec(),
-                    };
-                    Box::pin(manager.send_message(*sender, receipt, now_ms()?))
-                        .await
-                        .map_err(failed)?;
-                }
+        let senders: Vec<Aci> = by_sender.keys().copied().collect();
+        let takers = if accepted {
+            crate::receipts::receipt_takers(self, &senders).await
+        } else {
+            Vec::new()
+        };
+        for (sender, times) in by_sender.iter().filter(|(s, _)| takers.contains(s)) {
+            for batch in times.chunks(READ_BATCH) {
+                let receipt = ReceiptMessage {
+                    r#type: Some(receipt_message::Type::Read.into()),
+                    timestamp: batch.to_vec(),
+                };
+                Box::pin(manager.send_message(*sender, receipt, now_ms()?))
+                    .await
+                    .map_err(failed)?;
             }
         }
         tracing::info!(
             messages = read.len(),
             senders = by_sender.len(),
-            receipts,
+            receipts = takers.len(),
             "reported messages as read"
         );
         Ok(())

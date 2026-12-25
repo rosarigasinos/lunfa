@@ -87,6 +87,7 @@ pub(super) fn close_viewer(hub: &mut UiHub) {
     hub.viewer_width = 0;
     hub.viewer_height = 0;
     hub.viewer_color = String::new();
+    hub.viewer_once = false;
     hub.viewer_changed();
 }
 

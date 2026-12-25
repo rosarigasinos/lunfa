@@ -39,7 +39,7 @@ impl UiHub {
                 update!(self.server = server, server_changed);
             }
             // The window cannot link yet (M1); lunfa-cli can.
-            Event::LinkUrl { .. } | Event::Linked { .. } => {}
+            Event::LinkUrl { .. } | Event::Linked { .. } | Event::LinkCancelled { .. } => {}
             Event::AttachmentData {
                 request_id,
                 account,
@@ -105,7 +105,7 @@ impl UiHub {
                 self.sync_history();
             }
             // Only the account count shows yet; the account rail (#112) draws names.
-            Event::AccountUpdated { .. } => {}
+            Event::AccountUpdated { account } => self.account_updated(account),
             Event::AppLock {
                 request_id,
                 enabled,
@@ -113,6 +113,45 @@ impl UiHub {
             } => self.app_lock_reported(request_id, enabled, locked),
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}
+            // Message requests (#208): the chat_updated or chat_removed push before each
+            // answer redraws the chat.
+            // Blocking takes the person off the read-receipt list (#85): ask for it again.
+            Event::ChatBlocked {
+                request_id,
+                account,
+                ..
+            } => {
+                self.pending.remove(&request_id);
+                self.forget_receipts(&account);
+            }
+            Event::ChatAccepted { request_id, .. }
+            | Event::ChatUnblocked { request_id, .. }
+            | Event::ChatDeleted { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
+            Event::ChatRemoved { account, chat } => self.chat_removed(&account, &chat),
+            Event::ViewOnceOpened {
+                request_id,
+                content_type,
+                data,
+                ..
+            } => self.view_once_opened(request_id, &content_type, &data),
+            // The header follows the chat_updated that came first.
+            Event::ChatTimerSet { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
+            Event::ReadReceipts {
+                request_id,
+                account,
+                signal,
+                people,
+            } => self.receipts_listed(request_id, account, signal, people),
+            Event::ReadReceiptsSet {
+                request_id,
+                account,
+                chat,
+                on,
+            } => self.receipts_set(request_id, account, chat, on),
             Event::Scheduled {
                 request_id,
                 account,
@@ -201,6 +240,10 @@ impl UiHub {
                     .iter()
                     .filter_map(|a| Some((a.id.clone(), a.name.clone()?)))
                     .filter(|(_, name)| !name.trim().is_empty())
+                    .collect();
+                self.account_problems = accounts
+                    .iter()
+                    .filter_map(|a| Some((a.id.clone(), a.problem.clone()?)))
                     .collect();
                 self.accounts_listed(accounts.into_iter().map(|a| a.id).collect());
             }
@@ -467,6 +510,7 @@ impl UiHub {
                     Some(Pending::LoadAround { .. }) if code == ErrorCode::NotFound => {
                         String::from("That message is no longer in this chat.")
                     }
+                    Some(Pending::ChatAction(action)) => action.failed(&message),
                     // A backend with no schedules: nothing to show, nothing to say.
                     Some(Pending::Schedule) if code == ErrorCode::Unsupported => return,
                     Some(Pending::Schedule) => format!("Scheduling: {message}"),
@@ -506,6 +550,8 @@ impl UiHub {
                         }
                         message
                     }
+                    Some(Pending::ChatTimer) => timer::timer_failure_text(code, &message),
+                    Some(Pending::ViewOnce) => view_once::failure_text(code, &message),
                     Some(Pending::Save { name, .. }) => match code {
                         ErrorCode::TooLarge => format!(
                             "Can't save {name} yet: Lunfa saves files of up to 16 MB for now."
@@ -523,6 +569,12 @@ impl UiHub {
                     }
                     Some(Pending::LockSetting) => {
                         self.lock_failed(true, code, &message);
+                        return;
+                    }
+                    Some(Pending::SetReceipts) => super::receipts::failure_text(code, &message),
+                    // No list from this backend: the switch and note stay hidden.
+                    Some(Pending::GetReceipts) => {
+                        tracing::debug!(?code, "get_read_receipts failed");
                         return;
                     }
                     Some(Pending::LockNow) => {

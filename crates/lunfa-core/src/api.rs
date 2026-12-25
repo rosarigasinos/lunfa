@@ -155,10 +155,14 @@ pub enum Command {
         /// Echoed back in the answer.
         request_id: RequestId,
     },
-    /// Link Lunfa to a Signal account as a secondary device.
+    /// Link Lunfa to a Signal account as a secondary device (#213).
     ///
     /// The core first sends [`Event::LinkUrl`] with the URL to show as a QR code, then
-    /// waits for the phone to scan it. While it waits, the core answers no other command.
+    /// waits for the phone to scan it, beside the other commands: the app stays usable
+    /// while it waits. One link at a time: a second answers `busy`. Stop it with
+    /// [`Command::CancelLink`]. The answer is [`Event::Linked`], or `timeout`,
+    /// `cancelled`, `not_allowed` (production servers, for now) or `backend`. A link that
+    /// did not finish leaves no account behind.
     LinkDevice {
         /// Echoed back in the answer.
         request_id: RequestId,
@@ -167,6 +171,22 @@ pub enum Command {
         /// Give up after this many seconds, at most [`LINK_TIMEOUT_MAX_SECS`].
         #[serde(default = "default_link_timeout")]
         timeout_secs: u32,
+        /// Ask the phone for its message history (Link & Sync). The phone still asks the
+        /// person; its progress comes as [`Event::HistoryImport`]. `false` links with no
+        /// history.
+        #[serde(default = "default_true")]
+        history: bool,
+    },
+    /// Stop a running [`Command::LinkDevice`]: it answers `cancelled`, and nothing of it
+    /// is kept. The answer is [`Event::LinkCancelled`]; `not_found` if that link is not
+    /// running (it already ended). If the phone had linked the account just as the
+    /// cancel came, it is kept: the link answers [`Event::Linked`] and the cancel
+    /// `not_found`.
+    CancelLink {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The `request_id` of the link to stop.
+        link: RequestId,
     },
     /// List an account's chats, most recent activity first.
     ListChats {
@@ -240,6 +260,11 @@ pub enum Command {
         /// The message this one replies to, as for [`Command::SendText`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quote: Option<MessageId>,
+        /// View-once media (#38): the other person can open it once, and we can't open it
+        /// at all. Only for one photo or video with no caption (`invalid_command`
+        /// otherwise). The sent message reads back `view_once` and `viewed`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        view_once: bool,
     },
     /// Edit one of our sent text messages: replace its text with `text`. Signal allows it
     /// for [`EDIT_WINDOW_MS`] after sending; an older message, someone else's, or one not
@@ -300,6 +325,47 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         for_everyone: bool,
     },
+    /// Accept a message request (#208): they get read receipts, typing and our profile
+    /// from now on, and our other devices are told. Pushes [`Event::ChatUpdated`] with
+    /// `request` false. Accepting a chat that is no request changes nothing.
+    AcceptChat {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat: a direct chat (groups come with group sending).
+        chat: ChatId,
+    },
+    /// Block the person in a direct chat: nothing goes to them, and our other devices are
+    /// told. The chat stays, pushed as [`Event::ChatUpdated`] with `blocked` true (and
+    /// `request` false).
+    BlockChat {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat: a direct chat (groups come with group sending).
+        chat: ChatId,
+    },
+    /// Unblock them again: pushes [`Event::ChatUpdated`] with `blocked` false.
+    UnblockChat {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat: a direct chat (groups come with group sending).
+        chat: ChatId,
+    },
+    /// Delete a chat and its messages from this device (and, for a message request, from
+    /// our other devices too). Pushes [`Event::ChatRemoved`].
+    DeleteChat {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat: a direct chat (groups come with group sending).
+        chat: ChatId,
+    },
     /// Say whether we are typing in a chat. Send `typing: true` on every edit of a
     /// non-empty composer: the core throttles it (Signal's "started" goes out at most every
     /// [`TYPING_REFRESH_MS`] per chat). Send `typing: false` when the composer empties or
@@ -315,6 +381,48 @@ pub enum Command {
         chat: ChatId,
         /// Typing now, or stopped.
         typing: bool,
+    },
+    /// Set a chat's disappearing-message timer (#38): `seconds` from 1 to
+    /// [`CHAT_TIMER_MAX_S`], or `None` to turn it off. The answer is
+    /// [`Event::ChatTimerSet`], after [`Event::ChatUpdated`] and the chat's
+    /// [`MessageKind::TimerChange`](crate::MessageKind::TimerChange) notice
+    /// ([`Event::MessageAdded`]) are pushed. Our other devices and the other person get
+    /// it as Signal sends it. Message requests and blocked chats answer `not_allowed`;
+    /// groups answer `unsupported` for now.
+    SetChatTimer {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// The new timer, in seconds; `None` turns it off.
+        #[serde(default)]
+        seconds: Option<u32>,
+    },
+    /// Ask an account's read-receipt list (#85) and its Signal setting. The answer is
+    /// [`Event::ReadReceipts`].
+    GetReadReceipts {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose list.
+        account: AccountId,
+    },
+    /// Put a person on the account's read-receipt list (#85), or take them off. With
+    /// Signal's read-receipt setting off, people on the list still get read receipts
+    /// for what we read in Lunfa, and we see their read ticks; with it on, everyone
+    /// does and the list changes nothing. Only what is read in Lunfa: the phone follows
+    /// Signal's setting. The answer is [`Event::ReadReceiptsSet`]. A group or Note to
+    /// Self answers `not_allowed`: the list holds people.
+    SetReadReceipts {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose list.
+        account: AccountId,
+        /// The person, by their direct chat.
+        chat: ChatId,
+        /// On the list or off it.
+        on: bool,
     },
     /// Schedule a text for later (#39). Lunfa sends it itself at `send_at_ms`, while it
     /// runs: Signal's servers can't hold it. The answer is [`Event::Scheduled`]; when it
@@ -456,6 +564,23 @@ pub enum Command {
         /// A thumbnail (images only) or the whole file.
         variant: AttachmentVariant,
     },
+    /// Open someone's view-once photo or video (#38), once. The answer is
+    /// [`Event::ViewOnceOpened`] with the bytes, fetched first if need be. Then it is gone
+    /// from this device: the message is pushed as [`Event::MessageUpdated`], `viewed`,
+    /// with no attachments, and our other devices are told it was viewed. Opening it
+    /// again, or one of ours, answers `not_found`; one that isn't view-once
+    /// `not_allowed`. A failed fetch (`backend`) or media too large to carry
+    /// (`too_large`) leaves it unopened.
+    OpenViewOnce {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// The view-once message.
+        message: MessageId,
+    },
 }
 
 /// The default for [`Command::LoadMessages`]'s `limit`.
@@ -470,6 +595,11 @@ pub const EDIT_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 /// How long after sending a message [`Command::DeleteMessage`] may still delete it for
 /// everyone: 24 hours, Signal's limit.
 pub const DELETE_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
+/// The longest disappearing-message timer a chat takes, in seconds: four weeks, as
+/// Signal's apps offer.
+pub const CHAT_TIMER_MAX_S: u32 = 4 * 7 * 24 * 60 * 60;
+/// The timer the registry's example sets: one week.
+const CHAT_TIMER_EXAMPLE_S: u32 = 7 * 24 * 60 * 60;
 /// The longest emoji [`Command::React`] accepts, in characters (code points). Any one
 /// emoji fits, the longest family and couple sequences with skin tones included (10 to
 /// 15); a sentence doesn't.
@@ -519,6 +649,10 @@ fn default_link_timeout() -> u32 {
     LINK_TIMEOUT_DEFAULT_SECS
 }
 
+fn default_true() -> bool {
+    true
+}
+
 impl Command {
     /// The id the answer will carry.
     #[must_use]
@@ -539,6 +673,7 @@ impl Command {
             | Self::GetConnectionState { request_id, .. }
             | Self::ListAccounts { request_id }
             | Self::LinkDevice { request_id, .. }
+            | Self::CancelLink { request_id, .. }
             | Self::ListChats { request_id, .. }
             | Self::LoadMessages { request_id, .. }
             | Self::SendText { request_id, .. }
@@ -546,7 +681,14 @@ impl Command {
             | Self::EditText { request_id, .. }
             | Self::React { request_id, .. }
             | Self::DeleteMessage { request_id, .. }
+            | Self::AcceptChat { request_id, .. }
+            | Self::BlockChat { request_id, .. }
+            | Self::UnblockChat { request_id, .. }
+            | Self::DeleteChat { request_id, .. }
             | Self::SetTyping { request_id, .. }
+            | Self::SetChatTimer { request_id, .. }
+            | Self::GetReadReceipts { request_id, .. }
+            | Self::SetReadReceipts { request_id, .. }
             | Self::ScheduleSend { request_id, .. }
             | Self::ListScheduled { request_id, .. }
             | Self::EditScheduled { request_id, .. }
@@ -555,7 +697,8 @@ impl Command {
             | Self::MarkRead { request_id, .. }
             | Self::SetDraft { request_id, .. }
             | Self::SetScrollAnchor { request_id, .. }
-            | Self::LoadAttachment { request_id, .. } => *request_id,
+            | Self::LoadAttachment { request_id, .. }
+            | Self::OpenViewOnce { request_id, .. } => *request_id,
         }
     }
 
@@ -682,6 +825,11 @@ pub enum Event {
         /// A `sgnl://linkdevice` URL. It holds a one-time public key, no secret.
         url: String,
     },
+    /// Answer to [`Command::CancelLink`]: the link stopped, and answered `cancelled`.
+    LinkCancelled {
+        /// From the command.
+        request_id: RequestId,
+    },
     /// Answer to [`Command::LinkDevice`]: the phone accepted the link.
     Linked {
         /// From the command.
@@ -756,6 +904,78 @@ pub enum Event {
         /// From the command.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         for_everyone: bool,
+    },
+    /// Answer to [`Command::AcceptChat`].
+    ChatAccepted {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+    },
+    /// Answer to [`Command::BlockChat`].
+    ChatBlocked {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+    },
+    /// Answer to [`Command::UnblockChat`].
+    ChatUnblocked {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+    },
+    /// Answer to [`Command::DeleteChat`]; [`Event::ChatRemoved`] is pushed before it.
+    ChatDeleted {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+    },
+    /// Answer to [`Command::SetChatTimer`]: set, and told to the chat.
+    ChatTimerSet {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// The timer now, in seconds; `None` when off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seconds: Option<u32>,
+    },
+    /// Answer to [`Command::GetReadReceipts`].
+    ReadReceipts {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// The account's Signal read-receipt setting, as the phone last said; `None`
+        /// until Lunfa has heard it. When it is on, the list changes nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal: Option<bool>,
+        /// The people on the list, by their direct chat.
+        people: Vec<ChatId>,
+    },
+    /// Answer to [`Command::SetReadReceipts`]: the list is saved.
+    ReadReceiptsSet {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// From the command.
+        on: bool,
     },
     /// Answer to [`Command::SetTyping`].
     TypingSent {
@@ -854,6 +1074,22 @@ pub enum Event {
         /// encoding.
         data: String,
     },
+    /// Answer to [`Command::OpenViewOnce`]: the photo or video, this once. Keep it in
+    /// memory only while it shows.
+    ViewOnceOpened {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// From the command.
+        message: MessageId,
+        /// The MIME type of `data`.
+        content_type: String,
+        /// The bytes, as [`Event::AttachmentData`]'s `data`.
+        data: String,
+    },
     /// Pushed: a message arrived or was sent (from any of our devices).
     MessageAdded {
         /// Whose chat.
@@ -879,6 +1115,15 @@ pub enum Event {
         chat: ChatId,
         /// Which message.
         message: MessageId,
+    },
+    /// Pushed: a chat is gone from this device (deleted here or on another of our
+    /// devices). Drop its row and close it if open. Its scheduled sends are dropped
+    /// too, with no push of their own: drop them from any list of schedules.
+    ChatRemoved {
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
     },
     /// Pushed: someone started or stopped typing in a chat. The core pushes
     /// `typing: false` itself when they stop, send a message, go quiet for
@@ -924,19 +1169,28 @@ impl Event {
             | Self::Info { request_id, .. }
             | Self::Accounts { request_id, .. }
             | Self::Linked { request_id, .. }
+            | Self::LinkCancelled { request_id }
             | Self::Chats { request_id, .. }
             | Self::Messages { request_id, .. }
             | Self::MessageSent { request_id, .. }
             | Self::MessageEdited { request_id, .. }
             | Self::Reacted { request_id, .. }
             | Self::MessageDeleted { request_id, .. }
+            | Self::ChatAccepted { request_id, .. }
+            | Self::ChatBlocked { request_id, .. }
+            | Self::ChatUnblocked { request_id, .. }
+            | Self::ChatDeleted { request_id, .. }
             | Self::TypingSent { request_id, .. }
+            | Self::ChatTimerSet { request_id, .. }
+            | Self::ReadReceipts { request_id, .. }
+            | Self::ReadReceiptsSet { request_id, .. }
             | Self::Scheduled { request_id, .. }
             | Self::ScheduledSends { request_id, .. }
             | Self::ScheduleCancelled { request_id, .. }
             | Self::MarkedRead { request_id, .. }
             | Self::ChatStateSaved { request_id, .. }
             | Self::AttachmentData { request_id, .. }
+            | Self::ViewOnceOpened { request_id, .. }
             | Self::Log { request_id, .. } => Some(*request_id),
             Self::StartupState { request_id, .. }
             | Self::AppLock { request_id, .. }
@@ -946,6 +1200,7 @@ impl Event {
             | Self::MessageAdded { .. }
             | Self::MessageUpdated { .. }
             | Self::MessageRemoved { .. }
+            | Self::ChatRemoved { .. }
             | Self::Typing { .. }
             | Self::ScheduledSent { .. }
             | Self::ScheduledUpdated { .. }
@@ -1100,6 +1355,12 @@ pub struct AccountSummary {
     /// out of the JSON when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Why the account didn't open, for people (never a key or a path), while Lunfa goes
+    /// on without it; `None` when it is open. Set in [`Event::Accounts`] and pushed with
+    /// [`Event::AccountUpdated`] when it breaks or opens on a retry
+    /// ([`Command::RetryStartup`]). Left out of the JSON when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 /// Why a command failed.
@@ -1138,6 +1399,8 @@ pub enum ErrorCode {
     /// Another Lunfa is running on the same data: startup waits, and goes on by itself
     /// once that one quits.
     AlreadyRunning,
+    /// Stopped on request: a link stopped by [`Command::CancelLink`].
+    Cancelled,
 }
 
 /// What the registry says about one command.
@@ -1216,6 +1479,10 @@ impl CommandKind {
                 "Link to a Signal account as a secondary device (sends link_url first).",
                 EventKind::Linked,
             ),
+            Self::CancelLink => (
+                "Stop a running link; it answers cancelled and leaves nothing behind.",
+                EventKind::LinkCancelled,
+            ),
             Self::ListChats => (
                 "List an account's chats, most recent activity first.",
                 EventKind::Chats,
@@ -1244,9 +1511,37 @@ impl CommandKind {
                 "Delete a message for us, or one of ours for everyone (within 24 hours).",
                 EventKind::MessageDeleted,
             ),
+            Self::AcceptChat => (
+                "Accept a message request: they get receipts, typing and our profile from now on.",
+                EventKind::ChatAccepted,
+            ),
+            Self::BlockChat => (
+                "Block the person in a direct chat; the chat stays, marked blocked.",
+                EventKind::ChatBlocked,
+            ),
+            Self::UnblockChat => (
+                "Unblock the person in a direct chat.",
+                EventKind::ChatUnblocked,
+            ),
+            Self::DeleteChat => (
+                "Delete a chat and its messages from this device (chat_removed is pushed).",
+                EventKind::ChatDeleted,
+            ),
             Self::SetTyping => (
                 "Say whether we are typing in a chat (the core throttles it).",
                 EventKind::TypingSent,
+            ),
+            Self::SetChatTimer => (
+                "Set or turn off a chat's disappearing-message timer.",
+                EventKind::ChatTimerSet,
+            ),
+            Self::GetReadReceipts => (
+                "Ask an account's read-receipt list and its Signal read-receipt setting.",
+                EventKind::ReadReceipts,
+            ),
+            Self::SetReadReceipts => (
+                "Put a person on the read-receipt list (they get receipts with Signal's setting off), or take them off.",
+                EventKind::ReadReceiptsSet,
             ),
             Self::ScheduleSend => (
                 "Schedule a text for later; Lunfa sends it while running (scheduled_sent is pushed then).",
@@ -1280,6 +1575,10 @@ impl CommandKind {
             Self::LoadAttachment => (
                 "Load an attachment's thumbnail or whole file, in memory (base64).",
                 EventKind::AttachmentData,
+            ),
+            Self::OpenViewOnce => (
+                "Open a view-once photo or video, once (base64); then it is gone.",
+                EventKind::ViewOnceOpened,
             ),
         };
         CommandInfo {
@@ -1334,6 +1633,11 @@ impl CommandKind {
                 request_id,
                 device_name: "Lunfa".to_owned(),
                 timeout_secs: 60,
+                history: true,
+            },
+            Self::CancelLink => Command::CancelLink {
+                request_id,
+                link: RequestId(request_id.0.saturating_sub(1)),
             },
             Self::ListChats => Command::ListChats {
                 request_id,
@@ -1362,6 +1666,7 @@ impl CommandKind {
                 files: vec!["/home/ana/Pictures/asado.jpg".to_owned()],
                 text: "el asado del sábado".to_owned(),
                 quote: None,
+                view_once: false,
             },
             Self::EditText => Command::EditText {
                 request_id,
@@ -1385,11 +1690,47 @@ impl CommandKind {
                 message: MessageId::new_unchecked(crate::fake::DEMO_EDITABLE_MESSAGE),
                 for_everyone: true,
             },
+            Self::AcceptChat => Command::AcceptChat {
+                request_id,
+                account: example_account(),
+                chat: ChatId::new_unchecked(crate::fake::DEMO_REQUEST_CHAT),
+            },
+            Self::BlockChat => Command::BlockChat {
+                request_id,
+                account: example_account(),
+                chat: ChatId::new_unchecked(crate::fake::DEMO_REQUEST_CHAT),
+            },
+            Self::UnblockChat => Command::UnblockChat {
+                request_id,
+                account: example_account(),
+                chat: ChatId::new_unchecked(crate::fake::DEMO_REQUEST_CHAT),
+            },
+            Self::DeleteChat => Command::DeleteChat {
+                request_id,
+                account: example_account(),
+                chat: ChatId::new_unchecked(crate::fake::DEMO_REQUEST_CHAT),
+            },
             Self::SetTyping => Command::SetTyping {
                 request_id,
                 account: example_account(),
                 chat: example_chat(),
                 typing: true,
+            },
+            Self::SetChatTimer => Command::SetChatTimer {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                seconds: Some(CHAT_TIMER_EXAMPLE_S),
+            },
+            Self::GetReadReceipts => Command::GetReadReceipts {
+                request_id,
+                account: example_account(),
+            },
+            Self::SetReadReceipts => Command::SetReadReceipts {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                on: true,
             },
             Self::ScheduleSend => Command::ScheduleSend {
                 request_id,
@@ -1447,6 +1788,12 @@ impl CommandKind {
                 message: MessageId::new_unchecked(crate::fake::DEMO_ATTACHMENT_MESSAGE),
                 attachment: AttachmentId::new_unchecked(crate::fake::DEMO_ATTACHMENT),
                 variant: AttachmentVariant::Thumbnail,
+            },
+            Self::OpenViewOnce => Command::OpenViewOnce {
+                request_id,
+                account: example_account(),
+                chat: ChatId::new_unchecked(crate::fake::DEMO_ATTACHMENT_CHAT),
+                message: MessageId::new_unchecked(crate::fake::DEMO_VIEW_ONCE_MESSAGE),
             },
         }
     }
@@ -1598,6 +1945,7 @@ mod tests {
             account: AccountSummary {
                 id: example_account(),
                 name: Some("Ana".into()),
+                problem: None,
             },
         };
         assert_eq!(ev.request_id(), None, "pushed");

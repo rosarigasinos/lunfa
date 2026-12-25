@@ -10,10 +10,11 @@ fn the_first_account_s_chats_fill_the_list() {
             "Ana",
             "Asado del domingo",
             "Note to Self",
+            "Diego",
             "Sofía"
         ]
     );
-    assert_eq!(rig.hub.chat_count, 5);
+    assert_eq!(rig.hub.chat_count, 6);
     let martin = rig.models.chats.borrow()[0].clone();
     assert_eq!(martin.unread, 2);
     assert_eq!(martin.preview, "Si hay, llevo el vino 🍷");
@@ -108,6 +109,9 @@ fn chat_updates_reorder_the_list_and_refresh_the_header() {
             muted_until_ms: None,
             draft: None,
             scroll_anchor: None,
+            request: false,
+            blocked: false,
+            expire_timer_s: None,
         },
     }]);
     assert_eq!(rig.models.chat_titles()[0], "Sofía R.");

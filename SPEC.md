@@ -147,7 +147,9 @@ How imports work:
   - Schedules are stored encrypted, per account.
   - Files can be scheduled too. They are read when scheduled and kept in the encrypted
     app database until sent or cancelled, never as plain files (at most 500 MiB per
-    account).
+    account). Saving and sending briefly hold two or three copies in memory. The
+    database file doesn't shrink after they go: its free pages stay, encrypted, until
+    a vacuum (a follow-up).
   - Later: a headless Lunfa on an always-on machine could fire them.
 - **Known gap: a failed send may have gone out.** libsignal-service sends to the
   recipient first, then the copy to our own devices, and fails the whole send if only
@@ -255,6 +257,19 @@ Not possible on Signal, because they depend on the server or the protocol: bigge
 uploads, custom or animated emoji, message effects, emoji status, stories features,
 gifts, badges, last-seen options, and enforced no-forwarding.
 
+## Linking (#213)
+
+- **From the app:** a first-run screen shows the QR code, which the UI draws from the
+  `sgnl://linkdevice` URL. The URL is never logged.
+- **History is a choice:** `link_device{history}` asks the phone for Link & Sync, and
+  the phone still asks the person. Its progress shows as `history_import`.
+- **The app stays usable while it waits:** the link runs beside the other commands, one
+  at a time (a second answers `busy`).
+- **Cancel leaves nothing behind:** `cancel_link` stops it, the link answers
+  `cancelled`, and the half-made store and its marker are removed. The new account's
+  app database stays, empty, for the next link.
+- **Production linking stays refused** until Nico decides otherwise.
+
 ## Startup
 
 A visible state machine:
@@ -335,6 +350,21 @@ keyring → open database → show UI from the database → connect → drain qu
 - **M2, write.**
   - Send text and attachments, replies, reactions, edits and deletes.
   - Read receipts, typing indicators, disappearing messages and view-once.
+  - A one-to-one chat's timer is set and followed with Signal's timer versions. Link &
+    Sync brings each chat's timer and version, and presage's store takes them before
+    our first send, so those sends disappear on the other side too. Not yet: group and
+    Note to Self timers.
+  - View-once media opens once, then its bytes, pointer and presage's copy are gone, on
+    every one of our devices. Not yet: view-once from Link & Sync (skipped, as Signal
+    skips it), and videos over 16 MiB (`too_large`, left unopened). An "opened" sync that
+    comes before its message is kept, and the message arrives opened.
+  - Message requests (#208): a chat from someone we never wrote to takes no reply,
+    reaction, receipt or typing until it is accepted; block, unblock and delete, in step
+    with the phone (a chat deleted there goes here, up to the newest message it saw).
+  - Read receipts for a few people (#85): with Signal's read-receipt setting off, the
+    people on an account's list still get read receipts for what we read in Lunfa, and
+    only their read ticks show. The phone follows Signal's setting alone. Not yet: the
+    settings screen.
   - Scheduled and quiet sends.
 - **M3, Telegram feel.**
   - The must-haves, first-class search, the account switcher and app lock.

@@ -28,7 +28,14 @@ impl UiHub {
             .account
             .clone()
             .filter(|a| self.account_ids.contains(a));
-        let shown = keep.or_else(|| self.account_ids.first().cloned());
+        // At first, one that opened: an account startup went on without has no chats.
+        let shown = keep.or_else(|| {
+            self.account_ids
+                .iter()
+                .find(|a| !self.account_problems.contains_key(*a))
+                .or_else(|| self.account_ids.first())
+                .cloned()
+        });
         let missing: Vec<AccountId> = self
             .account_ids
             .iter()
@@ -120,6 +127,20 @@ impl UiHub {
             .unwrap_or_else(|| format!("Account {}", at.saturating_add(1)))
     }
 
+    /// One account changed: its name, or whether it opened (#198: startup goes on without
+    /// an account that doesn't, and says so here, and again once a retry opens it).
+    pub(super) fn account_updated(&mut self, account: lunfa_core::AccountSummary) {
+        match account.name.filter(|n| !n.trim().is_empty()) {
+            Some(name) => self.account_names.insert(account.id.clone(), name),
+            None => self.account_names.remove(&account.id),
+        };
+        match account.problem {
+            Some(problem) => self.account_problems.insert(account.id, problem),
+            None => self.account_problems.remove(&account.id),
+        };
+        self.sync_accounts();
+    }
+
     /// The switcher's list: every account with its label, initials and unread count.
     pub(super) fn sync_accounts(&mut self) {
         let many = self.account_ids.len() > 1;
@@ -151,7 +172,9 @@ impl UiHub {
                     None => i.saturating_add(1).to_string(),
                 };
                 let menu_text = tray_menu_text(&label, unread);
+                let problem = self.account_problems.get(id).cloned().unwrap_or_default();
                 serde_json::json!({
+                    "problem": problem,
                     "id": id.as_str(),
                     "label": label,
                     "menuText": menu_text,

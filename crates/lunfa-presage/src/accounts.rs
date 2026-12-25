@@ -28,6 +28,15 @@ pub const STORE_FILE: &str = "presage.sqlite";
 /// with it is left over from a link that never finished, and goes at the next link.
 const LINKING_MARKER: &str = "linking";
 
+/// The link under way (#213), so a cancel can tell what to remove.
+#[derive(Debug)]
+pub(crate) struct Linking {
+    /// The slot it fills.
+    pub(crate) account: AccountId,
+    /// The phone has linked it: from then on it is an account, kept even if cancelled.
+    pub(crate) linked: bool,
+}
+
 impl PresageBackend {
     /// Every linked account, in slot order ([`lunfa_core::Backend::accounts`]).
     pub(crate) async fn list_accounts(&self) -> Result<Vec<AccountSummary>, BackendError> {
@@ -44,7 +53,11 @@ impl PresageBackend {
                 // the marker); its name comes once the core hands over the key and the
                 // account loads.
                 State::Encrypted if file.key.is_none() => {
-                    accounts.push(AccountSummary { id, name: None });
+                    accounts.push(AccountSummary {
+                        id,
+                        name: None,
+                        problem: None,
+                    });
                     continue;
                 }
                 State::Plain | State::Encrypted => {}
@@ -52,7 +65,11 @@ impl PresageBackend {
             let store = Self::open_store_file(&file).await?;
             if store.is_registered().await {
                 let name = own_name(&store).await;
-                accounts.push(AccountSummary { id, name });
+                accounts.push(AccountSummary {
+                    id,
+                    name,
+                    problem: None,
+                });
             }
             // Closed here, not left to sqlx's worker threads (see `Backend::close`).
             if let Err(err) = presage::store::Store::close(&store).await {
@@ -63,13 +80,15 @@ impl PresageBackend {
     }
 
     /// Links a new account in the first free slot ([`lunfa_core::Backend::link_device`]).
+    /// With `history`, the link asks the phone for its message history (Link & Sync).
     pub(crate) async fn link(
         &self,
         device_name: &str,
+        history: bool,
         on_url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError> {
         if self.server == Server::Production {
-            return Err(BackendError::new(
+            return Err(BackendError::not_allowed(
                 "linking to production is not allowed yet: the account store stays \
                  unencrypted for the run it was linked in, and Lunfa is still in testing. \
                  Use --servers staging.",
@@ -95,6 +114,12 @@ impl PresageBackend {
         std::fs::write(&marker, b"").map_err(|err| {
             BackendError::new(format!("could not mark the account as linking: {err}"))
         })?;
+        // So a cancel (the future dropped) can remove what this link began. Kept until
+        // `link` returns: a cancel after the phone linked must keep the account.
+        *self.linking_now.borrow_mut() = Some(Linking {
+            account: account.clone(),
+            linked: false,
+        });
         let store = match &file.key {
             Some(key) => Self::open_new_store(&file.path, key).await?,
             None => {
@@ -110,7 +135,7 @@ impl PresageBackend {
             device_name.to_owned(),
             url_tx,
         );
-        let offer_history = self.history.is_some();
+        let offer_history = history;
         let show_url = async {
             // An Err here means linking failed before it had a URL; `link` reports why.
             if let Ok(url) = url_rx.await {
@@ -123,15 +148,18 @@ impl PresageBackend {
             }
         };
         let (linked, ()) = futures::join!(link, show_url);
-        match linked {
+        let result = match linked {
             Ok(manager) => {
+                if let Some(now) = self.linking_now.borrow_mut().as_mut() {
+                    now.linked = true;
+                }
                 // An account now; first, so nothing below can leave it looking unfinished.
                 if let Err(err) = std::fs::remove_file(&marker) {
                     tracing::warn!(%account, error = %err, "could not clear the linking marker");
                 }
                 tracing::info!(%account, server = %self.server, "linked");
-                if let Some(report) = &self.history {
-                    self.start_transfer(&account, &manager, report.clone());
+                if history {
+                    self.start_transfer(&account, &manager, self.history.clone());
                 }
                 // Received from now on, like the accounts linked before it.
                 drop(manager);
@@ -141,10 +169,55 @@ impl PresageBackend {
                 Ok(AccountSummary {
                     id: account,
                     name: None,
+                    problem: None,
                 })
             }
             Err(err) => Err(BackendError::new(format!("linking failed: {err}"))),
+        };
+        self.linking_now.borrow_mut().take();
+        result
+    }
+
+    /// Removes what a cancelled or timed-out link began ([`lunfa_core::Backend::link_abandoned`]):
+    /// its store and its linking marker, so no account is left behind. Its app database
+    /// stays, empty, for the next link to reuse.
+    ///
+    /// If the phone had already linked the account (the cancel came while it started
+    /// receiving), nothing is removed and the account is returned: it is kept, as any
+    /// link. A store that holds an account is never removed here, as in #207.
+    ///
+    /// The dropped link's store pool was dropped with presage's link future, which owns
+    /// it, so it can't be closed here first (the #139 rule): it closes on its own, and
+    /// the process doesn't exit right after a cancel.
+    pub(crate) async fn forget_link(&self) -> Option<AccountSummary> {
+        let now = self.linking_now.borrow_mut().take()?;
+        let account = now.account;
+        let file = self.store_file(&account);
+        if now.linked || self.registered(&file).await == Some(true) {
+            // `live()` may have been dropped part way: receiving for it starts at the
+            // first command for the account (`linked()` starts it lazily), and the UI
+            // loads its chats right after Linked.
+            tracing::info!(%account, "a stopped link had already linked: kept");
+            return Some(AccountSummary {
+                id: account,
+                name: None,
+                problem: None,
+            });
         }
+        self.linked_this_run.borrow_mut().remove(&account);
+        // The marker goes only with the store: a store left behind keeps its marker, so
+        // the next link removes it rather than taking it for a free slot.
+        if store_file::remove_db(&file.path) {
+            if let Err(err) = std::fs::remove_file(self.linking_marker(&account))
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%account, error = %err, "could not clear the linking marker");
+            }
+            tracing::info!(%account, "removed what a stopped link began");
+        } else {
+            tracing::warn!(%account, "a stopped link's store stays until the next link");
+        }
+        None
     }
 
     /// Every slot with an account directory, in slot order.
@@ -193,7 +266,7 @@ impl PresageBackend {
         )))
     }
 
-    fn linking_marker(&self, account: &AccountId) -> PathBuf {
+    pub(crate) fn linking_marker(&self, account: &AccountId) -> PathBuf {
         lunfa_core::storage::account_dir(&self.server_dir, account).join(LINKING_MARKER)
     }
 
