@@ -128,6 +128,7 @@ pub async fn dispatch<B: Backend>(
         | Command::SetTelegramMatch { request_id, .. }
         | Command::CommitTelegramImport { request_id, .. }
         | Command::CancelTelegramImport { request_id, .. }
+        | Command::SetTelegramImportMatch { request_id, .. }
         | Command::ListTelegramImports { request_id, .. }
         | Command::RemoveTelegramImport { request_id, .. }
         | Command::DiscardTelegramImport { request_id, .. } => Event::Error {
@@ -1988,19 +1989,16 @@ async fn run_commands<B: Backend, S: SecretStore>(
             batch,
         } = &command
         {
-            let answer = match &importing {
-                Some(running) if running.account == *account && running.batch == *batch => {
-                    tracing::info!("the Telegram import was cancelled");
-                    running.stop.cancel();
-                    Event::TelegramImportCancelled {
-                        request_id: *request_id,
-                    }
-                }
-                _ => Event::Error {
-                    request_id: Some(*request_id),
-                    code: ErrorCode::NotFound,
-                    message: format!("no Telegram import {batch} is saving"),
-                },
+            // Nothing saving (it just ended, say) is fine: there is nothing to stop.
+            if let Some(running) = &importing
+                && running.account == *account
+                && running.batch == *batch
+            {
+                tracing::info!("the Telegram import was cancelled");
+                running.stop.cancel();
+            }
+            let answer = Event::TelegramImportCancelled {
+                request_id: *request_id,
             };
             if !send(events, cancel, answer).await {
                 break;
@@ -2246,6 +2244,7 @@ async fn run_commands<B: Backend, S: SecretStore>(
             | Command::GetTelegramStaged { .. }
             | Command::SetTelegramMatch { .. }
             | Command::CommitTelegramImport { .. }
+            | Command::SetTelegramImportMatch { .. }
             | Command::ListTelegramImports { .. }
             | Command::RemoveTelegramImport { .. }
             | Command::DiscardTelegramImport { .. }) => {

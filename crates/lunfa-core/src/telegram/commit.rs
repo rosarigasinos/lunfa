@@ -32,7 +32,7 @@ use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, ChatId, ChatKind, ChatSummary, Message,
     MessageExtras,
 };
-use crate::db::{AppDb, DbError, NewChat, RecipientId, RemovedImport};
+use crate::db::{AppDb, ChatMove, DbError, NewChat, RecipientId, RemovedImport};
 use crate::ids::{AccountId, RequestId};
 
 /// The largest photo or file an import copies, in bytes (Signal's own limit for an
@@ -57,6 +57,25 @@ pub struct TelegramImportSummary {
     pub chats: u64,
     /// Messages saved.
     pub messages: u64,
+    /// Each chat it brought and where its messages are now, for
+    /// [`Command::SetTelegramImportMatch`](crate::Command::SetTelegramImportMatch).
+    #[serde(default)]
+    pub saved_chats: Vec<TelegramSavedChat>,
+}
+
+/// One chat a saved Telegram import brought (#87).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramSavedChat {
+    /// The Telegram chat's id, as text, as it was staged.
+    pub key: String,
+    /// Its name in Telegram.
+    pub name: String,
+    /// Its kind in Telegram.
+    pub kind: TelegramChatKind,
+    /// The chat its messages are in now: a Signal chat, or a Lunfa-only one.
+    pub chat: ChatId,
+    /// How many of its messages are there.
+    pub messages: u64,
 }
 
 /// Staged and saved imports kept in memory, for the demo and fake backends.
@@ -66,6 +85,9 @@ pub(crate) struct TelegramMemory {
     pub(crate) staged: std::collections::BTreeMap<AccountId, (StagedImport, StagedMessages)>,
     /// Each account's saved imports, oldest first.
     pub(crate) saved: std::collections::BTreeMap<AccountId, Vec<TelegramImportSummary>>,
+    /// What each saved import was staged with, by batch, so a chat can be matched again:
+    /// the demo builds its messages anew from it.
+    pub(crate) kept: std::collections::BTreeMap<String, (StagedImport, StagedMessages)>,
 }
 
 /// What a commit did.
@@ -76,6 +98,7 @@ struct Counts {
     media: u64,
     skipped_media: u64,
     too_large_media: u64,
+    saved: Vec<TelegramSavedChat>,
 }
 
 /// Why a media file was not copied.
@@ -382,6 +405,7 @@ async fn save_staged<B: Backend>(
             .await?
             .unwrap_or_default();
         let mut saved_any = false;
+        let mut saved_here = 0u64;
         let mut start = 0;
         while start < messages.len() {
             // Between chunks: a cancel undoes everything saved so far (in commit_db).
@@ -453,6 +477,7 @@ async fn save_staged<B: Backend>(
                     .await?
                 {
                     counts.messages += 1;
+                    saved_here += 1;
                     saved_any = true;
                     match (had_file, &data) {
                         (true, Some(_)) => counts.media += 1,
@@ -475,7 +500,16 @@ async fn save_staged<B: Backend>(
             start = end;
         }
         if saved_any {
-            counts.chats.push(target.id().clone());
+            if !counts.chats.contains(target.id()) {
+                counts.chats.push(target.id().clone());
+            }
+            counts.saved.push(TelegramSavedChat {
+                key: staged_chat.key.clone(),
+                name: staged_chat.name.clone(),
+                kind: staged_chat.kind,
+                chat: target.id().clone(),
+                messages: saved_here,
+            });
         }
     }
     let summary = TelegramImportSummary {
@@ -483,6 +517,7 @@ async fn save_staged<B: Backend>(
         imported_at_ms: crate::schedule::now_ms(),
         chats: u64::try_from(counts.chats.len()).unwrap_or(u64::MAX),
         messages: counts.messages,
+        saved_chats: counts.saved.clone(),
     };
     db.finish_telegram_import(&summary, &counts.chats).await?;
     Ok(counts)
@@ -520,9 +555,38 @@ async fn commit_memory<B: Backend>(
         last: tokio::time::Instant::now(),
     };
     let mut counts = Counts::default();
+    let chats = memory_chats(&staged, &data, &signal, &mut counts, &mut progress)?;
+    backend
+        .add_imported(account, batch, chats)
+        .await
+        .map_err(refused)?;
+    memory.staged.remove(account);
+    memory
+        .saved
+        .entry(account.clone())
+        .or_default()
+        .push(TelegramImportSummary {
+            batch: batch.to_owned(),
+            imported_at_ms: crate::schedule::now_ms(),
+            chats: u64::try_from(counts.chats.len()).unwrap_or(u64::MAX),
+            messages: counts.messages,
+            saved_chats: counts.saved.clone(),
+        });
+    memory.kept.insert(batch.to_owned(), (staged, data));
+    Ok(counts)
+}
+
+/// The demo's chats and messages for `staged`, as [`Backend::add_imported`] takes them.
+fn memory_chats(
+    staged: &StagedImport,
+    data: &StagedMessages,
+    signal: &[ChatSummary],
+    counts: &mut Counts,
+    progress: &mut Progress<'_>,
+) -> Result<Vec<ImportedChat>, Stop> {
     let mut chats = Vec::new();
-    for (staged_chat, chat) in chosen(&staged) {
-        let target = target_of(&staged_chat.choice, &chat, &signal)?;
+    for (staged_chat, chat) in chosen(staged) {
+        let target = target_of(&staged_chat.choice, &chat, signal)?;
         let messages: Vec<Message> = data
             .iter()
             .find(|(key, _)| *key == staged_chat.key)
@@ -596,30 +660,25 @@ async fn commit_memory<B: Backend>(
                 local_only: true,
             },
         };
-        counts.messages += u64::try_from(messages.len()).unwrap_or(u64::MAX);
-        progress.advance(u64::try_from(messages.len()).unwrap_or(u64::MAX));
-        counts.chats.push(row.id.clone());
+        let saved = u64::try_from(messages.len()).unwrap_or(u64::MAX);
+        counts.messages += saved;
+        progress.advance(saved);
+        if !counts.chats.contains(&row.id) {
+            counts.chats.push(row.id.clone());
+        }
+        counts.saved.push(TelegramSavedChat {
+            key: staged_chat.key.clone(),
+            name: staged_chat.name.clone(),
+            kind: staged_chat.kind,
+            chat: row.id.clone(),
+            messages: saved,
+        });
         chats.push(ImportedChat {
             chat: row,
             messages,
         });
     }
-    backend
-        .add_imported(account, batch, chats)
-        .await
-        .map_err(refused)?;
-    memory.staged.remove(account);
-    memory
-        .saved
-        .entry(account.clone())
-        .or_default()
-        .push(TelegramImportSummary {
-            batch: batch.to_owned(),
-            imported_at_ms: crate::schedule::now_ms(),
-            chats: u64::try_from(counts.chats.len()).unwrap_or(u64::MAX),
-            messages: counts.messages,
-        });
-    Ok(counts)
+    Ok(chats)
 }
 
 /// Where staged and saved imports are kept, for one account.
@@ -759,6 +818,187 @@ pub(crate) async fn remove<B: Backend>(
         batch,
         messages: removed.messages,
     }
+}
+
+/// Answers [`Command::SetTelegramImportMatch`](crate::Command::SetTelegramImportMatch):
+/// moves one saved chat's messages where `choice` says, pushes the rows that changed
+/// (or their removal), then answers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn rematch<B: Backend>(
+    backend: &B,
+    store: ImportStore<'_>,
+    request_id: RequestId,
+    account: AccountId,
+    batch: String,
+    key: String,
+    choice: TelegramChoice,
+    push: &mut dyn FnMut(Event),
+) -> Event {
+    let not_found = || {
+        stopped(
+            request_id,
+            Stop::Refused(
+                ErrorCode::NotFound,
+                "no such chat in that saved Telegram import".to_owned(),
+            ),
+        )
+    };
+    let signal = match backend.chats(&account).await {
+        Ok(signal) => signal,
+        Err(err) => return stopped(request_id, Stop::Refused(ErrorCode::Backend, err.message)),
+    };
+    let moved = match store {
+        ImportStore::Db(db) => {
+            let saved = match db.telegram_saved_chats(&batch, Some(&key)).await {
+                Ok(mut saved) => match saved.pop() {
+                    Some(saved) => saved,
+                    None => return not_found(),
+                },
+                Err(err) => return stopped(request_id, Stop::Db(err)),
+            };
+            let Ok(telegram_id) = key.parse::<i64>() else {
+                return not_found();
+            };
+            let chat = TelegramChat {
+                telegram_id,
+                owner: None,
+                kind: saved.kind,
+                name: saved.name,
+                messages: Vec::new(),
+                skipped: 0,
+            };
+            let to = match choice {
+                TelegramChoice::Skip => None,
+                ref choice => match target_of(choice, &chat, &signal) {
+                    Ok(Target::Signal(row)) => {
+                        let peer = (row.kind == ChatKind::Direct)
+                            .then(|| RecipientId::try_from(row.id.as_str()).ok())
+                            .flatten();
+                        Some(ChatMove {
+                            chat: row,
+                            local: false,
+                            peer,
+                        })
+                    }
+                    Ok(Target::Local(row)) => Some(ChatMove {
+                        chat: row,
+                        local: true,
+                        peer: None,
+                    }),
+                    Err(stop) => return stopped(request_id, stop),
+                },
+            };
+            match db.move_telegram_chat(&batch, &key, to.as_ref()).await {
+                Ok(Some(moved)) => {
+                    for chat in &moved.changed {
+                        if let Ok(Some(row)) = db.chat(chat).await {
+                            push(Event::ChatUpdated {
+                                account: account.clone(),
+                                chat: row,
+                            });
+                        }
+                    }
+                    (moved, to.map(|to| to.chat.id))
+                }
+                Ok(None) => return not_found(),
+                Err(err) => return stopped(request_id, Stop::Db(err)),
+            }
+        }
+        ImportStore::Memory(memory) => {
+            match rematch_memory(backend, memory, &account, &batch, &key, &choice, &signal).await {
+                Ok(Some((moved, to))) => {
+                    push_rows(backend, &account, &moved.changed, push).await;
+                    (moved, to)
+                }
+                Ok(None) => return not_found(),
+                Err(stop) => return stopped(request_id, stop),
+            }
+        }
+    };
+    let (moved, to) = moved;
+    for chat in moved.removed {
+        push(Event::ChatRemoved {
+            account: account.clone(),
+            chat,
+        });
+    }
+    Event::TelegramImportMatchSet {
+        request_id,
+        account,
+        batch,
+        chat: key,
+        moved_to: to,
+        messages: moved.messages,
+    }
+}
+
+/// The demo's [`rematch`]: the import is taken out and saved again with the new choice.
+async fn rematch_memory<B: Backend>(
+    backend: &B,
+    memory: &mut TelegramMemory,
+    account: &AccountId,
+    batch: &str,
+    key: &str,
+    choice: &TelegramChoice,
+    signal: &[ChatSummary],
+) -> Result<Option<(RemovedImport, Option<ChatId>)>, Stop> {
+    let refused =
+        |err: crate::backend::BackendError| Stop::Refused(ErrorCode::Backend, err.message);
+    let Some((mut staged, data)) = memory.kept.get(batch).cloned() else {
+        return Ok(None);
+    };
+    let Some(index) = staged
+        .chats
+        .iter()
+        .position(|c| c.key == key && c.choice != TelegramChoice::Skip)
+    else {
+        return Ok(None);
+    };
+    if let Some(row) = staged.chats.get_mut(index) {
+        row.choice = choice.clone();
+    }
+    // Checked before anything is taken out.
+    let mut counts = Counts::default();
+    let mut ignore = |_: Event| {};
+    let mut progress = Progress {
+        push: &mut ignore,
+        account: account.clone(),
+        batch: batch.to_owned(),
+        total: 0,
+        done: 0,
+        last: tokio::time::Instant::now(),
+    };
+    let chats = memory_chats(&staged, &data, signal, &mut counts, &mut progress)?;
+    let mut moved = backend
+        .remove_imported(account, batch)
+        .await
+        .map_err(refused)?;
+    backend
+        .add_imported(account, batch, chats)
+        .await
+        .map_err(refused)?;
+    let to = counts
+        .saved
+        .iter()
+        .find(|s| s.key == key)
+        .map(|s| s.chat.clone());
+    // The chats that came back are rows that changed, not ones that went.
+    moved.removed.retain(|chat| !counts.chats.contains(chat));
+    for chat in &counts.chats {
+        if !moved.changed.contains(chat) {
+            moved.changed.push(chat.clone());
+        }
+    }
+    moved.messages = staged.chats.get(index).map_or(0, |c| c.messages);
+    if let Some(saved) = memory.saved.get_mut(account)
+        && let Some(summary) = saved.iter_mut().find(|s| s.batch == batch)
+    {
+        summary.chats = u64::try_from(counts.chats.len()).unwrap_or(u64::MAX);
+        summary.messages = counts.messages;
+        summary.saved_chats = counts.saved;
+    }
+    memory.kept.insert(batch.to_owned(), (staged, data));
+    Ok(Some((moved, to)))
 }
 
 /// Pushes the backend's rows for `chats`.

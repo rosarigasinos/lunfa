@@ -480,6 +480,25 @@ pub(crate) async fn handle<B: Backend>(
         Command::ListTelegramImports { account, .. } => {
             commit::list(store.imports(), request_id, account).await
         }
+        Command::SetTelegramImportMatch {
+            account,
+            batch,
+            chat,
+            choice,
+            ..
+        } => {
+            commit::rematch(
+                backend,
+                store.imports(),
+                request_id,
+                account,
+                batch,
+                chat,
+                choice,
+                progress,
+            )
+            .await
+        }
         Command::RemoveTelegramImport { account, batch, .. } => {
             commit::remove(
                 backend,
@@ -515,6 +534,7 @@ pub(crate) fn account_of(command: &Command) -> Option<&AccountId> {
         | Command::GetTelegramStaged { account, .. }
         | Command::SetTelegramMatch { account, .. }
         | Command::CommitTelegramImport { account, .. }
+        | Command::SetTelegramImportMatch { account, .. }
         | Command::ListTelegramImports { account, .. }
         | Command::RemoveTelegramImport { account, .. }
         | Command::DiscardTelegramImport { account, .. } => Some(account),
