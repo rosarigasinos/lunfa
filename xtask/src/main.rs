@@ -113,6 +113,8 @@ const DEMO_SMOKE_CHAT: &str = "chat-ana";
 /// The demo chat with attachments (#33), and a picture in it to open in the viewer.
 const DEMO_ATTACHMENT_CHAT: &str = "chat-sofia";
 const DEMO_PICTURE: &str = "chat-sofia-0000/sofia-sunset";
+/// A video in that chat, to play in the video viewer (#237).
+const DEMO_VIDEO: &str = "chat-sofia-0005/sofia-video";
 
 /// Crates that mean "Qt" or "the binding".
 const QT_CRATES: &[&str] = &[
@@ -600,7 +602,7 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("startup-keyring-failed", DEMO_SMOKE_CHAT, "1500", &["--preview-startup", "keyring-failed"]),
     // The demo's clip in the video viewer: the app fails unless it plays past 1 s, so
     // this proves Qt Multimedia decodes H.264 and AAC on each OS (#237).
-    ("video", DEMO_SMOKE_CHAT, "1500", &["--screenshot-video"]),
+    ("video", DEMO_ATTACHMENT_CHAT, "3000", &["--screenshot-video", DEMO_VIDEO]),
     // One picture in the viewer: the app fails unless the whole picture shows (#33).
     ("viewer", DEMO_ATTACHMENT_CHAT, "3000", &["--screenshot-open-picture", DEMO_PICTURE]),
 ];

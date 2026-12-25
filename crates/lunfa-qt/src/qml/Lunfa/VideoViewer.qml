@@ -1,6 +1,6 @@
 // A video over the whole window (#237), in the same dark viewer as pictures. Qt
 // Multimedia plays it from a loopback URL that serves the decrypted bytes from memory
-// (hub/video.rs), so nothing decrypted touches the disk.
+// that the core gives (OpenVideo, hub/video.rs), so nothing decrypted touches the disk.
 //
 // Main.qml loads this file with a Loader: if Qt Multimedia isn't installed, only the
 // video viewer is missing (Main says so), not the whole window.
@@ -133,8 +133,10 @@ Rectangle {
 
     BusyIndicator {
         anchors.centerIn: output
+        // Also while the core fetches the video and has no URL yet.
         running: viewer.open && viewer.problem.length === 0 && player.error === MediaPlayer.NoError
-            && (player.mediaStatus === MediaPlayer.LoadingMedia
+            && (viewer.source.length === 0
+                || player.mediaStatus === MediaPlayer.LoadingMedia
                 || player.mediaStatus === MediaPlayer.BufferingMedia
                 || player.mediaStatus === MediaPlayer.StalledMedia)
         visible: running

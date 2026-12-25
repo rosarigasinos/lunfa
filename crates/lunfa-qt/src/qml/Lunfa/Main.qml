@@ -192,6 +192,7 @@ ApplicationWindow {
                 voiceTime: window.hub.voiceTime
                 voiceDuration: function (message, attachment) { return window.hub.voiceDuration(message, attachment) }
                 onVoiceToggled: (message, attachment) => window.hub.toggleVoice(message, attachment)
+                onVideoOpened: (message, attachment) => window.hub.openVideo(message, attachment)
                 onDraftEdited: (text, cursor) => window.hub.setDraft(text, cursor)
                 onScrollAnchorChanged: (key, offset) => window.hub.setScrollAnchor(key, offset)
             }
@@ -432,7 +433,13 @@ ApplicationWindow {
         sequences: window.keysFor("close")
         enabled: window.unlocked && (!shortcutsSheet.opened && !settingsScreen.opened)
         onActivated: {
-            if (viewer.open)
+            // The video viewer: out of full screen first, then closed.
+            if (window.hub.videoOpen) {
+                if (videoLoader.item !== null && videoLoader.item.fullScreen)
+                    videoLoader.item.toggleFullScreen()
+                else
+                    window.hub.closeVideo()
+            } else if (viewer.open)
                 window.hub.closeViewer()
             else if (!conversation.closeError() && !conversation.cancelEdit() && !conversation.cancelReply()
                      && !chatList.clearSearch())

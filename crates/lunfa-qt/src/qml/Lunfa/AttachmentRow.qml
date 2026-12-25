@@ -20,6 +20,14 @@ Item {
     // Save as… was clicked; the conversation pane asks where.
     signal saveRequested()
 
+    // ▶: a voice note plays here, a video opens in the viewer (#237).
+    function play() {
+        if (row.video)
+            row.media.openVideo(row.messageKey, row.info.key)
+        else
+            row.media.toggleVoice(row.messageKey, row.info.key)
+    }
+
     readonly property bool voice: info.kind === "voice" || info.kind === "audio"
     // This row's sound is the one loading, playing or paused.
     readonly property bool current: voice && media !== null
@@ -29,7 +37,8 @@ Item {
     readonly property string duration: voice && media !== null
                                        ? (media.voiceState, media.voiceDuration(messageKey, info.key))
                                        : ""
-    readonly property bool canPlay: voice && media !== null && info.state !== "failed"
+    readonly property bool video: info.kind === "video"
+    readonly property bool canPlay: (voice || video) && media !== null && info.state !== "failed"
 
     implicitWidth: 240
     implicitHeight: 44
@@ -81,13 +90,14 @@ Item {
             enabled: row.canPlay
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
-            onClicked: row.media.toggleVoice(row.messageKey, row.info.key)
+            onClicked: row.play()
         }
 
         Accessible.role: Accessible.Button
-        Accessible.name: row.playState === "playing" ? qsTr("Pause") : qsTr("Play")
-        Accessible.ignored: !row.voice
-        Accessible.onPressAction: if (row.canPlay) row.media.toggleVoice(row.messageKey, row.info.key)
+        Accessible.name: row.video ? qsTr("Play video")
+            : row.playState === "playing" ? qsTr("Pause") : qsTr("Play")
+        Accessible.ignored: !row.voice && !row.video
+        Accessible.onPressAction: if (row.canPlay) row.play()
     }
 
     Column {

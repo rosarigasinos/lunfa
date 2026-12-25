@@ -1,97 +1,100 @@
 //! Videos inside Lunfa (#237): the player is Qt Multimedia's `MediaPlayer` (QML), which
-//! only takes a URL, so the decrypted bytes are served from memory on loopback
-//! (`lunfa_core::media_server`). Nothing decrypted is written to disk.
-//!
-//! Step 1 plays the demo's built-in clip, so CI proves Qt Multimedia and its FFmpeg
-//! backend play H.264 and AAC on all three OSes. Real attachments come next: they need
-//! core to load a video past the 16 MiB attachment cap.
-
-use std::sync::Arc;
-
-use lunfa_core::media_server::MediaServer;
+//! only takes a URL. The core serves the decrypted video from memory on loopback
+//! (`OpenVideo` answers `VideoReady` with the URL), so nothing decrypted touches the disk.
+//! The viewer opens at once with a spinner; closing it sends `CloseVideo`.
 
 use super::*;
 
-/// The demo's clip: 3 s of a test pattern and a 440 Hz tone, H.264 (baseline) and AAC in
-/// MP4, made with `ffmpeg -f lavfi -i testsrc2=size=320x240:rate=25 -f lavfi -i
-/// sine=frequency=440 -t 3 -c:v libx264 -profile:v baseline -crf 35 -c:a aac -b:a 32k
-/// -movflags +faststart`. What phones send, in small.
-const DEMO_CLIP: &[u8] = include_bytes!("../../tests/data/demo-clip.mp4");
-
-/// The open video, if any, and the server that hands it to the player.
+/// The video the viewer shows, if any.
 #[derive(Debug, Default)]
 pub(crate) struct Video {
-    /// Started the first time a video opens; kept while the app runs.
-    server: Option<MediaServer>,
-    /// The URL being played, to forget when the viewer closes.
+    /// The `OpenVideo` in flight: its answer is the one to show.
+    waiting: Option<RequestId>,
+    /// The URL being played, to close when the viewer closes.
     url: Option<String>,
 }
 
-/// Opens the demo's clip in the video viewer. Only with the demo backend.
-pub(super) fn open_demo_video(hub: &mut UiHub) {
-    if !hub.backend.starts_with("demo") {
-        tracing::warn!("the demo clip is only for the demo backend");
+/// Opens attachment `attachment` of message `message` (in the open chat) in the viewer.
+pub(super) fn open_video(hub: &mut UiHub, message: String, attachment: String) {
+    let (Some(account), Some(chat)) = (hub.account.clone(), hub.timeline.chat().cloned()) else {
         return;
-    }
-    hub.show_video(Arc::from(DEMO_CLIP), "video/mp4");
-}
-
-/// Closes the viewer and stops serving its video.
-pub(super) fn close_video(hub: &mut UiHub) {
-    if let (Some(server), Some(url)) = (&hub.video.server, hub.video.url.take()) {
-        server.forget(&url);
-    }
-    hub.video_open = false;
+    };
+    let (Ok(message), Ok(attachment)) = (
+        MessageId::try_from(message),
+        AttachmentId::try_from(attachment),
+    ) else {
+        return;
+    };
+    close_video(hub);
+    let request_id = hub.request_id();
+    hub.pending.insert(request_id, Pending::OpenVideo);
+    hub.video.waiting = Some(request_id);
+    hub.video_open = true;
     hub.video_source = String::new();
     hub.video_problem = String::new();
     hub.video_changed();
+    hub.submit(Command::OpenVideo {
+        request_id,
+        account,
+        chat,
+        message,
+        attachment,
+    });
+}
+
+/// Closes the viewer, and tells the core to stop serving its video.
+pub(super) fn close_video(hub: &mut UiHub) {
+    hub.video.waiting = None;
+    if let Some(url) = hub.video.url.take() {
+        hub.send_close_video(url);
+    }
+    if hub.video_open || !hub.video_source.is_empty() || !hub.video_problem.is_empty() {
+        hub.video_open = false;
+        hub.video_source = String::new();
+        hub.video_problem = String::new();
+        hub.video_changed();
+    }
 }
 
 impl UiHub {
-    /// Serves `bytes` and opens the viewer on them; a problem shows in the viewer.
-    pub(super) fn show_video(&mut self, bytes: Arc<[u8]>, content_type: &str) {
-        close_video(self);
-        if self.video.server.is_none() {
-            match MediaServer::start() {
-                Ok(server) => self.video.server = Some(server),
-                Err(error) => {
-                    tracing::warn!(%error, "could not start the media server");
-                    self.video_failed("Lunfa couldn't get the video ready to play.");
-                    return;
-                }
-            }
-        }
-        let served = self
-            .video
-            .server
-            .as_ref()
-            .map(|server| server.serve(bytes, content_type));
-        match served {
-            Some(Ok(url)) => {
-                self.video.url = Some(url.clone());
-                self.video_open = true;
-                self.video_source = url;
-                self.video_problem = String::new();
-                self.video_changed();
-            }
-            Some(Err(error)) => {
-                tracing::warn!(%error, "could not serve the video");
-                self.video_failed("Lunfa couldn't get the video ready to play.");
-            }
-            None => self.video_failed("Lunfa couldn't get the video ready to play."),
-        }
+    fn send_close_video(&mut self, url: String) {
+        let request_id = self.request_id();
+        self.pending.insert(request_id, Pending::CloseVideo);
+        self.submit(Command::CloseVideo { request_id, url });
     }
 
-    fn video_failed(&mut self, problem: &str) {
-        self.video_open = true;
-        self.video_source = String::new();
-        self.video_problem = problem.to_owned();
+    /// `OpenVideo` answered: play it, unless the viewer closed or moved on meanwhile.
+    pub(super) fn video_ready(&mut self, request_id: RequestId, url: String) {
+        if self.video.waiting != Some(request_id) {
+            self.send_close_video(url);
+            return;
+        }
+        self.video.waiting = None;
+        self.video.url = Some(url.clone());
+        self.video_source = url;
+        self.video_problem = String::new();
         self.video_changed();
     }
 
-    /// How many videos are being served (tests).
-    #[cfg(test)]
-    pub(super) fn videos_served(&self) -> usize {
-        self.video.server.as_ref().map_or(0, MediaServer::len)
+    /// `OpenVideo` failed: the viewer says why, in plain words.
+    pub(super) fn video_failed(&mut self, request_id: RequestId, code: ErrorCode) {
+        if self.video.waiting != Some(request_id) {
+            return;
+        }
+        self.video.waiting = None;
+        self.video_problem = video_problem_text(code).to_owned();
+        self.video_changed();
+    }
+}
+
+/// What the viewer says when the core can't open a video.
+fn video_problem_text(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::TooLarge => "This video is too large to play in Lunfa (over 128 MB).",
+        ErrorCode::Busy => "Close another video first: Lunfa plays a few at a time.",
+        ErrorCode::NotAllowed => "Unlock Lunfa to play videos.",
+        ErrorCode::Unsupported => "This file isn't a video Lunfa can play.",
+        ErrorCode::NotFound => "This video isn't on this device any more.",
+        _ => "Lunfa couldn't get this video. Check the connection and try again.",
     }
 }

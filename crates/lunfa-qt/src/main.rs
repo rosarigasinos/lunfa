@@ -80,10 +80,10 @@ struct Args {
     /// (`MESSAGE_ID/ATTACHMENT_ID`), then check that it loaded (`cargo smoke`, #33).
     #[arg(long, value_name = "MESSAGE/ATTACHMENT", requires_all = ["screenshot", "open_chat"], hide = true)]
     screenshot_open_picture: Option<String>,
-    /// With --screenshot and the demo backend: play the demo's video clip, and fail unless
-    /// it plays past one second (`cargo smoke`, #237).
-    #[arg(long, requires = "screenshot", hide = true)]
-    screenshot_video: bool,
+    /// With --screenshot: play this video of the open chat (`MESSAGE_ID/ATTACHMENT_ID`),
+    /// and fail unless it plays past one second (`cargo smoke`, #237).
+    #[arg(long, value_name = "MESSAGE/ATTACHMENT", requires_all = ["screenshot", "open_chat"], hide = true)]
+    screenshot_video: Option<String>,
     /// With --screenshot: open the keyboard cheat sheet for the picture (`cargo smoke`).
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_shortcuts: bool,
@@ -496,7 +496,7 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
         .or_else(|| flag(args.screenshot_shortcuts, "shortcuts"))
         .or_else(|| text(&args.screenshot_failed_send, "failed-send"))
         .or_else(|| text(&args.screenshot_open_picture, "open-picture"))
-        .or_else(|| flag(args.screenshot_video, "video"))
+        .or_else(|| text(&args.screenshot_video, "video"))
         .unwrap_or(("", ""))
 }
 
@@ -595,7 +595,7 @@ mod tests {
             mode(&["--screenshot-open-picture", "m/a"]),
             m("open-picture", "m/a")
         );
-        assert_eq!(mode(&["--screenshot-video"]), m("video", ""));
+        assert_eq!(mode(&["--screenshot-video", "m/a"]), m("video", "m/a"));
         assert_eq!(
             mode(&["--screenshot-shortcuts", "--screenshot-search", "x"]),
             m("search", "x")

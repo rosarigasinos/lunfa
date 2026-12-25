@@ -68,6 +68,7 @@ impl UiHub {
         }
         self.account = account.clone();
         self.close_viewer();
+        video::close_video(self);
         self.stop_voice();
         self.account_connection = None;
         self.notifications

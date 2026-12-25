@@ -70,12 +70,14 @@ Item {
             run.appWindow.hub.openPicture(parts[0], parts[1] || "")
             pictureCheck.start()
         },
-        // `--screenshot-video`: play the demo's clip, and fail unless it plays past 1 s
+        // `--screenshot-video`: play a video, and fail unless it plays past 1 s
         // and a decoded frame reached the video sink (#237): proves Qt Multimedia and its
         // FFmpeg backend decode H.264 and AAC here. The software renderer of offscreen
         // runs can't draw video, so the screenshot shows no picture; a real window does.
+        // `--screenshot-video <message>/<attachment>`: that video of the open chat.
         "video": (arg) => {
-            run.appWindow.hub.openDemoVideo()
+            const parts = arg.split("/")
+            run.appWindow.hub.openVideo(parts[0], parts[1] || "")
             videoCheck.start()
         },
     })

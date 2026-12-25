@@ -97,6 +97,10 @@ enum Pending {
     },
     /// A voice note's bytes, to play.
     Voice(ThumbnailKey),
+    /// A video for the viewer (#237): its loopback URL.
+    OpenVideo,
+    /// Letting go of a video the viewer showed.
+    CloseVideo,
     /// The lock screen's passphrase, being checked (#44).
     Unlock,
     /// Turning the app lock on or off, or a new passphrase (#44).
@@ -1478,10 +1482,10 @@ impl UiHub {
         attachments::save_attachment(self, message, attachment, file_url);
     }
 
-    /// Opens the demo's built-in clip in the video viewer (demo backend only).
+    /// Opens video `attachment` of message `message` (in the open chat) in the viewer.
     #[qslot]
-    fn open_demo_video(&mut self) {
-        video::open_demo_video(self);
+    fn open_video(&mut self, message: String, attachment: String) {
+        video::open_video(self, message, attachment);
     }
 
     /// Closes the video viewer and stops serving its video.

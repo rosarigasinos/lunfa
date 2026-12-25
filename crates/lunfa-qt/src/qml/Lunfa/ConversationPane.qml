@@ -292,6 +292,9 @@ Rectangle {
     property var voiceDuration: function (messageKey, attachmentKey) { return "" }
     signal voiceToggled(string messageKey, string attachmentKey)
     function toggleVoice(messageKey, attachmentKey) { pane.voiceToggled(messageKey, attachmentKey) }
+    // A video row's ▶ (#237): Main.qml opens the viewer.
+    signal videoOpened(string messageKey, string attachmentKey)
+    function openVideo(messageKey, attachmentKey) { pane.videoOpened(messageKey, attachmentKey) }
 
     // Shows `message` in the error bar above the composer for a few seconds (#60). The bar
     // takes layout space, so it never covers a message: the timeline gets shorter and,
