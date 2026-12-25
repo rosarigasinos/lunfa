@@ -1927,6 +1927,11 @@ impl Backend for FakeBackend {
             .iter_mut()
             .find(|m| &m.id == message)
             .ok_or_else(|| BackendError::not_found(format!("no message {message} in {chat}")))?;
+        if m.extras.deleted {
+            return Err(BackendError::not_allowed(
+                "a deleted message can't be sent again",
+            ));
+        }
         // The demo's retries always get through.
         match &mut m.extras.group_delivery {
             Some(delivery) if m.from_me && !delivery.failed.is_empty() => {

@@ -311,8 +311,8 @@ pub enum Command {
     /// Send our group message again to the members it missed (#255), as
     /// [`MessageExtras::group_delivery`](crate::MessageExtras::group_delivery) lists them.
     /// The answer is [`Event::SendRetried`] with the message as it is now; it is also
-    /// pushed as [`Event::MessageUpdated`]. A message that missed nobody answers
-    /// `not_allowed`. The send allow-list applies as for [`Command::SendText`].
+    /// pushed as [`Event::MessageUpdated`]. A message that missed nobody, or was deleted
+    /// for everyone, answers `not_allowed`: hide the retry then. The send allow-list applies as for [`Command::SendText`].
     RetrySend {
         /// Echoed back in the answer.
         request_id: RequestId,
