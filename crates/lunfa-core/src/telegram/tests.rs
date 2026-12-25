@@ -153,11 +153,11 @@ fn media_files_and_service_lines_become_lunfa_kinds() {
     assert_eq!(plan.content_type, "application/pdf");
 
     assert_eq!(ana[6].kind, MessageKind::Call);
-    assert_eq!(ana[6].body, "Ana Prueba: phone call");
+    assert_eq!(ana[6].body, "Call, 1 min");
 
     let family = &export.chats[1].messages;
     assert_eq!(family[0].kind, MessageKind::GroupUpdate);
-    assert_eq!(family[0].body, "Ana Prueba: invite members");
+    assert_eq!(family[0].body, "Ana Prueba added Yo Mismo");
     assert_eq!(family[1].forwarded_from.as_deref(), Some("Diario"));
 }
 
@@ -316,4 +316,62 @@ proptest! {
         ]}});
         let _ = parse_export(&serde_json::to_vec(&wrapped).unwrap());
     }
+}
+
+#[test]
+fn service_messages_read_as_sentences() {
+    let line = |json: &str| {
+        let raw: RawMessage = serde_json::from_str(json).unwrap();
+        service_line(&raw, "Martín")
+    };
+    let cases = [
+        (
+            r#"{"id":1,"action":"create_group"}"#,
+            "Martín created the group",
+        ),
+        (
+            r#"{"id":1,"action":"invite_members","members":["Ana","Lucía",null]}"#,
+            "Martín added Ana, Lucía and Deleted Account",
+        ),
+        (
+            r#"{"id":1,"action":"invite_members","members":["Martín"]}"#,
+            "Martín joined",
+        ),
+        (
+            r#"{"id":1,"action":"remove_members","members":["Martín"]}"#,
+            "Martín left",
+        ),
+        (
+            r#"{"id":1,"action":"remove_members","members":["Ana"]}"#,
+            "Martín removed Ana",
+        ),
+        (
+            r#"{"id":1,"action":"edit_group_title","title":"Asado"}"#,
+            "Martín changed the title to “Asado”",
+        ),
+        (
+            r#"{"id":1,"action":"pin_message"}"#,
+            "Martín pinned a message",
+        ),
+        (
+            r#"{"id":1,"action":"something_new"}"#,
+            "Martín changed the group",
+        ),
+        (r#"{"id":1}"#, "Martín changed the group"),
+    ];
+    for (json, want) in cases {
+        assert_eq!(
+            line(json),
+            (MessageKind::GroupUpdate, want.to_owned()),
+            "{json}"
+        );
+    }
+    assert_eq!(
+        line(r#"{"id":1,"action":"phone_call","discard_reason":"missed"}"#),
+        (MessageKind::Call, "Missed call".to_owned())
+    );
+    assert_eq!(
+        line(r#"{"id":1,"action":"group_call"}"#),
+        (MessageKind::Call, "Martín started a group call".to_owned())
+    );
 }
