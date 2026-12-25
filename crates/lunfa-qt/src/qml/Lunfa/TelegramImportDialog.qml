@@ -71,27 +71,30 @@ Dialog {
         padding: 20
         bottomPadding: 8
     }
-    footer: DialogButtonBox {
+    // A row, not a DialogButtonBox: that box keeps hidden buttons' places, so Close
+    // alone sat in the middle on the folder and done steps.
+    footer: Pane {
         background: Item {}
         padding: 12
-        // Hidden buttons keep their place in the box: line the shown ones up on the right.
-        alignment: Qt.AlignRight
-        Button {
-            text: qsTr("Discard import")
-            visible: dialog.state_ === "ready"
-            DialogButtonBox.buttonRole: DialogButtonBox.ResetRole
-            onClicked: dialog.discardRequested()
-        }
-        Button {
-            text: qsTr("Import")
-            visible: dialog.state_ === "ready"
-            highlighted: true
-            DialogButtonBox.buttonRole: DialogButtonBox.ApplyRole
-            onClicked: dialog.importRequested()
-        }
-        Button {
-            text: dialog.state_ === "done" ? qsTr("Done") : qsTr("Close")
-            DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+        RowLayout {
+            anchors.fill: parent
+            spacing: 6
+            Button {
+                text: qsTr("Discard import")
+                visible: dialog.state_ === "ready"
+                onClicked: dialog.discardRequested()
+            }
+            Item { Layout.fillWidth: true }
+            Button {
+                text: dialog.state_ === "done" ? qsTr("Done") : qsTr("Close")
+                onClicked: dialog.close()
+            }
+            Button {
+                text: qsTr("Import")
+                visible: dialog.state_ === "ready"
+                highlighted: true
+                onClicked: dialog.importRequested()
+            }
         }
     }
 
