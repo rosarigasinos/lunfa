@@ -324,12 +324,15 @@ Dialog {
     Popup {
         id: picker
         property string key: ""
-        // A person's or bot's chat goes to a direct chat or your notes, not a group.
+        // A person's or bot's chat goes to a direct chat or your notes, not a group;
+        // a group or channel goes to a group.
         property bool oneToOne: false
+        property bool group: false
         function openFor(key, anchor) {
             picker.key = key
             const row = dialog.chats.find(c => c.key === key)
             picker.oneToOne = row !== undefined && (row.kind === "Person" || row.kind === "Bot")
+            picker.group = row !== undefined && (row.kind === "Group" || row.kind === "Channel")
             filter.text = ""
             const at = anchor.mapToItem(dialog.contentItem, 0, anchor.height)
             picker.x = Math.min(at.x, dialog.contentItem.width - picker.width)
@@ -368,6 +371,7 @@ Dialog {
                 model: {
                     const q = filter.text.trim().toLowerCase()
                     return dialog.targets.filter(t => (!picker.oneToOne || t.kind !== "group")
+                        && (!picker.group || t.kind === "group")
                         && (q.length === 0 || t.title.toLowerCase().includes(q)))
                 }
                 delegate: ItemDelegate {

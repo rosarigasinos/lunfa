@@ -378,6 +378,9 @@ impl UiHub {
             Pending::TelegramMatch => {
                 self.telegram_problem = if code == ErrorCode::NotFound {
                     String::from("That Signal chat is gone. Pick another one.")
+                } else if code == ErrorCode::NotAllowed {
+                    // Written for people: a group into a one-to-one chat, or a request.
+                    message.to_owned()
                 } else {
                     format!("Couldn't change where it goes: {message}")
                 };
@@ -467,6 +470,8 @@ impl UiHub {
         let mut targets: Vec<TargetJson<'_>> = ids
             .iter()
             .filter_map(|id| self.chats.get(id))
+            // The core refuses a message request or a blocked chat as a target.
+            .filter(|c| !c.request && !c.blocked)
             .map(|c| TargetJson {
                 chat: c.id.as_str(),
                 title: &c.title,
