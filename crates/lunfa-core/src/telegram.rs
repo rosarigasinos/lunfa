@@ -74,6 +74,10 @@ pub enum TelegramChatKind {
 pub struct TelegramChat {
     /// Telegram's id for it: with the message id, what makes an imported message unique.
     pub telegram_id: i64,
+    /// The Telegram user id of the account that exported it, when known: the export
+    /// says, or one of our messages does. Part of an imported message's id, because a
+    /// personal chat's message ids count per account.
+    pub owner: Option<i64>,
     /// Its kind.
     pub kind: TelegramChatKind,
     /// Its name (the person's name for a personal chat).
@@ -146,11 +150,12 @@ pub enum TelegramError {
 }
 
 impl TelegramMessage {
-    /// The app database's id for this message: from the Telegram chat and message ids,
-    /// so a newer export of the same chat adds only new messages.
+    /// The app database's id for this message: from the exporting account and the
+    /// Telegram chat and message ids, so a newer export of the same chat adds only new
+    /// messages, and someone else's export of a chat with the same person doesn't clash.
     #[must_use]
     pub fn id_in(&self, chat: &TelegramChat) -> MessageId {
-        telegram_message_id(chat.telegram_id, self.telegram_id)
+        telegram_message_id(chat.owner, chat.telegram_id, self.telegram_id)
     }
 
     /// This message as the app database saves it, in `chat` (the Signal or local chat
@@ -196,10 +201,12 @@ impl TelegramMessage {
     }
 }
 
-/// The app database's id for Telegram message `message` of Telegram chat `chat`.
+/// The app database's id for Telegram message `message` of Telegram chat `chat`, as
+/// Telegram account `owner` exported it (`_` when the export doesn't say who).
 #[must_use]
-pub fn telegram_message_id(chat: i64, message: i64) -> MessageId {
-    MessageId::new_unchecked(&format!("tg:{chat}:{message}"))
+pub fn telegram_message_id(owner: Option<i64>, chat: i64, message: i64) -> MessageId {
+    let owner = owner.map_or_else(|| "_".to_owned(), |id| id.to_string());
+    MessageId::new_unchecked(&format!("tg:{owner}:{chat}:{message}"))
 }
 
 /// Reads `dir/result.json`.
@@ -363,8 +370,16 @@ fn chat(value: &RawValue, me: Option<i64>) -> Option<TelegramChat> {
         }
     }
     messages.sort_by_key(|m| (m.sent_at_ms, m.telegram_id));
+    // A single chat's export doesn't name us, but our own messages carry our id.
+    let owner = me.or_else(|| {
+        messages
+            .iter()
+            .filter(|m| m.from_me)
+            .find_map(|m| m.sender_id.as_deref()?.strip_prefix("user")?.parse().ok())
+    });
     Some(TelegramChat {
         telegram_id: raw.id,
+        owner,
         kind,
         name: raw.name.unwrap_or_default(),
         messages,

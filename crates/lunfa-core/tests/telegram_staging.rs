@@ -422,7 +422,7 @@ fn a_staged_import_is_saved_listed_and_removed_through_the_core() {
             request_id: RequestId(3),
             account: account.clone(),
             chat: local[0].clone(),
-            message: lunfa_core::telegram::telegram_message_id(9001, 1),
+            message: lunfa_core::telegram::telegram_message_id(Some(9000), 9001, 1),
             emoji: "👍".into(),
             remove: false,
         },

@@ -90,8 +90,11 @@ struct Album {
 struct Tile {
     /// The attachment id.
     key: String,
-    /// `not_downloaded`, `downloading`, `ready` or `failed`.
+    /// `not_downloaded`, `downloading`, `ready`, `failed`, or `not_imported`
+    /// ([`describe_imported`]).
     state: &'static str,
+    /// Why it isn't there, with `not_imported`; else empty.
+    note: String,
     /// The colour to show before the picture arrives (`#rrggbb`), or empty.
     color: String,
     /// The blurhash drawn small, as a `data:` URL (blurhash.rs), or empty: shown over the
@@ -115,6 +118,8 @@ struct FileRow {
     /// The size, and the type for files: `12.4 KB · TXT`.
     detail: String,
     state: &'static str,
+    /// Why it isn't there, with `not_imported`; else empty.
+    note: String,
 }
 
 fn state_name(state: AttachmentState) -> &'static str {
@@ -128,15 +133,60 @@ fn state_name(state: AttachmentState) -> &'static str {
 
 /// The JSON the bubble draws for `attachments`, or empty when there are none.
 pub(crate) fn describe(attachments: &[AttachmentSummary]) -> String {
-    if attachments.is_empty() {
+    media(attachments).map(|m| to_json(&m)).unwrap_or_default()
+}
+
+/// [`describe`] for a message imported from another app (Telegram): a file the import
+/// left out (`Failed` there: too large, or missing from the export) is `not_imported`,
+/// with a note that says why, and nothing offers to load it again.
+pub(crate) fn describe_imported(attachments: &[AttachmentSummary]) -> String {
+    let Some(mut media) = media(attachments) else {
         return String::new();
+    };
+    let sizes = |key: &str| {
+        attachments
+            .iter()
+            .find(|a| a.id.as_str() == key)
+            .map_or(0, |a| a.size_bytes)
+    };
+    let note = |bytes: u64| {
+        if bytes > lunfa_core::TELEGRAM_MEDIA_MAX_BYTES {
+            format!(
+                "Not imported: over {}",
+                size_text(lunfa_core::TELEGRAM_MEDIA_MAX_BYTES)
+            )
+        } else {
+            String::from("Not imported: not in the export")
+        }
+    };
+    for tile in media.album.iter_mut().flat_map(|a| a.tiles.iter_mut()) {
+        if tile.state == "failed" {
+            tile.state = "not_imported";
+            tile.note = note(sizes(&tile.key));
+        }
+    }
+    for row in &mut media.files {
+        if row.state == "failed" {
+            row.state = "not_imported";
+            row.note = note(sizes(&row.key));
+        }
+    }
+    to_json(&media)
+}
+
+fn media(attachments: &[AttachmentSummary]) -> Option<Media> {
+    if attachments.is_empty() {
+        return None;
     }
     let (pictures, others): (Vec<_>, Vec<_>) = attachments.iter().partition(|a| is_picture(a));
-    let media = Media {
+    Some(Media {
         album: album(&pictures),
         files: others.into_iter().map(file_row).collect(),
-    };
-    match serde_json::to_string(&media) {
+    })
+}
+
+fn to_json(media: &Media) -> String {
+    match serde_json::to_string(media) {
         Ok(json) => json,
         Err(error) => {
             tracing::error!(%error, "could not describe attachments");
@@ -206,6 +256,7 @@ fn tile(a: &AttachmentSummary, x: f64, y: f64, w: f64, h: f64) -> Tile {
     Tile {
         key: a.id.as_str().to_owned(),
         state: state_name(a.state),
+        note: String::new(),
         color: a
             .blurhash
             .as_deref()
@@ -324,6 +375,7 @@ fn file_row(attachment: &AttachmentSummary) -> FileRow {
         name,
         detail,
         state: state_name(attachment.state),
+        note: String::new(),
     }
 }
 
@@ -485,6 +537,31 @@ pub(crate) fn picture_url(content_type: &str, data: &str) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_an_import_left_out_says_why_and_offers_nothing_to_load() {
+        let mut big = picture("p1", Some(800), Some(600));
+        big.state = AttachmentState::Failed;
+        big.size_bytes = lunfa_core::TELEGRAM_MEDIA_MAX_BYTES + 1;
+        let mut gone = other("f1", "application/pdf", Some("menu.pdf"), false);
+        gone.state = AttachmentState::Failed;
+        let mut fine = other("f2", "text/plain", Some("a.txt"), false);
+        fine.state = AttachmentState::Ready;
+        let all = [big, gone, fine];
+        let json: serde_json::Value = serde_json::from_str(&describe_imported(&all)).unwrap();
+        let tile = &json["album"]["tiles"][0];
+        assert_eq!(tile["state"], "not_imported");
+        assert_eq!(tile["note"], "Not imported: over 100 MB");
+        assert_eq!(json["files"][0]["state"], "not_imported");
+        assert_eq!(json["files"][0]["note"], "Not imported: not in the export");
+        assert_eq!(json["files"][1]["state"], "ready");
+        assert_eq!(json["files"][1]["note"], "");
+        let plain: serde_json::Value = serde_json::from_str(&describe(&all)).unwrap();
+        assert_eq!(
+            plain["album"]["tiles"][0]["state"], "failed",
+            "Signal's own stay failed"
+        );
+    }
 
     pub(crate) fn picture(id: &str, w: Option<u32>, h: Option<u32>) -> AttachmentSummary {
         AttachmentSummary {

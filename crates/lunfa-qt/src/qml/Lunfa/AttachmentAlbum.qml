@@ -37,8 +37,10 @@ Item {
             readonly property string ident: album.messageKey + "\n" + key
             property string url: ""
             property string problem: ""
+            // Left out of an import (attachments.rs, describe_imported): nothing to load.
+            readonly property bool missing: spec !== null && spec.state === "not_imported"
             readonly property bool failed: url.length === 0
-                && (problem.length > 0 || (spec !== null && spec.state === "failed"))
+                && (missing || problem.length > 0 || (spec !== null && spec.state === "failed"))
 
             x: spec ? Math.round(spec.x * album.width) : 0
             y: spec ? Math.round(spec.y * album.height) : 0
@@ -46,7 +48,7 @@ Item {
             height: spec ? Math.round((spec.y + spec.h) * album.height) - y - (spec.y + spec.h < 0.999 ? album.gap : 0) : 0
 
             function refresh() {
-                if (key.length === 0)
+                if (key.length === 0 || missing)
                     return
                 url = album.media.thumbnail(album.messageKey, key)
                 problem = url.length > 0 ? "" : album.media.problem(album.messageKey, key)
@@ -134,6 +136,7 @@ Item {
                 spacing: 4
 
                 Rectangle {
+                    visible: !tile.missing
                     anchors.horizontalCenter: parent.horizontalCenter
                     width: 36
                     height: 36
@@ -151,7 +154,8 @@ Item {
                 Text {
                     width: parent.width
                     horizontalAlignment: Text.AlignHCenter
-                    text: tile.problem.length > 0 ? tile.problem : qsTr("Couldn't load")
+                    text: tile.missing ? tile.spec.note
+                        : tile.problem.length > 0 ? tile.problem : qsTr("Couldn't load")
                     color: "white"
                     style: Text.Raised
                     styleColor: "#80000000"
@@ -165,15 +169,18 @@ Item {
             Accessible.name: album.sticker
                 ? (tile.failed ? qsTr("Sticker %1, couldn't load: retry").arg(album.fallback)
                                : qsTr("Sticker %1").arg(album.fallback))
+                : tile.missing ? qsTr("Picture, %1").arg(tile.spec.note)
                 : tile.failed ? qsTr("Picture, couldn't load: retry") : qsTr("Open picture")
             Accessible.onPressAction: tileArea.clicked(null)
 
             MouseArea {
                 id: tileArea
                 anchors.fill: parent
-                cursorShape: tile.failed || (tile.url.length > 0 && !album.sticker)
+                cursorShape: !tile.missing && (tile.failed || (tile.url.length > 0 && !album.sticker))
                     ? Qt.PointingHandCursor : Qt.ArrowCursor
                 onClicked: {
+                    if (tile.missing)
+                        return
                     if (tile.failed) {
                         tile.problem = ""
                         album.media.retry(album.messageKey, tile.key)

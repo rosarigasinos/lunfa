@@ -179,7 +179,13 @@ async fn media_bytes(folder: &Path, relative: &Path) -> Option<Vec<u8>> {
         tracing::warn!("Telegram import: a media path leaves the export folder; skipped");
         return None;
     }
+    // Before opening: opening a named pipe for reading blocks until a writer comes, and
+    // an export (a tar, say) can carry one.
+    if !tokio::fs::metadata(&real).await.ok()?.is_file() {
+        return None;
+    }
     let file = tokio::fs::File::open(&real).await.ok()?;
+    // Again on what was opened, in case the path changed in between.
     let meta = file.metadata().await.ok()?;
     if !meta.is_file() || meta.len() > TELEGRAM_MEDIA_MAX_BYTES {
         return None;
@@ -232,6 +238,7 @@ fn chosen(
                 c,
                 TelegramChat {
                     telegram_id,
+                    owner: c.owner,
                     kind: c.kind,
                     name: c.name.clone(),
                     messages: Vec::new(),
@@ -396,7 +403,10 @@ async fn save_staged<B: Backend>(
                     }
                 }
                 let had_file = message.file.is_some();
-                if tx.save_imported(&new, batch, &[data.clone()]).await? {
+                if tx
+                    .save_imported(&new, batch, std::slice::from_ref(&data))
+                    .await?
+                {
                     counts.messages += 1;
                     saved_any = true;
                     match (had_file, data.is_some()) {
