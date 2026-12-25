@@ -38,8 +38,14 @@ impl UiHub {
                 let server = server.map(|s| s.as_str().to_owned()).unwrap_or_default();
                 update!(self.server = server, server_changed);
             }
-            // The window cannot link yet (M1); lunfa-cli can.
-            Event::LinkUrl { .. } | Event::Linked { .. } => {}
+            Event::LinkUrl { for_request, url } => self.link_url(for_request, &url),
+            Event::Linked {
+                request_id,
+                account,
+            } => self.linked(request_id, account),
+            Event::LinkCancelled { request_id } => {
+                self.pending.remove(&request_id);
+            }
             Event::AttachmentData {
                 request_id,
                 account,
@@ -113,6 +119,45 @@ impl UiHub {
             } => self.app_lock_reported(request_id, enabled, locked),
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}
+            // Message requests (#208): the chat_updated or chat_removed push before each
+            // answer redraws the chat.
+            // Blocking takes the person off the read-receipt list (#85): ask for it again.
+            Event::ChatBlocked {
+                request_id,
+                account,
+                ..
+            } => {
+                self.pending.remove(&request_id);
+                self.forget_receipts(&account);
+            }
+            Event::ChatAccepted { request_id, .. }
+            | Event::ChatUnblocked { request_id, .. }
+            | Event::ChatDeleted { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
+            Event::ChatRemoved { account, chat } => self.chat_removed(&account, &chat),
+            Event::ViewOnceOpened {
+                request_id,
+                content_type,
+                data,
+                ..
+            } => self.view_once_opened(request_id, &content_type, &data),
+            // The header follows the chat_updated that came first.
+            Event::ChatTimerSet { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
+            Event::ReadReceipts {
+                request_id,
+                account,
+                signal,
+                people,
+            } => self.receipts_listed(request_id, account, signal, people),
+            Event::ReadReceiptsSet {
+                request_id,
+                account,
+                chat,
+                on,
+            } => self.receipts_set(request_id, account, chat, on),
             Event::Scheduled {
                 request_id,
                 account,
@@ -145,6 +190,47 @@ impl UiHub {
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
+            // The Telegram import screen (#87).
+            Event::TelegramStaged {
+                request_id,
+                account,
+                batch,
+                chats,
+                skipped_messages,
+                skipped_chats,
+            } => {
+                self.pending.remove(&request_id);
+                self.telegram_staged(
+                    request_id,
+                    account,
+                    batch,
+                    chats,
+                    (skipped_messages, skipped_chats),
+                );
+            }
+            Event::TelegramMatchSet {
+                request_id,
+                account,
+                batch,
+                chat,
+            } => {
+                self.pending.remove(&request_id);
+                self.telegram_match_set(&account, &batch, chat);
+            }
+            Event::TelegramImportDiscarded { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
+            Event::TelegramStaging {
+                account,
+                done_bytes,
+                total_bytes,
+            } => self.telegram_reading(&account, done_bytes, total_bytes),
+            Event::SearchResults {
+                request_id,
+                messages,
+                next,
+                ..
+            } => self.search_results(request_id, messages, next),
             Event::Typing {
                 account,
                 chat,
@@ -275,10 +361,13 @@ impl UiHub {
                         .timeline
                         .unread_row()
                         .and_then(|row| i32::try_from(row).ok());
-                    match (place, unread) {
-                        (Some((row, offset)), _) => self.scroll_restore(row, offset),
-                        (None, Some(row)) => self.scroll_to_unread(row),
-                        (None, None) => self.maybe_mark_read(),
+                    // Opened from a search hit (#42): at that message, wherever it is.
+                    let at = self.open_at.take().filter(|(c, _)| c == &chat);
+                    match (at, place, unread) {
+                        (Some((_, at)), _, _) => self.jump_to_message(at.as_str().to_owned()),
+                        (None, Some((row, offset)), _) => self.scroll_restore(row, offset),
+                        (None, None, Some(row)) => self.scroll_to_unread(row),
+                        (None, None, None) => self.maybe_mark_read(),
                     }
                 }
                 Some(Pending::LoadOlder(chat)) => {
@@ -471,6 +560,7 @@ impl UiHub {
                     Some(Pending::LoadAround { .. }) if code == ErrorCode::NotFound => {
                         String::from("That message is no longer in this chat.")
                     }
+                    Some(Pending::ChatAction(action)) => action.failed(&message),
                     // A backend with no schedules: nothing to show, nothing to say.
                     Some(Pending::Schedule) if code == ErrorCode::Unsupported => return,
                     Some(Pending::Schedule) => format!("Scheduling: {message}"),
@@ -510,6 +600,8 @@ impl UiHub {
                         }
                         message
                     }
+                    Some(Pending::ChatTimer) => timer::timer_failure_text(code, &message),
+                    Some(Pending::ViewOnce) => view_once::failure_text(code, &message),
                     Some(Pending::Save { name, .. }) => match code {
                         ErrorCode::TooLarge => format!(
                             "Can't save {name} yet: Lunfa saves files of up to 16 MB for now."
@@ -529,9 +621,40 @@ impl UiHub {
                         self.lock_failed(true, code, &message);
                         return;
                     }
+                    // The list says "no messages found"; a bad query isn't worth a bar.
+                    Some(Pending::Search) => {
+                        tracing::debug!(?code, "search failed");
+                        self.search_failed(request_id);
+                        return;
+                    }
+                    // The link dialog says so, with Try again.
+                    Some(Pending::Link) => {
+                        self.link_failed(code, &message);
+                        return;
+                    }
+                    // The person cancelled it: the dialog is already closed.
+                    Some(Pending::LinkCancelling | Pending::CancelLink) => {
+                        tracing::debug!(?code, "cancelled link answered");
+                        return;
+                    }
+                    Some(Pending::SetReceipts) => super::receipts::failure_text(code, &message),
+                    // No list from this backend: the switch and note stay hidden.
+                    Some(Pending::GetReceipts) => {
+                        tracing::debug!(?code, "get_read_receipts failed");
+                        return;
+                    }
                     Some(Pending::LockNow) => {
                         self.lock_now_failed();
                         message
+                    }
+                    Some(
+                        pending @ (Pending::TelegramStage
+                        | Pending::TelegramGet
+                        | Pending::TelegramMatch
+                        | Pending::TelegramDiscard),
+                    ) => {
+                        self.telegram_failed(&pending, code, &message);
+                        return;
                     }
                     // The tile or the viewer says so, where it happened: no error bar.
                     Some(Pending::Attachment { key, variant }) => {

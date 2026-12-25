@@ -129,6 +129,10 @@ pub struct NewExtras {
     /// A disappearing message's timer, in seconds (#38). Ours start at once; someone
     /// else's when the chat is read up to them ([`AppDb::mark_read`]).
     pub expire_timer_s: Option<u32>,
+    /// View-once media (#38).
+    pub view_once: bool,
+    /// View-once media already opened, or ours: saved without its attachments.
+    pub viewed: bool,
 }
 
 /// The message a [`NewMessage`] replies to, as the reply describes it.
@@ -354,6 +358,74 @@ impl AppDb {
     pub async fn set_muted(&self, chat: &ChatId, until_ms: Option<u64>) -> Result<bool, DbError> {
         let mut conn = self.pool.acquire().await?;
         set_muted(&mut conn, chat, until_ms).await
+    }
+
+    /// Keeps `chat`'s disappearing-message timer (#38), `None` for off, at Signal's
+    /// timer `version`. An older version than the one kept changes nothing. Returns
+    /// whether the timer changed.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::NotFound`] if the chat is not saved; [`DbError::Sql`] if the database
+    /// cannot be written.
+    pub async fn set_chat_timer(
+        &self,
+        chat: &ChatId,
+        timer_s: Option<u32>,
+        version: u32,
+    ) -> Result<bool, DbError> {
+        let mut conn = self.pool.acquire().await?;
+        set_chat_timer(&mut conn, chat, timer_s, version).await
+    }
+
+    /// `chat`'s disappearing-message timer and its version (see
+    /// [`AppDb::set_chat_timer`]); `None` if the chat is not saved.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read.
+    pub async fn chat_timer(&self, chat: &ChatId) -> Result<Option<(Option<u32>, u32)>, DbError> {
+        let row: Option<(Option<i64>, i64)> =
+            sqlx::query_as("SELECT expire_timer_s, expire_timer_version FROM chats WHERE id = ?")
+                .bind(chat.as_str())
+                .fetch_optional(&self.pool)
+                .await?;
+        row.map(|(timer, version)| {
+            let timer = timer
+                .map(|t| u32::try_from(t).map_err(|_| DbError::Invalid("chats.expire_timer_s")))
+                .transpose()?;
+            let version = u32::try_from(version)
+                .map_err(|_| DbError::Invalid("chats.expire_timer_version"))?;
+            Ok((timer, version))
+        })
+        .transpose()
+    }
+
+    /// Marks view-once media viewed (#38) and deletes its attachments, pointers and all:
+    /// it can't be opened again. Returns false if it is unknown, not view-once or already
+    /// viewed.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written.
+    pub async fn mark_viewed(&self, message: &MessageId) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let seq: Option<i64> = sqlx::query_scalar(
+            "UPDATE messages SET viewed = 1 \
+             WHERE id = ? AND view_once = 1 AND viewed = 0 RETURNING seq",
+        )
+        .bind(message.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(seq) = seq else {
+            return Ok(false);
+        };
+        sqlx::query("DELETE FROM attachments WHERE message = ?")
+            .bind(seq)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Keeps `text` as `chat`'s unsent draft, or clears it with `None` or an empty text.
@@ -780,7 +852,42 @@ impl AppDb {
             .bind(now.saturating_sub(max_age))
             .execute(&self.pool)
             .await?;
-        Ok(done.rows_affected())
+        let views = sqlx::query("DELETE FROM early_views WHERE received_at_ms < ?")
+            .bind(now.saturating_sub(max_age))
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected().saturating_add(views.rows_affected()))
+    }
+
+    /// Remembers that another of our devices opened view-once media we don't have yet
+    /// (#38): the "opened" sync came before the message.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written.
+    pub async fn note_early_view(&self, message: &MessageId, now_ms: u64) -> Result<(), DbError> {
+        sqlx::query(
+            "INSERT INTO early_views (target, received_at_ms) VALUES (?, ?) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(message.as_str())
+        .bind(to_i64(now_ms, "now_ms")?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Whether `message` was opened on another device before it arrived, forgetting it.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written.
+    pub async fn take_early_view(&self, message: &MessageId) -> Result<bool, DbError> {
+        let done = sqlx::query("DELETE FROM early_views WHERE target = ?")
+            .bind(message.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
     }
 
     /// Removes `message` from this device for good: we deleted it for ourselves, here or on
@@ -805,6 +912,32 @@ impl AppDb {
             .await?;
         tx.commit().await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    /// [`AppDb::remove_message`] for many messages at once, in one transaction: a chat
+    /// deleted on another device can name thousands. Returns the ones that were there.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written; nothing is removed then.
+    pub async fn remove_messages(&self, messages: &[MessageId]) -> Result<Vec<MessageId>, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let mut removed = Vec::new();
+        for message in messages {
+            let done = sqlx::query("DELETE FROM messages WHERE id = ?")
+                .bind(message.as_str())
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM pending_changes WHERE target = ?")
+                .bind(message.as_str())
+                .execute(&mut *tx)
+                .await?;
+            if done.rows_affected() > 0 {
+                removed.push(message.clone());
+            }
+        }
+        tx.commit().await?;
+        Ok(removed)
     }
 
     /// Rewrites a call's line once its outcome is known, as "Missed voice call" (#32).
@@ -911,6 +1044,35 @@ async fn save_chat(conn: &mut SqliteConnection, chat: &NewChat) -> Result<(), Db
     Ok(())
 }
 
+/// [`AppDb::set_chat_timer`] on one connection.
+async fn set_chat_timer(
+    conn: &mut SqliteConnection,
+    chat: &ChatId,
+    timer_s: Option<u32>,
+    version: u32,
+) -> Result<bool, DbError> {
+    let timer = timer_s.filter(|t| *t > 0).map(i64::from);
+    let old: Option<(Option<i64>, i64)> =
+        sqlx::query_as("SELECT expire_timer_s, expire_timer_version FROM chats WHERE id = ?")
+            .bind(chat.as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((old_timer, old_version)) = old else {
+        return Err(DbError::NotFound("chat"));
+    };
+    let version = i64::from(version);
+    if version < old_version {
+        return Ok(false);
+    }
+    sqlx::query("UPDATE chats SET expire_timer_s = ?, expire_timer_version = ? WHERE id = ?")
+        .bind(timer)
+        .bind(version)
+        .bind(chat.as_str())
+        .execute(&mut *conn)
+        .await?;
+    Ok(old_timer != timer)
+}
+
 /// [`AppDb::set_muted`] on one connection.
 async fn set_muted(
     conn: &mut SqliteConnection,
@@ -984,7 +1146,9 @@ async fn save_message(conn: &mut SqliteConnection, message: &NewMessage) -> Resu
             .bind(message.status.map(status_str))
             .fetch_one(&mut *tx)
             .await?;
-            insert_attachments(&mut tx, seq, &message.attachments).await?;
+            if !message.extras.viewed {
+                insert_attachments(&mut tx, seq, &message.attachments).await?;
+            }
             write_extras(&mut tx, seq, &message.extras).await?;
             apply_pending(&mut tx, seq, &message.id, &message.author).await?;
             Saved::Inserted
@@ -1012,11 +1176,14 @@ async fn save_message(conn: &mut SqliteConnection, message: &NewMessage) -> Resu
             .bind(seq)
             .execute(&mut *tx)
             .await?;
-            // A deleted message takes no attachments back either.
+            // A deleted message takes no attachments back either, nor viewed view-once
+            // media.
             let has_attachments: bool = sqlx::query_scalar(
-                "SELECT deleted OR EXISTS (SELECT 1 FROM attachments WHERE message = seq) \
+                "SELECT deleted OR viewed OR ? \
+                     OR EXISTS (SELECT 1 FROM attachments WHERE message = seq) \
                  FROM messages WHERE seq = ?",
             )
+            .bind(message.extras.viewed)
             .bind(seq)
             .fetch_one(&mut *tx)
             .await?;
@@ -1113,6 +1280,20 @@ impl Batch {
         set_muted(&mut self.tx, chat, until_ms).await
     }
 
+    /// [`AppDb::set_chat_timer`] inside the batch.
+    ///
+    /// # Errors
+    ///
+    /// As [`AppDb::set_chat_timer`].
+    pub async fn set_chat_timer(
+        &mut self,
+        chat: &ChatId,
+        timer_s: Option<u32>,
+        version: u32,
+    ) -> Result<bool, DbError> {
+        set_chat_timer(&mut self.tx, chat, timer_s, version).await
+    }
+
     /// [`AppDb::save_recipient`], in this batch.
     ///
     /// # Errors
@@ -1120,6 +1301,11 @@ impl Batch {
     /// As [`AppDb::save_recipient`].
     pub async fn save_recipient(&mut self, id: &RecipientId, name: &str) -> Result<(), DbError> {
         save_recipient(&mut self.tx, id, name).await
+    }
+
+    /// The batch's connection, for the other `db` modules' writes.
+    pub(super) fn conn(&mut self) -> &mut sqlx::SqliteConnection {
+        &mut self.tx
     }
 
     /// [`AppDb::save_message`], in this batch.
@@ -1323,6 +1509,22 @@ async fn write_extras(
         .bind(seq)
         .execute(&mut **tx)
         .await?;
+    if extras.kind == MessageKind::TimerChange {
+        // The new timer, not one of its own.
+        sqlx::query("UPDATE messages SET timer_notice_s = ? WHERE seq = ?")
+            .bind(i64::from(extras.expire_timer_s.unwrap_or(0)))
+            .bind(seq)
+            .execute(&mut **tx)
+            .await?;
+        return Ok(());
+    }
+    if extras.view_once || extras.viewed {
+        sqlx::query("UPDATE messages SET view_once = 1, viewed = ? WHERE seq = ?")
+            .bind(extras.viewed)
+            .bind(seq)
+            .execute(&mut **tx)
+            .await?;
+    }
     if let Some(quote) = &extras.quote {
         set_quote(tx, seq, quote).await?;
     }
@@ -1381,8 +1583,22 @@ async fn fill_extras(
     .bind(seq)
     .fetch_one(&mut **tx)
     .await?;
-    if deleted {
+    if deleted || extras.kind == MessageKind::TimerChange {
         return Ok(());
+    }
+    if extras.view_once || extras.viewed {
+        // Only ever adds: once viewed, it stays viewed.
+        sqlx::query("UPDATE messages SET view_once = 1, viewed = max(viewed, ?) WHERE seq = ?")
+            .bind(extras.viewed)
+            .bind(seq)
+            .execute(&mut **tx)
+            .await?;
+        if extras.viewed {
+            sqlx::query("DELETE FROM attachments WHERE message = ?")
+                .bind(seq)
+                .execute(&mut **tx)
+                .await?;
+        }
     }
     if kind == message_kind_str(MessageKind::Text) && extras.kind != MessageKind::Text {
         sqlx::query("UPDATE messages SET kind = ? WHERE seq = ?")
@@ -1475,7 +1691,8 @@ pub(super) fn message_kind_str(kind: MessageKind) -> &'static str {
     match kind {
         MessageKind::Text => "text",
         MessageKind::Sticker => "sticker",
-        MessageKind::GroupUpdate => "group_update",
+        // A timer notice is a group change row with `timer_notice_s` (schema 10).
+        MessageKind::GroupUpdate | MessageKind::TimerChange => "group_update",
         MessageKind::Call => "call",
         MessageKind::StoryReply => "story_reply",
     }

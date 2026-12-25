@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::{Command, ErrorCode, Event, TEXT_MAX_CHARS};
-use crate::backend::Backend;
+use crate::api::{Command, ErrorCode, Event, SEND_FILES_MAX, TEXT_MAX_CHARS};
+use crate::backend::{Backend, OutgoingFile};
 use crate::chat::{ChatId, MessageId, ScheduleId};
 use crate::db::{AppDb, DbError};
 use crate::engine::dispatch;
@@ -45,6 +45,31 @@ pub enum ScheduleState {
     },
 }
 
+/// One file of a scheduled send, as lists show it. Its bytes are kept apart (in the
+/// account's app database) and never travel in events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledFile {
+    /// Its name, without its folder.
+    pub name: String,
+    /// Its MIME type.
+    pub content_type: String,
+    /// Its size.
+    pub size_bytes: u64,
+}
+
+impl ScheduledFile {
+    pub(crate) fn of(file: &OutgoingFile) -> Self {
+        Self {
+            name: file.file_name.clone(),
+            content_type: file.content_type.clone(),
+            size_bytes: u64::try_from(file.data.len()).unwrap_or(u64::MAX),
+        }
+    }
+}
+
+/// All of one account's scheduled files together may take at most this much.
+pub const SCHEDULED_FILES_MAX_BYTES: u64 = 500 * 1024 * 1024;
+
 /// A message waiting to be sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledSend {
@@ -52,8 +77,11 @@ pub struct ScheduledSend {
     pub id: ScheduleId,
     /// Where it goes.
     pub chat: ChatId,
-    /// The text.
+    /// The text; with files, their caption (may be empty).
     pub text: String,
+    /// Its files, if any: sent as [`Command::SendFiles`] sends them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<ScheduledFile>,
     /// The message it replies to, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote: Option<MessageId>,
@@ -72,6 +100,8 @@ pub(crate) struct Scheduler {
     loaded: BTreeSet<AccountId>,
     /// For new ids within a millisecond.
     counter: u64,
+    /// Files of schedules kept in memory only ([`Store::Memory`]).
+    memory_files: BTreeMap<ScheduleId, Vec<OutgoingFile>>,
 }
 
 impl Scheduler {
@@ -116,9 +146,22 @@ impl Scheduler {
     }
 
     pub(crate) fn remove(&mut self, account: &AccountId, id: &ScheduleId) -> Option<ScheduledSend> {
+        self.memory_files.remove(id);
         let list = self.by_account.get_mut(account)?;
         let at = list.iter().position(|s| &s.id == id)?;
         Some(list.remove(at))
+    }
+
+    /// Takes out `account`'s schedules for `chat`, returning them.
+    pub(crate) fn take_chat(&mut self, account: &AccountId, chat: &ChatId) -> Vec<ScheduledSend> {
+        let Some(list) = self.by_account.get_mut(account) else {
+            return Vec::new();
+        };
+        let (gone, kept) = std::mem::take(list)
+            .into_iter()
+            .partition(|s| &s.chat == chat);
+        *list = kept;
+        gone
     }
 
     /// The soonest waiting send of any account.
@@ -145,6 +188,56 @@ pub(crate) enum Store<'a> {
 }
 
 impl Store<'_> {
+    /// Saves a new schedule with its files, all or nothing.
+    async fn add(
+        &self,
+        scheduler: &mut Scheduler,
+        send: &ScheduledSend,
+        files: Vec<OutgoingFile>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Db(db) => db
+                .add_scheduled_send(send, &files)
+                .await
+                .map_err(|err| format!("could not save the schedule: {err}")),
+            Self::Memory => {
+                if !files.is_empty() {
+                    scheduler.memory_files.insert(send.id.clone(), files);
+                }
+                Ok(())
+            }
+            Self::NotOpen => Err(NOT_OPEN.to_owned()),
+        }
+    }
+
+    /// The files of `send`, read back to send them.
+    async fn files(
+        &self,
+        scheduler: &Scheduler,
+        send: &ScheduledSend,
+    ) -> Result<Vec<OutgoingFile>, String> {
+        if send.files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let files = match self {
+            Self::Db(db) => db
+                .scheduled_files(&send.id)
+                .await
+                .map_err(|err| format!("could not read the scheduled files: {err}"))?,
+            Self::Memory => scheduler
+                .memory_files
+                .get(&send.id)
+                .cloned()
+                .unwrap_or_default(),
+            Self::NotOpen => return Err(NOT_OPEN.to_owned()),
+        };
+        if files.len() == send.files.len() {
+            Ok(files)
+        } else {
+            Err("the scheduled files are missing".to_owned())
+        }
+    }
+
     async fn save(&self, send: &ScheduledSend) -> Result<(), String> {
         match self {
             Self::Db(db) => db
@@ -220,10 +313,30 @@ pub(crate) async fn handle<B: Backend>(
             text,
             quote,
             send_at_ms,
+            files,
             ..
         } => {
+            if files.len() > SEND_FILES_MAX {
+                return error(
+                    ErrorCode::InvalidCommand,
+                    format!("schedule at most {SEND_FILES_MAX} files at once"),
+                );
+            }
+            // With files, the text is their caption, and a caption of only spaces is none.
+            let text = if !files.is_empty() && text.trim().is_empty() {
+                String::new()
+            } else {
+                text
+            };
             if let Some(refused) = check(
-                backend, allow, request_id, &account, &chat, &text, send_at_ms,
+                backend,
+                allow,
+                request_id,
+                &account,
+                &chat,
+                &text,
+                !files.is_empty(),
+                send_at_ms,
             )
             .await
             {
@@ -235,15 +348,49 @@ pub(crate) async fn handle<B: Backend>(
                     format!("at most {SCHEDULED_MAX} sends can wait at once"),
                 );
             }
+            // Read now, not when due: the bytes are kept encrypted, and an original moved
+            // or changed later changes nothing.
+            let read = if files.is_empty() {
+                Vec::new()
+            } else {
+                match tokio::task::spawn_blocking(move || crate::engine::read_files(&files)).await {
+                    Ok(Ok(read)) => read,
+                    Ok(Err((code, message))) => return error(code, message),
+                    Err(err) => {
+                        return error(
+                            ErrorCode::Backend,
+                            format!("reading the files stopped: {err}"),
+                        );
+                    }
+                }
+            };
+            let listed: Vec<ScheduledFile> = read.iter().map(ScheduledFile::of).collect();
+            let kept: u64 = scheduler
+                .list(&account)
+                .iter()
+                .flat_map(|s| &s.files)
+                .chain(&listed)
+                .map(|f| f.size_bytes)
+                .fold(0, u64::saturating_add);
+            if kept > SCHEDULED_FILES_MAX_BYTES {
+                return error(
+                    ErrorCode::TooLarge,
+                    format!(
+                        "an account's scheduled files may take at most {} MiB together",
+                        SCHEDULED_FILES_MAX_BYTES / (1024 * 1024)
+                    ),
+                );
+            }
             let send = ScheduledSend {
                 id: scheduler.new_id(now_ms()),
                 chat,
                 text,
+                files: listed,
                 quote,
                 send_at_ms,
                 state: ScheduleState::Waiting,
             };
-            if let Err(message) = store.save(&send).await {
+            if let Err(message) = store.add(scheduler, &send, read).await {
                 return error(ErrorCode::Backend, message);
             }
             tracing::info!(%account, "scheduled a send");
@@ -274,8 +421,20 @@ pub(crate) async fn handle<B: Backend>(
             let Some(old) = scheduler.get(&account, &id).cloned() else {
                 return error(ErrorCode::NotFound, format!("no scheduled send {id}"));
             };
+            let text = if !old.files.is_empty() && text.trim().is_empty() {
+                String::new()
+            } else {
+                text
+            };
             if let Some(refused) = check(
-                backend, allow, request_id, &account, &old.chat, &text, send_at_ms,
+                backend,
+                allow,
+                request_id,
+                &account,
+                &old.chat,
+                &text,
+                !old.files.is_empty(),
+                send_at_ms,
             )
             .await
             {
@@ -301,7 +460,10 @@ pub(crate) async fn handle<B: Backend>(
             let Some(send) = scheduler.get(&account, &id).cloned() else {
                 return error(ErrorCode::NotFound, format!("no scheduled send {id}"));
             };
-            let answer = send_one(backend, allow, &store, request_id, &account, &send).await;
+            let answer = send_one(
+                backend, allow, scheduler, &store, request_id, &account, &send,
+            )
+            .await;
             settle(scheduler, &store, &account, send, &answer, pushed).await;
             answer
         }
@@ -331,6 +493,26 @@ pub(crate) async fn handle<B: Backend>(
 
 /// Sends a scheduled send that came due, or marks it missed if it is too late: the
 /// events to push.
+/// Drops `chat`'s schedules once the chat is gone from this device (#208): they would
+/// bring it back when sent. Failures are logged; the schedule is dropped from memory
+/// either way, so it never fires this run.
+pub(crate) async fn drop_chat(
+    scheduler: &mut Scheduler,
+    store: &Store<'_>,
+    account: &AccountId,
+    chat: &ChatId,
+) {
+    let gone = scheduler.take_chat(account, chat);
+    for send in &gone {
+        if let Err(error) = store.remove(&send.id).await {
+            tracing::warn!(%account, %error, "could not delete a removed chat's scheduled send");
+        }
+    }
+    if !gone.is_empty() {
+        tracing::info!(%account, dropped = gone.len(), "dropped a removed chat's scheduled sends");
+    }
+}
+
 pub(crate) async fn fire<B: Backend>(
     backend: &B,
     allow: &SendAllowList,
@@ -350,7 +532,16 @@ pub(crate) async fn fire<B: Backend>(
         keep(scheduler, &store, account, send, &mut pushed).await;
         return pushed;
     }
-    let answer = send_one(backend, allow, &store, RequestId(0), account, &send).await;
+    let answer = send_one(
+        backend,
+        allow,
+        scheduler,
+        &store,
+        RequestId(0),
+        account,
+        &send,
+    )
+    .await;
     let id = send.id.clone();
     settle(scheduler, &store, account, send, &answer, &mut pushed).await;
     if let Event::MessageSent { message, .. } = answer {
@@ -364,16 +555,28 @@ pub(crate) async fn fire<B: Backend>(
     pushed
 }
 
-/// Sends `send`'s text through the core's usual path: the same checks, the allow-list
-/// included, as [`Command::SendText`].
+/// Sends `send` through the core's usual path: the same checks, the allow-list
+/// included, as [`Command::SendText`], or as [`Command::SendFiles`] with its files.
 async fn send_one<B: Backend>(
     backend: &B,
     allow: &SendAllowList,
+    scheduler: &Scheduler,
     store: &Store<'_>,
     request_id: RequestId,
     account: &AccountId,
     send: &ScheduledSend,
 ) -> Event {
+    // Read before anything is marked: a send whose files can't be read is not cut off.
+    let files = match store.files(scheduler, send).await {
+        Ok(files) => files,
+        Err(message) => {
+            return Event::Error {
+                request_id: Some(request_id),
+                code: ErrorCode::Unavailable,
+                message: format!("{message}; nothing was sent"),
+            };
+        }
+    };
     // Written first, so a send cut off by a quit or a crash is never sent twice.
     // Not `Backend`: nothing went out, so the failure must not say it may have.
     if let Err(message) = store.mark_sending(&send.id).await {
@@ -382,6 +585,19 @@ async fn send_one<B: Backend>(
             code: ErrorCode::Unavailable,
             message: format!("{message}; nothing was sent"),
         };
+    }
+    if !files.is_empty() {
+        return crate::engine::send_read_files(
+            backend,
+            allow,
+            request_id,
+            account.clone(),
+            send.chat.clone(),
+            send.text.clone(),
+            files,
+            send.quote.clone(),
+        )
+        .await;
     }
     let command = Command::SendText {
         request_id,
@@ -476,8 +692,13 @@ async fn check_account<B: Backend>(
     }
 }
 
-/// The checks a new or changed schedule passes: the account, the text and the
-/// allow-list as for [`Command::SendText`], and a time far enough ahead.
+/// The checks a new or changed schedule passes: the account, the text (a caption,
+/// which may be empty, if it has files) and the allow-list as for [`Command::SendText`],
+/// and a time far enough ahead.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call per command; a struct would only rename them"
+)]
 async fn check<B: Backend>(
     backend: &B,
     allow: &SendAllowList,
@@ -485,6 +706,7 @@ async fn check<B: Backend>(
     account: &AccountId,
     chat: &ChatId,
     text: &str,
+    has_files: bool,
     send_at_ms: u64,
 ) -> Option<Event> {
     let invalid = |message: String| {
@@ -494,7 +716,11 @@ async fn check<B: Backend>(
             message,
         })
     };
-    if text.trim().is_empty() || text.chars().count() > TEXT_MAX_CHARS {
+    if has_files {
+        if text.chars().count() > TEXT_MAX_CHARS {
+            return invalid(format!("a caption has at most {TEXT_MAX_CHARS} characters"));
+        }
+    } else if text.trim().is_empty() || text.chars().count() > TEXT_MAX_CHARS {
         return invalid(format!(
             "text must be 1 to {TEXT_MAX_CHARS} characters, not only spaces"
         ));
@@ -505,7 +731,9 @@ async fn check<B: Backend>(
             SCHEDULE_MIN_AHEAD_MS / 1000
         ));
     }
-    if let Some(refused) = crate::engine::check_allowed(backend, allow, request_id, account, chat) {
+    if let Some(refused) =
+        crate::engine::check_allowed(backend, allow, request_id, account, chat).await
+    {
         return Some(refused);
     }
     check_account(backend, request_id, account).await
@@ -529,6 +757,7 @@ mod tests {
             id: ScheduleId::try_from(id).unwrap(),
             chat: ChatId::try_from("chat-ana").unwrap(),
             text: "feliz cumple".into(),
+            files: Vec::new(),
             quote: None,
             send_at_ms: at,
             state,

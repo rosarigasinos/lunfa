@@ -74,6 +74,11 @@ Rectangle {
     readonly property bool hasFiles: pickedFiles.length > 0
     signal attachRequested()
     signal fileRemoved(int index)
+    // View-once (#38): the picked photo or video goes once, and whether it may (one photo
+    // or video in a one-to-one chat; hub.rs pickedOnce, pickedOnceAllowed).
+    property bool pickedOnce: false
+    property bool pickedOnceAllowed: false
+    signal viewOnceToggled(bool on)
     // Shows a chat's saved draft.
     function restore(text, cursor) {
         field.text = text
@@ -247,6 +252,50 @@ Rectangle {
                     }
                 }
             }
+
+            // ① View once: the other person can open it once; we can't open it at all.
+            Rectangle {
+                id: onceChip
+                // Clicked: the tooltip stays away until the pointer leaves (it covered the
+                // error bar's text; QA on #222).
+                property bool clicked: false
+                visible: composer.pickedOnceAllowed
+                width: onceLabel.implicitWidth + 20
+                height: 28
+                radius: 14
+                color: composer.pickedOnce ? Theme.accentFill : Theme.field
+                Accessible.role: Accessible.CheckBox
+                Accessible.name: qsTr("View once")
+                Accessible.checkable: true
+                Accessible.checked: composer.pickedOnce
+                Accessible.onPressAction: composer.viewOnceToggled(!composer.pickedOnce)
+                Accessible.onToggleAction: composer.viewOnceToggled(!composer.pickedOnce)
+
+                Text {
+                    id: onceLabel
+                    anchors.centerIn: parent
+                    text: qsTr("① View once")
+                    color: composer.pickedOnce ? "white" : Theme.text
+                    font.pixelSize: Theme.fontSmall
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        onceChip.clicked = true
+                        composer.viewOnceToggled(!composer.pickedOnce)
+                    }
+                }
+                ToolTip.visible: onceHover.hovered && !onceChip.clicked
+                ToolTip.delay: 600
+                ToolTip.text: composer.pickedOnce
+                    ? qsTr("They can open it once. You can't open it after sending.")
+                    : qsTr("Send it so it can be opened only once")
+                HoverHandler {
+                    id: onceHover
+                    onHoveredChanged: if (!hovered) onceChip.clicked = false
+                }
+            }
         }
     }
 
@@ -282,7 +331,8 @@ Rectangle {
 
         TextArea {
             id: field
-            placeholderText: composer.hasFiles && !composer.editing ? qsTr("Add a caption") : qsTr("Message")
+            placeholderText: composer.pickedOnce && !composer.editing ? qsTr("View-once goes without a caption")
+                : composer.hasFiles && !composer.editing ? qsTr("Add a caption") : qsTr("Message")
             Accessible.name: composer.editing ? qsTr("Edit message")
                 : composer.replying ? qsTr("Reply to %1").arg(composer.replyingName) : qsTr("Message")
             placeholderTextColor: Theme.secondary
@@ -355,8 +405,12 @@ Rectangle {
 
         Menu {
             id: sendMenu
+            // A view-once photo can't wait for later (hub/schedule.rs says why): say so
+            // here, before a time is picked for nothing.
             MenuItem {
-                text: qsTr("Schedule message…")
+                text: composer.pickedOnce ? qsTr("Schedule message… (not with view-once)")
+                                          : qsTr("Schedule message…")
+                enabled: !composer.pickedOnce
                 onTriggered: composer.scheduleRequested(field.text)
             }
         }
