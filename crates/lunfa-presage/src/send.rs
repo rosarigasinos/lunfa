@@ -332,7 +332,7 @@ impl PresageBackend {
             &live,
             &to,
             chat,
-            convert::preview(text),
+            convert::preview(&lunfa_core::chat::with_mention_names(text, &tagged.shown)),
             sent_at_ms,
         )
         .await;
@@ -482,7 +482,7 @@ impl PresageBackend {
             &live,
             &to,
             chat,
-            convert::preview(text),
+            convert::preview(&lunfa_core::chat::with_mention_names(text, &tagged.shown)),
             sent_at_ms,
         )
         .await;

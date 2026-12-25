@@ -205,6 +205,18 @@ fn a_group_lists_its_members_and_a_text_mentions_one() {
         panic!("one mention");
     };
     assert_eq!(mention.name, "Martín");
+    let Event::Chats { chats, .. } = run(
+        &backend,
+        json!({"type": "list_chats", "request_id": 3, "account": DEMO_ACCOUNT}),
+    ) else {
+        panic!("no chats");
+    };
+    let row = chats.iter().find(|c| c.id.as_str() == OPEN_GROUP).unwrap();
+    assert_eq!(
+        row.last_message_preview.as_deref(),
+        Some("@Martín ¿traés carbón?"),
+        "the chat list names whom it mentions"
+    );
     assert_eq!(
         mention.recipient.as_ref().map(ToString::to_string),
         Some(martin)

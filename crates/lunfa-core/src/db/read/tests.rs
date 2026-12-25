@@ -849,3 +849,47 @@ async fn pages_from_a_message_walk_forward_oldest_first() {
     assert!(matches!(err, DbError::NotFound("message")), "{err:?}");
     db.close().await;
 }
+
+#[tokio::test]
+async fn the_chat_list_and_quotes_name_whom_a_message_mentions() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    group_with_names(&db).await;
+    let mut asks = text("group:asado", "aci:ana", 10, "Che \u{FFFC} traé hielo");
+    asks.extras.mentions = vec![mention(4, "aci:beto")];
+    db.save_message(&asks).await.unwrap();
+    let chats = db.chats().await.unwrap();
+    let group = chats
+        .iter()
+        .find(|c| c.id.as_str() == "group:asado")
+        .unwrap();
+    assert_eq!(
+        group.last_message_preview.as_deref(),
+        Some("Che @Beto traé hielo")
+    );
+
+    // A reply quotes it with the name; one quoting a message we don't have drops the mark.
+    let mut reply = text("group:asado", "aci:beto", 20, "dale");
+    reply.extras.quote = Some(NewQuote {
+        author: Some(r("aci:ana")),
+        sent_at_ms: 10,
+        text: "Che \u{FFFC} traé hielo".into(),
+        has_attachments: false,
+    });
+    let mut lost = text("group:asado", "aci:beto", 30, "¿qué?");
+    lost.extras.quote = Some(NewQuote {
+        author: Some(r("aci:ana")),
+        sent_at_ms: 1,
+        text: "\u{FFFC} vení".into(),
+        has_attachments: false,
+    });
+    db.save_message(&reply).await.unwrap();
+    db.save_message(&lost).await.unwrap();
+    let quotes: Vec<String> = page(&db)
+        .await
+        .into_iter()
+        .filter_map(|m| m.extras.quote.map(|q| q.text))
+        .collect();
+    assert_eq!(quotes, ["Che @Beto traé hielo", " vení"]);
+    db.close().await;
+}
