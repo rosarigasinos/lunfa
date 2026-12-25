@@ -231,6 +231,7 @@ async fn send(
         mentions: Vec::new(),
         attachments: raw,
         expire_timer_s: message.extras.expire_timer_s,
+        group_call: None,
     })
 }
 
@@ -265,6 +266,7 @@ fn text_of(
             })
             .collect(),
         expire_timer_s: None,
+        group_call: None,
     }
 }
 

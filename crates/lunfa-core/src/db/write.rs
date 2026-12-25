@@ -826,6 +826,50 @@ impl AppDb {
         .await?;
         Ok(done.rows_affected() > 0)
     }
+
+    /// The row of the group call with era `era` in `chat`, if one was claimed (#32).
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read.
+    pub async fn group_call(&self, chat: &ChatId, era: &str) -> Result<Option<MessageId>, DbError> {
+        let id: Option<String> =
+            sqlx::query_scalar("SELECT message FROM group_calls WHERE chat = ? AND era = ?")
+                .bind(chat.as_str())
+                .bind(era)
+                .fetch_optional(&self.pool)
+                .await?;
+        id.map(|id| {
+            MessageId::try_from(id).map_err(|_| super::read::corrupt("group_calls.message"))
+        })
+        .transpose()
+    }
+
+    /// Makes `message` the row of the group call with era `era` in `chat`, unless another
+    /// message is already (#32): everyone who joins a call sends an update for it, and
+    /// only the first one seen is shown. Returns whether `message` is the call's row, so
+    /// claiming the same message again is harmless. `chat` must be saved.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written.
+    pub async fn claim_group_call(
+        &self,
+        chat: &ChatId,
+        era: &str,
+        message: &MessageId,
+    ) -> Result<bool, DbError> {
+        sqlx::query(
+            "INSERT INTO group_calls (chat, era, message) VALUES (?, ?, ?) \
+             ON CONFLICT (chat, era) DO NOTHING",
+        )
+        .bind(chat.as_str())
+        .bind(era)
+        .bind(message.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(self.group_call(chat, era).await?.as_ref() == Some(message))
+    }
 }
 
 /// Keeps a reaction (or removal) for `message` if the message is not saved yet.

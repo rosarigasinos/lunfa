@@ -1898,7 +1898,7 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
             });
             m.extras.reactions = vec![reaction("🍷", None, ago(199))];
         })
-        .event(MessageKind::Call, "Missed group voice call", ago(120))
+        .event(MessageKind::Call, "Martín started a group call", ago(120))
         .say(Some("Ana"), "Yo llevo ensalada y postre", ago(30))
         .with(|m| m.extras.edited_at_ms = Some(ago(29)))
         .say(Some("Martín"), "", ago(27))

@@ -805,6 +805,16 @@ async fn save_text(
         let name = names.of(store, &text.author).await;
         db.save_recipient(&author, &name).await.map_err(db_failed)?;
     }
+    // Only the first update seen for a group call makes its row.
+    if let Some(era) = &text.group_call
+        && !db
+            .claim_group_call(&chat, era, &id)
+            .await
+            .map_err(db_failed)?
+    {
+        return Ok(None);
+    }
+    let body = history::line_text(store, text).await;
     let saved = db
         .save_message(&NewMessage {
             id,
@@ -814,7 +824,7 @@ async fn save_text(
             sent_at_ms: text.sent_at_ms,
             // presage's store doesn't keep when it arrived.
             received_at_ms: text.sent_at_ms,
-            body: Some(text.body.clone()).filter(|b| !b.is_empty()),
+            body: Some(body).filter(|b| !b.is_empty()),
             // No receipts in presage's store yet: ours stay "sent", as the UI shows them.
             status: text.from_me.then_some(MessageStatus::Sent),
             attachments: text.attachments.iter().map(new_attachment).collect(),
@@ -1469,6 +1479,51 @@ mod tests {
         assert!(deleted.extras.deleted && deleted.text.is_empty());
         assert!(deleted.extras.reactions.is_empty());
         assert_eq!(deleted.chat, them_chat());
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_group_call_keeps_one_row_however_many_join() {
+        let f = fixture().await;
+        let mut names = history::Names::default();
+        let update = |from: Aci, era: &str, ms: u64| {
+            let mut d = data("", ms);
+            d.body = None;
+            d.group_v2 = Some(presage::proto::GroupContextV2 {
+                master_key: Some(vec![7; 32]),
+                revision: Some(1),
+                group_change: None,
+            });
+            d.group_call_update = Some(presage::proto::data_message::GroupCallUpdate {
+                era_id: Some(era.to_owned()),
+            });
+            convert::text(&content(from, ContentBody::DataMessage(d)), aci(ME)).unwrap()
+        };
+        // They start one and we join; then we start another.
+        let first = update(aci(THEM), "era-1", 70);
+        let joined = update(aci(ME), "era-1", 71);
+        let ours = update(aci(ME), "era-2", 72);
+        save_chat(&f.db, &f.store, &first.chat).await.unwrap();
+        for text in [&first, &joined, &ours, &first] {
+            save_text(&f.db, &f.store, &mut names, text).await.unwrap();
+        }
+        let chat = first.chat.id().unwrap();
+        let rows: Vec<_> =
+            f.db.messages(&chat, None, 10)
+                .await
+                .unwrap()
+                .messages
+                .into_iter()
+                .map(|m| (m.text, m.from_me))
+                .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Someone started a group call".to_owned(), false),
+                (convert::GROUP_CALL_WE_STARTED.to_owned(), true),
+            ]
+        );
+        assert_eq!(f.db.group_call(&chat, "era-1").await.unwrap(), first.id());
         f.close().await;
     }
 
