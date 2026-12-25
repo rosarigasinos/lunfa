@@ -71,7 +71,9 @@ Item {
             pictureCheck.start()
         },
         // `--screenshot-video`: play the demo's clip, and fail unless it plays past 1 s
-        // (#237): proves Qt Multimedia and its FFmpeg backend decode H.264 and AAC here.
+        // and a decoded frame reached the video sink (#237): proves Qt Multimedia and its
+        // FFmpeg backend decode H.264 and AAC here. The software renderer of offscreen
+        // runs can't draw video, so the screenshot shows no picture; a real window does.
         "video": (arg) => {
             run.appWindow.hub.openDemoVideo()
             videoCheck.start()
@@ -153,14 +155,15 @@ Item {
                 : v.problem.length > 0 ? v.problem
                 : v.playerError.length > 0 ? v.playerError
                 : ""
-            if (v !== null && v.playedMs >= 1000) {
+            if (v !== null && v.playedMs >= 1000 && v.framed) {
                 stop()
                 v.togglePlay()
                 Qt.callLater(run.takeScreenshot)
             } else if (why.length > 0 || ++tries > 75) {
                 stop()
-                console.error("the video did not play: " + (why.length > 0 ? why : "still at "
-                              + (v !== null ? v.playedMs : 0) + " ms after 15 s"))
+                console.error("the video did not play: " + (why.length > 0 ? why
+                              : "at " + (v !== null ? v.playedMs : 0) + " ms after 15 s, "
+                                + (v !== null && v.framed ? "frames arrived" : "no frame arrived")))
                 Qt.exit(1)
             }
         }

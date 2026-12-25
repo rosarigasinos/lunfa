@@ -24,7 +24,12 @@ Rectangle {
 
     // For the smoke check: how far it has played, and what the player said went wrong.
     readonly property int playedMs: player.position
-    readonly property string playerError: player.errorString
+    // The URL carries the clip's token: never let it into an error text or a log.
+    readonly property string playerError: viewer.source.length > 0
+        ? player.errorString.split(viewer.source).join("…") : player.errorString
+    // A decoded frame reached the video sink (its size is known): the picture is there
+    // even where the renderer can't draw it (the software one in offscreen smoke runs).
+    readonly property bool framed: output.sourceRect.width > 0 && output.sourceRect.height > 0
     readonly property bool fullScreen: Window.window !== null
         && Window.window.visibility === Window.FullScreen
     // What the window was before full screen, to go back to.
@@ -139,7 +144,7 @@ Rectangle {
     Rectangle {
         readonly property string text: viewer.problem.length > 0 ? viewer.problem
             : player.error !== MediaPlayer.NoError
-                ? qsTr("This video can't be played: %1").arg(player.errorString || qsTr("unknown problem"))
+                ? qsTr("This video can't be played: %1").arg(viewer.playerError || qsTr("unknown problem"))
                 : ""
         visible: text.length > 0
         anchors.centerIn: output
