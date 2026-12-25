@@ -208,6 +208,20 @@ pub enum Update {
         /// Typing now, or stopped.
         typing: bool,
     },
+    /// A message's files are uploading; see
+    /// [`Event::UploadProgress`](crate::Event::UploadProgress).
+    UploadProgress {
+        /// Whose.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// Which message.
+        message: MessageId,
+        /// Bytes handed to the network so far.
+        sent_bytes: u64,
+        /// Bytes to send in all.
+        total_bytes: u64,
+    },
     /// A chat-list row changed.
     ChatUpdated {
         /// Whose.
@@ -416,7 +430,7 @@ pub trait Backend {
     ) -> Result<Message, BackendError> {
         let _ = (account, chat, text, files, quote);
         Err(BackendError::unsupported(
-            "this backend can't send files yet",
+            "Sending files isn't available here yet.",
         ))
     }
 
@@ -672,6 +686,30 @@ pub trait Backend {
         let _ = (account, chat, message, attachment, variant);
         Err(BackendError::unsupported(format!(
             "the {} backend cannot load attachments yet",
+            self.name()
+        )))
+    }
+
+    /// A video attachment's whole bytes, for [`Command::OpenVideo`](crate::Command::OpenVideo):
+    /// as [`Backend::load_attachment`] with [`AttachmentVariant::Full`], but up to
+    /// [`VIDEO_MAX_BYTES`](crate::chat::VIDEO_MAX_BYTES), and only for a `video/*`
+    /// attachment. Must never write the decrypted bytes to disk. The default answers
+    /// `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::load_attachment`]; [`BackendErrorKind::Unsupported`] for a
+    /// non-video.
+    async fn load_video(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<AttachmentBytes, BackendError> {
+        let _ = (account, chat, message, attachment);
+        Err(BackendError::unsupported(format!(
+            "the {} backend cannot play videos yet",
             self.name()
         )))
     }

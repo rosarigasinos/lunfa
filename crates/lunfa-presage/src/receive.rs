@@ -56,6 +56,7 @@ pub(crate) async fn run(
     let me = live.me;
     let mut backoff = BACKOFF.0;
     let typists = Typists::default();
+    let mut group_calls = GroupCalls::default();
     let report = Reporter {
         account: &account,
         updates: &updates,
@@ -108,11 +109,16 @@ pub(crate) async fn run(
                             if let Some(signal) = convert::call_signal(&content, me) {
                                 hand_over(&live, mirror::Side::Call(signal));
                             }
+                            if let Some(declined) = convert::group_call_declined(&content, me) {
+                                hand_over(&live, mirror::Side::GroupCallDeclined(declined));
+                            }
                             if let Some(typing) = convert::typing(&content, me) {
                                 typing_changed(&live, &account, &updates, &typists, typing).await;
                                 continue;
                             }
                             let delivered = match convert::text(&content, me) {
+                                // Someone else joining a call that has its row already.
+                                Some(text) if !group_calls.first(&live, &text).await => true,
                                 Some(text) => {
                                     texts += 1;
                                     // A message ends its sender's typing.
@@ -436,6 +442,46 @@ async fn chat_of_message(
 }
 
 /// Pushes the message and its chat row. `false` once nobody listens.
+/// The group calls this run has shown, so each makes one row however many people join
+/// it (#32). The app database keeps the rest ([`AppDb::claim_group_call`]): the mirror
+/// claims a call's row after this hands it over, so an update arriving meanwhile is
+/// caught here.
+///
+/// [`AppDb::claim_group_call`]: lunfa_core::db::AppDb::claim_group_call
+#[derive(Debug, Default)]
+struct GroupCalls(std::collections::HashSet<(ChatId, String)>);
+
+impl GroupCalls {
+    /// Calls remembered before the oldest are forgotten (the database has them).
+    const CAP: usize = 256;
+
+    /// Whether `text` should be shown: true for anything but a group call that already
+    /// has its row (another message).
+    async fn first(&mut self, live: &Handle, text: &Text) -> bool {
+        let (Some(era), Some(chat), Some(id)) = (&text.group_call, text.chat.id(), text.id())
+        else {
+            return true;
+        };
+        let key = (chat, era.clone());
+        if self.0.contains(&key) {
+            return false;
+        }
+        let db = live.app_db.borrow().clone();
+        if let Some(db) = db {
+            match db.group_call(&key.0, era).await {
+                Ok(Some(row)) if row != id => return false,
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "could not read a group call's row"),
+            }
+        }
+        if self.0.len() >= Self::CAP {
+            self.0.clear();
+        }
+        self.0.insert(key);
+        true
+    }
+}
+
 async fn push_text(
     live: &Handle,
     account: &AccountId,
