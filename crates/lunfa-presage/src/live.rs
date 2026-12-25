@@ -162,6 +162,7 @@ impl PresageBackend {
                         account: AccountSummary {
                             id: id.clone(),
                             name: before.clone(),
+                            problem: None,
                         },
                     })
                     .await;
@@ -175,7 +176,11 @@ impl PresageBackend {
                 // Fails only when the backend is gone: nobody left to tell.
                 let _ = updates
                     .send(Update::AccountUpdated {
-                        account: AccountSummary { id, name },
+                        account: AccountSummary {
+                            id,
+                            name,
+                            problem: None,
+                        },
                     })
                     .await;
             }

@@ -9,6 +9,7 @@ fn nothing_notifies_before_the_queue_is_drained() {
         accounts: vec![AccountSummary {
             id: Rig::account(),
             name: None,
+            problem: None,
         }],
     }]);
     rig.arrive(from("n-1", "chat-martin", "Martín", "backlog"));
@@ -43,6 +44,7 @@ fn a_reconnect_shows_in_the_header_and_its_backlog_does_not_notify() {
             accounts: vec![AccountSummary {
                 id: Rig::account(),
                 name: None,
+                problem: None,
             }],
         },
         Event::StartupState {
