@@ -105,7 +105,7 @@ impl UiHub {
                 self.sync_history();
             }
             // Only the account count shows yet; the account rail (#112) draws names.
-            Event::AccountUpdated { .. } => {}
+            Event::AccountUpdated { account } => self.account_updated(account),
             Event::AppLock {
                 request_id,
                 enabled,
@@ -216,6 +216,10 @@ impl UiHub {
                     .iter()
                     .filter_map(|a| Some((a.id.clone(), a.name.clone()?)))
                     .filter(|(_, name)| !name.trim().is_empty())
+                    .collect();
+                self.account_problems = accounts
+                    .iter()
+                    .filter_map(|a| Some((a.id.clone(), a.problem.clone()?)))
                     .collect();
                 self.accounts_listed(accounts.into_iter().map(|a| a.id).collect());
             }

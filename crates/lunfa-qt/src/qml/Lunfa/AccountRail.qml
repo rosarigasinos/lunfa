@@ -3,9 +3,12 @@
 // Shown only with two or more accounts (Main.qml).
 //
 // Reads the hub's `accountList` (hub.rs, sync_accounts): [{id, label, menuText, initials,
-// unread, current}]. Ctrl+Shift+1..9 picks an account by its place.
+// unread, current, problem}]. Ctrl+Shift+1..9 picks an account by its place.
+//
+// An account that didn't open at startup (`problem` says why) is greyed out with a red
+// mark; a click on it tries it again instead of showing its (empty) chats.
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls.Fusion
 
 Rectangle {
     id: rail
@@ -14,6 +17,14 @@ Rectangle {
     property var accounts: []
 
     signal accountPicked(string accountId)
+    // An account that didn't open was clicked: try opening it again.
+    signal retryRequested()
+    function choose(entry) {
+        if (entry.problem.length > 0)
+            rail.retryRequested()
+        else
+            rail.accountPicked(entry.id)
+    }
 
     color: Theme.dark ? "#16191d" : "#eef1f4"
 
@@ -35,21 +46,26 @@ Rectangle {
 
                 required property var modelData
                 required property int index
+                readonly property bool broken: modelData.problem.length > 0
+                // What the tooltip and a screen reader say.
+                readonly property string tip: broken
+                    ? qsTr("%1 didn't open: %2. Click to try again.").arg(modelData.label).arg(modelData.problem)
+                    : modelData.unread > 0
+                    ? qsTr("%1: %n unread", "", modelData.unread).arg(modelData.label)
+                    : modelData.label
 
                 width: 44
                 height: 44
 
                 activeFocusOnTab: true
-                Keys.onReturnPressed: rail.accountPicked(entry.modelData.id)
-                Keys.onEnterPressed: rail.accountPicked(entry.modelData.id)
-                Keys.onSpacePressed: rail.accountPicked(entry.modelData.id)
+                Keys.onReturnPressed: rail.choose(entry.modelData)
+                Keys.onEnterPressed: rail.choose(entry.modelData)
+                Keys.onSpacePressed: rail.choose(entry.modelData)
                 Accessible.role: Accessible.Button
-                Accessible.name: entry.modelData.unread > 0
-                    ? qsTr("%1: %n unread", "", entry.modelData.unread).arg(entry.modelData.label)
-                    : entry.modelData.label
+                Accessible.name: entry.tip
                 Accessible.checkable: true
                 Accessible.checked: entry.modelData.current
-                Accessible.onPressAction: rail.accountPicked(entry.modelData.id)
+                Accessible.onPressAction: rail.choose(entry.modelData)
 
                 FocusRing { ringRadius: 22 }
 
@@ -69,11 +85,31 @@ Rectangle {
                     size: 40
                     initials: entry.modelData.initials
                     tint: entry.index + 4
-                    opacity: entry.modelData.current || area.containsMouse ? 1 : 0.7
+                    opacity: entry.broken ? 0.4 : (entry.modelData.current || area.containsMouse ? 1 : 0.7)
+                }
+
+                // Didn't open: a red "!" where the unread count would be.
+                Rectangle {
+                    visible: entry.broken
+                    anchors { right: parent.right; top: parent.top; rightMargin: -4; topMargin: -3 }
+                    width: 18
+                    height: 18
+                    radius: 9
+                    color: Theme.danger
+                    border.color: rail.color
+                    border.width: 2
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: "!"
+                        color: Theme.accentText
+                        font.pixelSize: Theme.fontSmall - 1
+                        font.weight: Font.Bold
+                    }
                 }
 
                 Rectangle {
-                    visible: entry.modelData.unread > 0
+                    visible: entry.modelData.unread > 0 && !entry.broken
                     anchors { right: parent.right; top: parent.top; rightMargin: -4; topMargin: -3 }
                     height: 18
                     width: Math.max(height, count.implicitWidth + 10)
@@ -97,20 +133,18 @@ Rectangle {
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: rail.accountPicked(entry.modelData.id)
+                    onClicked: rail.choose(entry.modelData)
                 }
 
                 ToolTip.visible: area.containsMouse
                 ToolTip.delay: 400
-                ToolTip.text: entry.modelData.unread > 0
-                    ? qsTr("%1: %n unread", "", entry.modelData.unread).arg(entry.modelData.label)
-                    : entry.modelData.label
+                ToolTip.text: entry.tip
 
                 Shortcut {
                     // Not while the rail is hidden: one account, or the app lock covers it.
                     enabled: entry.index < 9 && rail.visible
                     sequence: "Ctrl+Shift+" + (entry.index + 1)
-                    onActivated: rail.accountPicked(entry.modelData.id)
+                    onActivated: rail.choose(entry.modelData)
                 }
             }
         }

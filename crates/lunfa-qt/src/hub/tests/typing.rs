@@ -130,9 +130,19 @@ fn the_live_demo_types_before_it_replies() {
     rig.hub.open_chat(String::from("chat-martin"));
     rig.settle();
     assert!(rig.hub.send_text(String::from("¿venís?")));
-    rig.pump_for(Duration::from_millis(2_400));
-    assert_eq!(rig.hub.current_chat_typing, "typing…");
-    rig.pump_for(Duration::from_millis(1_200));
-    assert_eq!(rig.hub.current_chat_typing, "", "the reply ended it");
+    // Wait for each state rather than for fixed times: a slow runner stretches the demo's
+    // timers.
+    assert!(
+        rig.pump_until(Duration::from_secs(20), |hub| hub.current_chat_typing
+            == "typing…"),
+        "Martín starts typing"
+    );
+    assert!(
+        rig.pump_until(Duration::from_secs(20), |hub| hub
+            .current_chat_typing
+            .is_empty()),
+        "the reply ended it"
+    );
+    rig.settle();
     rig.finish();
 }
