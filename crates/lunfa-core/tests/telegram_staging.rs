@@ -532,6 +532,8 @@ fn the_demo_saves_and_removes_an_import_in_memory() {
         .next()
         .expect("the imported photo is listed");
     assert_eq!(photo.state, lunfa_core::AttachmentState::Failed);
+    // With the size the export gives, so the UI can say why it was left out.
+    assert_eq!(photo.size_bytes, 120_000);
     let (answer, _) = ask(
         &core,
         &mut events,
