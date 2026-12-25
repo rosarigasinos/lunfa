@@ -26,7 +26,10 @@ use super::stage::{StagedImport, StagedMessages, TelegramChoice};
 use super::{TelegramChat, TelegramChatKind, TelegramMessage};
 use crate::api::{ErrorCode, Event};
 use crate::backend::{Backend, ImportedChat};
-use crate::chat::{AttachmentState, ChatId, ChatKind, ChatSummary, Message, MessageExtras};
+use crate::chat::{
+    AttachmentId, AttachmentState, AttachmentSummary, ChatId, ChatKind, ChatSummary, Message,
+    MessageExtras,
+};
 use crate::db::{AppDb, DbError, NewChat, RecipientId, RemovedImport};
 use crate::ids::{AccountId, RequestId};
 
@@ -487,7 +490,25 @@ async fn commit_memory<B: Backend>(
                     text: m.body.clone(),
                     sent_at_ms: m.sent_at_ms,
                     status: None,
-                    attachments: Vec::new(),
+                    // The demo keeps no bytes: each file is listed as not imported, as
+                    // the database path lists a file the export left out.
+                    attachments: m
+                        .file
+                        .iter()
+                        .filter_map(|file| {
+                            Some(AttachmentSummary {
+                                id: AttachmentId::try_from("0").ok()?,
+                                content_type: file.content_type.clone(),
+                                size_bytes: file.size_bytes,
+                                width: file.width,
+                                height: file.height,
+                                blurhash: None,
+                                file_name: file.file_name.clone(),
+                                voice_note: file.voice_note,
+                                state: AttachmentState::Failed,
+                            })
+                        })
+                        .collect(),
                     extras: MessageExtras {
                         kind: m.kind,
                         edited_at_ms: m.edited_at_ms,

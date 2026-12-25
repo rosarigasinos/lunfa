@@ -508,6 +508,30 @@ fn the_demo_saves_and_removes_an_import_in_memory() {
         .filter(|e| matches!(e, Event::ChatUpdated { .. }))
         .count();
     assert_eq!(rows, 4, "{pushed:?}");
+    // The demo keeps no bytes: Sofía's photo is listed, as not imported.
+    let (answer, _) = ask(
+        &core,
+        &mut events,
+        Command::LoadMessages {
+            request_id: RequestId(30),
+            account: demo.clone(),
+            chat: lunfa_core::ChatId::try_from(lunfa_core::DEMO_ATTACHMENT_CHAT).unwrap(),
+            before: None,
+            after: None,
+            around: None,
+            limit: 100,
+        },
+    );
+    let Event::Messages { messages, .. } = answer else {
+        panic!("{answer:?}");
+    };
+    let photo = messages
+        .iter()
+        .filter(|m| m.extras.imported_from.is_some())
+        .flat_map(|m| &m.attachments)
+        .next()
+        .expect("the imported photo is listed");
+    assert_eq!(photo.state, lunfa_core::AttachmentState::Failed);
     let (answer, _) = ask(
         &core,
         &mut events,
