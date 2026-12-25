@@ -8,8 +8,8 @@ forks, because one feature needs small patches that upstream doesn't have yet.
 | [rosarigasinos/presage](https://github.com/rosarigasinos/presage) | whisperfish/presage | `529da9b` | `d63cb73` | 1 |
 | [rosarigasinos/libsignal-service-rs](https://github.com/rosarigasinos/libsignal-service-rs) | whisperfish/libsignal-service-rs | `bd40cb4` | `516ff48` | 1 |
 
-Today both commits sit on the forks' `claude/project-thread-wd1vg1` branch. Copy them to
-a `lunfa/<date>` branch (step 2 below) the first time a bump touches them.
+Both pinned commits are on the forks' `lunfa/2026-12-25` branch (Nico, 25/12/2026). Never
+rewrite a `lunfa/` branch: a bump gets a new one.
 
 The base revs are the ones upstream presage pins: libsignal-service-rs's base is the rev
 in presage's `presage/Cargo.toml`. Lunfa's root `Cargo.toml` points `presage` and
