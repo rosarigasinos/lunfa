@@ -316,6 +316,13 @@ pub(crate) async fn handle<B: Backend>(
             files,
             ..
         } => {
+            // Refused now, not as a failed send hours later.
+            if let Some(refused) = quote
+                .as_ref()
+                .and_then(|q| crate::engine::imported_stays(request_id, q))
+            {
+                return refused;
+            }
             if files.len() > SEND_FILES_MAX {
                 return error(
                     ErrorCode::InvalidCommand,

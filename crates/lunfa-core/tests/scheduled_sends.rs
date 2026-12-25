@@ -637,3 +637,54 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     files
 }
+
+#[test]
+fn a_schedule_quoting_an_imported_message_is_refused_at_once() {
+    let (core, mut events) = start(FakeBackend::demo_static);
+    let mut pushed = Vec::new();
+    let Command::ScheduleSend {
+        account,
+        chat,
+        text,
+        files,
+        send_at_ms,
+        ..
+    } = schedule("¿te acordás?", now_ms() + 3_600_000)
+    else {
+        unreachable!()
+    };
+    let quoting = Command::ScheduleSend {
+        request_id: RequestId(5),
+        account,
+        chat,
+        text,
+        files,
+        quote: Some(lunfa_core::MessageId::try_from("tg:_:9001:3").unwrap()),
+        send_at_ms,
+    };
+    let answer = ask(&core, &mut events, quoting, &mut pushed);
+    assert_eq!(code(&answer), Some(ErrorCode::NotAllowed), "{answer:?}");
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn an_imported_message_cannot_be_edited() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let edit = Command::EditText {
+        request_id: RequestId(6),
+        account: account(),
+        chat: chat(),
+        message: lunfa_core::MessageId::try_from("tg:_:9001:3").unwrap(),
+        text: "otra cosa".into(),
+    };
+    let answer = rt.block_on(dispatch(
+        &FakeBackend::demo_static(),
+        &lunfa_core::SendAllowList::default(),
+        edit,
+        &mut |_| {},
+    ));
+    assert_eq!(code(&answer), Some(ErrorCode::NotAllowed), "{answer:?}");
+}
