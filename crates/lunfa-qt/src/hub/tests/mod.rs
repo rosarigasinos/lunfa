@@ -105,9 +105,10 @@ impl Backend for OnStaging {
     async fn link_device(
         &self,
         device_name: &str,
+        history: bool,
         on_url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError> {
-        self.0.link_device(device_name, on_url).await
+        self.0.link_device(device_name, history, on_url).await
     }
 
     async fn chats(&self, account: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {
@@ -353,11 +354,18 @@ mod basics;
 mod chats;
 mod compose;
 mod files;
+mod link;
 mod lock;
 mod messages;
 mod notifications;
+mod receipts;
+mod requests;
 mod schedule;
+mod search;
 mod shortcuts;
 mod startup;
+mod telegram;
+mod timer;
 mod typing;
+mod view_once;
 mod voice;

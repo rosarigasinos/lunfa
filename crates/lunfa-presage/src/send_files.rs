@@ -33,7 +33,10 @@ struct Upload {
 }
 
 impl PresageBackend {
-    /// Sends `files` with `text` as their caption ([`lunfa_core::Backend::send_files`]).
+    /// Sends `files` with `text` as their caption ([`lunfa_core::Backend::send_files`]),
+    /// or one photo or video as view-once media (#38,
+    /// [`lunfa_core::Backend::send_view_once`]): then nothing of it is kept here, as we
+    /// can't open our own.
     pub(crate) async fn send_files(
         &self,
         account: &AccountId,
@@ -41,6 +44,7 @@ impl PresageBackend {
         text: &str,
         files: Vec<OutgoingFile>,
         quote: Option<&MessageId>,
+        view_once: bool,
     ) -> Result<Message, BackendError> {
         let live = self.linked(account).await?;
         let recipient = live.recipient(chat)?;
@@ -63,7 +67,7 @@ impl PresageBackend {
         let uploads = tokio::task::spawn_blocking(move || prepare(files))
             .await
             .map_err(|_| BackendError::new("reading the files stopped"))??;
-        for upload in &uploads {
+        for upload in uploads.iter().filter(|_| !view_once) {
             // Shown at once, with no download: our own bytes, from memory.
             self.keep_sent(
                 account,
@@ -73,8 +77,16 @@ impl PresageBackend {
             );
         }
         message.status = Some(MessageStatus::Sending);
-        message.attachments = uploads.iter().map(|u| u.summary.clone()).collect();
-        let sending = text_of(&live, &recipient, text, sent_at_ms, &uploads);
+        if view_once {
+            message.extras.view_once = true;
+            message.extras.viewed = true;
+        } else {
+            message.attachments = uploads.iter().map(|u| u.summary.clone()).collect();
+        }
+        let sending = Text {
+            view_once,
+            ..text_of(&live, &recipient, text, sent_at_ms, &uploads)
+        };
         let preview = history::preview(&sending);
         if live.app_db.borrow().is_some() {
             let sending = Text {
@@ -106,6 +118,7 @@ impl PresageBackend {
                 (raw, proto)
             }),
             updates: self.updates_tx.clone(),
+            view_once,
         };
         tokio::task::spawn_local(task.run(uploads));
         Ok(message)
@@ -121,6 +134,7 @@ struct Background {
     message: Message,
     quote: Option<(RawQuote, presage::proto::data_message::Quote)>,
     updates: mpsc::Sender<Update>,
+    view_once: bool,
 }
 
 impl Background {
@@ -132,6 +146,7 @@ impl Background {
             mut message,
             quote,
             updates,
+            view_once,
         } = self;
         let outcome = send(
             &account,
@@ -141,11 +156,17 @@ impl Background {
             quote.as_ref(),
             uploads,
             &updates,
+            view_once,
         )
         .await;
         match outcome {
             Ok(saved) => {
-                tracing::info!(%account, chat = %message.chat, "sent files");
+                tracing::info!(%account, chat = %message.chat, view_once, "sent files");
+                if view_once {
+                    // presage keeps what it sent, pointer and key included: not ours to
+                    // keep (#38).
+                    forget_sent(&live, &recipient, message.sent_at_ms).await;
+                }
                 message.status = Some(MessageStatus::Sent);
                 // With an app database, the mirror saves it with its pointers (so it
                 // loads after a restart too), then pushes it.
@@ -197,6 +218,7 @@ async fn send(
     quote: Option<&(RawQuote, presage::proto::data_message::Quote)>,
     uploads: Vec<Upload>,
     updates: &mpsc::Sender<Update>,
+    view_once: bool,
 ) -> Result<Text, BackendError> {
     let (specs, kept): (Vec<_>, Vec<_>) = uploads
         .into_iter()
@@ -236,6 +258,7 @@ async fn send(
         timestamp: Some(message.sent_at_ms),
         attachments: pointers,
         quote: quote.map(|(_, proto)| proto.clone()),
+        is_view_once: view_once.then_some(true),
         ..Default::default()
     };
     live.deliver(account, recipient.to, data, message.sent_at_ms)
@@ -251,6 +274,8 @@ async fn send(
         mentions: Vec::new(),
         attachments: raw,
         expire_timer_s: message.extras.expire_timer_s,
+        group_call: None,
+        view_once,
     })
 }
 
@@ -354,6 +379,16 @@ impl UploadWatch {
     }
 }
 
+/// Deletes our sent view-once media from presage's store.
+async fn forget_sent(live: &Handle, recipient: &Recipient, sent_at_ms: u64) {
+    use presage::store::ContentsStore as _;
+    let mut store = live.store().clone();
+    let thread = recipient.chat.thread(live.me);
+    if let Err(err) = store.delete_message(&thread, sent_at_ms).await {
+        tracing::warn!(error = %err, "could not delete sent view-once media from the store");
+    }
+}
+
 /// What the chat list says about this send, built as a received text would be.
 fn text_of(
     live: &Handle,
@@ -385,6 +420,8 @@ fn text_of(
             })
             .collect(),
         expire_timer_s: None,
+        group_call: None,
+        view_once: false,
     }
 }
 

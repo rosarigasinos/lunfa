@@ -16,7 +16,7 @@ use std::ops::Bound;
 
 use lunfa_core::{
     AttachmentId, AttachmentState, AttachmentSummary, BackendError, ChatSummary, Mention, Message,
-    MessageExtras, MessageStatus, Quote,
+    MessageExtras, MessageKind, MessageStatus, Quote,
 };
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
@@ -246,6 +246,15 @@ impl Names {
     }
 }
 
+/// A text's body with the names it needs: a group call someone else started names them
+/// ([`convert::group_call_started`]); anything else is its body.
+pub(crate) async fn line_text(store: &SqliteStore, text: &Text) -> String {
+    if text.group_call.is_none() || text.from_me {
+        return text.body.clone();
+    }
+    convert::group_call_started(person_name(store, &text.author).await.as_deref())
+}
+
 /// A text as the UI sees it. `None` if its ids cannot be built (a bug; logged).
 pub(crate) async fn message(
     store: &SqliteStore,
@@ -261,6 +270,7 @@ pub(crate) async fn message(
         true => None,
         false => Some(names.of(store, &text.author).await),
     };
+    let body = line_text(store, &text).await;
     let quote = match &text.quote {
         Some(quote) => Some(self::quote(store, names, me, &text.chat, quote).await),
         None => None,
@@ -274,6 +284,25 @@ pub(crate) async fn message(
             is_me: mention.is_me,
         });
     }
+    if text.kind == MessageKind::TimerChange {
+        // Its timer is the chat's new one, not its own (#38).
+        let body = lunfa_core::chat::timer_change_text(sender_name.as_deref(), text.expire_timer_s);
+        return Some(Message {
+            id,
+            chat,
+            from_me: text.from_me,
+            sender_name,
+            text: body,
+            sent_at_ms: text.sent_at_ms,
+            status: text.from_me.then_some(MessageStatus::Sent),
+            attachments: Vec::new(),
+            extras: MessageExtras {
+                kind: MessageKind::TimerChange,
+                expire_timer_s: text.expire_timer_s,
+                ..MessageExtras::default()
+            },
+        });
+    }
     let extras = MessageExtras {
         kind: text.kind,
         quote,
@@ -285,6 +314,9 @@ pub(crate) async fn message(
             .expire_timer_s
             .filter(|_| text.from_me)
             .map(|t| text.sent_at_ms.saturating_add(u64::from(t) * 1000)),
+        view_once: text.view_once,
+        // We can't open our own (#38), nor one opened elsewhere before it came.
+        viewed: text.view_once && (text.from_me || text.attachments.is_empty()),
         ..MessageExtras::default()
     };
     Some(Message {
@@ -292,7 +324,7 @@ pub(crate) async fn message(
         chat,
         from_me: text.from_me,
         sender_name,
-        text: text.body,
+        text: body,
         sent_at_ms: text.sent_at_ms,
         // No receipts yet: our own messages stay "sent".
         status: text.from_me.then_some(MessageStatus::Sent),
@@ -325,6 +357,10 @@ pub(crate) fn summaries(attachments: &[convert::RawAttachment]) -> Vec<Attachmen
 /// A chat-list preview for a text: its body, or what its first attachment is when it
 /// has none (the same words as the app database's previews).
 pub(crate) fn preview(text: &Text) -> String {
+    if text.view_once {
+        let kind = text.attachments.first().map(|a| a.content_type.as_str());
+        return lunfa_core::chat::view_once_preview(kind).to_owned();
+    }
     match text.attachments.first() {
         Some(a) if text.body.trim().is_empty() => if a.voice_note {
             "Voice message"
@@ -395,6 +431,9 @@ pub(crate) async fn chat_row(
         muted_until_ms: None,
         draft: None,
         scroll_anchor: None,
+        request: false,
+        blocked: false,
+        expire_timer_s: None,
     })
 }
 

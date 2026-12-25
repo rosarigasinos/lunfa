@@ -898,5 +898,44 @@ fn attachments_on_the_transit_cdn_keep_where_they_are_and_how_to_check_them() {
     assert!(!format!("{:?}", on_cdn(10)).contains("cdn-key"));
 }
 
+#[test]
+fn a_videos_incremental_mac_is_kept_for_streaming_later() {
+    let video = |mac: &[u8], chunk: u64| {
+        let mut locator = Vec::new();
+        number(&mut locator, 3, 5000);
+        field(&mut locator, 1, &[9; 64]);
+        field(&mut locator, 11, &[6; 32]);
+        field(&mut locator, 4, b"cdn-key");
+        number(&mut locator, 5, 3);
+        let mut pointer = Vec::new();
+        field(&mut pointer, 4, b"video/mp4");
+        field(&mut pointer, 5, mac);
+        number(&mut pointer, 6, chunk);
+        field(&mut pointer, 13, &locator);
+        let mut a = Vec::new();
+        field(&mut a, 1, &pointer);
+        let a = proto::MessageAttachment::decode(a.as_slice()).unwrap();
+        let stored = attachment(&a).unwrap().pointer.unwrap();
+        StoredPointer::decode(stored.as_slice())
+            .unwrap()
+            .pointer
+            .unwrap()
+    };
+    let kept = video(&[4; 96], 65_536);
+    assert_eq!(kept.incremental_mac, Some(vec![4; 96]));
+    assert_eq!(kept.chunk_size, Some(65_536));
+    // One without the other is no use: neither is kept.
+    let no_chunk = video(&[4; 96], 0);
+    assert_eq!(
+        (no_chunk.incremental_mac, no_chunk.chunk_size),
+        (None, None)
+    );
+    let no_mac = video(&[], 65_536);
+    assert_eq!((no_mac.incremental_mac, no_mac.chunk_size), (None, None));
+}
+
 // Kept after the other tests (and edits' mod line), so PRs touch different places.
 mod calls;
+mod stories;
+mod requests;
+mod timers;

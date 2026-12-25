@@ -13,7 +13,7 @@
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
@@ -54,7 +54,8 @@ pub struct TelegramPerson {
 }
 
 /// What kind of chat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TelegramChatKind {
     /// One to one with a person.
     Personal,
@@ -83,8 +84,8 @@ pub struct TelegramChat {
     pub skipped: u64,
 }
 
-/// One message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One message. Serialised only into the encrypted staging area.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelegramMessage {
     /// Telegram's id, unique within its chat.
     pub telegram_id: i64,
@@ -111,7 +112,7 @@ pub struct TelegramMessage {
 }
 
 /// A photo or file a message carries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelegramFile {
     /// Where it is, relative to the export folder; `None` when the export left it out
     /// ("File not included") or its path leaves the folder.
@@ -599,6 +600,8 @@ fn inside(path: &str) -> Option<PathBuf> {
         .all(|part| matches!(part, Component::Normal(_)))
         .then_some(path)
 }
+
+pub mod stage;
 
 #[cfg(test)]
 mod tests;
