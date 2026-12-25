@@ -395,8 +395,11 @@ The aim is to beat Signal Desktop on all four.
     so flare-backend would be a second wrapper with a second upstream (and one
     maintainer).
   - Copy freely from faro, vernam, Flare and gurk when it works, with credit (`NOTICE`).
-  - Patches go on a `gilgamezh/` fork, applied with `[patch]`, each with a note on why
-    and when to drop it, and offered upstream (faro's model).
+  - Patches go on Lunfa's forks, `rosarigasinos/presage` and
+    `rosarigasinos/libsignal-service-rs`, each with a note on why and when to drop it
+    (faro's model). Lunfa pins the forks since 25/12/2026 (upload progress, #35); Nico
+    chose forks over vendoring for patches in both crates. The patches and how to carry
+    them at each bump: `docs/forks.md`.
   - **Vendor** presage and libsignal-service-rs into `vendor/` (vernam's model) only
     when one of these happens: more than about three patches, or patches in both
     crates at once; upstream refuses or sits on a change a milestone needs; or an
