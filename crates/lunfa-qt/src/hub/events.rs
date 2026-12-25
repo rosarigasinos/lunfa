@@ -233,10 +233,15 @@ impl UiHub {
                 messages,
                 media,
                 skipped_media,
+                too_large_media,
                 ..
             } => {
                 self.pending.remove(&request_id);
-                self.telegram_imported(&account, chats, messages, media, skipped_media);
+                let left_out = super::telegram::LeftOut {
+                    all: skipped_media,
+                    too_large: too_large_media,
+                };
+                self.telegram_imported(&account, chats, messages, media, left_out);
             }
             Event::TelegramImports {
                 request_id,
