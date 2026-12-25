@@ -300,7 +300,32 @@ fn chosen(
         })
 }
 
-/// Where a staged chat goes, checked against the account's chats.
+/// Why a Telegram chat can't go into a Signal chat of `signal` kind, if it can't. A
+/// group's messages in a one-to-one chat would all read as from that one person, and
+/// moving them out again couldn't tell the senders apart; a person's chat in a group
+/// would read as from strangers to the group.
+pub(super) fn kinds_clash(
+    name: &str,
+    telegram: TelegramChatKind,
+    signal: ChatKind,
+) -> Option<String> {
+    let group = matches!(
+        telegram,
+        TelegramChatKind::Group | TelegramChatKind::Channel
+    );
+    match (group, signal == ChatKind::Group) {
+        (true, false) => Some(format!(
+            "{name} is a Telegram group: match it to a Signal group, or keep it in Lunfa only"
+        )),
+        (false, true) => Some(format!(
+            "{name} is a one-to-one Telegram chat: match it to a one-to-one Signal chat, or keep it in Lunfa only"
+        )),
+        _ => None,
+    }
+}
+
+/// Where a staged chat goes, checked against the account's chats. A group goes only to
+/// a Signal group and a one-to-one chat only to a one-to-one chat (or Note to Self).
 fn target_of(
     choice: &TelegramChoice,
     chat: &TelegramChat,
@@ -308,6 +333,12 @@ fn target_of(
 ) -> Result<Target, Stop> {
     match choice {
         TelegramChoice::Signal { chat: id } => match signal.iter().find(|c| c.id == *id) {
+            Some(row)
+                if let Some(why) = kinds_clash(&chat.name, chat.kind, row.kind)
+                    && !row.local_only =>
+            {
+                Err(Stop::Refused(ErrorCode::NotAllowed, why))
+            }
             Some(row) if !row.local_only => Ok(Target::Signal(NewChat {
                 id: id.clone(),
                 kind: row.kind,

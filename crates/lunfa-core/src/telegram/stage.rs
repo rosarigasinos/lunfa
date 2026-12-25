@@ -444,10 +444,24 @@ pub(crate) async fn handle<B: Backend>(
             ..
         } => {
             if let TelegramChoice::Signal { chat: target } = &choice {
-                match backend.chats(&account).await {
-                    Ok(chats) if chats.iter().any(|c| c.id == *target) => {}
-                    Ok(_) => return error(ErrorCode::NotFound, format!("no chat {target}")),
+                let kind = match backend.chats(&account).await {
+                    Ok(chats) => match chats.iter().find(|c| c.id == *target) {
+                        Some(row) => row.kind,
+                        None => return error(ErrorCode::NotFound, format!("no chat {target}")),
+                    },
                     Err(err) => return error(ErrorCode::Backend, err.message),
+                };
+                let staged = match store.get(&account).await {
+                    Ok(staged) => staged,
+                    Err(err) => return db_error(err),
+                };
+                let clash = staged
+                    .as_ref()
+                    .filter(|s| s.batch == batch)
+                    .and_then(|s| s.chats.iter().find(|c| c.key == chat))
+                    .and_then(|c| super::commit::kinds_clash(&c.name, c.kind, kind));
+                if let Some(why) = clash {
+                    return error(ErrorCode::NotAllowed, why);
                 }
             }
             match store.set_choice(&account, &batch, &chat, &choice).await {
