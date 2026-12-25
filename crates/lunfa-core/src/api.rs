@@ -21,6 +21,7 @@ use crate::passphrase::Passphrase;
 use crate::schedule::ScheduledSend;
 use crate::search::{SEARCH_LIMIT_DEFAULT, SearchChat, SearchHit, SearchKind};
 use crate::server::Server;
+use crate::telegram::commit::TelegramImportSummary;
 use crate::telegram::stage::{StagedChat, TelegramChoice};
 
 /// Version of the JSON command protocol. Bump it when a change would break a script or an
@@ -606,6 +607,35 @@ pub enum Command {
         /// A thumbnail (images only) or the whole file.
         variant: AttachmentVariant,
     },
+    /// Play a video attachment in the app (#237). The answer is [`Event::VideoReady`]
+    /// with a `http://127.0.0.1` URL for the player: the core serves the decrypted video
+    /// from memory on a loopback port, under a random token, with byte ranges for
+    /// seeking. Nothing touches the disk. It fetches the video first if needed (its state
+    /// is pushed as for [`Command::LoadAttachment`]). Up to
+    /// [`VIDEO_MAX_BYTES`](crate::chat::VIDEO_MAX_BYTES); a non-video answers
+    /// `unsupported`, a fourth open video `busy`, and the app locked `not_allowed`. Send
+    /// [`Command::CloseVideo`] when the player closes; the core also forgets every video
+    /// when it stops or the app locks.
+    OpenVideo {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// The message the video belongs to.
+        message: MessageId,
+        /// Which of its attachments.
+        attachment: AttachmentId,
+    },
+    /// Stop serving a video [`Command::OpenVideo`] opened, freeing its memory. An unknown
+    /// URL is fine (already closed). The answer is [`Event::VideoClosed`].
+    CloseVideo {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The URL [`Event::VideoReady`] gave.
+        url: String,
+    },
     /// Open someone's view-once photo or video (#38), once. The answer is
     /// [`Event::ViewOnceOpened`] with the bytes, fetched first if need be. Then it is gone
     /// from this device: the message is pushed as [`Event::MessageUpdated`], `viewed`,
@@ -658,6 +688,75 @@ pub enum Command {
         /// Where it goes.
         choice: TelegramChoice,
     },
+    /// Save a staged Telegram import into the history (#81): each chat's messages go
+    /// where its choice says, Lunfa-only chats are made for those staying local, and
+    /// photos and files are copied from the export folder into the encrypted database.
+    /// Pushes [`Event::TelegramCommitting`] while it runs, then [`Event::ChatUpdated`]
+    /// for each chat it touched. Answers [`Event::TelegramImported`]; the staged import
+    /// is gone afterwards. If it fails, nothing is kept and the import stays staged, so
+    /// it can be tried again.
+    CommitTelegramImport {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+        /// From [`Event::TelegramStaged`].
+        batch: String,
+    },
+    /// Stop a [`Command::CommitTelegramImport`] that is saving: it stops between two
+    /// batches of messages, removes everything it saved, and answers `cancelled`; the
+    /// import stays staged, so it can be saved later. The answer is
+    /// [`Event::TelegramImportCancelled`], which comes first; it comes too when that
+    /// import is not saving (it already ended, and then stays saved).
+    CancelTelegramImport {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+        /// The batch being saved.
+        batch: String,
+    },
+    /// Match one chat of a saved Telegram import again (#87): its messages move to
+    /// another Signal chat, to a Lunfa-only chat (`local`), or go (`skip`, for good:
+    /// nothing is kept to bring them back). Media move with them. In a Signal
+    /// one-to-one chat the other person's messages become theirs; elsewhere they keep
+    /// their Telegram sender. An imported message that clashes with one already in the
+    /// new chat (same author and time) is dropped. Pushes [`Event::ChatUpdated`] for the
+    /// chats that changed and [`Event::ChatRemoved`] for a Lunfa-only chat left empty,
+    /// then answers [`Event::TelegramImportMatchSet`]. `not_found` for a chat the import
+    /// doesn't list in [`TelegramImportSummary::saved_chats`].
+    SetTelegramImportMatch {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+        /// From [`Event::TelegramImports`].
+        batch: String,
+        /// The saved chat's `key`.
+        chat: String,
+        /// Where its messages go now.
+        choice: TelegramChoice,
+    },
+    /// List the Telegram imports saved into the account's history. Answers
+    /// [`Event::TelegramImports`].
+    ListTelegramImports {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+    },
+    /// Remove everything one saved Telegram import brought: its messages and media, and
+    /// the Lunfa-only chats it leaves empty. Pushes [`Event::ChatUpdated`] or
+    /// [`Event::ChatRemoved`] for each chat it touched. Answers
+    /// [`Event::TelegramImportRemoved`]; an unknown batch removes nothing.
+    RemoveTelegramImport {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+        /// From [`Event::TelegramImported`] or [`Event::TelegramImports`].
+        batch: String,
+    },
     /// Drop a staged Telegram import. Quietly done when it is already gone. Answers
     /// [`Event::TelegramImportDiscarded`].
     DiscardTelegramImport {
@@ -698,6 +797,8 @@ pub const SEND_FILE_MAX_BYTES: u64 = 100 * 1024 * 1024;
 /// The most bytes one [`Command::SendFiles`] sends in all. The files are held in memory
 /// until they are uploaded, so this keeps one send from taking gigabytes.
 pub const SEND_FILES_TOTAL_MAX_BYTES: u64 = 300 * 1024 * 1024;
+/// The most often [`Event::UploadProgress`] is pushed for one message, in ms.
+pub const UPLOAD_PROGRESS_EVERY_MS: u64 = 250;
 /// How often [`Command::SetTyping`] repeats Signal's "started" while we keep typing.
 pub const TYPING_REFRESH_MS: u64 = 10_000;
 /// How long an [`Event::Typing`] with `typing: true` lasts without a refresh; then the
@@ -790,10 +891,17 @@ impl Command {
             | Self::SetDraft { request_id, .. }
             | Self::SetScrollAnchor { request_id, .. }
             | Self::LoadAttachment { request_id, .. }
+            | Self::OpenVideo { request_id, .. }
+            | Self::CloseVideo { request_id, .. }
             | Self::OpenViewOnce { request_id, .. }
             | Self::StageTelegramImport { request_id, .. }
             | Self::GetTelegramStaged { request_id, .. }
             | Self::SetTelegramMatch { request_id, .. }
+            | Self::CommitTelegramImport { request_id, .. }
+            | Self::CancelTelegramImport { request_id, .. }
+            | Self::SetTelegramImportMatch { request_id, .. }
+            | Self::ListTelegramImports { request_id, .. }
+            | Self::RemoveTelegramImport { request_id, .. }
             | Self::DiscardTelegramImport { request_id, .. } => *request_id,
         }
     }
@@ -1198,6 +1306,89 @@ pub enum Event {
         /// The staged chat as it is now.
         chat: StagedChat,
     },
+    /// Pushed while [`Command::CommitTelegramImport`] saves messages, about every
+    /// 250 ms.
+    TelegramCommitting {
+        /// Whose.
+        account: AccountId,
+        /// From the command.
+        batch: String,
+        /// Messages saved so far, or found already saved.
+        done_messages: u64,
+        /// Messages to save in all.
+        total_messages: u64,
+    },
+    /// Answer to [`Command::CommitTelegramImport`]: what was saved.
+    TelegramImported {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command; [`Command::RemoveTelegramImport`] takes it.
+        batch: String,
+        /// Chats that got messages.
+        chats: u64,
+        /// Messages saved. Messages a newer export already brought are not counted.
+        messages: u64,
+        /// Photos and files copied.
+        media: u64,
+        /// Photos and files the export left out, or that are missing, unreadable,
+        /// outside the export folder or larger than
+        /// [`TELEGRAM_MEDIA_MAX_BYTES`](crate::TELEGRAM_MEDIA_MAX_BYTES). Their messages
+        /// are saved without them. Each stays on its message as a `failed` attachment,
+        /// with its size: the real one when the file is there, else the export's.
+        skipped_media: u64,
+        /// Of `skipped_media`, those larger than
+        /// [`TELEGRAM_MEDIA_MAX_BYTES`](crate::TELEGRAM_MEDIA_MAX_BYTES) (by the file, or
+        /// by the size the export gives). The rest were not in the export folder.
+        too_large_media: u64,
+    },
+    /// Answer to [`Command::ListTelegramImports`].
+    TelegramImports {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// Newest first.
+        imports: Vec<TelegramImportSummary>,
+    },
+    /// Answer to [`Command::SetTelegramImportMatch`].
+    TelegramImportMatchSet {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        batch: String,
+        /// From the command: the saved chat's key.
+        chat: String,
+        /// Where its messages are now; `None` when they were removed (`skip`).
+        moved_to: Option<ChatId>,
+        /// Messages moved (or removed).
+        messages: u64,
+        /// Messages left where they were: their author already has a message at every
+        /// millisecond of that second in the new chat (rare). Removing the import still
+        /// removes them.
+        #[serde(default)]
+        not_moved: u64,
+    },
+    /// Answer to [`Command::CancelTelegramImport`]: the import is stopping, or was not
+    /// saving.
+    TelegramImportCancelled {
+        /// From the command.
+        request_id: RequestId,
+    },
+    /// Answer to [`Command::RemoveTelegramImport`].
+    TelegramImportRemoved {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        batch: String,
+        /// Messages removed.
+        messages: u64,
+    },
     /// Answer to [`Command::DiscardTelegramImport`].
     TelegramImportDiscarded {
         /// From the command.
@@ -1228,6 +1419,30 @@ pub enum Event {
         /// [`ATTACHMENT_DATA_MAX_BYTES`](crate::chat::ATTACHMENT_DATA_MAX_BYTES) before
         /// encoding.
         data: String,
+    },
+    /// Answer to [`Command::OpenVideo`]: where the player reads the video.
+    VideoReady {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// From the command.
+        message: MessageId,
+        /// From the command.
+        attachment: AttachmentId,
+        /// `http://127.0.0.1:<port>/<token>`, valid until [`Command::CloseVideo`].
+        url: String,
+        /// The video's MIME type.
+        content_type: String,
+        /// Its size in bytes.
+        size_bytes: u64,
+    },
+    /// Answer to [`Command::CloseVideo`].
+    VideoClosed {
+        /// From the command.
+        request_id: RequestId,
     },
     /// Answer to [`Command::OpenViewOnce`]: the photo or video, this once. Keep it in
     /// memory only while it shows.
@@ -1297,6 +1512,24 @@ pub enum Event {
         /// Typing now, or stopped.
         typing: bool,
     },
+    /// Pushed: how far the upload of a message's files has gone (#35), at most every
+    /// [`UPLOAD_PROGRESS_EVERY_MS`] and once at the end, while the message is `sending`.
+    /// Counts the message's files together, encrypted and padded, so `total_bytes` is a
+    /// little more than their sizes and can grow a little as each file's upload starts.
+    /// The last one has `sent_bytes == total_bytes`; the message's own update follows
+    /// when it is sent. A failed upload just stops.
+    UploadProgress {
+        /// Whose message.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// Which message.
+        message: MessageId,
+        /// Bytes handed to the network so far.
+        sent_bytes: u64,
+        /// Bytes to send in all.
+        total_bytes: u64,
+    },
     /// Pushed: a chat-list row changed (new message, unread count, title).
     ChatUpdated {
         /// Whose chat.
@@ -1346,10 +1579,17 @@ impl Event {
             | Self::MarkedRead { request_id, .. }
             | Self::ChatStateSaved { request_id, .. }
             | Self::AttachmentData { request_id, .. }
+            | Self::VideoReady { request_id, .. }
+            | Self::VideoClosed { request_id, .. }
             | Self::ViewOnceOpened { request_id, .. }
             | Self::TelegramStaged { request_id, .. }
             | Self::TelegramMatchSet { request_id, .. }
             | Self::TelegramImportDiscarded { request_id, .. }
+            | Self::TelegramImported { request_id, .. }
+            | Self::TelegramImports { request_id, .. }
+            | Self::TelegramImportRemoved { request_id, .. }
+            | Self::TelegramImportCancelled { request_id }
+            | Self::TelegramImportMatchSet { request_id, .. }
             | Self::Log { request_id, .. } => Some(*request_id),
             Self::StartupState { request_id, .. }
             | Self::AppLock { request_id, .. }
@@ -1361,12 +1601,14 @@ impl Event {
             | Self::MessageRemoved { .. }
             | Self::ChatRemoved { .. }
             | Self::Typing { .. }
+            | Self::UploadProgress { .. }
             | Self::ScheduledSent { .. }
             | Self::ScheduledUpdated { .. }
             | Self::ChatUpdated { .. }
             | Self::AccountUpdated { .. }
             | Self::HistoryImport { .. }
-            | Self::TelegramStaging { .. } => None,
+            | Self::TelegramStaging { .. }
+            | Self::TelegramCommitting { .. } => None,
         }
     }
 
@@ -1740,6 +1982,14 @@ impl CommandKind {
                 "Load an attachment's thumbnail or whole file, in memory (base64).",
                 EventKind::AttachmentData,
             ),
+            Self::OpenVideo => (
+                "Serve a video attachment to the player on a loopback URL, from memory.",
+                EventKind::VideoReady,
+            ),
+            Self::CloseVideo => (
+                "Stop serving a video opened with open_video.",
+                EventKind::VideoClosed,
+            ),
             Self::OpenViewOnce => (
                 "Open a view-once photo or video, once (base64); then it is gone.",
                 EventKind::ViewOnceOpened,
@@ -1755,6 +2005,26 @@ impl CommandKind {
             Self::SetTelegramMatch => (
                 "Choose where one staged Telegram chat goes: a Signal chat, a local chat, or nowhere.",
                 EventKind::TelegramMatchSet,
+            ),
+            Self::CommitTelegramImport => (
+                "Save a staged Telegram import into the history, media included; all or nothing.",
+                EventKind::TelegramImported,
+            ),
+            Self::SetTelegramImportMatch => (
+                "Move one chat of a saved Telegram import to another chat, a local one, or out.",
+                EventKind::TelegramImportMatchSet,
+            ),
+            Self::CancelTelegramImport => (
+                "Stop a Telegram import that is saving; what it saved is removed.",
+                EventKind::TelegramImportCancelled,
+            ),
+            Self::ListTelegramImports => (
+                "List the Telegram imports saved into the account's history.",
+                EventKind::TelegramImports,
+            ),
+            Self::RemoveTelegramImport => (
+                "Remove everything one saved Telegram import brought.",
+                EventKind::TelegramImportRemoved,
             ),
             Self::DiscardTelegramImport => (
                 "Drop a staged Telegram import.",
@@ -1981,6 +2251,17 @@ impl CommandKind {
                 attachment: AttachmentId::new_unchecked(crate::fake::DEMO_ATTACHMENT),
                 variant: AttachmentVariant::Thumbnail,
             },
+            Self::OpenVideo => Command::OpenVideo {
+                request_id,
+                account: example_account(),
+                chat: ChatId::new_unchecked(crate::fake::DEMO_ATTACHMENT_CHAT),
+                message: MessageId::new_unchecked(crate::fake::DEMO_VIDEO_MESSAGE),
+                attachment: AttachmentId::new_unchecked(crate::fake::DEMO_VIDEO_ATTACHMENT),
+            },
+            Self::CloseVideo => Command::CloseVideo {
+                request_id,
+                url: "http://127.0.0.1:1/v/0".to_owned(),
+            },
             Self::OpenViewOnce => Command::OpenViewOnce {
                 request_id,
                 account: example_account(),
@@ -2004,6 +2285,32 @@ impl CommandKind {
                 choice: TelegramChoice::Signal {
                     chat: ChatId::new_unchecked("chat-martin"),
                 },
+            },
+            Self::CommitTelegramImport => Command::CommitTelegramImport {
+                request_id,
+                account: example_account(),
+                batch: crate::telegram::stage::DEMO_TELEGRAM_BATCH.to_owned(),
+            },
+            Self::SetTelegramImportMatch => Command::SetTelegramImportMatch {
+                request_id,
+                account: example_account(),
+                batch: crate::telegram::stage::DEMO_TELEGRAM_BATCH.to_owned(),
+                chat: "9002".to_owned(),
+                choice: TelegramChoice::Local,
+            },
+            Self::CancelTelegramImport => Command::CancelTelegramImport {
+                request_id,
+                account: example_account(),
+                batch: crate::telegram::stage::DEMO_TELEGRAM_BATCH.to_owned(),
+            },
+            Self::ListTelegramImports => Command::ListTelegramImports {
+                request_id,
+                account: example_account(),
+            },
+            Self::RemoveTelegramImport => Command::RemoveTelegramImport {
+                request_id,
+                account: example_account(),
+                batch: crate::telegram::stage::DEMO_TELEGRAM_BATCH.to_owned(),
             },
             Self::DiscardTelegramImport => Command::DiscardTelegramImport {
                 request_id,

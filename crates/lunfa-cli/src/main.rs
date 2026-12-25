@@ -11,9 +11,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use lunfa_core::session::{decode_command, encode_event};
 use lunfa_core::{
-    AccountId, ChatId, Command, CommandSender, Core, Event, FakeBackend, LINK_TIMEOUT_DEFAULT_SECS,
-    MessageId, MessageStatus, RequestId, SEND_ALLOW_LIST_ENV, SendAllowList, Server, StartupState,
-    registry,
+    AccountId, AttachmentId, ChatId, Command, CommandSender, Core, Event, FakeBackend,
+    LINK_TIMEOUT_DEFAULT_SECS, MessageId, MessageStatus, RequestId, SEND_ALLOW_LIST_ENV,
+    SendAllowList, Server, StartupState, registry,
 };
 use lunfa_presage::{ArchiveSummary, HistoryReport, HistoryTransfer, ImportReport, PresageBackend};
 use tokio::sync::mpsc;
@@ -122,6 +122,27 @@ enum Cmd {
         /// The text.
         text: String,
     },
+    /// Serve a video attachment to a player, from memory (#237): prints its loopback URL,
+    /// type and size, then serves it until Ctrl-C, or for --seconds. Open the URL in any
+    /// player (`mpv URL`). Nothing decrypted is written to disk. Behind an HTTP proxy,
+    /// keep loopback out of it (`NO_PROXY=127.0.0.1`, or `curl --noproxy '*'`).
+    Video {
+        /// The chat the message is in.
+        #[arg(long, value_parser = parse_chat)]
+        chat: ChatId,
+        /// The message (an id from `session`'s `load_messages`).
+        #[arg(long, value_parser = parse_message)]
+        message: MessageId,
+        /// The attachment's id in that message.
+        #[arg(long, value_parser = parse_attachment)]
+        attachment: AttachmentId,
+        /// Whose chat; needed only when several accounts are linked.
+        #[arg(long, value_parser = parse_account)]
+        account: Option<AccountId>,
+        /// Stop after this many seconds instead of running until interrupted.
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
     /// Read commands as JSON lines on stdin and print events as JSON lines on stdout.
     ///
     /// Each command is answered before the next line is read, so the output order is
@@ -135,6 +156,10 @@ fn parse_chat(text: &str) -> Result<ChatId, lunfa_core::InvalidId> {
 
 fn parse_message(text: &str) -> Result<MessageId, lunfa_core::InvalidId> {
     MessageId::try_from(text)
+}
+
+fn parse_attachment(text: &str) -> Result<AttachmentId, lunfa_core::InvalidId> {
+    AttachmentId::try_from(text)
 }
 
 fn parse_account(text: &str) -> Result<AccountId, lunfa_core::InvalidAccountId> {
@@ -179,6 +204,15 @@ fn main() -> Result<()> {
                 view_once,
             },
             text,
+        ),
+        Cmd::Video {
+            chat,
+            message,
+            attachment,
+            account,
+            seconds,
+        } => video(
+            &cli.opts, &mut out, chat, message, attachment, account, seconds,
         ),
         Cmd::Session => session(&cli.opts, io::stdin().lock(), &mut out),
     }
@@ -649,6 +683,75 @@ fn send(
     }
     writeln!(out, "sent: {}", sent.id)?;
     Ok(())
+}
+
+/// `video`: opens the video, prints `url<TAB>type<TAB>bytes`, serves it until Ctrl-C or
+/// `seconds`, then closes it.
+fn video(
+    opts: &Opts,
+    out: &mut impl Write,
+    chat: ChatId,
+    message: MessageId,
+    attachment: AttachmentId,
+    account: Option<AccountId>,
+    seconds: Option<u64>,
+) -> Result<()> {
+    let mut client = Client::start(opts)?;
+    client.drain_startup(|_| Ok(()))?;
+    let account = match account {
+        Some(account) => account,
+        None => only_account(&mut client)?,
+    };
+    let open = Command::OpenVideo {
+        request_id: RequestId(2),
+        account,
+        chat,
+        message,
+        attachment,
+    };
+    let (url, content_type, size_bytes) = match client.request(open, |_| Ok(()))? {
+        Event::VideoReady {
+            url,
+            content_type,
+            size_bytes,
+            ..
+        } => (url, content_type, size_bytes),
+        Event::Error { code, message, .. } => {
+            client.finish()?;
+            bail!("{message} ({})", <&str>::from(code))
+        }
+        other => {
+            client.finish()?;
+            bail!("the core answered open_video with {:?}", other.kind())
+        }
+    };
+    // The URL carries the token: it goes to stdout for the person, never to the log.
+    writeln!(out, "{url}\t{content_type}\t{size_bytes}")?;
+    out.flush().context("could not write to stdout")?;
+    // As in `receive`: a ping queued for later ends the wait.
+    const STOP: RequestId = RequestId(u64::MAX);
+    if let Some(seconds) = seconds {
+        let sender = client.sender.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            let _ = sender.submit_blocking(Command::Ping { request_id: STOP });
+        });
+    }
+    loop {
+        if let Event::Pong { request_id } = client.next_event()?
+            && request_id == STOP
+        {
+            break;
+        }
+    }
+    client.request(
+        Command::CloseVideo {
+            request_id: RequestId(3),
+            url,
+        },
+        |_| Ok(()),
+    )?;
+    client.finish()
 }
 
 /// The one linked account, or an error saying to pick one.

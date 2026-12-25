@@ -12,6 +12,8 @@ Rectangle {
 
     required property var model
     property string chatId: ""
+    // Our uploads, `{message key: 0..1}` (hub uploadProgress), read by each bubble.
+    property var uploads: ({})
     property string title: ""
     property string kind: ""
     property string initials: ""
@@ -325,6 +327,9 @@ Rectangle {
     property var voiceDuration: function (messageKey, attachmentKey) { return "" }
     signal voiceToggled(string messageKey, string attachmentKey)
     function toggleVoice(messageKey, attachmentKey) { pane.voiceToggled(messageKey, attachmentKey) }
+    // A video row's ▶ (#237): Main.qml opens the viewer.
+    signal videoOpened(string messageKey, string attachmentKey)
+    function openVideo(messageKey, attachmentKey) { pane.videoOpened(messageKey, attachmentKey) }
 
     // Shows `message` in the error bar above the composer for a few seconds (#60). The bar
     // takes layout space, so it never covers a message: the timeline gets shorter and,
@@ -463,7 +468,7 @@ Rectangle {
         Button {
             id: receiptsButton
             anchors { right: timerButton.left; rightMargin: 2; verticalCenter: parent.verticalCenter }
-            visible: pane.receipts !== ""
+            visible: pane.receipts !== "" && pane.gate !== "imported"
             width: visible ? implicitContentWidth + 20 : 0
             flat: true
             text: "✓✓"
@@ -491,7 +496,8 @@ Rectangle {
         Button {
             id: timerButton
             anchors { right: scheduledChip.visible ? scheduledChip.left : parent.right; rightMargin: scheduledChip.visible ? 4 : 10; verticalCenter: parent.verticalCenter }
-            visible: pane.kind !== "group"
+            // Not for a chat imported from Telegram: nobody there to tell (#87).
+            visible: pane.kind !== "group" && pane.gate !== "imported"
             width: visible ? implicitWidth : 0
             flat: true
             text: pane.timer > 0 ? "⏱ " + pane.timerText : "⏱"

@@ -275,6 +275,7 @@ impl PresageBackend {
             mentions: Vec::new(),
             attachments: Vec::new(),
             expire_timer_s: timer,
+            group_call: None,
             view_once: false,
         };
         // Waits for room: a full queue (during the startup backfill) must not lose it.
@@ -331,6 +332,7 @@ impl PresageBackend {
             blocked: false,
             expire_timer_s: None,
             send_blocked: None,
+            local_only: false,
         };
         live.fill_local(&mut row).await;
         // We just wrote there: not a request, even before the mirror saves our message

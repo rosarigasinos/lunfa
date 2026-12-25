@@ -34,6 +34,8 @@ impl ChatAction {
 /// The open chat's gate on the composer: "request", "blocked" or "" (none).
 pub(crate) fn gate(chat: Option<&ChatSummary>) -> &'static str {
     match chat {
+        // Imported from Telegram, only in Lunfa: nobody to send to (#87).
+        Some(c) if c.local_only => "imported",
         Some(c) if c.blocked => "blocked",
         Some(c) if c.request => "request",
         _ => "",

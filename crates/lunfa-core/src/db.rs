@@ -41,6 +41,7 @@ pub use consent::Consent;
 pub use history::PendingHistory;
 pub use read::{ChatLocalState, PREVIEW_MAX_CHARS, StoredAttachment};
 pub use search::{FoundMessage, SearchFrom};
+pub use telegram::{ChatMove, RemovedImport};
 pub use write::{
     Batch, Change, Expired, NewAttachment, NewChat, NewExtras, NewMention, NewMessage, NewQuote,
     PENDING_CHANGE_MAX_AGE_MS, RecipientId, Saved,
@@ -371,7 +372,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(applied, 16);
+        assert_eq!(applied, 19);
         db.close().await;
     }
 

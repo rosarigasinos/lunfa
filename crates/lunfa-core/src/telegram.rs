@@ -32,7 +32,7 @@ pub const TELEGRAM_TEXT_MAX_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TelegramExport {
     /// The account that exported, when the export says (a full export does; a single
-    /// chat's export doesn't, so `from_me` can't be known there).
+    /// chat's export doesn't, so there `from_me` is known only in personal chats).
     pub me: Option<TelegramPerson>,
     /// The account's contacts, for matching by phone number.
     pub contacts: Vec<TelegramPerson>,
@@ -74,6 +74,10 @@ pub enum TelegramChatKind {
 pub struct TelegramChat {
     /// Telegram's id for it: with the message id, what makes an imported message unique.
     pub telegram_id: i64,
+    /// The Telegram user id of the account that exported it, when known: the export
+    /// says, or one of our messages does. Part of an imported message's id, because a
+    /// personal chat's message ids count per account.
+    pub owner: Option<i64>,
     /// Its kind.
     pub kind: TelegramChatKind,
     /// Its name (the person's name for a personal chat).
@@ -146,11 +150,12 @@ pub enum TelegramError {
 }
 
 impl TelegramMessage {
-    /// The app database's id for this message: from the Telegram chat and message ids,
-    /// so a newer export of the same chat adds only new messages.
+    /// The app database's id for this message: from the exporting account and the
+    /// Telegram chat and message ids, so a newer export of the same chat adds only new
+    /// messages, and someone else's export of a chat with the same person doesn't clash.
     #[must_use]
     pub fn id_in(&self, chat: &TelegramChat) -> MessageId {
-        telegram_message_id(chat.telegram_id, self.telegram_id)
+        telegram_message_id(chat.owner, chat.telegram_id, self.telegram_id)
     }
 
     /// This message as the app database saves it, in `chat` (the Signal or local chat
@@ -196,10 +201,12 @@ impl TelegramMessage {
     }
 }
 
-/// The app database's id for Telegram message `message` of Telegram chat `chat`.
+/// The app database's id for Telegram message `message` of Telegram chat `chat`, as
+/// Telegram account `owner` exported it (`_` when the export doesn't say who).
 #[must_use]
-pub fn telegram_message_id(chat: i64, message: i64) -> MessageId {
-    MessageId::new_unchecked(&format!("tg:{chat}:{message}"))
+pub fn telegram_message_id(owner: Option<i64>, chat: i64, message: i64) -> MessageId {
+    let owner = owner.map_or_else(|| "_".to_owned(), |id| id.to_string());
+    MessageId::new_unchecked(&format!("tg:{owner}:{chat}:{message}"))
 }
 
 /// Reads `dir/result.json`.
@@ -357,14 +364,22 @@ fn chat(value: &RawValue, me: Option<i64>) -> Option<TelegramChat> {
     let mut messages = Vec::with_capacity(raw.messages.len());
     let mut skipped = 0u64;
     for value in raw.messages {
-        match message(value, kind, me) {
+        match message(value, kind, raw.id, me) {
             Some(m) => messages.push(m),
             None => skipped = skipped.saturating_add(1),
         }
     }
     messages.sort_by_key(|m| (m.sent_at_ms, m.telegram_id));
+    // A single chat's export doesn't name us, but our own messages carry our id.
+    let owner = me.or_else(|| {
+        messages
+            .iter()
+            .filter(|m| m.from_me)
+            .find_map(|m| m.sender_id.as_deref()?.strip_prefix("user")?.parse().ok())
+    });
     Some(TelegramChat {
         telegram_id: raw.id,
+        owner,
         kind,
         name: raw.name.unwrap_or_default(),
         messages,
@@ -393,6 +408,18 @@ struct RawMessage {
     actor_id: Option<String>,
     #[serde(default)]
     action: Option<String>,
+    /// Service messages: a new group title.
+    #[serde(default)]
+    title: Option<String>,
+    /// Service messages: who was added or removed (`null` for a deleted account).
+    #[serde(default)]
+    members: Vec<Option<String>>,
+    /// Service messages: how a call ended (`missed`, `busy`, `hangup`, …).
+    #[serde(default)]
+    discard_reason: Option<String>,
+    /// Service messages: how long a call lasted.
+    #[serde(default)]
+    duration_seconds: Option<u64>,
     #[serde(default)]
     text: Value,
     #[serde(default)]
@@ -421,27 +448,101 @@ struct RawMessage {
     height: Option<u32>,
 }
 
-fn message(value: &RawValue, chat: TelegramChatKind, me: Option<i64>) -> Option<TelegramMessage> {
+/// A service message's centred line, worded as a sentence: the common actions by name,
+/// "… changed the group" for the rest.
+fn service_line(raw: &RawMessage, who: &str) -> (MessageKind, String) {
+    let action = raw.action.as_deref().unwrap_or_default();
+    let members: Vec<&str> = raw
+        .members
+        .iter()
+        .map(|m| m.as_deref().unwrap_or("Deleted Account"))
+        .collect();
+    let only_self = members.as_slice() == [who];
+    let names = names_list(&members);
+    let line = match action {
+        "phone_call" => {
+            let line = match (raw.discard_reason.as_deref(), raw.duration_seconds) {
+                (Some("missed"), _) => "Missed call".to_owned(),
+                (Some("busy"), _) => "Declined call".to_owned(),
+                (_, Some(s)) if s >= 60 => format!("Call, {} min", s / 60),
+                (_, Some(s)) if s > 0 => format!("Call, {s} s"),
+                _ => "Call".to_owned(),
+            };
+            return (MessageKind::Call, line);
+        }
+        "group_call" => return (MessageKind::Call, format!("{who} started a group call")),
+        "invite_to_group_call" => format!("{who} invited {names} to the group call"),
+        "create_group" => format!("{who} created the group"),
+        "create_channel" => format!("{who} created the channel"),
+        "invite_members" if only_self || members.is_empty() => format!("{who} joined"),
+        "invite_members" => format!("{who} added {names}"),
+        "remove_members" if only_self || members.is_empty() => format!("{who} left"),
+        "remove_members" => format!("{who} removed {names}"),
+        "join_group_by_link" => format!("{who} joined using an invite link"),
+        "edit_group_title" => match raw.title.as_deref().filter(|t| !t.is_empty()) {
+            Some(title) => format!(
+                "{who} changed the title to “{}”",
+                title.chars().take(200).collect::<String>()
+            ),
+            None => format!("{who} changed the title"),
+        },
+        "edit_group_photo" => format!("{who} changed the group photo"),
+        "delete_group_photo" => format!("{who} removed the group photo"),
+        "pin_message" => format!("{who} pinned a message"),
+        "migrate_to_supergroup" | "migrate_from_group" => {
+            "The group was upgraded to a supergroup".to_owned()
+        }
+        "clear_history" => format!("{who} cleared the history"),
+        "set_messages_ttl" => format!("{who} changed the disappearing messages timer"),
+        _ => format!("{who} changed the group"),
+    };
+    (MessageKind::GroupUpdate, line)
+}
+
+/// "Ana", "Ana and Martín", "Ana, Martín and Lucía"; past [`NAMES_SHOWN`], "Ana, …,
+/// Pedro and 295 others" (a bulk add can name hundreds).
+fn names_list(names: &[&str]) -> String {
+    /// The most names a line spells out.
+    const NAMES_SHOWN: usize = 5;
+    if names.len() > NAMES_SHOWN {
+        let others = names.len() - NAMES_SHOWN;
+        let shown = names.get(..NAMES_SHOWN).unwrap_or_default().join(", ");
+        return format!("{shown} and {others} others");
+    }
+    match names {
+        [] => "someone".to_owned(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+fn message(
+    value: &RawValue,
+    chat: TelegramChatKind,
+    chat_id: i64,
+    me: Option<i64>,
+) -> Option<TelegramMessage> {
     let raw: RawMessage = serde_json::from_str(value.get()).ok()?;
     let sent_at_ms = time(raw.date_unixtime.as_deref(), raw.date.as_deref())?;
     let service = raw.kind == "service";
     let file = attachment(&raw);
     let (sender_id, sender_name) = if service {
-        (raw.actor_id, raw.actor)
+        (raw.actor_id.clone(), raw.actor.clone())
     } else {
-        (raw.from_id, raw.from)
+        (raw.from_id.clone(), raw.from.clone())
     };
-    let from_me = chat == TelegramChatKind::Saved
-        || me.is_some_and(|me| sender_id.as_deref() == Some(format!("user{me}").as_str()));
+    let from_me = match me {
+        _ if chat == TelegramChatKind::Saved => true,
+        Some(me) => sender_id.as_deref() == Some(format!("user{me}").as_str()),
+        // A single chat's export doesn't name us, but a personal chat's id is the other
+        // person's user id: whoever else wrote is us.
+        None if chat == TelegramChatKind::Personal => {
+            sender_id.is_some() && sender_id.as_deref() != Some(format!("user{chat_id}").as_str())
+        }
+        None => false,
+    };
     let (kind, body) = if service {
-        let action = raw.action.as_deref().unwrap_or("changed something");
-        let kind = if action == "phone_call" || action == "group_call" {
-            MessageKind::Call
-        } else {
-            MessageKind::GroupUpdate
-        };
-        let who = sender_name.as_deref().unwrap_or("Someone");
-        (kind, format!("{who}: {}", action.replace('_', " ")))
+        service_line(&raw, sender_name.as_deref().unwrap_or("Someone"))
     } else if raw.media_type.as_deref() == Some("sticker") {
         (
             MessageKind::Sticker,
@@ -601,7 +702,10 @@ fn inside(path: &str) -> Option<PathBuf> {
         .then_some(path)
 }
 
+pub mod commit;
 pub mod stage;
+
+pub use commit::{TELEGRAM_MEDIA_MAX_BYTES, TelegramImportSummary, TelegramSavedChat};
 
 #[cfg(test)]
 mod tests;
