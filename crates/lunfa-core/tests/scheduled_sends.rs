@@ -354,6 +354,7 @@ fn with_databases_schedules_are_kept_in_the_account_s_database() {
     let accounts = vec![AccountSummary {
         id: acc.clone(),
         name: None,
+        problem: None,
     }];
     let plan = StartupPlan {
         server: Server::Staging,

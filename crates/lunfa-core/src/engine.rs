@@ -16,9 +16,10 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::api::{
-    API_VERSION, Command, DEVICE_NAME_MAX_CHARS, ErrorCode, Event, LINK_TIMEOUT_MAX_SECS,
-    LOAD_MESSAGES_MAX, LOG_LINES_MAX, REACTION_MAX_CHARS, SEND_FILE_MAX_BYTES, SEND_FILES_MAX,
-    SEND_FILES_TOTAL_MAX_BYTES, StartupFailure, StartupState, TEXT_MAX_CHARS,
+    API_VERSION, AccountSummary, Command, DEVICE_NAME_MAX_CHARS, ErrorCode, Event,
+    LINK_TIMEOUT_MAX_SECS, LOAD_MESSAGES_MAX, LOG_LINES_MAX, REACTION_MAX_CHARS,
+    SEND_FILE_MAX_BYTES, SEND_FILES_MAX, SEND_FILES_TOTAL_MAX_BYTES, StartupFailure, StartupState,
+    TEXT_MAX_CHARS,
 };
 use crate::app_lock::{Accounts, LockError, MemoryLock};
 use crate::backend::{Backend, BackendError, BackendErrorKind, CatchUp, OutgoingFile, Update};
@@ -1057,8 +1058,9 @@ struct Startup<S> {
     schedules_seeded: bool,
     /// Accounts whose database did not open for a reason of their own (a key gone, a
     /// file the key doesn't open): Lunfa goes on without them, and Retry tries them
-    /// again. Nothing of theirs is made anew or written over meanwhile.
-    broken: Vec<AccountId>,
+    /// again. Nothing of theirs is made anew or written over meanwhile. Each keeps its
+    /// [`AccountSummary::problem`], for the account list.
+    broken: Vec<AccountSummary>,
 }
 
 /// How often a locked keyring is looked at while startup waits for the user to unlock
@@ -1366,9 +1368,16 @@ impl<S: SecretStore> Startup<S> {
                     Err(OpenError::Cancelled) => return,
                     // This account only: the others go on (Nico's project lead, 24/12).
                     Err(err) if only_this_account(&err) => {
-                        if !self.broken.contains(&account.id) {
+                        if !self.broken.iter().any(|b| b.id == account.id) {
                             push(broken_account(&account.id, &err));
-                            self.broken.push(account.id);
+                            let account = AccountSummary {
+                                problem: Some(problem(&err)),
+                                ..account
+                            };
+                            push(Event::AccountUpdated {
+                                account: account.clone(),
+                            });
+                            self.broken.push(account);
                         }
                     }
                     Err(err) => {
@@ -1689,6 +1698,17 @@ async fn run_commands<B: Backend, S: SecretStore>(
             Event::Linked { account, .. } => Some(account.id.clone()),
             _ => None,
         };
+        let mut event = event;
+        // The backend lists every linked account; the core knows which didn't open.
+        if let Event::Accounts { accounts, .. } = &mut event {
+            for account in accounts {
+                account.problem = startup
+                    .broken
+                    .iter()
+                    .find(|b| b.id == account.id)
+                    .and_then(|b| b.problem.clone());
+            }
+        }
         if !send(events, cancel, event).await {
             break;
         }
@@ -1883,11 +1903,32 @@ impl<S: SecretStore> Startup<S> {
         cancel: &CancellationToken,
     ) {
         for account in std::mem::take(&mut self.broken) {
-            match self.open_later(backend, &account, cancel).await {
-                Ok(()) => tracing::info!(%account, "the account's app database opened on retry"),
+            match self.open_later(backend, &account.id, cancel).await {
+                Ok(()) => {
+                    tracing::info!(account = %account.id, "the account's app database opened on retry");
+                    push_now(
+                        events,
+                        Event::AccountUpdated {
+                            account: AccountSummary {
+                                problem: None,
+                                ..account
+                            },
+                        },
+                    );
+                }
                 Err(OpenError::Cancelled) => self.broken.push(account),
                 Err(err) => {
-                    push_now(events, broken_account(&account, &err));
+                    push_now(events, broken_account(&account.id, &err));
+                    let account = AccountSummary {
+                        problem: Some(problem(&err)),
+                        ..account
+                    };
+                    push_now(
+                        events,
+                        Event::AccountUpdated {
+                            account: account.clone(),
+                        },
+                    );
                     self.broken.push(account);
                 }
             }
@@ -1949,6 +1990,23 @@ fn only_this_account(err: &OpenError) -> bool {
         | OpenError::KeyringOnly
         | OpenError::Cancelled => false,
     }
+}
+
+/// Why an account startup went on without didn't open ([`AccountSummary::problem`]):
+/// short, for people, with no key or path in it.
+fn problem(err: &OpenError) -> String {
+    match err {
+        OpenError::Key(KeyError::Missing(_)) => "its key is missing from the keyring",
+        OpenError::Key(KeyError::NotAKey(_)) => "its key in the keyring is damaged",
+        OpenError::Db(_) => "its database didn't open with its key",
+        OpenError::Storage(_) => "its folder couldn't be read",
+        OpenError::Passphrase(_) => "its passphrase-protected key file is damaged",
+        OpenError::Key(_)
+        | OpenError::NeedsPassphrase
+        | OpenError::KeyringOnly
+        | OpenError::Cancelled => "it didn't open",
+    }
+    .to_owned()
 }
 
 /// The error pushed (no request id) for an account startup went on without.
