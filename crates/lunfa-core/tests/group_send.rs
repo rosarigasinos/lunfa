@@ -245,3 +245,48 @@ fn mentions_must_cover_a_placeholder_and_go_only_to_groups() {
         Some(ErrorCode::NotAllowed)
     );
 }
+
+#[test]
+fn an_edited_message_is_never_sent_again_with_its_old_text() {
+    use lunfa_core::DEMO_RETRY_MESSAGE;
+    let backend = FakeBackend::demo_static_two_accounts();
+    let edited = run(
+        &backend,
+        json!({"type": "edit_text", "request_id": 1, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP, "message": DEMO_RETRY_MESSAGE, "text": "Yo no voy"}),
+    );
+    assert!(!matches!(edited, Event::Error { .. }), "{edited:?}");
+    let retry = run(
+        &backend,
+        json!({"type": "retry_send", "request_id": 2, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP, "message": DEMO_RETRY_MESSAGE}),
+    );
+    assert!(
+        matches!(
+            &retry,
+            Event::Error {
+                code: ErrorCode::NotAllowed,
+                ..
+            }
+        ),
+        "{retry:?}"
+    );
+}
+
+#[test]
+fn only_members_can_be_mentioned() {
+    let backend = FakeBackend::demo_static_two_accounts();
+    let sent = run(
+        &backend,
+        json!({"type": "send_text", "request_id": 1, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP,
+               "text": "\u{FFFC} hola", "mentions": [{"start": 0, "length": 1, "recipient": "chat-sofia"}]}),
+    );
+    assert!(
+        matches!(
+            &sent,
+            Event::Error {
+                code: ErrorCode::NotAllowed,
+                ..
+            }
+        ),
+        "{sent:?}"
+    );
+}

@@ -1948,7 +1948,7 @@ impl Backend for FakeBackend {
                 .iter()
                 .find(|p| p.recipient == mention.recipient)
                 .ok_or_else(|| {
-                    BackendError::not_found(format!("no member {} to mention", mention.recipient))
+                    BackendError::not_allowed(format!("{} isn't in this group", mention.recipient))
                 })?;
             shown.push(Mention {
                 start: mention.start,
@@ -1995,6 +1995,11 @@ impl Backend for FakeBackend {
         if m.extras.deleted {
             return Err(BackendError::not_allowed(
                 "a deleted message can't be sent again",
+            ));
+        }
+        if m.extras.edited_at_ms.is_some() {
+            return Err(BackendError::not_allowed(
+                "an edited message can't be sent again",
             ));
         }
         // The demo's retries always get through.

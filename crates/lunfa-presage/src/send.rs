@@ -405,6 +405,13 @@ impl PresageBackend {
                 "a deleted message can't be sent again",
             ));
         }
+        // presage's store keeps the text as first sent, not the edit: a retry would send
+        // the words the edit replaced.
+        if stored.extras.edited_at_ms.is_some() {
+            return Err(BackendError::not_allowed(
+                "an edited message can't be sent again",
+            ));
+        }
         let sent = live
             .store()
             .message(&Chat::Group(key).thread(live.me), stored.sent_at_ms)
@@ -616,9 +623,17 @@ async fn tagged(
     if mentions.is_empty() {
         return Ok(tagged);
     }
-    if !matches!(chat, Chat::Group(_)) {
+    let Chat::Group(key) = chat else {
         return Err(BackendError::not_allowed("mentions only work in groups"));
-    }
+    };
+    // A mention names the person to everyone in the group: only members can be named.
+    let members: Vec<Aci> = live
+        .store()
+        .group(*key)
+        .await
+        .map_err(|err| BackendError::new(format!("could not read presage's store: {err}")))?
+        .map(|group| group.members.iter().map(|m| m.aci).collect())
+        .unwrap_or_default();
     for mention in mentions {
         let Some(Target::Direct(ServiceId::Aci(who))) = convert::parse_chat(&mention.recipient)
         else {
@@ -627,6 +642,12 @@ async fn tagged(
                 mention.recipient
             )));
         };
+        if !members.contains(&who) {
+            return Err(BackendError::not_allowed(format!(
+                "{} isn't in this group",
+                mention.recipient
+            )));
+        }
         let is_me = who == live.me;
         tagged.ranges.push(BodyRange {
             start: Some(mention.start),
