@@ -677,8 +677,8 @@ pub enum Command {
     /// Stop a [`Command::CommitTelegramImport`] that is saving: it stops between two
     /// batches of messages, removes everything it saved, and answers `cancelled`; the
     /// import stays staged, so it can be saved later. The answer is
-    /// [`Event::TelegramImportCancelled`], which comes first; `not_found` if that import
-    /// is not saving (it already ended).
+    /// [`Event::TelegramImportCancelled`], which comes first; it comes too when that
+    /// import is not saving (it already ended, and then stays saved).
     CancelTelegramImport {
         /// Echoed back in the answer.
         request_id: RequestId,
@@ -686,6 +686,27 @@ pub enum Command {
         account: AccountId,
         /// The batch being saved.
         batch: String,
+    },
+    /// Match one chat of a saved Telegram import again (#87): its messages move to
+    /// another Signal chat, to a Lunfa-only chat (`local`), or go (`skip`, for good:
+    /// nothing is kept to bring them back). Media move with them. In a Signal
+    /// one-to-one chat the other person's messages become theirs; elsewhere they keep
+    /// their Telegram sender. An imported message that clashes with one already in the
+    /// new chat (same author and time) is dropped. Pushes [`Event::ChatUpdated`] for the
+    /// chats that changed and [`Event::ChatRemoved`] for a Lunfa-only chat left empty,
+    /// then answers [`Event::TelegramImportMatchSet`]. `not_found` for a chat the import
+    /// doesn't list in [`TelegramImportSummary::saved_chats`].
+    SetTelegramImportMatch {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+        /// From [`Event::TelegramImports`].
+        batch: String,
+        /// The saved chat's `key`.
+        chat: String,
+        /// Where its messages go now.
+        choice: TelegramChoice,
     },
     /// List the Telegram imports saved into the account's history. Answers
     /// [`Event::TelegramImports`].
@@ -845,6 +866,7 @@ impl Command {
             | Self::SetTelegramMatch { request_id, .. }
             | Self::CommitTelegramImport { request_id, .. }
             | Self::CancelTelegramImport { request_id, .. }
+            | Self::SetTelegramImportMatch { request_id, .. }
             | Self::ListTelegramImports { request_id, .. }
             | Self::RemoveTelegramImport { request_id, .. }
             | Self::DiscardTelegramImport { request_id, .. } => *request_id,
@@ -1297,7 +1319,23 @@ pub enum Event {
         /// Newest first.
         imports: Vec<TelegramImportSummary>,
     },
-    /// Answer to [`Command::CancelTelegramImport`]: the import is stopping.
+    /// Answer to [`Command::SetTelegramImportMatch`].
+    TelegramImportMatchSet {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        batch: String,
+        /// From the command: the saved chat's key.
+        chat: String,
+        /// Where its messages are now; `None` when they were removed (`skip`).
+        moved_to: Option<ChatId>,
+        /// Messages moved (or removed).
+        messages: u64,
+    },
+    /// Answer to [`Command::CancelTelegramImport`]: the import is stopping, or was not
+    /// saving.
     TelegramImportCancelled {
         /// From the command.
         request_id: RequestId,
@@ -1469,6 +1507,7 @@ impl Event {
             | Self::TelegramImports { request_id, .. }
             | Self::TelegramImportRemoved { request_id, .. }
             | Self::TelegramImportCancelled { request_id }
+            | Self::TelegramImportMatchSet { request_id, .. }
             | Self::Log { request_id, .. } => Some(*request_id),
             Self::StartupState { request_id, .. }
             | Self::AppLock { request_id, .. }
@@ -1880,6 +1919,10 @@ impl CommandKind {
                 "Save a staged Telegram import into the history, media included; all or nothing.",
                 EventKind::TelegramImported,
             ),
+            Self::SetTelegramImportMatch => (
+                "Move one chat of a saved Telegram import to another chat, a local one, or out.",
+                EventKind::TelegramImportMatchSet,
+            ),
             Self::CancelTelegramImport => (
                 "Stop a Telegram import that is saving; what it saved is removed.",
                 EventKind::TelegramImportCancelled,
@@ -2145,6 +2188,13 @@ impl CommandKind {
                 request_id,
                 account: example_account(),
                 batch: crate::telegram::stage::DEMO_TELEGRAM_BATCH.to_owned(),
+            },
+            Self::SetTelegramImportMatch => Command::SetTelegramImportMatch {
+                request_id,
+                account: example_account(),
+                batch: crate::telegram::stage::DEMO_TELEGRAM_BATCH.to_owned(),
+                chat: "9002".to_owned(),
+                choice: TelegramChoice::Local,
             },
             Self::CancelTelegramImport => Command::CancelTelegramImport {
                 request_id,

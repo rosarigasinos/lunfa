@@ -705,7 +705,7 @@ fn inside(path: &str) -> Option<PathBuf> {
 pub mod commit;
 pub mod stage;
 
-pub use commit::{TELEGRAM_MEDIA_MAX_BYTES, TelegramImportSummary};
+pub use commit::{TELEGRAM_MEDIA_MAX_BYTES, TelegramImportSummary, TelegramSavedChat};
 
 #[cfg(test)]
 mod tests;

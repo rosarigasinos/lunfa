@@ -552,3 +552,194 @@ async fn a_cancelled_commit_keeps_nothing_and_stays_staged() {
     );
     db.close().await;
 }
+
+async fn rematch_now(
+    backend: &FakeBackend,
+    db: &AppDb,
+    key: &str,
+    choice: TelegramChoice,
+) -> (Event, Vec<Event>) {
+    let mut pushed = Vec::new();
+    let answer = rematch(
+        backend,
+        ImportStore::Db(db),
+        RequestId(3),
+        demo(),
+        "tg-1".into(),
+        key.into(),
+        choice,
+        &mut |e| pushed.push(e),
+    )
+    .await;
+    (answer, pushed)
+}
+
+#[tokio::test]
+async fn a_saved_chat_can_be_matched_again_with_its_media() {
+    let outside = tempfile::tempdir().unwrap();
+    let folder = export_folder(outside.path());
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let backend = FakeBackend::demo_static();
+    stage_in(&backend, &db, folder.path(), EXPORT, "tg-1").await;
+    commit_now(&backend, &db, "tg-1").await;
+
+    // The list says where each chat went.
+    let imports = db.telegram_imports().await.unwrap();
+    let saved: Vec<_> = imports[0]
+        .saved_chats
+        .iter()
+        .map(|c| (c.key.as_str(), c.chat.clone(), c.messages))
+        .collect();
+    assert_eq!(
+        saved,
+        [("9003", local_chat_id(9003), 2), ("9001", sofia(), 5),]
+    );
+
+    // Sofía's chat goes local: her messages are her Telegram self's again, the photo too.
+    let (answer, pushed) = rematch_now(&backend, &db, "9001", TelegramChoice::Local).await;
+    assert!(
+        matches!(&answer, Event::TelegramImportMatchSet { moved_to: Some(to), messages: 5, .. } if *to == local_chat_id(9001)),
+        "{answer:?}"
+    );
+    assert!(
+        pushed.iter().any(
+            |e| matches!(e, Event::ChatUpdated { chat, .. } if chat.id == local_chat_id(9001))
+        )
+    );
+    let page = db.messages(&local_chat_id(9001), None, 10).await.unwrap();
+    assert_eq!(page.messages.len(), 5);
+    let hers = page.messages.iter().find(|m| !m.from_me).unwrap();
+    assert_eq!(hers.sender_name.as_deref(), Some("Sofía"));
+    let photo = crate::telegram::telegram_message_id(Some(9000), 9001, 3);
+    let first = AttachmentId::try_from("0").unwrap();
+    assert_eq!(
+        db.attachment_data(&photo, &first).await.unwrap().as_deref(),
+        Some(PHOTO)
+    );
+    let left = db
+        .messages(&sofia(), None, 10)
+        .await
+        .map(|p| p.messages)
+        .unwrap_or_default();
+    assert!(left.iter().all(|m| m.extras.imported_from.is_none()));
+
+    // And back: the local chat goes, Sofía's Signal chat has them again.
+    let (answer, pushed) = rematch_now(
+        &backend,
+        &db,
+        "9001",
+        TelegramChoice::Signal { chat: sofia() },
+    )
+    .await;
+    assert!(
+        matches!(answer, Event::TelegramImportMatchSet { messages: 5, .. }),
+        "{answer:?}"
+    );
+    assert!(
+        pushed
+            .iter()
+            .any(|e| matches!(e, Event::ChatRemoved { chat, .. } if *chat == local_chat_id(9001)))
+    );
+    assert_eq!(
+        db.messages(&sofia(), None, 10)
+            .await
+            .unwrap()
+            .messages
+            .len(),
+        5
+    );
+
+    // Skipping the group removes it for good, and the list follows.
+    let (answer, pushed) = rematch_now(&backend, &db, "9003", TelegramChoice::Skip).await;
+    assert!(
+        matches!(
+            answer,
+            Event::TelegramImportMatchSet {
+                moved_to: None,
+                messages: 2,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    assert!(
+        pushed
+            .iter()
+            .any(|e| matches!(e, Event::ChatRemoved { chat, .. } if *chat == local_chat_id(9003)))
+    );
+    let imports = db.telegram_imports().await.unwrap();
+    assert_eq!((imports[0].chats, imports[0].messages), (1, 5));
+    assert_eq!(imports[0].saved_chats.len(), 1);
+    let (answer, _) = rematch_now(&backend, &db, "9003", TelegramChoice::Local).await;
+    assert!(
+        matches!(
+            answer,
+            Event::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn the_demo_matches_a_saved_chat_again() {
+    let backend = FakeBackend::demo_static();
+    let mut memory = TelegramMemory::default();
+    let mut ignore = |_: Event| {};
+    let stage = crate::Command::StageTelegramImport {
+        request_id: RequestId(9),
+        account: demo(),
+        path: crate::telegram::stage::DEMO_TELEGRAM_PATH.to_owned(),
+    };
+    let Event::TelegramStaged { batch: staged, .. } = crate::telegram::stage::handle(
+        &backend,
+        crate::telegram::stage::StagingStore::Memory(&mut memory),
+        stage,
+        &mut ignore,
+    )
+    .await
+    else {
+        panic!("not staged");
+    };
+    let answer = commit(
+        &backend,
+        ImportStore::Memory(&mut memory),
+        RequestId(1),
+        demo(),
+        staged.clone(),
+        &mut ignore,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        matches!(answer, Event::TelegramImported { .. }),
+        "{answer:?}"
+    );
+    let mut pushed = Vec::new();
+    let answer = rematch(
+        &backend,
+        ImportStore::Memory(&mut memory),
+        RequestId(2),
+        demo(),
+        staged,
+        "9002".into(),
+        TelegramChoice::Signal {
+            chat: ChatId::try_from("chat-martin").unwrap(),
+        },
+        &mut |e| pushed.push(e),
+    )
+    .await;
+    assert!(
+        matches!(&answer, Event::TelegramImportMatchSet { moved_to: Some(to), .. } if to.as_str() == "chat-martin"),
+        "{answer:?}"
+    );
+    assert!(
+        pushed
+            .iter()
+            .any(|e| matches!(e, Event::ChatRemoved { chat, .. } if *chat == local_chat_id(9002)))
+    );
+}

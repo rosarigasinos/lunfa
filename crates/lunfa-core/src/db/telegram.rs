@@ -5,9 +5,43 @@ use std::path::PathBuf;
 
 use super::{AppDb, Batch, DbError, NewChat, NewMessage, RecipientId, Saved};
 use crate::chat::{AttachmentId, ChatId, MessageId};
+use crate::telegram::TelegramChatKind;
 use crate::telegram::TelegramMessage;
-use crate::telegram::commit::TelegramImportSummary;
+use crate::telegram::commit::{TelegramImportSummary, TelegramSavedChat};
 use crate::telegram::stage::{StagedChat, StagedImport, StagedMessages, TelegramChoice};
+
+/// Where [`AppDb::move_telegram_chat`] moves a Telegram chat's messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMove {
+    /// The chat: a Signal chat's id, kind and title, or a Lunfa-only chat to make.
+    pub chat: NewChat,
+    /// Whether it is Lunfa-only (made if new).
+    pub local: bool,
+    /// For a Signal one-to-one chat: the person, who becomes the author of the messages
+    /// not from us. Otherwise they keep their Telegram author, or get it back.
+    pub peer: Option<RecipientId>,
+}
+
+fn kind_str(kind: TelegramChatKind) -> &'static str {
+    match kind {
+        TelegramChatKind::Personal => "personal",
+        TelegramChatKind::Bot => "bot",
+        TelegramChatKind::Saved => "saved",
+        TelegramChatKind::Group => "group",
+        TelegramChatKind::Channel => "channel",
+    }
+}
+
+fn kind_from_str(kind: &str) -> Option<TelegramChatKind> {
+    Some(match kind {
+        "personal" => TelegramChatKind::Personal,
+        "bot" => TelegramChatKind::Bot,
+        "saved" => TelegramChatKind::Saved,
+        "group" => TelegramChatKind::Group,
+        "channel" => TelegramChatKind::Channel,
+        _ => return None,
+    })
+}
 
 /// What [`AppDb::remove_telegram_import`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -239,6 +273,19 @@ impl AppDb {
             .execute(&mut *tx)
             .await?;
         }
+        for saved in &summary.saved_chats {
+            sqlx::query(
+                "INSERT INTO telegram_saved_chats (batch, key, kind, name, chat) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&summary.batch)
+            .bind(&saved.key)
+            .bind(kind_str(saved.kind))
+            .bind(&saved.name)
+            .bind(saved.chat.as_str())
+            .execute(&mut *tx)
+            .await?;
+        }
         sqlx::query("DELETE FROM telegram_imports WHERE batch = ?")
             .bind(&summary.batch)
             .execute(&mut *tx)
@@ -259,15 +306,209 @@ impl AppDb {
         )
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(batch, at, chats, messages)| TelegramImportSummary {
+        let mut imports = Vec::with_capacity(rows.len());
+        for (batch, at, chats, messages) in rows {
+            let saved_chats = self.telegram_saved_chats(&batch, None).await?;
+            imports.push(TelegramImportSummary {
                 batch,
                 imported_at_ms: u64::try_from(at).unwrap_or(0),
                 chats: u64::try_from(chats).unwrap_or(0),
                 messages: u64::try_from(messages).unwrap_or(0),
-            })
-            .collect())
+                saved_chats,
+            });
+        }
+        Ok(imports)
+    }
+
+    /// The chats saved import `batch` brought (only `key`, when given), with how many
+    /// of their messages are where they are now.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read.
+    pub async fn telegram_saved_chats(
+        &self,
+        batch: &str,
+        key: Option<&str>,
+    ) -> Result<Vec<TelegramSavedChat>, DbError> {
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT key, kind, name, chat FROM telegram_saved_chats \
+             WHERE batch = ? AND (? IS NULL OR key = ?) ORDER BY name, key",
+        )
+        .bind(batch)
+        .bind(key)
+        .bind(key)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut chats = Vec::with_capacity(rows.len());
+        for (key, kind, name, chat) in rows {
+            let chat = ChatId::try_from(chat.as_str())
+                .map_err(|_| super::read::corrupt("telegram_saved_chats.chat"))?;
+            let messages: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM messages WHERE import_batch = ? AND chat = ? \
+                 AND id LIKE 'tg:%:' || ? || ':%'",
+            )
+            .bind(batch)
+            .bind(chat.as_str())
+            .bind(&key)
+            .fetch_one(&self.pool)
+            .await?;
+            chats.push(TelegramSavedChat {
+                key,
+                name,
+                kind: kind_from_str(&kind)
+                    .ok_or_else(|| super::read::corrupt("telegram_saved_chats.kind"))?,
+                chat,
+                messages: u64::try_from(messages).unwrap_or(0),
+            });
+        }
+        Ok(chats)
+    }
+
+    /// Moves the messages saved import `batch` brought from Telegram chat `key` to
+    /// `to` (#87), or removes them when `to` is `None`. A Lunfa-only target is made if
+    /// new; a Lunfa-only chat left empty goes. See [`ChatMove`] for how authors change.
+    /// An imported message that would clash with one already in the new chat (same
+    /// author, same time) is dropped: Signal's own copy wins. `None` when the import
+    /// has no such chat.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written (nothing changes then).
+    pub async fn move_telegram_chat(
+        &self,
+        batch: &str,
+        key: &str,
+        to: Option<&ChatMove>,
+    ) -> Result<Option<RemovedImport>, DbError> {
+        let Some(saved) = self.telegram_saved_chats(batch, Some(key)).await?.pop() else {
+            return Ok(None);
+        };
+        let from = saved.chat;
+        let mut moved = RemovedImport::default();
+        if to.is_some_and(|to| to.chat.id == from) {
+            return Ok(Some(moved));
+        }
+        let mut tx = self.batch().await?;
+        if let Some(to) = to
+            && to.local
+        {
+            tx.save_local_chat(&to.chat).await?;
+        }
+        let rows: Vec<(i64, String, i64, String)> = sqlx::query_as(
+            "SELECT seq, id, from_me, author FROM messages \
+             WHERE import_batch = ? AND chat = ? AND id LIKE 'tg:%:' || ? || ':%'",
+        )
+        .bind(batch)
+        .bind(from.as_str())
+        .bind(key)
+        .fetch_all(tx.conn())
+        .await?;
+        let in_chat = |id: &str| id.split(':').nth(2) == Some(key);
+        let mut newest = 0i64;
+        for (seq, _, from_me, author) in rows.into_iter().filter(|(_, id, ..)| in_chat(id)) {
+            let Some(to) = to else {
+                sqlx::query("DELETE FROM messages WHERE seq = ?")
+                    .bind(seq)
+                    .execute(tx.conn())
+                    .await?;
+                moved.messages += 1;
+                continue;
+            };
+            let author = if from_me == 1 {
+                author
+            } else if let Some(peer) = &to.peer {
+                peer.as_str().to_owned()
+            } else if author.starts_with("tg:") {
+                author
+            } else {
+                // It was a Signal contact's: back to the Telegram person it was (in a
+                // one-to-one chat, the chat's id is theirs; see `telegram_sender`).
+                let person = RecipientId::try_from(format!("tg:user{key}").as_str())
+                    .map_err(|_| DbError::Invalid("telegram sender"))?;
+                tx.save_recipient(&person, &saved.name).await?;
+                person.as_str().to_owned()
+            };
+            let done =
+                sqlx::query("UPDATE OR IGNORE messages SET chat = ?, author = ? WHERE seq = ?")
+                    .bind(to.chat.id.as_str())
+                    .bind(&author)
+                    .bind(seq)
+                    .execute(tx.conn())
+                    .await?;
+            if done.rows_affected() == 0 {
+                sqlx::query("DELETE FROM messages WHERE seq = ?")
+                    .bind(seq)
+                    .execute(tx.conn())
+                    .await?;
+            } else {
+                moved.messages += 1;
+                let sent: i64 = sqlx::query_scalar("SELECT sent_at_ms FROM messages WHERE seq = ?")
+                    .bind(seq)
+                    .fetch_one(tx.conn())
+                    .await?;
+                newest = newest.max(sent);
+            }
+        }
+        match to {
+            Some(to) => {
+                sqlx::query("UPDATE telegram_saved_chats SET chat = ? WHERE batch = ? AND key = ?")
+                    .bind(to.chat.id.as_str())
+                    .bind(batch)
+                    .bind(key)
+                    .execute(tx.conn())
+                    .await?;
+                sqlx::query(
+                    "UPDATE chats SET last_activity_ms = max(last_activity_ms, ?) WHERE id = ?",
+                )
+                .bind(newest)
+                .bind(to.chat.id.as_str())
+                .execute(tx.conn())
+                .await?;
+                moved.changed.push(to.chat.id.clone());
+            }
+            None => {
+                sqlx::query("DELETE FROM telegram_saved_chats WHERE batch = ? AND key = ?")
+                    .bind(batch)
+                    .bind(key)
+                    .execute(tx.conn())
+                    .await?;
+            }
+        }
+        let gone = sqlx::query(
+            "DELETE FROM chats WHERE id = ? AND local_only = 1 \
+             AND NOT EXISTS (SELECT 1 FROM messages WHERE chat = chats.id)",
+        )
+        .bind(from.as_str())
+        .execute(tx.conn())
+        .await?;
+        if gone.rows_affected() > 0 {
+            moved.removed.push(from);
+        } else {
+            sqlx::query(
+                "UPDATE chats SET last_activity_ms = coalesce( \
+                     (SELECT max(sent_at_ms) FROM messages WHERE chat = chats.id), 0) \
+                 WHERE id = ?",
+            )
+            .bind(from.as_str())
+            .execute(tx.conn())
+            .await?;
+            moved.changed.push(from);
+        }
+        // The list's counts follow.
+        sqlx::query(
+            "UPDATE telegram_committed SET \
+                 messages = (SELECT count(*) FROM messages WHERE import_batch = ?), \
+                 chats = (SELECT count(DISTINCT chat) FROM telegram_saved_chats WHERE batch = ?) \
+             WHERE batch = ?",
+        )
+        .bind(batch)
+        .bind(batch)
+        .bind(batch)
+        .execute(tx.conn())
+        .await?;
+        tx.commit().await?;
+        Ok(Some(moved))
     }
 
     /// Removes everything an import brought: its messages (their media with them), the

@@ -48,6 +48,8 @@ stage_telegram_import -> telegram_staged  Read a Telegram Desktop export into st
 get_telegram_staged  -> telegram_staged  Show the account's staged Telegram import again.
 set_telegram_match   -> telegram_match_set Choose where one staged Telegram chat goes: a Signal chat, a local chat, or nowhere.
 commit_telegram_import -> telegram_imported Save a staged Telegram import into the history, media included; all or nothing.
+cancel_telegram_import -> telegram_import_cancelled Stop a Telegram import that is saving; what it saved is removed.
+set_telegram_import_match -> telegram_import_match_set Move one chat of a saved Telegram import to another chat, a local one, or out.
 list_telegram_imports -> telegram_imports List the Telegram imports saved into the account's history.
 remove_telegram_import -> telegram_import_removed Remove everything one saved Telegram import brought.
 discard_telegram_import -> telegram_import_discarded Drop a staged Telegram import.

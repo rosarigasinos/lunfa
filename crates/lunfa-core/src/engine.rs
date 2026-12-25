@@ -128,6 +128,7 @@ pub async fn dispatch<B: Backend>(
         | Command::SetTelegramMatch { request_id, .. }
         | Command::CommitTelegramImport { request_id, .. }
         | Command::CancelTelegramImport { request_id, .. }
+        | Command::SetTelegramImportMatch { request_id, .. }
         | Command::ListTelegramImports { request_id, .. }
         | Command::RemoveTelegramImport { request_id, .. }
         | Command::DiscardTelegramImport { request_id, .. } => Event::Error {
@@ -335,6 +336,10 @@ pub async fn dispatch<B: Backend>(
             message,
             text,
         } => {
+            // An edit would go out over Signal for a Telegram message.
+            if let Some(refused) = imported_stays(request_id, &message) {
+                return refused;
+            }
             if let Some(refused) =
                 check_outgoing(backend, allow, request_id, &account, &chat, &text).await
             {
@@ -860,7 +865,7 @@ async fn check_outgoing<B: Backend>(
 /// Refuses a reply, reaction or delete aimed at an imported message (#81): Signal never
 /// had it, so nothing about it can be sent, and it goes only with its whole import
 /// ([`Command::RemoveTelegramImport`]).
-fn imported_stays(request_id: RequestId, message: &MessageId) -> Option<Event> {
+pub(crate) fn imported_stays(request_id: RequestId, message: &MessageId) -> Option<Event> {
     message.as_str().starts_with("tg:").then(|| Event::Error {
         request_id: Some(request_id),
         code: ErrorCode::NotAllowed,
@@ -915,6 +920,10 @@ pub(crate) async fn send_read_files<B: Backend>(
     files: Vec<OutgoingFile>,
     quote: Option<MessageId>,
 ) -> Event {
+    // Here too, not only in SendFiles: scheduled sends with files come this way.
+    if let Some(refused) = quote.as_ref().and_then(|q| imported_stays(request_id, q)) {
+        return refused;
+    }
     if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat).await {
         return refused;
     }
@@ -1980,19 +1989,16 @@ async fn run_commands<B: Backend, S: SecretStore>(
             batch,
         } = &command
         {
-            let answer = match &importing {
-                Some(running) if running.account == *account && running.batch == *batch => {
-                    tracing::info!("the Telegram import was cancelled");
-                    running.stop.cancel();
-                    Event::TelegramImportCancelled {
-                        request_id: *request_id,
-                    }
-                }
-                _ => Event::Error {
-                    request_id: Some(*request_id),
-                    code: ErrorCode::NotFound,
-                    message: format!("no Telegram import {batch} is saving"),
-                },
+            // Nothing saving (it just ended, say) is fine: there is nothing to stop.
+            if let Some(running) = &importing
+                && running.account == *account
+                && running.batch == *batch
+            {
+                tracing::info!("the Telegram import was cancelled");
+                running.stop.cancel();
+            }
+            let answer = Event::TelegramImportCancelled {
+                request_id: *request_id,
             };
             if !send(events, cancel, answer).await {
                 break;
@@ -2238,6 +2244,7 @@ async fn run_commands<B: Backend, S: SecretStore>(
             | Command::GetTelegramStaged { .. }
             | Command::SetTelegramMatch { .. }
             | Command::CommitTelegramImport { .. }
+            | Command::SetTelegramImportMatch { .. }
             | Command::ListTelegramImports { .. }
             | Command::RemoveTelegramImport { .. }
             | Command::DiscardTelegramImport { .. }) => {
@@ -2822,5 +2829,46 @@ async fn send(events: &mpsc::Sender<Event>, cancel: &CancellationToken, event: E
         biased;
         () = cancel.cancelled() => false,
         sent = events.send(event) => sent.is_ok(),
+    }
+}
+
+#[cfg(test)]
+mod imported_tests {
+    use super::*;
+    use crate::fake::{DEMO_ACCOUNT, DEMO_EXAMPLE_CHAT, FakeBackend};
+
+    /// Scheduled sends with files reach `send_read_files` without `SendFiles`'s check:
+    /// a quote of an imported message must not go out from there either.
+    #[test]
+    fn files_quoting_an_imported_message_are_refused() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let file = OutgoingFile {
+            file_name: "a.txt".to_owned(),
+            content_type: "text/plain".to_owned(),
+            data: b"hola".to_vec(),
+        };
+        let answer = rt.block_on(send_read_files(
+            &FakeBackend::demo_static(),
+            &SendAllowList::default(),
+            RequestId(1),
+            AccountId::try_from(DEMO_ACCOUNT).unwrap(),
+            ChatId::try_from(DEMO_EXAMPLE_CHAT).unwrap(),
+            String::new(),
+            vec![file],
+            Some(MessageId::try_from("tg:_:9001:3").unwrap()),
+        ));
+        assert!(
+            matches!(
+                answer,
+                Event::Error {
+                    code: ErrorCode::NotAllowed,
+                    ..
+                }
+            ),
+            "{answer:?}"
+        );
     }
 }
