@@ -55,7 +55,11 @@ pub(crate) enum Peek {
 /// Asks about open group calls beside the receive loop, until the account goes away.
 pub(crate) fn watch(live: Handle, account: AccountId, updates: mpsc::Sender<Update>) {
     tokio::task::spawn_local(async move {
-        let client = match reqwest::Client::builder().timeout(PEEK_TIMEOUT).build() {
+        let client = match reqwest::Client::builder()
+            .timeout(PEEK_TIMEOUT)
+            .user_agent(crate::transfer::USER_AGENT)
+            .build()
+        {
             Ok(client) => client,
             Err(error) => {
                 tracing::warn!(%account, %error, "no HTTP client for the calling server");
@@ -112,8 +116,10 @@ async fn round(
         } else {
             match peek_call(live, client, &call).await {
                 Ok(peek) => Some(next_state(&call, &peek, now)),
+                // A group we're not in can't be asked about: we'll never know more.
+                Err(PeekError::NotMember) => Some(GroupCallState::Ended { at_ms: None }),
                 // Offline, or the server failed: ask again next round.
-                Err(error) => {
+                Err(PeekError::Failed(error)) => {
                     tracing::debug!(%account, %error, "could not peek at a group call");
                     None
                 }
@@ -168,38 +174,62 @@ async fn keep(
     }
 }
 
+/// Why a peek gave no answer.
+#[derive(Debug)]
+enum PeekError {
+    /// We aren't in the group (we left, or it isn't in presage's store): asking fails
+    /// every time.
+    NotMember,
+    /// Offline, or a server failed: worth asking again.
+    Failed(String),
+}
+
+impl std::fmt::Display for PeekError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotMember => f.write_str("not a member of the group"),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
 /// Asks the calling server about `call`'s group.
 async fn peek_call(
     live: &Handle,
     client: &reqwest::Client,
     call: &OpenGroupCall,
-) -> Result<Peek, String> {
+) -> Result<Peek, PeekError> {
+    let failed = PeekError::Failed;
     let Some(Target::Group(identifier)) = convert::parse_chat(&call.chat) else {
-        return Err("not a group".to_owned());
+        return Err(PeekError::NotMember);
     };
     let key = crate::send::group_key(live.store(), identifier)
         .await
-        .ok_or_else(|| "the group isn't in presage's store".to_owned())?;
+        .ok_or(PeekError::NotMember)?;
+    if live.group_blocked(key).await == Some(lunfa_core::SendBlocked::NotMember) {
+        return Err(PeekError::NotMember);
+    }
     let token = Box::pin(live.manager.group_call_token(&key))
         .await
-        .map_err(|err| format!("no membership token: {err}"))?;
-    let auth = auth_header(&token).ok_or_else(|| "a membership token with no id".to_owned())?;
+        .map_err(|err| failed(format!("no membership token: {err}")))?;
+    let auth =
+        auth_header(&token).ok_or_else(|| failed("a membership token with no id".to_owned()))?;
     let response = client
         .get(format!("{}/v2/conference/participants", live.sfu))
         .header(reqwest::header::AUTHORIZATION, auth)
         .send()
         .await
-        .map_err(|err| format!("the calling server didn't answer: {err}"))?;
+        .map_err(|err| failed(format!("the calling server didn't answer: {err}")))?;
     match response.status() {
         reqwest::StatusCode::NOT_FOUND => Ok(Peek::None),
         status if status.is_success() => {
             let body = response
                 .bytes()
                 .await
-                .map_err(|err| format!("the calling server's answer broke off: {err}"))?;
-            parse_peek(&body)
+                .map_err(|err| failed(format!("the calling server's answer broke off: {err}")))?;
+            parse_peek(&body).map_err(failed)
         }
-        status => Err(format!("the calling server answered {status}")),
+        status => Err(failed(format!("the calling server answered {status}"))),
     }
 }
 
