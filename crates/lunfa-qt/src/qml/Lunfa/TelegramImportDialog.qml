@@ -72,6 +72,8 @@ Dialog {
     footer: DialogButtonBox {
         background: Item {}
         padding: 12
+        // Hidden buttons keep their place in the box: line the shown ones up on the right.
+        alignment: Qt.AlignRight
         Button {
             text: qsTr("Discard import")
             visible: dialog.state_ === "ready"

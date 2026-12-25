@@ -1,5 +1,5 @@
 // One attachment that is not a picture: a voice note, a file, a video (#33).
-// Reads the row Rust made (attachments.rs, FileRow): {key, kind, name, detail, state}.
+// Reads the row Rust made (attachments.rs, FileRow): {key, kind, name, detail, state, note}.
 //
 // A voice note or audio file plays here: the round button plays and pauses, the bar and
 // the time show how far it is. The hub plays it (hub/voice.rs); this only draws its
@@ -30,6 +30,7 @@ Item {
                                        ? (media.voiceState, media.voiceDuration(messageKey, info.key))
                                        : ""
     readonly property bool canPlay: voice && media !== null && info.state !== "failed"
+        && info.state !== "not_imported"
 
     implicitWidth: 240
     implicitHeight: 44
@@ -130,6 +131,8 @@ Item {
             text: {
                 if (row.info.state === "failed")
                     return row.info.detail + " · " + qsTr("Couldn't load")
+                if (row.info.state === "not_imported")
+                    return row.info.detail + " · " + row.info.note
                 if (row.current && row.playState !== "loading")
                     return row.duration !== "" ? row.media.voiceTime + " / " + row.duration
                                                : row.media.voiceTime
@@ -145,6 +148,8 @@ Item {
 
     ToolButton {
         id: saveButton
+        // A file the import left out has nothing to save.
+        visible: row.info.state !== "not_imported"
         anchors { right: parent.right; verticalCenter: parent.verticalCenter }
         width: 32
         height: 32
