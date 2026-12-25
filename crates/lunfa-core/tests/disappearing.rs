@@ -108,6 +108,7 @@ fn a_message_that_expired_while_closed_goes_at_startup() {
         FakeBackend::with_accounts(vec![AccountSummary {
             id: account(),
             name: None,
+            problem: None,
         }])
     })
     .unwrap();
