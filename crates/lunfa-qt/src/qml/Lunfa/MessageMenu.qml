@@ -26,7 +26,7 @@ Menu {
     // Opens for message `key` at the mouse, or at `x`, `y` in `parentItem` when given.
     // Nothing to offer (a deleted message in a group, say): no empty box.
     function openFor(key, actions, parentItem, x, y) {
-        if (!["react", "reply", "copy", "edit", "delete"].some((name) => actions[name] === true))
+        if (!Object.values(actions).some((on) => on === true))
             return
         menu.key = key
         menu.actions = actions
