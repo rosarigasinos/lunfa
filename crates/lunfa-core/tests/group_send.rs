@@ -300,6 +300,27 @@ fn an_edited_message_is_never_sent_again_with_its_old_text() {
 }
 
 #[test]
+fn the_pushed_chat_row_names_whom_a_send_mentions() {
+    let backend = FakeBackend::demo_static_two_accounts();
+    let sent = run(
+        &backend,
+        json!({"type": "send_text", "request_id": 1, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP,
+               "text": "Che \u{FFFC} vení", "mentions": [{"start": 4, "length": 1, "recipient": "chat-ana"}]}),
+    );
+    assert!(matches!(sent, Event::MessageSent { .. }), "{sent:?}");
+    let previews: Vec<Option<String>> = pushed(&backend)
+        .into_iter()
+        .filter_map(|update| match update {
+            Update::ChatUpdated { chat, .. } if chat.id.as_str() == OPEN_GROUP => {
+                Some(chat.last_message_preview)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(previews.last(), Some(&Some("Che @Ana vení".to_owned())));
+}
+
+#[test]
 fn only_members_can_be_mentioned() {
     let backend = FakeBackend::demo_static_two_accounts();
     let sent = run(

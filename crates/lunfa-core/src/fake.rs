@@ -2121,6 +2121,17 @@ impl Backend for FakeBackend {
                 kept.extras.mentions.clone_from(&sent.extras.mentions);
             }
             touch(&mut c.summary, &sent);
+            // The send pushed the row before the mentions were known: push it again,
+            // with their names in the preview.
+            let row = c.summary.clone();
+            drop(chats);
+            self.schedule(
+                Duration::ZERO,
+                Pending::Ready(Box::new(Update::ChatUpdated {
+                    account: account.clone(),
+                    chat: row,
+                })),
+            );
         }
         Ok(sent)
     }
