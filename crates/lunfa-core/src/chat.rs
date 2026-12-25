@@ -159,14 +159,20 @@ pub struct ChatSummary {
     /// [`Command::SetChatTimer`](crate::Command::SetChatTimer). Left out when off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expire_timer_s: Option<u32>,
+    /// A Lunfa-only chat (#81): history brought in by an import (a Telegram group, or a
+    /// person with no Signal chat). Read-only: nothing can be sent to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
 }
 
 impl ChatSummary {
-    /// Why nothing may be sent to this chat now, if so (#208): it is a message request
-    /// not yet accepted, or its person is blocked.
+    /// Why nothing may be sent to this chat now, if so: it is Lunfa-only (#81), a
+    /// message request not yet accepted (#208), or its person is blocked.
     #[must_use]
     pub fn closed_to_sends(&self) -> Option<&'static str> {
-        if self.blocked {
+        if self.local_only {
+            Some("this chat holds imported history only: nothing can be sent to it")
+        } else if self.blocked {
             Some("this person is blocked: unblock them to send")
         } else if self.request {
             Some("this is a message request: accept it to send")
@@ -282,6 +288,10 @@ pub struct MessageExtras {
     /// sent: `attachments` is empty and its bytes are gone. Draw "Viewed".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub viewed: bool,
+    /// Where an imported message came from, so the timeline can mark it: `"telegram"`
+    /// for a Telegram import (#81). `None` for Signal's own messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_from: Option<String>,
 }
 
 /// What kind of message a [`Message`] is, so the timeline knows how to draw it.

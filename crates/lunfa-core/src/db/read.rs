@@ -63,8 +63,9 @@ macro_rules! chat_rows {
                     AND u.kind NOT IN ('group_update', 'call')) \
                      AS unread, \
                  m.seq AS last_seq, m.body, m.view_once, a.content_type, a.voice_note, \
-                 coalesce(k.blocked, 0) AS blocked, c.expire_timer_s, \
-                 (c.kind = 'direct' AND NOT coalesce(k.accepted, 0) AND NOT EXISTS ( \
+                 coalesce(k.blocked, 0) AS blocked, c.expire_timer_s, c.local_only, \
+                 (c.kind = 'direct' AND NOT c.local_only AND NOT coalesce(k.accepted, 0) \
+                   AND NOT EXISTS ( \
                      SELECT 1 FROM messages s WHERE s.chat = c.id AND s.from_me = 1 \
                        AND s.kind != 'group_update')) AS request \
              FROM chats c \
@@ -601,6 +602,7 @@ fn chat_summary(row: &SqliteRow) -> Result<ChatSummary, DbError> {
             .try_get::<Option<i64>, _>("expire_timer_s")?
             .map(|v| u32::try_from(v).map_err(|_| corrupt("chats.expire_timer_s")))
             .transpose()?,
+        local_only: row.try_get("local_only")?,
     })
 }
 
@@ -715,7 +717,14 @@ fn extras(row: &SqliteRow, me: Option<&str>) -> Result<MessageExtras, DbError> {
             .transpose()?,
         view_once: row.try_get("view_once")?,
         viewed: row.try_get("viewed")?,
+        imported_from: imported_from(&row.try_get::<String, _>("id")?),
     })
+}
+
+/// Where a message was imported from, by its id (#81): Telegram imports' ids start
+/// with `tg:` ([`crate::telegram::telegram_message_id`]).
+fn imported_from(id: &str) -> Option<String> {
+    id.starts_with("tg:").then(|| "telegram".to_owned())
 }
 
 fn message_kind_from_str(value: &str) -> Option<MessageKind> {

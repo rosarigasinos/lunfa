@@ -51,6 +51,9 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `stage_telegram_import` | `telegram_staged` | Read a Telegram Desktop export into staging and suggest a Signal chat for each of its chats. |
 | `get_telegram_staged` | `telegram_staged` | Show the account's staged Telegram import again. |
 | `set_telegram_match` | `telegram_match_set` | Choose where one staged Telegram chat goes: a Signal chat, a local chat, or nowhere. |
+| `commit_telegram_import` | `telegram_imported` | Save a staged Telegram import into the history, media included; all or nothing. |
+| `list_telegram_imports` | `telegram_imports` | List the Telegram imports saved into the account's history. |
+| `remove_telegram_import` | `telegram_import_removed` | Remove everything one saved Telegram import brought. |
 | `discard_telegram_import` | `telegram_import_discarded` | Drop a staged Telegram import. |
 
 ## Examples
@@ -101,6 +104,9 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"stage_telegram_import","request_id":1,"account":"demo-1","path":"demo:telegram"}
 {"type":"get_telegram_staged","request_id":1,"account":"demo-1"}
 {"type":"set_telegram_match","request_id":1,"account":"demo-1","batch":"tg-demo","chat":"9002","choice":{"to":"signal","chat":"chat-martin"}}
+{"type":"commit_telegram_import","request_id":1,"account":"demo-1","batch":"tg-demo"}
+{"type":"list_telegram_imports","request_id":1,"account":"demo-1"}
+{"type":"remove_telegram_import","request_id":1,"account":"demo-1","batch":"tg-demo"}
 {"type":"discard_telegram_import","request_id":1,"account":"demo-1","batch":"tg-demo"}
 ```
 

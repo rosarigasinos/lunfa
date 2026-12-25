@@ -220,6 +220,14 @@ impl UiHub {
             Event::TelegramImportDiscarded { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
+            // Saving and removing imports (#81 part 3): the screen's half is the UI
+            // thread's; until then nothing asks.
+            Event::TelegramImported { request_id, .. }
+            | Event::TelegramImports { request_id, .. }
+            | Event::TelegramImportRemoved { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
+            Event::TelegramCommitting { .. } => {}
             Event::TelegramStaging {
                 account,
                 done_bytes,

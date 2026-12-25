@@ -339,3 +339,208 @@ fn a_staged_import_is_kept_in_the_app_database_across_restarts() {
     );
     core.shutdown().unwrap();
 }
+
+#[test]
+fn a_staged_import_is_saved_listed_and_removed_through_the_core() {
+    let dir = tempfile::tempdir().unwrap();
+    let export = tempfile::tempdir().unwrap();
+    std::fs::write(export.path().join("result.json"), DEMO_TELEGRAM_EXPORT).unwrap();
+    let account = AccountId::try_from("acc-1").unwrap();
+    let plan = StartupPlan {
+        server: Server::Staging,
+        server_dir: dir.path().to_owned(),
+        store: Shared::default(),
+    };
+    let accounts = vec![AccountSummary {
+        id: account.clone(),
+        name: None,
+        problem: None,
+    }];
+    let (core, mut events) =
+        Core::spawn_with_startup(SendAllowList::default(), Some(plan), move || {
+            FakeBackend::with_accounts(accounts)
+        })
+        .unwrap();
+    wait_ready(&mut events);
+    let (answer, _) = ask(
+        &core,
+        &mut events,
+        Command::StageTelegramImport {
+            request_id: RequestId(1),
+            account: account.clone(),
+            path: export.path().display().to_string(),
+        },
+    );
+    let Event::TelegramStaged { batch, .. } = answer else {
+        panic!("{answer:?}");
+    };
+
+    // Saving runs beside the other commands and pushes its progress and the new rows.
+    let (answer, pushed) = ask(
+        &core,
+        &mut events,
+        Command::CommitTelegramImport {
+            request_id: RequestId(2),
+            account: account.clone(),
+            batch: batch.clone(),
+        },
+    );
+    // No Signal chats here: Sofía, Martín, the group and Saved Messages all go local;
+    // the demo's photo is not in this folder, so it is skipped.
+    assert!(
+        matches!(
+            answer,
+            Event::TelegramImported {
+                chats: 4,
+                messages: 7,
+                media: 0,
+                skipped_media: 1,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    assert!(
+        pushed
+            .iter()
+            .any(|e| matches!(e, Event::TelegramCommitting { .. }))
+    );
+    let local: Vec<ChatId> = pushed
+        .iter()
+        .filter_map(|e| match e {
+            Event::ChatUpdated { chat, .. } if chat.local_only => Some(chat.id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(local.len(), 4, "{pushed:?}");
+
+    // Imported messages can't be reacted to or replied to: Signal never had them.
+    let (answer, _) = ask(
+        &core,
+        &mut events,
+        Command::React {
+            request_id: RequestId(3),
+            account: account.clone(),
+            chat: local[0].clone(),
+            message: lunfa_core::telegram::telegram_message_id(9001, 1),
+            emoji: "👍".into(),
+            remove: false,
+        },
+    );
+    assert_eq!(code(&answer), Some(ErrorCode::NotAllowed));
+
+    let (answer, _) = ask(
+        &core,
+        &mut events,
+        Command::ListTelegramImports {
+            request_id: RequestId(4),
+            account: account.clone(),
+        },
+    );
+    let Event::TelegramImports { imports, .. } = answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(imports.len(), 1);
+    assert_eq!(imports[0].batch, batch);
+
+    let (answer, pushed) = ask(
+        &core,
+        &mut events,
+        Command::RemoveTelegramImport {
+            request_id: RequestId(5),
+            account: account.clone(),
+            batch,
+        },
+    );
+    assert!(
+        matches!(answer, Event::TelegramImportRemoved { messages: 7, .. }),
+        "{answer:?}"
+    );
+    let removed = pushed
+        .iter()
+        .filter(|e| matches!(e, Event::ChatRemoved { .. }))
+        .count();
+    assert_eq!(removed, 4, "{pushed:?}");
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn the_demo_saves_and_removes_an_import_in_memory() {
+    let (core, mut events) = Core::spawn(FakeBackend::demo_static).unwrap();
+    wait_ready(&mut events);
+    let demo = AccountId::try_from(lunfa_core::DEMO_ACCOUNT).unwrap();
+    let (answer, _) = ask(
+        &core,
+        &mut events,
+        Command::StageTelegramImport {
+            request_id: RequestId(1),
+            account: demo.clone(),
+            path: DEMO_TELEGRAM_PATH.to_owned(),
+        },
+    );
+    let Event::TelegramStaged { batch, .. } = answer else {
+        panic!("{answer:?}");
+    };
+    let (answer, pushed) = ask(
+        &core,
+        &mut events,
+        Command::CommitTelegramImport {
+            request_id: RequestId(2),
+            account: demo.clone(),
+            batch: batch.clone(),
+        },
+    );
+    // Sofía's three go to the demo's Sofía (matched by phone), Saved Messages to Note to
+    // Self; Martín (a name match is only suggested) and the group to Lunfa-only chats.
+    assert!(
+        matches!(
+            answer,
+            Event::TelegramImported {
+                chats: 4,
+                messages: 7,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    let rows = pushed
+        .iter()
+        .filter(|e| matches!(e, Event::ChatUpdated { .. }))
+        .count();
+    assert_eq!(rows, 4, "{pushed:?}");
+    let (answer, _) = ask(
+        &core,
+        &mut events,
+        Command::GetTelegramStaged {
+            request_id: RequestId(3),
+            account: demo.clone(),
+        },
+    );
+    assert_eq!(
+        code(&answer),
+        Some(ErrorCode::NotFound),
+        "saved, so no longer staged"
+    );
+    let (answer, pushed) = ask(
+        &core,
+        &mut events,
+        Command::RemoveTelegramImport {
+            request_id: RequestId(4),
+            account: demo,
+            batch,
+        },
+    );
+    assert!(
+        matches!(answer, Event::TelegramImportRemoved { messages: 7, .. }),
+        "{answer:?}"
+    );
+    assert_eq!(
+        pushed
+            .iter()
+            .filter(|e| matches!(e, Event::ChatRemoved { .. }))
+            .count(),
+        2,
+        "{pushed:?}"
+    );
+    core.shutdown().unwrap();
+}

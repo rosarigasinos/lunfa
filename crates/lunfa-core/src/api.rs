@@ -21,6 +21,7 @@ use crate::passphrase::Passphrase;
 use crate::schedule::ScheduledSend;
 use crate::search::{SEARCH_LIMIT_DEFAULT, SearchChat, SearchHit, SearchKind};
 use crate::server::Server;
+use crate::telegram::commit::TelegramImportSummary;
 use crate::telegram::stage::{StagedChat, TelegramChoice};
 
 /// Version of the JSON command protocol. Bump it when a change would break a script or an
@@ -658,6 +659,41 @@ pub enum Command {
         /// Where it goes.
         choice: TelegramChoice,
     },
+    /// Save a staged Telegram import into the history (#81): each chat's messages go
+    /// where its choice says, Lunfa-only chats are made for those staying local, and
+    /// photos and files are copied from the export folder into the encrypted database.
+    /// Pushes [`Event::TelegramCommitting`] while it runs, then [`Event::ChatUpdated`]
+    /// for each chat it touched. Answers [`Event::TelegramImported`]; the staged import
+    /// is gone afterwards. If it fails, nothing is kept and the import stays staged, so
+    /// it can be tried again.
+    CommitTelegramImport {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+        /// From [`Event::TelegramStaged`].
+        batch: String,
+    },
+    /// List the Telegram imports saved into the account's history. Answers
+    /// [`Event::TelegramImports`].
+    ListTelegramImports {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+    },
+    /// Remove everything one saved Telegram import brought: its messages and media, and
+    /// the Lunfa-only chats it leaves empty. Pushes [`Event::ChatUpdated`] or
+    /// [`Event::ChatRemoved`] for each chat it touched. Answers
+    /// [`Event::TelegramImportRemoved`]; an unknown batch removes nothing.
+    RemoveTelegramImport {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose.
+        account: AccountId,
+        /// From [`Event::TelegramImported`] or [`Event::TelegramImports`].
+        batch: String,
+    },
     /// Drop a staged Telegram import. Quietly done when it is already gone. Answers
     /// [`Event::TelegramImportDiscarded`].
     DiscardTelegramImport {
@@ -794,6 +830,9 @@ impl Command {
             | Self::StageTelegramImport { request_id, .. }
             | Self::GetTelegramStaged { request_id, .. }
             | Self::SetTelegramMatch { request_id, .. }
+            | Self::CommitTelegramImport { request_id, .. }
+            | Self::ListTelegramImports { request_id, .. }
+            | Self::RemoveTelegramImport { request_id, .. }
             | Self::DiscardTelegramImport { request_id, .. } => *request_id,
         }
     }
@@ -1198,6 +1237,58 @@ pub enum Event {
         /// The staged chat as it is now.
         chat: StagedChat,
     },
+    /// Pushed while [`Command::CommitTelegramImport`] saves messages, about every
+    /// 250 ms.
+    TelegramCommitting {
+        /// Whose.
+        account: AccountId,
+        /// From the command.
+        batch: String,
+        /// Messages saved so far, or found already saved.
+        done_messages: u64,
+        /// Messages to save in all.
+        total_messages: u64,
+    },
+    /// Answer to [`Command::CommitTelegramImport`]: what was saved.
+    TelegramImported {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command; [`Command::RemoveTelegramImport`] takes it.
+        batch: String,
+        /// Chats that got messages.
+        chats: u64,
+        /// Messages saved. Messages a newer export already brought are not counted.
+        messages: u64,
+        /// Photos and files copied.
+        media: u64,
+        /// Photos and files the export left out, or that are missing, unreadable,
+        /// outside the export folder or larger than
+        /// [`TELEGRAM_MEDIA_MAX_BYTES`](crate::TELEGRAM_MEDIA_MAX_BYTES). Their messages
+        /// are saved without them.
+        skipped_media: u64,
+    },
+    /// Answer to [`Command::ListTelegramImports`].
+    TelegramImports {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// Newest first.
+        imports: Vec<TelegramImportSummary>,
+    },
+    /// Answer to [`Command::RemoveTelegramImport`].
+    TelegramImportRemoved {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        batch: String,
+        /// Messages removed.
+        messages: u64,
+    },
     /// Answer to [`Command::DiscardTelegramImport`].
     TelegramImportDiscarded {
         /// From the command.
@@ -1350,6 +1441,9 @@ impl Event {
             | Self::TelegramStaged { request_id, .. }
             | Self::TelegramMatchSet { request_id, .. }
             | Self::TelegramImportDiscarded { request_id, .. }
+            | Self::TelegramImported { request_id, .. }
+            | Self::TelegramImports { request_id, .. }
+            | Self::TelegramImportRemoved { request_id, .. }
             | Self::Log { request_id, .. } => Some(*request_id),
             Self::StartupState { request_id, .. }
             | Self::AppLock { request_id, .. }
@@ -1366,7 +1460,8 @@ impl Event {
             | Self::ChatUpdated { .. }
             | Self::AccountUpdated { .. }
             | Self::HistoryImport { .. }
-            | Self::TelegramStaging { .. } => None,
+            | Self::TelegramStaging { .. }
+            | Self::TelegramCommitting { .. } => None,
         }
     }
 
@@ -1756,6 +1851,18 @@ impl CommandKind {
                 "Choose where one staged Telegram chat goes: a Signal chat, a local chat, or nowhere.",
                 EventKind::TelegramMatchSet,
             ),
+            Self::CommitTelegramImport => (
+                "Save a staged Telegram import into the history, media included; all or nothing.",
+                EventKind::TelegramImported,
+            ),
+            Self::ListTelegramImports => (
+                "List the Telegram imports saved into the account's history.",
+                EventKind::TelegramImports,
+            ),
+            Self::RemoveTelegramImport => (
+                "Remove everything one saved Telegram import brought.",
+                EventKind::TelegramImportRemoved,
+            ),
             Self::DiscardTelegramImport => (
                 "Drop a staged Telegram import.",
                 EventKind::TelegramImportDiscarded,
@@ -2004,6 +2111,20 @@ impl CommandKind {
                 choice: TelegramChoice::Signal {
                     chat: ChatId::new_unchecked("chat-martin"),
                 },
+            },
+            Self::CommitTelegramImport => Command::CommitTelegramImport {
+                request_id,
+                account: example_account(),
+                batch: crate::telegram::stage::DEMO_TELEGRAM_BATCH.to_owned(),
+            },
+            Self::ListTelegramImports => Command::ListTelegramImports {
+                request_id,
+                account: example_account(),
+            },
+            Self::RemoveTelegramImport => Command::RemoveTelegramImport {
+                request_id,
+                account: example_account(),
+                batch: crate::telegram::stage::DEMO_TELEGRAM_BATCH.to_owned(),
             },
             Self::DiscardTelegramImport => Command::DiscardTelegramImport {
                 request_id,

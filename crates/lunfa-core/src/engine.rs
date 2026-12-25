@@ -10,7 +10,7 @@ use futures_util::stream::FuturesUnordered;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -39,7 +39,8 @@ use crate::search::{
 use crate::secrets::{KeyError, MemorySecretStore, SecretStore, keyring_locked};
 use crate::startup::{OpenError, StartupPlan, open_app_db};
 use crate::storage::InstanceLock;
-use crate::telegram::stage::{self, StagedImport, StagedMessages, StagingStore};
+use crate::telegram::commit::{self, ImportStore, TelegramMemory};
+use crate::telegram::stage::{self, StagingStore};
 
 /// How many commands may wait for the core before senders get [`ErrorCode::Busy`].
 pub const COMMAND_QUEUE: usize = 64;
@@ -125,6 +126,9 @@ pub async fn dispatch<B: Backend>(
         Command::StageTelegramImport { request_id, .. }
         | Command::GetTelegramStaged { request_id, .. }
         | Command::SetTelegramMatch { request_id, .. }
+        | Command::CommitTelegramImport { request_id, .. }
+        | Command::ListTelegramImports { request_id, .. }
+        | Command::RemoveTelegramImport { request_id, .. }
         | Command::DiscardTelegramImport { request_id, .. } => Event::Error {
             request_id: Some(request_id),
             code: ErrorCode::Unavailable,
@@ -225,6 +229,9 @@ pub async fn dispatch<B: Backend>(
             text,
             quote,
         } => {
+            if let Some(refused) = quote.as_ref().and_then(|q| imported_stays(request_id, q)) {
+                return refused;
+            }
             if let Some(refused) =
                 check_outgoing(backend, allow, request_id, &account, &chat, &text).await
             {
@@ -252,6 +259,9 @@ pub async fn dispatch<B: Backend>(
             quote,
             view_once,
         } => {
+            if let Some(refused) = quote.as_ref().and_then(|q| imported_stays(request_id, q)) {
+                return refused;
+            }
             if files.is_empty() || files.len() > SEND_FILES_MAX {
                 return invalid(
                     request_id,
@@ -346,6 +356,9 @@ pub async fn dispatch<B: Backend>(
             emoji,
             remove,
         } => {
+            if let Some(refused) = imported_stays(request_id, &message) {
+                return refused;
+            }
             if emoji.is_empty()
                 || emoji.chars().count() > REACTION_MAX_CHARS
                 || emoji.chars().any(char::is_whitespace)
@@ -378,6 +391,9 @@ pub async fn dispatch<B: Backend>(
             message,
             for_everyone,
         } => {
+            if let Some(refused) = imported_stays(request_id, &message) {
+                return refused;
+            }
             if for_everyone
                 && let Some(refused) =
                     check_allowed(backend, allow, request_id, &account, &chat).await
@@ -838,6 +854,17 @@ async fn check_outgoing<B: Backend>(
         ));
     }
     check_allowed(backend, allow, request_id, account, chat).await
+}
+
+/// Refuses a reply, reaction or delete aimed at an imported message (#81): Signal never
+/// had it, so nothing about it can be sent, and it goes only with its whole import
+/// ([`Command::RemoveTelegramImport`]).
+fn imported_stays(request_id: RequestId, message: &MessageId) -> Option<Event> {
+    message.as_str().starts_with("tg:").then(|| Event::Error {
+        request_id: Some(request_id),
+        code: ErrorCode::NotAllowed,
+        message: "imported messages stay as they are: remove the whole import instead".to_owned(),
+    })
 }
 
 /// Refuses an outgoing change to a chat the send allow-list (the testing guard) doesn't
@@ -1378,7 +1405,7 @@ struct Startup<S> {
     /// Whether a backend without databases gave its starting schedules.
     schedules_seeded: bool,
     /// Staged Telegram imports (#81) without databases (the demo and fake backends).
-    telegram: BTreeMap<AccountId, (StagedImport, StagedMessages)>,
+    telegram: TelegramMemory,
     /// Accounts whose database did not open for a reason of their own (a key gone, a
     /// file the key doesn't open): Lunfa goes on without them, and Retry tries them
     /// again. Nothing of theirs is made anew or written over meanwhile. Each keeps its
@@ -1605,7 +1632,7 @@ impl<S: SecretStore> Startup<S> {
             keyring_locked: false,
             schedules: Scheduler::default(),
             schedules_seeded: false,
-            telegram: BTreeMap::new(),
+            telegram: TelegramMemory::default(),
             broken: Vec::new(),
         }
     }
@@ -1784,6 +1811,9 @@ async fn run_commands<B: Backend, S: SecretStore>(
     let mut waiting: VecDeque<Command> = VecDeque::new();
     // A link runs beside the other commands too (#213): it waits minutes for a phone.
     let mut linking: Option<Linking<'_>> = None;
+    // Saving a Telegram import runs beside the other commands as well (#81): a large
+    // one takes minutes.
+    let mut importing: Option<Importing<'_>> = None;
     loop {
         let waits = startup.progress.waits_on_backend();
         let seen = startup.progress.seen;
@@ -1867,6 +1897,13 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
                 continue;
             }
+            event = poll_import(&mut importing), if importing.is_some() => {
+                importing = None;
+                if !send(events, cancel, event).await {
+                    break;
+                }
+                continue;
+            }
             event = poll_link(&mut linking), if linking.is_some() => {
                 let tried_first = linking.take().and_then(|link| link.tried_first);
                 let linked = match &event {
@@ -1934,6 +1971,64 @@ async fn run_commands<B: Backend, S: SecretStore>(
             } else {
                 waiting.push_back(command);
             }
+            continue;
+        }
+        if stage::account_of(&command).is_some() && importing.is_some() {
+            let busy = Event::Error {
+                request_id: Some(command.request_id()),
+                code: ErrorCode::Busy,
+                message: "a Telegram import is being saved: wait for it to finish".to_owned(),
+            };
+            if !send(events, cancel, busy).await {
+                break;
+            }
+            continue;
+        }
+        if let Command::CommitTelegramImport {
+            request_id,
+            account,
+            batch,
+        } = &command
+            && startup.plan.is_some()
+            && let Some((_, db)) = startup.databases.iter().find(|(id, _)| id == account)
+        {
+            let (request_id, account, batch, db) =
+                (*request_id, account.clone(), batch.clone(), db.clone());
+            importing = Some(Importing {
+                run: Box::pin(async move {
+                    // Progress is rare and must not wait on a slow reader; the rows that
+                    // follow must all arrive, so they are sent after, waiting.
+                    let mut rows = Vec::new();
+                    let answer = {
+                        let mut push = |event: Event| {
+                            if matches!(event, Event::TelegramCommitting { .. }) {
+                                if events.try_send(event).is_err() {
+                                    tracing::warn!(
+                                        "dropped a progress event: the event queue is full"
+                                    );
+                                }
+                            } else {
+                                rows.push(event);
+                            }
+                        };
+                        commit::commit(
+                            backend,
+                            ImportStore::Db(&db),
+                            request_id,
+                            account,
+                            batch,
+                            &mut push,
+                        )
+                        .await
+                    };
+                    for row in rows {
+                        if events.send(row).await.is_err() {
+                            break;
+                        }
+                    }
+                    answer
+                }),
+            });
             continue;
         }
         if let Command::CancelLink { request_id, link } = command {
@@ -2109,6 +2204,9 @@ async fn run_commands<B: Backend, S: SecretStore>(
             command @ (Command::StageTelegramImport { .. }
             | Command::GetTelegramStaged { .. }
             | Command::SetTelegramMatch { .. }
+            | Command::CommitTelegramImport { .. }
+            | Command::ListTelegramImports { .. }
+            | Command::RemoveTelegramImport { .. }
             | Command::DiscardTelegramImport { .. }) => {
                 let Some(account) = stage::account_of(&command).cloned() else {
                     continue;
@@ -2130,17 +2228,38 @@ async fn run_commands<B: Backend, S: SecretStore>(
                     },
                     Some(store) => {
                         // Progress is rare (every 250 ms) and must not wait on a slow
-                        // reader.
+                        // reader; chat rows must all arrive, so they go first, waiting.
+                        let mut rows = Vec::new();
                         let mut progress = |event: Event| {
-                            if events.try_send(event).is_err() {
-                                tracing::warn!("dropped a progress event: the event queue is full");
+                            if matches!(
+                                event,
+                                Event::TelegramStaging { .. } | Event::TelegramCommitting { .. }
+                            ) {
+                                if events.try_send(event).is_err() {
+                                    tracing::warn!(
+                                        "dropped a progress event: the event queue is full"
+                                    );
+                                }
+                            } else {
+                                rows.push(event);
                             }
                         };
-                        tokio::select! {
+                        let answer = tokio::select! {
                             biased;
                             () = cancel.cancelled() => break,
                             answer = stage::handle(backend, store, command, &mut progress) => answer,
+                        };
+                        let mut open = true;
+                        for row in rows {
+                            if !send(events, cancel, row).await {
+                                open = false;
+                                break;
+                            }
                         }
+                        if !open {
+                            break;
+                        }
+                        answer
                     }
                 }
             }
@@ -2199,6 +2318,19 @@ struct Linking<'a> {
     /// The new account whose database was opened before the link (#28).
     tried_first: Option<AccountId>,
     run: std::pin::Pin<Box<dyn std::future::Future<Output = Event> + 'a>>,
+}
+
+/// A [`Command::CommitTelegramImport`] running beside the other commands.
+struct Importing<'a> {
+    run: std::pin::Pin<Box<dyn std::future::Future<Output = Event> + 'a>>,
+}
+
+/// The running import's answer; pending while there is none.
+async fn poll_import(importing: &mut Option<Importing<'_>>) -> Event {
+    match importing {
+        Some(import) => import.run.as_mut().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// The running link's answer; pending while there is none.

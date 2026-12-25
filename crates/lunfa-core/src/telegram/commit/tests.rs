@@ -1,0 +1,362 @@
+//! Saving and removing Telegram imports in a real (encrypted) app database. Made-up
+//! exports only.
+
+use std::path::Path;
+
+use super::*;
+use crate::chat::AttachmentId;
+use crate::db::{APP_DB_FILE, DbKey};
+use crate::fake::{DEMO_ACCOUNT, DEMO_ATTACHMENT_CHAT, FakeBackend};
+use crate::telegram::parse_export;
+use crate::telegram::stage::{demo_phones, stage};
+
+/// Sofía (the demo's, by phone) with a photo, one outside the folder and one left out;
+/// a group where Martín writes twice in one second; an empty channel.
+const EXPORT: &str = r#"{
+  "personal_information": {"user_id": 9000, "first_name": "Demo"},
+  "contacts": {"list": [
+    {"user_id": 9001, "first_name": "Sofía", "phone_number": "+54 9 11 5555 0001"}
+  ]},
+  "chats": {"list": [
+    {"name": "Sofía", "type": "personal_chat", "id": 9001, "messages": [
+      {"id": 1, "type": "message", "date_unixtime": "1640995200", "from": "Sofía",
+       "from_id": "user9001", "text": "¡Feliz año!"},
+      {"id": 2, "type": "message", "date_unixtime": "1640995300", "from": "Demo",
+       "from_id": "user9000", "text": "¡Igualmente!"},
+      {"id": 3, "type": "message", "date_unixtime": "1640995400", "from": "Sofía",
+       "from_id": "user9001", "photo": "photos/one.jpg", "text": ""},
+      {"id": 4, "type": "message", "date_unixtime": "1640995500", "from": "Sofía",
+       "from_id": "user9001", "photo": "photos/out.jpg", "text": "afuera"},
+      {"id": 5, "type": "message", "date_unixtime": "1640995600", "from": "Sofía",
+       "from_id": "user9001", "photo": "(File not included. Change data exporting settings to download.)",
+       "text": "sin foto"}
+    ]},
+    {"name": "Los del fútbol", "type": "private_supergroup", "id": 9003, "messages": [
+      {"id": 6, "type": "message", "date_unixtime": "1600000100", "from": "Martín",
+       "from_id": "user9002", "text": "Jueves 21 h"},
+      {"id": 7, "type": "message", "date_unixtime": "1600000100", "from": "Martín",
+       "from_id": "user9002", "text": "cancha 3"}
+    ]},
+    {"name": "Noticias", "type": "public_channel", "id": 9004, "messages": []}
+  ]}
+}"#;
+
+const PHOTO: &[u8] = b"\xff\xd8 a made-up jpeg";
+
+fn demo() -> AccountId {
+    AccountId::try_from(DEMO_ACCOUNT).unwrap()
+}
+
+/// The export folder: `result.json`, one photo inside, and a link to one outside.
+fn export_folder(outside: &Path) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("result.json"), EXPORT).unwrap();
+    std::fs::create_dir(dir.path().join("photos")).unwrap();
+    std::fs::write(dir.path().join("photos/one.jpg"), PHOTO).unwrap();
+    let secret = outside.join("secret.jpg");
+    std::fs::write(&secret, b"not yours").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&secret, dir.path().join("photos/out.jpg")).unwrap();
+    dir
+}
+
+async fn open(dir: &tempfile::TempDir) -> AppDb {
+    AppDb::open(&dir.path().join(APP_DB_FILE), &DbKey::from_bytes([7; 32]))
+        .await
+        .unwrap()
+}
+
+/// Stages `json` from `folder` as batch `batch`, matched against the demo's chats.
+async fn stage_in(backend: &FakeBackend, db: &AppDb, folder: &Path, json: &str, batch: &str) {
+    let export = parse_export(json.as_bytes()).unwrap();
+    let signal = backend.chats(&demo()).await.unwrap();
+    let (staged, data) = stage(
+        batch.into(),
+        folder.to_owned(),
+        export,
+        &signal,
+        &demo_phones(),
+    );
+    db.save_telegram_staged(&staged, &data).await.unwrap();
+}
+
+async fn commit_now(backend: &FakeBackend, db: &AppDb, batch: &str) -> (Event, Vec<Event>) {
+    let mut pushed = Vec::new();
+    let answer = commit(
+        backend,
+        ImportStore::Db(db),
+        RequestId(1),
+        demo(),
+        batch.into(),
+        &mut |e| pushed.push(e),
+    )
+    .await;
+    (answer, pushed)
+}
+
+fn sofia() -> ChatId {
+    ChatId::try_from(DEMO_ATTACHMENT_CHAT).unwrap()
+}
+
+#[tokio::test]
+async fn a_commit_saves_matched_and_local_chats_with_media_unread_free() {
+    let outside = tempfile::tempdir().unwrap();
+    let folder = export_folder(outside.path());
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let backend = FakeBackend::demo_static();
+    stage_in(&backend, &db, folder.path(), EXPORT, "tg-1").await;
+
+    let (answer, pushed) = commit_now(&backend, &db, "tg-1").await;
+    let Event::TelegramImported {
+        chats,
+        messages,
+        media,
+        skipped_media,
+        ..
+    } = answer
+    else {
+        panic!("{answer:?}");
+    };
+    // Sofía's five and the group's two; the empty channel is skipped.
+    assert_eq!((chats, messages, media, skipped_media), (2, 7, 1, 2));
+    assert!(pushed.iter().any(|e| matches!(
+        e,
+        Event::TelegramCommitting {
+            done_messages: 7,
+            total_messages: 7,
+            ..
+        }
+    )));
+    let rows: Vec<_> = pushed
+        .iter()
+        .filter_map(|e| match e {
+            Event::ChatUpdated { chat, .. } => Some(chat.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows.len(), 2, "{pushed:?}");
+
+    // The group is a Lunfa-only chat, read-only, read, with Martín's two messages in
+    // order although Telegram gave them the same second.
+    let group = db.chat(&local_chat_id(9003)).await.unwrap().unwrap();
+    assert!(group.local_only && !group.request);
+    assert_eq!(group.unread_count, 0);
+    assert!(group.closed_to_sends().is_some());
+    let page = db.messages(&group.id, None, 10).await.unwrap();
+    let texts: Vec<_> = page.messages.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(texts, ["Jueves 21 h", "cancha 3"]);
+    assert_eq!(page.messages[0].sent_at_ms + 1, page.messages[1].sent_at_ms);
+    assert_eq!(page.messages[0].sender_name.as_deref(), Some("Martín"));
+    assert!(
+        page.messages
+            .iter()
+            .all(|m| m.extras.imported_from.as_deref() == Some("telegram"))
+    );
+
+    // Sofía's chat got hers, read; the photo inside the folder is kept, the linked one
+    // outside it and the one left out are not.
+    let row = db.chat(&sofia()).await.unwrap().unwrap();
+    assert!(!row.local_only);
+    assert_eq!(row.unread_count, 0);
+    let page = db.messages(&sofia(), None, 10).await.unwrap();
+    assert_eq!(page.messages.len(), 5);
+    assert!(page.messages[1].from_me);
+    let photo = |id: i64| crate::telegram::telegram_message_id(9001, id);
+    let first = AttachmentId::try_from("0").unwrap();
+    assert_eq!(
+        db.attachment_data(&photo(3), &first)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(PHOTO)
+    );
+    assert_eq!(db.attachment_data(&photo(4), &first).await.unwrap(), None);
+    assert_eq!(db.attachment_data(&photo(5), &first).await.unwrap(), None);
+    let with_photo = page.messages.iter().find(|m| m.id == photo(3)).unwrap();
+    assert_eq!(with_photo.attachments[0].state, AttachmentState::Ready);
+
+    // The staging is gone; the import is listed.
+    assert_eq!(db.telegram_staged().await.unwrap(), None);
+    let (again, _) = commit_now(&backend, &db, "tg-1").await;
+    assert!(matches!(
+        again,
+        Event::Error {
+            code: ErrorCode::NotFound,
+            ..
+        }
+    ));
+    let Event::TelegramImports { imports, .. } =
+        list(ImportStore::Db(&db), RequestId(2), demo()).await
+    else {
+        panic!();
+    };
+    assert_eq!(imports.len(), 1);
+    assert_eq!((imports[0].chats, imports[0].messages), (2, 7));
+
+    // Removing it takes the group away and leaves Sofía's chat as it was.
+    let mut pushed = Vec::new();
+    let answer = remove(
+        &backend,
+        ImportStore::Db(&db),
+        RequestId(3),
+        demo(),
+        "tg-1".into(),
+        &mut |e| pushed.push(e),
+    )
+    .await;
+    assert!(
+        matches!(answer, Event::TelegramImportRemoved { messages: 7, .. }),
+        "{answer:?}"
+    );
+    assert!(
+        pushed
+            .iter()
+            .any(|e| matches!(e, Event::ChatRemoved { chat, .. } if *chat == group.id))
+    );
+    assert!(
+        pushed
+            .iter()
+            .any(|e| matches!(e, Event::ChatUpdated { chat, .. } if chat.id == sofia()))
+    );
+    assert_eq!(db.chat(&group.id).await.unwrap(), None);
+    assert!(
+        db.messages(&sofia(), None, 10)
+            .await
+            .unwrap()
+            .messages
+            .is_empty()
+    );
+    assert_eq!(db.attachment_data(&photo(3), &first).await.unwrap(), None);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_failed_commit_keeps_nothing_and_stays_staged() {
+    let outside = tempfile::tempdir().unwrap();
+    let folder = export_folder(outside.path());
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let backend = FakeBackend::demo_static();
+    stage_in(&backend, &db, folder.path(), EXPORT, "tg-1").await;
+    // The group goes to a Signal chat the account doesn't have (it went since).
+    db.set_telegram_choice(
+        "tg-1",
+        "9003",
+        &TelegramChoice::Signal {
+            chat: ChatId::try_from("chat-gone").unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let (answer, _) = commit_now(&backend, &db, "tg-1").await;
+    assert!(
+        matches!(
+            answer,
+            Event::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    // Not even Sofía's chat was saved.
+    assert_eq!(db.chat(&sofia()).await.unwrap(), None);
+    assert!(db.telegram_staged().await.unwrap().is_some());
+    assert!(db.telegram_imports().await.unwrap().is_empty());
+
+    // Halfway: Sofía's messages were saved when the app closed. Trying again starts
+    // from nothing and saves each once.
+    let staged = db.telegram_staged().await.unwrap().unwrap();
+    let me = RecipientId::try_from("tg:me").unwrap();
+    let messages = db
+        .telegram_staged_messages("tg-1", "9001")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut tx = db.batch().await.unwrap();
+    let chat = TelegramChat {
+        telegram_id: 9001,
+        kind: TelegramChatKind::Personal,
+        name: "Sofía".into(),
+        messages: Vec::new(),
+        skipped: 0,
+    };
+    let first = messages[0].to_new_message(&chat, sofia(), me);
+    tx.save_chat(&NewChat {
+        id: sofia(),
+        kind: ChatKind::Direct,
+        title: "Sofía".into(),
+    })
+    .await
+    .unwrap();
+    assert!(tx.save_imported(&first, "tg-1", &[]).await.unwrap());
+    tx.commit().await.unwrap();
+    db.set_telegram_choice("tg-1", "9003", &TelegramChoice::Local)
+        .await
+        .unwrap();
+    assert_eq!(staged.batch, "tg-1");
+    let (answer, _) = commit_now(&backend, &db, "tg-1").await;
+    assert!(
+        matches!(answer, Event::TelegramImported { messages: 7, .. }),
+        "{answer:?}"
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_newer_export_of_the_same_chats_adds_only_what_is_new() {
+    let outside = tempfile::tempdir().unwrap();
+    let folder = export_folder(outside.path());
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let backend = FakeBackend::demo_static();
+    stage_in(&backend, &db, folder.path(), EXPORT, "tg-1").await;
+    commit_now(&backend, &db, "tg-1").await;
+
+    let newer = EXPORT.replace(
+        r#""text": "cancha 3"}"#,
+        r#""text": "cancha 3"},
+      {"id": 8, "type": "message", "date_unixtime": "1600000200", "from": "Martín",
+       "from_id": "user9002", "text": "¿Quién trae la pelota?"}"#,
+    );
+    stage_in(&backend, &db, folder.path(), &newer, "tg-2").await;
+    let (answer, _) = commit_now(&backend, &db, "tg-2").await;
+    assert!(
+        matches!(
+            answer,
+            Event::TelegramImported {
+                messages: 1,
+                chats: 1,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    let page = db.messages(&local_chat_id(9003), None, 10).await.unwrap();
+    assert_eq!(page.messages.len(), 3);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn senders_get_ids_that_never_hold_more_than_their_telegram_id() {
+    let message = |id: Option<&str>| TelegramMessage {
+        telegram_id: 1,
+        sender_id: id.map(str::to_owned),
+        sender_name: None,
+        from_me: false,
+        sent_at_ms: 0,
+        edited_at_ms: None,
+        body: String::new(),
+        kind: crate::chat::MessageKind::Text,
+        reply_to: None,
+        forwarded_from: None,
+        file: None,
+    };
+    assert_eq!(
+        telegram_sender(&message(Some("user123"))).as_str(),
+        "tg:user123"
+    );
+    assert_eq!(telegram_sender(&message(Some("../ x;"))).as_str(), "tg:x");
+    assert_eq!(telegram_sender(&message(None)).as_str(), "tg:unknown");
+}

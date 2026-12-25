@@ -32,7 +32,7 @@ pub const TELEGRAM_TEXT_MAX_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TelegramExport {
     /// The account that exported, when the export says (a full export does; a single
-    /// chat's export doesn't, so `from_me` can't be known there).
+    /// chat's export doesn't, so there `from_me` is known only in personal chats).
     pub me: Option<TelegramPerson>,
     /// The account's contacts, for matching by phone number.
     pub contacts: Vec<TelegramPerson>,
@@ -357,7 +357,7 @@ fn chat(value: &RawValue, me: Option<i64>) -> Option<TelegramChat> {
     let mut messages = Vec::with_capacity(raw.messages.len());
     let mut skipped = 0u64;
     for value in raw.messages {
-        match message(value, kind, me) {
+        match message(value, kind, raw.id, me) {
             Some(m) => messages.push(m),
             None => skipped = skipped.saturating_add(1),
         }
@@ -421,7 +421,12 @@ struct RawMessage {
     height: Option<u32>,
 }
 
-fn message(value: &RawValue, chat: TelegramChatKind, me: Option<i64>) -> Option<TelegramMessage> {
+fn message(
+    value: &RawValue,
+    chat: TelegramChatKind,
+    chat_id: i64,
+    me: Option<i64>,
+) -> Option<TelegramMessage> {
     let raw: RawMessage = serde_json::from_str(value.get()).ok()?;
     let sent_at_ms = time(raw.date_unixtime.as_deref(), raw.date.as_deref())?;
     let service = raw.kind == "service";
@@ -431,8 +436,16 @@ fn message(value: &RawValue, chat: TelegramChatKind, me: Option<i64>) -> Option<
     } else {
         (raw.from_id, raw.from)
     };
-    let from_me = chat == TelegramChatKind::Saved
-        || me.is_some_and(|me| sender_id.as_deref() == Some(format!("user{me}").as_str()));
+    let from_me = match me {
+        _ if chat == TelegramChatKind::Saved => true,
+        Some(me) => sender_id.as_deref() == Some(format!("user{me}").as_str()),
+        // A single chat's export doesn't name us, but a personal chat's id is the other
+        // person's user id: whoever else wrote is us.
+        None if chat == TelegramChatKind::Personal => {
+            sender_id.is_some() && sender_id.as_deref() != Some(format!("user{chat_id}").as_str())
+        }
+        None => false,
+    };
     let (kind, body) = if service {
         let action = raw.action.as_deref().unwrap_or("changed something");
         let kind = if action == "phone_call" || action == "group_call" {
@@ -601,7 +614,10 @@ fn inside(path: &str) -> Option<PathBuf> {
         .then_some(path)
 }
 
+pub mod commit;
 pub mod stage;
+
+pub use commit::{TELEGRAM_MEDIA_MAX_BYTES, TelegramImportSummary};
 
 #[cfg(test)]
 mod tests;

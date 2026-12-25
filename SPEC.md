@@ -134,7 +134,11 @@ It is staged first (encrypted, in the app database) and lands in no chat until t
 confirms where each Telegram chat goes. A phone-number match and Saved Messages → Note
 to Self are pre-selected; a name-only match is only suggested; anything else goes to a
 local read-only chat (coordinator's call, 24/12, to confirm with Nico). Each import is a
-batch that can be removed whole.
+batch that can be removed whole. Saving is all or nothing, runs beside other commands,
+and copies photos and files (up to 100 MiB each, inside the export folder only) into
+the encrypted app database, never elsewhere on disk. Imported messages arrive read, are
+marked as imported, and are never replied to, reacted to or deleted on their own:
+Signal never had them.
 
 ## Search (first class)
 
