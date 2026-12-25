@@ -132,7 +132,7 @@ Item {
                 if (row.info.state === "failed")
                     return row.info.detail + " · " + qsTr("Couldn't load")
                 if (row.info.state === "not_imported")
-                    return row.info.detail + " · " + row.info.note
+                    return [row.info.detail, row.info.note].filter(t => t.length > 0).join(" · ")
                 if (row.current && row.playState !== "loading")
                     return row.duration !== "" ? row.media.voiceTime + " / " + row.duration
                                                : row.media.voiceTime
