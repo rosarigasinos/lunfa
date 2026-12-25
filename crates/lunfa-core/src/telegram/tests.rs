@@ -201,15 +201,19 @@ fn a_single_chat_export_and_an_old_export_without_unix_times_read_too() {
     let one = r#"{"name": "Ana", "type": "personal_chat", "id": 2001, "messages": [
         {"id": 1, "type": "message", "date": "2021-03-04T05:06:07", "from": "Ana",
          "from_id": "user2001", "text": "hola"},
-        {"id": 2, "type": "message", "date": "2021-02-30T25:00:00", "text": "bad date"}
+        {"id": 2, "type": "message", "date": "2021-02-30T25:00:00", "text": "bad date"},
+        {"id": 3, "type": "message", "date": "2021-03-04T05:07:00", "from": "Yo",
+         "from_id": "user9", "text": "¡hola!"}
     ]}"#;
     let export = parse_export(one.as_bytes()).unwrap();
     assert_eq!(export.me, None);
     let chat = &export.chats[0];
-    assert_eq!(chat.messages.len(), 1);
+    assert_eq!(chat.messages.len(), 2);
     assert_eq!(chat.skipped, 1);
-    // No account in the export: nobody is "me".
+    // No account in the export, but a personal chat's id is the other person's: Ana
+    // isn't us, whoever else wrote is.
     assert!(!chat.messages[0].from_me);
+    assert!(chat.messages[1].from_me);
     // Read as UTC.
     assert_eq!(chat.messages[0].sent_at_ms, 1_614_834_367_000);
 }
