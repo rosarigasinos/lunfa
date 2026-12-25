@@ -119,8 +119,13 @@ pub(crate) struct Opener {
     plaintext_hash: Option<(Sha256, Vec<u8>)>,
     aes_key: [u8; 32],
     cipher: Option<Aes256CbcDec>,
-    /// Every encrypted byte so far.
+    /// The encrypted bytes from [`Self::base`] on: older ones are dropped once the HMAC
+    /// and the decryption have taken them.
     encrypted: Vec<u8>,
+    /// The file offset of `encrypted`'s first byte.
+    base: usize,
+    /// Encrypted bytes received in all.
+    received: usize,
     /// Encrypted bytes whole chunks have checked.
     checked: usize,
     /// Encrypted bytes decrypted so far.
@@ -160,6 +165,8 @@ impl Opener {
             aes_key: aes,
             cipher: None,
             encrypted: Vec::new(),
+            base: 0,
+            received: 0,
             checked: 0,
             decrypted: IV_BYTES,
             size,
@@ -171,32 +178,54 @@ impl Opener {
 
     /// Takes the next encrypted bytes, and answers the plain bytes they let through.
     pub(crate) fn update(&mut self, bytes: &[u8]) -> Result<Vec<u8>, StreamError> {
-        if self.encrypted.len().saturating_add(bytes.len()) > self.limit {
+        if self.received.saturating_add(bytes.len()) > self.limit {
             return Err(StreamError::Mismatch);
         }
         self.encrypted.extend_from_slice(bytes);
+        self.received = self.received.saturating_add(bytes.len());
         if let Some((digest, _)) = &mut self.digest {
             digest.update(bytes);
         }
         let checked = self.chunks.update(bytes)?;
         self.checked = self.checked.saturating_add(checked);
         // Never the trailing HMAC: anything 32 bytes from the end may be it.
-        let not_mac = self.encrypted.len().saturating_sub(MAC_BYTES);
+        let not_mac = self.received.saturating_sub(MAC_BYTES);
         self.take_mac(not_mac);
-        self.decrypt_to(self.checked.min(not_mac))
+        let plain = self.decrypt_to(self.checked.min(not_mac))?;
+        self.drop_used();
+        Ok(plain)
+    }
+
+    /// Forgets encrypted bytes both the HMAC and the decryption have taken (the IV stays
+    /// until the decryption has started).
+    fn drop_used(&mut self) {
+        if self.cipher.is_none() {
+            return;
+        }
+        let used = self.maced.min(self.decrypted);
+        if used > self.base {
+            self.encrypted.drain(..used - self.base);
+            self.base = used;
+        }
+    }
+
+    /// Encrypted bytes `from..to` (file offsets), if still kept.
+    fn kept(&self, from: usize, to: usize) -> Option<&[u8]> {
+        self.encrypted
+            .get(from.checked_sub(self.base)?..to.checked_sub(self.base)?)
     }
 
     /// The download ended: checks the last chunk, the HMAC and the digest, and answers
     /// the rest of the plain bytes.
     pub(crate) fn finish(mut self) -> Result<Vec<u8>, StreamError> {
-        let len = self.encrypted.len();
+        let len = self.received;
         let body = len
             .checked_sub(IV_BYTES + MAC_BYTES)
             .filter(|b| *b >= BLOCK_BYTES && b.is_multiple_of(BLOCK_BYTES))
             .ok_or(StreamError::Short)?;
         self.chunks.finish()?;
         self.take_mac(IV_BYTES + body);
-        let theirs = self.encrypted.get(IV_BYTES + body..).unwrap_or_default();
+        let theirs = self.kept(IV_BYTES + body, len).unwrap_or_default();
         self.mac
             .clone()
             .verify_slice(theirs)
@@ -221,8 +250,8 @@ impl Opener {
 
     fn take_mac(&mut self, to: usize) {
         if to > self.maced {
-            self.mac
-                .update(self.encrypted.get(self.maced..to).unwrap_or_default());
+            let bytes = self.kept(self.maced, to).unwrap_or_default().to_vec();
+            self.mac.update(&bytes);
             self.maced = to;
         }
     }
@@ -238,15 +267,14 @@ impl Opener {
             return Ok(Vec::new());
         }
         if self.cipher.is_none() {
-            let iv = self.encrypted.get(..IV_BYTES).ok_or(StreamError::Short)?;
+            let iv = self.kept(0, IV_BYTES).ok_or(StreamError::Short)?;
             self.cipher = Some(
                 Aes256CbcDec::new_from_slices(&self.aes_key, iv)
                     .map_err(|_| StreamError::Malformed)?,
             );
         }
         let mut plain = self
-            .encrypted
-            .get(self.decrypted..to)
+            .kept(self.decrypted, to)
             .ok_or(StreamError::Short)?
             .to_vec();
         if let Some(cipher) = &mut self.cipher {
@@ -360,6 +388,29 @@ mod tests {
         assert_eq!(s.encrypted.len() % 16, 0);
         let (outs, last) = play(&s, 16, 333);
         assert_eq!([outs.concat(), last.unwrap()].concat(), plain);
+    }
+
+    #[test]
+    fn only_bytes_not_yet_used_are_kept() {
+        let plain = vec![3_u8; 200_000];
+        let s = sent(&plain, 4096);
+        let mut o = opener(&s, 4096);
+        let mut most = 0;
+        for piece in s.encrypted.chunks(1000) {
+            o.update(piece).unwrap();
+            most = most.max(o.encrypted.len());
+        }
+        assert!(most < 2 * 4096 + 1000, "kept {most} bytes");
+        assert_eq!(o.finish().unwrap().len(), plain.len() - o_handed_before(&s));
+    }
+
+    /// Plain bytes handed over before the end, for `s` fed in 1000-byte pieces.
+    fn o_handed_before(s: &Sent) -> usize {
+        let mut o = opener(s, 4096);
+        s.encrypted
+            .chunks(1000)
+            .map(|piece| o.update(piece).unwrap().len())
+            .sum()
     }
 
     #[test]
