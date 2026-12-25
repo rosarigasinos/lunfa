@@ -103,8 +103,12 @@ Rectangle {
         source: viewer.open ? viewer.source : ""
         videoOutput: output
         audioOutput: AudioOutput { id: audio }
-        // Plays as soon as it opens.
-        onSourceChanged: if (source.toString().length > 0) play()
+        // Plays as soon as it opens; the last clip's kept picture goes first.
+        onSourceChanged: {
+            output.clearOutput()
+            if (source.toString().length > 0)
+                play()
+        }
     }
 
     // a11y: backdrop (Esc and the ✕ close it)
@@ -119,6 +123,8 @@ Rectangle {
         anchors { left: parent.left; right: parent.right; top: parent.top; bottom: controls.top }
         anchors.margins: viewer.fullScreen ? 0 : 40
         fillMode: VideoOutput.PreserveAspectFit
+        // The last picture stays up when the clip ends, until it plays again or closes.
+        endOfStreamPolicy: VideoOutput.KeepLastFrame
 
         // A click on the picture plays or pauses; a double click is full screen.
         // a11y: the controls below do the same, with names
