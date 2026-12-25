@@ -109,6 +109,10 @@ enum Pending {
     },
     /// A voice note's bytes, to play.
     Voice(ThumbnailKey),
+    /// A video for the viewer (#237): its loopback URL.
+    OpenVideo,
+    /// Letting go of a video the viewer showed.
+    CloseVideo,
     /// The lock screen's passphrase, being checked (#44).
     Unlock,
     /// Turning the app lock on or off, or a new passphrase (#44).
@@ -165,6 +169,8 @@ mod startup;
 mod telegram;
 mod timer;
 mod typing;
+mod uploads;
+mod video;
 mod view_once;
 mod voice;
 
@@ -367,6 +373,14 @@ pub(crate) struct UiHub {
     muted_mentions: bool,
     muted_replies: bool,
     viewer_open: bool,
+    /// The video viewer (#237): the video's loopback URL, or a problem to show.
+    video: video::Video,
+    video_open: bool,
+    video_source: String,
+    video_problem: String,
+    /// Our messages whose files are uploading (#35): how far, 0..1, by message.
+    uploads: uploads::Uploads,
+    upload_progress: String,
     /// The whole picture as a `data:` URL, once loaded.
     viewer_source: String,
     /// Its thumbnail, shown while the whole picture loads.
@@ -573,6 +587,12 @@ impl UiHub {
             muted_mentions: prefs.muted_mentions,
             muted_replies: prefs.muted_replies,
             viewer_open: false,
+            video: video::Video::default(),
+            video_open: false,
+            video_source: String::new(),
+            video_problem: String::new(),
+            uploads: uploads::Uploads::default(),
+            upload_progress: String::from("{}"),
             viewer_source: String::new(),
             viewer_preview: String::new(),
             viewer_problem: String::new(),
@@ -1009,6 +1029,21 @@ impl UiHub {
         Member = muted_replies,
         Notify = muted_prefs_changed
     );
+    // The video viewer (#237): open over the window; the source is a loopback URL
+    // (hub/video.rs), the problem a sentence to show instead.
+    qproperty!("videoOpen", Member = video_open, Notify = video_changed);
+    qproperty!("videoSource", Member = video_source, Notify = video_changed);
+    qproperty!(
+        "videoProblem",
+        Member = video_problem,
+        Notify = video_changed
+    );
+    // Our files uploading (#35): `{"<message key>": 0..1}` for messages still sending.
+    qproperty!(
+        "uploadProgress",
+        Member = upload_progress,
+        Notify = uploads_changed
+    );
     // The picture viewer (#33): open over the window, showing one picture of the open chat.
     qproperty!("viewerOpen", Member = viewer_open, Notify = viewer_changed);
     qproperty!(
@@ -1178,6 +1213,10 @@ impl UiHub {
     fn muted_prefs_changed(&mut self);
     #[qsignal]
     fn viewer_changed(&mut self);
+    #[qsignal]
+    fn video_changed(&mut self);
+    #[qsignal]
+    fn uploads_changed(&mut self);
     #[qsignal]
     fn voice_changed(&mut self);
     #[qsignal]
@@ -1765,6 +1804,18 @@ impl UiHub {
     #[qslot]
     fn save_attachment(&mut self, message: String, attachment: String, file_url: String) {
         attachments::save_attachment(self, message, attachment, file_url);
+    }
+
+    /// Opens video `attachment` of message `message` (in the open chat) in the viewer.
+    #[qslot]
+    fn open_video(&mut self, message: String, attachment: String) {
+        video::open_video(self, message, attachment);
+    }
+
+    /// Closes the video viewer and stops serving its video.
+    #[qslot]
+    fn close_video(&mut self) {
+        video::close_video(self);
     }
 
     /// Closes the viewer and lets go of the whole picture.

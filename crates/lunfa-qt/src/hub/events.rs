@@ -46,6 +46,15 @@ impl UiHub {
             Event::LinkCancelled { request_id } => {
                 self.pending.remove(&request_id);
             }
+            Event::VideoReady {
+                request_id, url, ..
+            } => {
+                self.pending.remove(&request_id);
+                self.video_ready(request_id, url);
+            }
+            Event::VideoClosed { request_id } => {
+                self.pending.remove(&request_id);
+            }
             Event::AttachmentData {
                 request_id,
                 account,
@@ -187,6 +196,13 @@ impl UiHub {
             Event::ScheduledUpdated { account, scheduled } => {
                 self.schedule_upserted(account, scheduled, true);
             }
+            Event::UploadProgress {
+                account,
+                message,
+                sent_bytes,
+                total_bytes,
+                ..
+            } => self.upload_progressed(&account, &message, sent_bytes, total_bytes),
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
@@ -475,6 +491,7 @@ impl UiHub {
                 chat,
                 message,
             } => {
+                self.upload_ended(&account, &message);
                 if self.account.as_ref() == Some(&account) && self.timeline.chat() == Some(&chat) {
                     if self.editing.as_ref() == Some(&message) {
                         self.cancel_edit();
@@ -487,6 +504,9 @@ impl UiHub {
                 }
             }
             Event::MessageUpdated { account, message } => {
+                if message.status != Some(lunfa_core::MessageStatus::Sending) {
+                    self.upload_ended(&account, &message.id);
+                }
                 // A reaction to one of ours, in any account.
                 if self.account.as_ref() == Some(&account) || self.others.contains_key(&account) {
                     self.maybe_notify_reactions(&account, &message);
@@ -612,6 +632,15 @@ impl UiHub {
                         self.voice_failed(&key, code);
                         return;
                     }
+                    // The video viewer says so.
+                    Some(Pending::OpenVideo) => {
+                        if let Some(request_id) = request_id {
+                            self.video_failed(request_id, code);
+                        }
+                        return;
+                    }
+                    // Already gone, or the core forgot it on its own (lock, stop).
+                    Some(Pending::CloseVideo) => return,
                     // The lock screen or the settings dialog says so, where it happened.
                     Some(Pending::Unlock) => {
                         self.lock_failed(false, code, &message);
