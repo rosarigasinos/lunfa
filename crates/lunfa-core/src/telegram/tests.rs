@@ -153,11 +153,11 @@ fn media_files_and_service_lines_become_lunfa_kinds() {
     assert_eq!(plan.content_type, "application/pdf");
 
     assert_eq!(ana[6].kind, MessageKind::Call);
-    assert_eq!(ana[6].body, "Ana Prueba: phone call");
+    assert_eq!(ana[6].body, "Call, 1 min");
 
     let family = &export.chats[1].messages;
     assert_eq!(family[0].kind, MessageKind::GroupUpdate);
-    assert_eq!(family[0].body, "Ana Prueba: invite members");
+    assert_eq!(family[0].body, "Ana Prueba added Yo Mismo");
     assert_eq!(family[1].forwarded_from.as_deref(), Some("Diario"));
 }
 
@@ -186,14 +186,18 @@ fn a_message_becomes_an_app_database_row_with_a_stable_id() {
         ChatId::try_from("aci:ana").unwrap(),
         RecipientId::try_from("aci:ana").unwrap(),
     );
-    assert_eq!(row.id.as_str(), "tg:2001:3");
+    assert_eq!(row.id.as_str(), "tg:1000:2001:3");
     assert_eq!(row.body, None);
     assert_eq!(row.sent_at_ms, 1_614_834_400_000);
     assert_eq!(row.attachments.len(), 1);
     assert_eq!(row.attachments[0].state, AttachmentState::NotDownloaded);
     assert_eq!(row.attachments[0].pointer, None);
     // A newer export of the same chat gives the same id.
-    assert_eq!(telegram_message_id(-1_001_234, 7).as_str(), "tg:-1001234:7");
+    assert_eq!(
+        telegram_message_id(Some(1000), -1_001_234, 7).as_str(),
+        "tg:1000:-1001234:7"
+    );
+    assert_eq!(telegram_message_id(None, 5, 7).as_str(), "tg:_:5:7");
 }
 
 #[test]
@@ -201,15 +205,21 @@ fn a_single_chat_export_and_an_old_export_without_unix_times_read_too() {
     let one = r#"{"name": "Ana", "type": "personal_chat", "id": 2001, "messages": [
         {"id": 1, "type": "message", "date": "2021-03-04T05:06:07", "from": "Ana",
          "from_id": "user2001", "text": "hola"},
-        {"id": 2, "type": "message", "date": "2021-02-30T25:00:00", "text": "bad date"}
+        {"id": 2, "type": "message", "date": "2021-02-30T25:00:00", "text": "bad date"},
+        {"id": 3, "type": "message", "date": "2021-03-04T05:07:00", "from": "Yo",
+         "from_id": "user9", "text": "¡hola!"}
     ]}"#;
     let export = parse_export(one.as_bytes()).unwrap();
     assert_eq!(export.me, None);
     let chat = &export.chats[0];
-    assert_eq!(chat.messages.len(), 1);
+    assert_eq!(chat.messages.len(), 2);
     assert_eq!(chat.skipped, 1);
-    // No account in the export: nobody is "me".
+    // No account in the export, but a personal chat's id is the other person's: Ana
+    // isn't us, whoever else wrote is.
     assert!(!chat.messages[0].from_me);
+    assert!(chat.messages[1].from_me);
+    // Our own message says who exported it, for the ids.
+    assert_eq!(chat.owner, Some(9));
     // Read as UTC.
     assert_eq!(chat.messages[0].sent_at_ms, 1_614_834_367_000);
 }
@@ -306,4 +316,71 @@ proptest! {
         ]}});
         let _ = parse_export(&serde_json::to_vec(&wrapped).unwrap());
     }
+}
+
+#[test]
+fn service_messages_read_as_sentences() {
+    let line = |json: &str| {
+        let raw: RawMessage = serde_json::from_str(json).unwrap();
+        service_line(&raw, "Martín")
+    };
+    let cases = [
+        (
+            r#"{"id":1,"action":"create_group"}"#,
+            "Martín created the group",
+        ),
+        (
+            r#"{"id":1,"action":"invite_members","members":["Ana","Lucía",null]}"#,
+            "Martín added Ana, Lucía and Deleted Account",
+        ),
+        (
+            r#"{"id":1,"action":"invite_members","members":["Martín"]}"#,
+            "Martín joined",
+        ),
+        (
+            r#"{"id":1,"action":"remove_members","members":["Martín"]}"#,
+            "Martín left",
+        ),
+        (
+            r#"{"id":1,"action":"remove_members","members":["Ana"]}"#,
+            "Martín removed Ana",
+        ),
+        (
+            r#"{"id":1,"action":"edit_group_title","title":"Asado"}"#,
+            "Martín changed the title to “Asado”",
+        ),
+        (
+            r#"{"id":1,"action":"pin_message"}"#,
+            "Martín pinned a message",
+        ),
+        (
+            r#"{"id":1,"action":"something_new"}"#,
+            "Martín changed the group",
+        ),
+        (r#"{"id":1}"#, "Martín changed the group"),
+    ];
+    for (json, want) in cases {
+        assert_eq!(
+            line(json),
+            (MessageKind::GroupUpdate, want.to_owned()),
+            "{json}"
+        );
+    }
+    let many: Vec<String> = (1..=300).map(|n| format!("\"P{n}\"")).collect();
+    let bulk = format!(
+        r#"{{"id":1,"action":"invite_members","members":[{}]}}"#,
+        many.join(",")
+    );
+    assert_eq!(
+        line(&bulk).1,
+        "Martín added P1, P2, P3, P4, P5 and 295 others"
+    );
+    assert_eq!(
+        line(r#"{"id":1,"action":"phone_call","discard_reason":"missed"}"#),
+        (MessageKind::Call, "Missed call".to_owned())
+    );
+    assert_eq!(
+        line(r#"{"id":1,"action":"group_call"}"#),
+        (MessageKind::Call, "Martín started a group call".to_owned())
+    );
 }

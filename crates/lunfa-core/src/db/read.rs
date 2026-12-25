@@ -61,13 +61,14 @@ macro_rules! chat_rows {
                  c.scroll_message, c.scroll_offset_px, \
                  (SELECT count(*) FROM messages u \
                   WHERE u.chat = c.id AND u.from_me = 0 AND u.sent_at_ms > c.read_up_to_ms \
-                    AND u.kind NOT IN ('group_update', 'call')) \
+                    AND u.kind NOT IN ('group_update', 'call') AND u.import_batch IS NULL) \
                      AS unread, \
                  m.seq AS last_seq, m.body, m.view_once, a.content_type, a.voice_note, \
-                 coalesce(k.blocked, 0) AS blocked, c.expire_timer_s, c.send_blocked, \
-                 (c.kind = 'direct' AND NOT coalesce(k.accepted, 0) AND NOT EXISTS ( \
+                 coalesce(k.blocked, 0) AS blocked, c.expire_timer_s, c.send_blocked, c.local_only, \
+                 (c.kind = 'direct' AND NOT c.local_only AND NOT coalesce(k.accepted, 0) \
+                   AND NOT EXISTS ( \
                      SELECT 1 FROM messages s WHERE s.chat = c.id AND s.from_me = 1 \
-                       AND s.kind != 'group_update')) AS request \
+                       AND s.kind != 'group_update' AND s.import_batch IS NULL)) AS request \
              FROM chats c \
              LEFT JOIN chat_consent k ON k.chat = c.id \
              LEFT JOIN messages m ON m.seq = ( \
@@ -301,7 +302,9 @@ impl AppDb {
 
     /// The newest `limit` messages from others in `chat` sent after `after_ms` and up to
     /// `up_to_ms`, oldest first: what moving the read mark from one to the other reads.
-    /// Counts what the unread count counts (no chat updates or calls).
+    /// Counts what the unread count counts (no chat updates, calls or imported history):
+    /// imported messages were never sent to this account, so no receipt or read sync
+    /// is owed for them.
     ///
     /// # Errors
     ///
@@ -319,7 +322,7 @@ impl AppDb {
         let ids: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM messages \
              WHERE chat = ? AND from_me = 0 AND sent_at_ms > ? AND sent_at_ms <= ? \
-               AND kind NOT IN ('group_update', 'call') \
+               AND kind NOT IN ('group_update', 'call') AND import_batch IS NULL \
              ORDER BY sent_at_ms DESC, seq DESC LIMIT ?",
         )
         .bind(chat.as_str())
@@ -336,7 +339,8 @@ impl AppDb {
 
     /// Whether we ever sent anything in `chat` (a message or a call): Lunfa's sign that
     /// the chat is accepted, so its people may get read receipts and typing. A chat a
-    /// stranger started gets neither until we answer.
+    /// stranger started gets neither until we answer. Imported messages (Telegram) don't
+    /// count: they were never sent on Signal, so they accept nothing.
     ///
     /// # Errors
     ///
@@ -344,7 +348,8 @@ impl AppDb {
     pub async fn has_sent_in(&self, chat: &ChatId) -> Result<bool, DbError> {
         let sent: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM messages \
-             WHERE chat = ? AND from_me = 1 AND kind != 'group_update')",
+             WHERE chat = ? AND from_me = 1 AND kind != 'group_update' \
+             AND import_batch IS NULL)",
         )
         .bind(chat.as_str())
         .fetch_one(&self.pool)
@@ -635,6 +640,7 @@ fn chat_summary(row: &SqliteRow) -> Result<ChatSummary, DbError> {
             .try_get::<Option<String>, _>("send_blocked")?
             .map(|v| SendBlocked::parse(&v).ok_or_else(|| corrupt("chats.send_blocked")))
             .transpose()?,
+        local_only: row.try_get("local_only")?,
     })
 }
 
@@ -750,7 +756,14 @@ fn extras(row: &SqliteRow, me: Option<&str>) -> Result<MessageExtras, DbError> {
         view_once: row.try_get("view_once")?,
         viewed: row.try_get("viewed")?,
         group_delivery: None,
+        imported_from: imported_from(&row.try_get::<String, _>("id")?),
     })
+}
+
+/// Where a message was imported from, by its id (#81): Telegram imports' ids start
+/// with `tg:` ([`crate::telegram::telegram_message_id`]).
+fn imported_from(id: &str) -> Option<String> {
+    id.starts_with("tg:").then(|| "telegram".to_owned())
 }
 
 fn message_kind_from_str(value: &str) -> Option<MessageKind> {

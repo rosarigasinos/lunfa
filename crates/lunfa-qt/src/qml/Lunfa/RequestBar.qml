@@ -1,12 +1,13 @@
 // Stands in for the composer in a message request or a blocked chat (#208), as Signal
-// Desktop's message-request bar does: what happened, and the ways on.
+// Desktop's message-request bar does: what happened, and the ways on. Also for a chat
+// imported from Telegram that only Lunfa has (#87): read only, nobody to send to.
 import QtQuick
 import QtQuick.Controls.Fusion
 
 Rectangle {
     id: bar
 
-    // "request" or "blocked" (hub.rs, currentChatGate).
+    // "request", "blocked" or "imported" (hub.rs, currentChatGate).
     property string gate: ""
     property string name: ""
     signal acceptRequested()
@@ -37,7 +38,9 @@ Rectangle {
             wrapMode: Text.Wrap
             color: Theme.secondary
             font.pixelSize: Theme.fontBody
-            text: bar.gate === "not_member"
+            text: bar.gate === "imported"
+                ? qsTr("Imported from Telegram. This chat is only in Lunfa, on this computer: it can't send messages.")
+                : bar.gate === "not_member"
                 ? qsTr("You're no longer in this group, so you can't send messages to it.")
                 : bar.gate === "admins_only"
                 ? qsTr("Only admins can send messages to this group.")
@@ -49,7 +52,7 @@ Rectangle {
         Row {
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: 8
-            // A group's gate is a line only: nothing to accept or block.
+            // Only a request or a blocked chat has choices; the other gates are a line.
             visible: bar.gate === "request" || bar.gate === "blocked"
 
             Button {

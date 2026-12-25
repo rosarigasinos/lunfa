@@ -368,5 +368,6 @@ mod startup;
 mod telegram;
 mod timer;
 mod typing;
+mod video;
 mod view_once;
 mod voice;

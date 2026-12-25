@@ -262,10 +262,10 @@ pub(super) fn message_actions(hub: &UiHub, key: &str) -> String {
     let text_only = hub.open_is_group();
     let actions = message_by_key(hub, key).map(|m| MessageActions {
         copy: !copy_text(m).is_empty(),
-        edit: !text_only && crate::timeline::can_edit(m, now),
+        edit: !text_only && crate::timeline::can_edit(m, now) && !is_imported(m),
         reply: can_reply(m),
         react: !text_only && can_react(m),
-        delete: !text_only && is_stored(m),
+        delete: !text_only && is_stored(m) && !is_imported(m),
         delete_for_everyone: !text_only && can_delete_for_everyone(m, now),
         reaction: our_reaction(m).unwrap_or_default().to_owned(),
     });
@@ -473,7 +473,15 @@ fn has_reached_signal(message: &Message) -> bool {
 }
 
 fn can_reply(message: &Message) -> bool {
-    is_stored(message) && is_conversation(message) && has_reached_signal(message)
+    is_stored(message)
+        && !is_imported(message)
+        && is_conversation(message)
+        && has_reached_signal(message)
+}
+
+/// Brought in from Telegram (#87): only the whole import can be removed, in Settings.
+fn is_imported(message: &Message) -> bool {
+    message.extras.imported_from.is_some()
 }
 
 fn can_react(message: &Message) -> bool {
@@ -484,6 +492,7 @@ fn can_react(message: &Message) -> bool {
 fn can_delete_for_everyone(message: &Message, now_ms: u64) -> bool {
     message.from_me
         && is_stored(message)
+        && !is_imported(message)
         && is_conversation(message)
         && has_reached_signal(message)
         && now_ms.saturating_sub(message.sent_at_ms) <= DELETE_WINDOW_MS

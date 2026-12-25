@@ -9,7 +9,8 @@ import QtQuick.Layouts
 Dialog {
     id: dialog
 
-    // "" (pick a folder), "opening", "reading" or "ready".
+    // "" (pick a folder), "opening", "reading", "ready", "importing", "cancelling" or
+    // "done".
     property string state_: ""
     // Reading: 0..1, or -1 when the size isn't known yet.
     property real progress: -1
@@ -18,12 +19,20 @@ Dialog {
     //   suggestion, suggestion_name, suggested_by}]
     property var chats: []
     property string summary: ""
+    // Importing: messages saved so far, of how many; done: what was imported.
+    property int importDone: 0
+    property int importTotal: 0
+    property string doneText: ""
     // The Signal chats a Telegram chat can go to: [{chat, title, kind}].
     property var targets: []
 
     signal folderRequested()
     signal matchChosen(string key, string to, string chat)
+    // One choice for many rows: "skip_groups", "skip_unmatched", "accept_suggestions".
+    signal bulkChosen(string action)
     signal discardRequested()
+    signal importRequested()
+    signal cancelRequested()
 
     // The choices one row offers, with the current one marked.
     function options(row) {
@@ -64,18 +73,36 @@ Dialog {
         padding: 20
         bottomPadding: 8
     }
-    footer: DialogButtonBox {
+    // A row, not a DialogButtonBox: that box keeps hidden buttons' places, so Close
+    // alone sat in the middle on the folder and done steps.
+    footer: Pane {
         background: Item {}
         padding: 12
-        Button {
-            text: qsTr("Discard import")
-            visible: dialog.state_ === "ready"
-            DialogButtonBox.buttonRole: DialogButtonBox.ResetRole
-            onClicked: dialog.discardRequested()
-        }
-        Button {
-            text: qsTr("Close")
-            DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+        RowLayout {
+            anchors.fill: parent
+            spacing: 6
+            Button {
+                text: qsTr("Discard import")
+                visible: dialog.state_ === "ready"
+                onClicked: dialog.discardRequested()
+            }
+            Button {
+                text: dialog.state_ === "cancelling" ? qsTr("Stopping…") : qsTr("Stop import")
+                visible: dialog.state_ === "importing" || dialog.state_ === "cancelling"
+                enabled: dialog.state_ === "importing"
+                onClicked: dialog.cancelRequested()
+            }
+            Item { Layout.fillWidth: true }
+            Button {
+                text: dialog.state_ === "done" ? qsTr("Done") : qsTr("Close")
+                onClicked: dialog.close()
+            }
+            Button {
+                text: qsTr("Import")
+                visible: dialog.state_ === "ready"
+                highlighted: true
+                onClicked: dialog.importRequested()
+            }
         }
     }
 
@@ -117,19 +144,72 @@ Dialog {
         anchors.centerIn: parent
         width: parent.width * 0.7
         visible: dialog.state_ === "opening" || dialog.state_ === "reading"
+            || dialog.state_ === "importing" || dialog.state_ === "cancelling"
         spacing: 10
 
         Label {
             Layout.alignment: Qt.AlignHCenter
             color: Theme.secondary
-            text: dialog.state_ === "reading" ? qsTr("Reading the export…") : qsTr("Opening…")
+            text: dialog.state_ === "reading" ? qsTr("Reading the export…")
+                : dialog.state_ === "cancelling" ? qsTr("Stopping the import…")
+                : dialog.state_ === "importing"
+                ? (dialog.importTotal > 0
+                   ? qsTr("Importing %1 of %2 messages…").arg(dialog.importDone.toLocaleString(Qt.locale(), "f", 0))
+                         .arg(dialog.importTotal.toLocaleString(Qt.locale(), "f", 0))
+                   : qsTr("Importing…"))
+                : qsTr("Opening…")
         }
         ProgressBar {
             Layout.fillWidth: true
-            visible: dialog.state_ === "reading"
-            indeterminate: dialog.progress < 0 || dialog.progress >= 1
-            value: Math.max(0, dialog.progress)
-            Accessible.name: qsTr("Reading the export")
+            visible: dialog.state_ === "reading" || dialog.state_ === "importing"
+                || dialog.state_ === "cancelling"
+            indeterminate: dialog.state_ === "reading" || dialog.state_ === "cancelling"
+                ? dialog.progress < 0 || dialog.progress >= 1
+                : dialog.importTotal <= 0
+            value: dialog.state_ === "reading" ? Math.max(0, dialog.progress)
+                : dialog.importTotal > 0 ? dialog.importDone / dialog.importTotal : 0
+            Accessible.name: dialog.state_ === "reading" ? qsTr("Reading the export") : qsTr("Importing")
+        }
+        Label {
+            Layout.fillWidth: true
+            visible: dialog.state_ === "importing"
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+            color: Theme.secondary
+            font.pixelSize: Theme.fontSmall
+            text: qsTr("You can close this: the import goes on, and the chats fill in as it saves. Stop it and nothing of it is kept; your choices stay for next time.")
+        }
+        Label {
+            Layout.fillWidth: true
+            visible: (dialog.state_ === "importing" || dialog.state_ === "cancelling")
+                && dialog.problem.length > 0
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+            color: Theme.danger
+            text: dialog.problem
+        }
+    }
+
+    // Imported.
+    ColumnLayout {
+        anchors.centerIn: parent
+        width: parent.width * 0.8
+        visible: dialog.state_ === "done"
+        spacing: 10
+
+        Label {
+            Layout.alignment: Qt.AlignHCenter
+            text: qsTr("Imported")
+            color: Theme.text
+            font.pixelSize: Theme.fontTitle + 2
+            font.bold: true
+        }
+        Label {
+            Layout.fillWidth: true
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+            color: Theme.secondary
+            text: dialog.doneText
         }
     }
 
@@ -151,7 +231,36 @@ Dialog {
             wrapMode: Text.Wrap
             color: Theme.secondary
             font.pixelSize: Theme.fontSmall
-            text: qsTr("The import itself comes in the next version of Lunfa. Your choices are kept until then.")
+            text: qsTr("Imported messages stay on this computer: Signal and your phone don't get them. You can remove an import later in Settings.")
+        }
+        // Choices for many chats at once. A button with nothing left to change is disabled,
+        // not hidden, so the others never move under the mouse.
+        Flow {
+            Layout.fillWidth: true
+            spacing: 6
+            Button {
+                readonly property int count: dialog.chats.filter(c => (c.suggestion || "").length > 0
+                    && !(c.to === "signal" && c.target === c.suggestion)).length
+                enabled: count > 0
+                flat: true
+                text: qsTr("Use every suggested chat (%1)").arg(count)
+                onClicked: dialog.bulkChosen("accept_suggestions")
+            }
+            Button {
+                readonly property int count: dialog.chats.filter(c => (c.kind === "Group" || c.kind === "Channel")
+                    && c.to !== "skip").length
+                enabled: count > 0
+                flat: true
+                text: qsTr("Skip groups and channels (%1)").arg(count)
+                onClicked: dialog.bulkChosen("skip_groups")
+            }
+            Button {
+                readonly property int count: dialog.chats.filter(c => c.to === "local").length
+                enabled: count > 0
+                flat: true
+                text: qsTr("Skip chats with no Signal match (%1)").arg(count)
+                onClicked: dialog.bulkChosen("skip_unmatched")
+            }
         }
         Label {
             Layout.fillWidth: true
@@ -265,12 +374,15 @@ Dialog {
     Popup {
         id: picker
         property string key: ""
-        // A person's or bot's chat goes to a direct chat or your notes, not a group.
+        // A person's or bot's chat goes to a direct chat or your notes, not a group;
+        // a group or channel goes to a group.
         property bool oneToOne: false
+        property bool group: false
         function openFor(key, anchor) {
             picker.key = key
             const row = dialog.chats.find(c => c.key === key)
             picker.oneToOne = row !== undefined && (row.kind === "Person" || row.kind === "Bot")
+            picker.group = row !== undefined && (row.kind === "Group" || row.kind === "Channel")
             filter.text = ""
             const at = anchor.mapToItem(dialog.contentItem, 0, anchor.height)
             picker.x = Math.min(at.x, dialog.contentItem.width - picker.width)
@@ -309,6 +421,7 @@ Dialog {
                 model: {
                     const q = filter.text.trim().toLowerCase()
                     return dialog.targets.filter(t => (!picker.oneToOne || t.kind !== "group")
+                        && (!picker.group || t.kind === "group")
                         && (q.length === 0 || t.title.toLowerCase().includes(q)))
                 }
                 delegate: ItemDelegate {

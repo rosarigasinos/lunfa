@@ -35,14 +35,15 @@ use crate::api::{
     AccountSummary, ConnectionState, DELETE_WINDOW_MS, EDIT_WINDOW_MS, HistoryImport,
 };
 use crate::backend::{
-    AttachmentBytes, Backend, BackendError, CatchUp, ChatResponse, MessagePage, NewerPage,
-    OutgoingFile, ReadReceipts, Update,
+    AttachmentBytes, Backend, BackendError, CatchUp, ChatResponse, ImportedChat, MessagePage,
+    NewerPage, OutgoingFile, ReadReceipts, Update,
 };
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant, ChatId, ChatKind,
     ChatSummary, DeliveryMiss, GroupDelivery, Mention, Message, MessageExtras, MessageId,
     MessageKind, MessageStatus, Quote, Reaction, ScheduleId,
 };
+use crate::db::RemovedImport;
 use crate::ids::AccountId;
 use crate::schedule::{ScheduleState, ScheduledSend};
 use crate::search::{
@@ -88,6 +89,13 @@ pub const DEMO_ATTACHMENT: &str = "sofia-sunset";
 pub const DEMO_VIEW_ONCE_MESSAGE: &str = "chat-sofia-0005";
 /// How long the live demo's phone takes to scan the link code (#213).
 pub const DEMO_LINK_DELAY: Duration = Duration::from_secs(4);
+/// A demo message with a video: Sofía's, after her view-once photo.
+pub const DEMO_VIDEO_MESSAGE: &str = "chat-sofia-0006";
+/// The video in [`DEMO_VIDEO_MESSAGE`]: the UI's demo clip.
+pub const DEMO_VIDEO_ATTACHMENT: &str = "sofia-video";
+/// The demo's clip: 3 s of a test pattern and a 440 Hz tone, H.264 and AAC in MP4, 320 by
+/// 240 (how it was made: `lunfa-qt/src/hub/video.rs`).
+const DEMO_CLIP: &[u8] = include_bytes!("../../lunfa-qt/tests/data/demo-clip.mp4");
 /// How long the demo takes to "download" an attachment the first time.
 pub const DEMO_FETCH_DELAY: Duration = Duration::from_millis(400);
 /// How long the demo takes to load an attachment already "downloaded".
@@ -236,6 +244,17 @@ pub struct FakeBackend {
     receipts_off: bool,
     /// Each account's read-receipt list (#85).
     receipt_people: RefCell<BTreeMap<AccountId, std::collections::BTreeSet<ChatId>>>,
+    /// Telegram imports (#81): each batch's messages, and the chats it made.
+    imported: RefCell<Vec<FakeImport>>,
+}
+
+/// What one demo Telegram import added (#81).
+#[derive(Debug, Clone)]
+struct FakeImport {
+    account: AccountId,
+    batch: String,
+    messages: Vec<MessageId>,
+    made: Vec<ChatId>,
 }
 
 /// How a [`FakeBackend`] catches up at startup.
@@ -1815,6 +1834,87 @@ impl Backend for FakeBackend {
         })
     }
 
+    async fn add_imported(
+        &self,
+        account: &AccountId,
+        batch: &str,
+        chats: Vec<ImportedChat>,
+    ) -> Result<(), BackendError> {
+        self.check_account(account)?;
+        let mut import = FakeImport {
+            account: account.clone(),
+            batch: batch.to_owned(),
+            messages: Vec::new(),
+            made: Vec::new(),
+        };
+        let mut all = self.chats.borrow_mut();
+        for ImportedChat { chat, messages } in chats {
+            let found = all
+                .iter()
+                .position(|c| &c.account == account && c.summary.id == chat.id);
+            let index = if let Some(index) = found {
+                index
+            } else {
+                import.made.push(chat.id.clone());
+                all.push(FakeChat {
+                    account: account.clone(),
+                    summary: chat,
+                    messages: Vec::new(),
+                    people: Vec::new(),
+                });
+                all.len() - 1
+            };
+            let Some(target) = all.get_mut(index) else {
+                continue;
+            };
+            for message in messages {
+                if target.messages.iter().any(|m| m.id == message.id) {
+                    continue;
+                }
+                import.messages.push(message.id.clone());
+                target.messages.push(message);
+            }
+            target.messages.sort_by_key(|m| m.sent_at_ms);
+            refresh_row(target);
+        }
+        self.imported.borrow_mut().push(import);
+        Ok(())
+    }
+
+    async fn remove_imported(
+        &self,
+        account: &AccountId,
+        batch: &str,
+    ) -> Result<RemovedImport, BackendError> {
+        self.check_account(account)?;
+        let mut imports = self.imported.borrow_mut();
+        let Some(index) = imports
+            .iter()
+            .position(|i| &i.account == account && i.batch == batch)
+        else {
+            return Ok(RemovedImport::default());
+        };
+        let import = imports.remove(index);
+        let mut removed = RemovedImport::default();
+        let mut all = self.chats.borrow_mut();
+        for chat in all.iter_mut().filter(|c| &c.account == account) {
+            let before = chat.messages.len();
+            chat.messages.retain(|m| !import.messages.contains(&m.id));
+            let gone = before - chat.messages.len();
+            if gone > 0 {
+                removed.messages += u64::try_from(gone).unwrap_or(u64::MAX);
+                if import.made.contains(&chat.summary.id) && chat.messages.is_empty() {
+                    removed.removed.push(chat.summary.id.clone());
+                } else {
+                    refresh_row(chat);
+                    removed.changed.push(chat.summary.id.clone());
+                }
+            }
+        }
+        all.retain(|c| !(&c.account == account && removed.removed.contains(&c.summary.id)));
+        Ok(removed)
+    }
+
     /// The demo's Sofía has the number of the demo Telegram export's Sofía (#81).
     async fn contact_phones(
         &self,
@@ -2083,6 +2183,26 @@ impl Backend for FakeBackend {
         Ok(media.bytes(variant))
     }
 
+    /// The demo's video message answers with the UI's clip; any other attachment is
+    /// refused as not a video.
+    async fn load_video(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<AttachmentBytes, BackendError> {
+        self.check_account(account)?;
+        let summary = self.attachment(account, chat, message, attachment)?;
+        if !summary.content_type.starts_with("video/") {
+            return Err(BackendError::unsupported(format!(
+                "{attachment} is not a video"
+            )));
+        }
+        self.load_attachment(account, chat, message, attachment, AttachmentVariant::Full)
+            .await
+    }
+
     async fn catch_up(&self, seen: Option<CatchUp>) -> Result<CatchUp, BackendError> {
         self.check()?;
         match self.catch_up {
@@ -2197,6 +2317,16 @@ const LIVE_LINES: &[&str] = &[
 const REACTION_EMOJI: &[&str] = &["❤️", "😂", "👍", "🔥"];
 const REPLY_LINES: &[&str] = &["Dale 👍", "jaja sí", "Ahí te contesto", "Buenísimo", "Ok!"];
 
+/// A demo chat's row after its messages changed: its newest message and time.
+fn refresh_row(chat: &mut FakeChat) {
+    if let Some(last) = chat.messages.last() {
+        chat.summary.last_message_preview = Some(last.text.clone());
+        chat.summary.last_activity_ms = last.sent_at_ms;
+    } else {
+        chat.summary.last_message_preview = None;
+    }
+}
+
 pub(crate) fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
     ChatSummary {
         id: ChatId::new_unchecked(id),
@@ -2212,6 +2342,7 @@ pub(crate) fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
         blocked: false,
         expire_timer_s: None,
         send_blocked: None,
+        local_only: false,
     }
 }
 
@@ -2503,6 +2634,8 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
     .say(Some("Sofía"), "", ago(60 * 48 + 10))
     .attach(&["sofia-plaza"])
     .with(|m| m.extras.view_once = true)
+    .say(Some("Sofía"), "Mirá las olas", ago(60 * 48 + 10))
+    .attach(&[DEMO_VIDEO_ATTACHMENT])
     .say(None, "La vista desde el cerro", ago(60 * 48))
     .attach(&[DEMO_FAILS_ONCE])
     .build();
@@ -2538,6 +2671,8 @@ enum Media {
         name: &'static str,
         text: &'static str,
     },
+    /// The demo clip.
+    Video,
 }
 
 const RECETA: &str = "Empanadas salteñas (12)\n\n\
@@ -2598,6 +2733,7 @@ fn demo_media(id: &str) -> Option<Media> {
             text: RECETA,
         }),
         "sofia-voice" => Some(Media::Voice { ms: 3_500 }),
+        DEMO_VIDEO_ATTACHMENT => Some(Media::Video),
         _ => None,
     }
 }
@@ -2609,17 +2745,25 @@ impl Media {
             Self::Picture(p) => ("image/png", p.png_len()),
             Self::Voice { ms } => ("audio/wav", media::wav_len(ms)),
             Self::File { text, .. } => ("text/plain", u64::try_from(text.len()).unwrap_or(0)),
+            Self::Video => ("video/mp4", u64::try_from(DEMO_CLIP.len()).unwrap_or(0)),
         };
         let picture = match self {
             Self::Picture(p) => Some(p),
             _ => None,
         };
+        let (width, height) = match self {
+            Self::Video => (Some(320), Some(240)),
+            _ => (
+                picture.filter(|_| id != DEMO_NO_SIZE).map(|p| p.width),
+                picture.filter(|_| id != DEMO_NO_SIZE).map(|p| p.height),
+            ),
+        };
         AttachmentSummary {
             id: AttachmentId::new_unchecked(id),
             content_type: content_type.to_owned(),
             size_bytes,
-            width: picture.filter(|_| id != DEMO_NO_SIZE).map(|p| p.width),
-            height: picture.filter(|_| id != DEMO_NO_SIZE).map(|p| p.height),
+            width,
+            height,
             blurhash: picture.map(|p| p.blurhash()),
             file_name: match self {
                 Self::File { name, .. } => Some(name.to_owned()),
@@ -2639,6 +2783,7 @@ impl Media {
             (Self::Picture(p), AttachmentVariant::Full) => ("image/png", p.png(u32::MAX)),
             (Self::Voice { ms }, _) => ("audio/wav", media::wav(ms)),
             (Self::File { text, .. }, _) => ("text/plain", text.as_bytes().to_vec()),
+            (Self::Video, _) => ("video/mp4", DEMO_CLIP.to_vec()),
         };
         AttachmentBytes {
             content_type: content_type.to_owned(),
@@ -3087,7 +3232,7 @@ mod tests {
         let fake = FakeBackend::demo_static();
         let rt = rt();
         let sofia = chat(DEMO_ATTACHMENT_CHAT);
-        let message = MessageId::try_from("chat-sofia-0006").unwrap();
+        let message = MessageId::try_from("chat-sofia-0007").unwrap();
         let panorama = AttachmentId::try_from(DEMO_FAILS_ONCE).unwrap();
         let load = || {
             rt.block_on(fake.load_attachment(
