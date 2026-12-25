@@ -107,8 +107,25 @@ fn a_video_is_served_on_loopback_until_it_is_closed() {
         panic!("no video");
     };
     assert_eq!(attachment.as_str(), DEMO_VIDEO_ATTACHMENT);
-    // The demo's video plays while it arrives (#238); the whole of it still comes.
+    // The demo's video plays while it arrives (#238); the whole of it still comes, and
+    // its progress is pushed until it is all in.
     assert!(streaming);
+    let last = loop {
+        match events.blocking_recv().unwrap() {
+            Event::VideoProgress {
+                url: of,
+                have_bytes,
+                size_bytes: of_size,
+            } if of == url => {
+                assert_eq!(of_size, size_bytes);
+                if have_bytes == size_bytes {
+                    break have_bytes;
+                }
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(last, size_bytes);
     assert_eq!(content_type, "video/mp4");
     assert!(url.starts_with("http://127.0.0.1:"), "{url}");
     let (status, body) = get(&url, None);

@@ -1980,7 +1980,7 @@ async fn run_commands<B: Backend, S: SecretStore>(
             }
             Some(event) = loading.next(), if !loading.is_empty() => {
                 if let Some((next, slot)) = waiting.pop_front() {
-                    loading.push(Box::pin(beside(backend, allow, slot, next)));
+                    loading.push(Box::pin(beside(backend, allow, slot, next, events)));
                 }
                 if !send(events, cancel, event).await {
                     break;
@@ -2063,7 +2063,7 @@ async fn run_commands<B: Backend, S: SecretStore>(
             Command::LoadAttachment { .. } | Command::OpenVideo { .. }
         ) {
             if loading.len() < ATTACHMENTS_AT_ONCE {
-                loading.push(Box::pin(beside(backend, allow, slot, command)));
+                loading.push(Box::pin(beside(backend, allow, slot, command, events)));
             } else {
                 waiting.push_back((command, slot));
             }
@@ -2727,6 +2727,40 @@ impl VideoSlot {
     }
 }
 
+/// Pushes [`Event::VideoProgress`] for a streamed video until all of it is in, it fails
+/// or it is closed: at most every [`VIDEO_PROGRESS_EVERY_MS`], and once at the end.
+async fn video_progress(
+    events: mpsc::Sender<Event>,
+    url: String,
+    feed: Arc<crate::media_server::VideoFeed>,
+) {
+    let size_bytes = u64::try_from(feed.total()).unwrap_or(u64::MAX);
+    let mut told = None;
+    loop {
+        tokio::time::sleep(Duration::from_millis(crate::VIDEO_PROGRESS_EVERY_MS)).await;
+        let open = feed.is_open();
+        let done = feed.is_done();
+        if !open && !done {
+            return;
+        }
+        let have_bytes = u64::try_from(feed.received()).unwrap_or(u64::MAX);
+        if told != Some(have_bytes) {
+            told = Some(have_bytes);
+            let event = Event::VideoProgress {
+                url: url.clone(),
+                have_bytes,
+                size_bytes,
+            };
+            if events.send(event).await.is_err() {
+                return;
+            }
+        }
+        if done {
+            return;
+        }
+    }
+}
+
 fn no_randomness(err: getrandom::Error) -> (ErrorCode, String) {
     (
         ErrorCode::Unavailable,
@@ -2747,6 +2781,7 @@ async fn beside<B: Backend>(
     allow: &SendAllowList,
     slot: Option<VideoSlot>,
     command: Command,
+    events: &mpsc::Sender<Event>,
 ) -> Event {
     match (command, slot) {
         (
@@ -2789,17 +2824,24 @@ async fn beside<B: Backend>(
                         return refused;
                     }
                     return match slot.serve_feed(Arc::clone(&video.feed), &video.content_type) {
-                        Ok(url) => Event::VideoReady {
-                            request_id,
-                            account,
-                            chat,
-                            message,
-                            attachment,
-                            url,
-                            content_type: video.content_type,
-                            size_bytes,
-                            streaming: true,
-                        },
+                        Ok(url) => {
+                            tokio::task::spawn_local(video_progress(
+                                events.clone(),
+                                url.clone(),
+                                Arc::clone(&video.feed),
+                            ));
+                            Event::VideoReady {
+                                request_id,
+                                account,
+                                chat,
+                                message,
+                                attachment,
+                                url,
+                                content_type: video.content_type,
+                                size_bytes,
+                                streaming: true,
+                            }
+                        }
                         Err((code, message)) => {
                             video.feed.cancel();
                             error(code, message)

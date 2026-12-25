@@ -203,6 +203,8 @@ impl UiHub {
                 total_bytes,
                 ..
             } => self.upload_progressed(&account, &message, sent_bytes, total_bytes),
+            // A buffered bar is the UI's follow-up to #238.
+            Event::VideoProgress { .. } => {}
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
