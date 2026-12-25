@@ -2890,6 +2890,7 @@ dependencies = [
  "jiff",
  "lunfa-core",
  "lunfa-presage",
+ "qrcode",
  "qtbridge",
  "qtbridge-build-utils",
  "rodio",

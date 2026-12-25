@@ -13,8 +13,8 @@
 //!   the `lastError` property and the `errorOccurred` signal.
 //! - This file holds the QObject surface (properties, signals, slots) and the plumbing.
 //!   The work is in `hub/`, one module per feature: startup, accounts, chats, messages,
-//!   notifications, shortcuts, attachments, voice (voice notes), and `events` for the
-//!   core's events.
+//!   notifications, shortcuts, attachments, voice (voice notes), lock, link (linking an
+//!   account), and `events` for the core's events.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -113,6 +113,12 @@ enum Pending {
     LockSetting,
     /// Locking the window (#44).
     LockNow,
+    /// Linking a new account from the window (#213).
+    Link,
+    /// A link the person cancelled: its `cancelled` answer is expected, and quiet.
+    LinkCancelling,
+    /// The `cancel_link` for it.
+    CancelLink,
 }
 
 /// Sets a member and emits its notify signal, only if the value changed.
@@ -136,6 +142,7 @@ mod attachments;
 mod chats;
 mod events;
 mod files;
+mod link;
 mod lock;
 mod messages;
 mod notifications;
@@ -366,6 +373,12 @@ pub(crate) struct UiHub {
     auto_lock: crate::lock::AutoLock,
     /// Its minutes for QML; 0 is off.
     auto_lock_minutes: i32,
+    /// Linking an account from the window (#213), and its state for QML.
+    link: crate::linking::LinkView,
+    link_state: String,
+    link_qr: String,
+    link_problem: String,
+    link_countdown: String,
 
     /// The voice note in `voice`, as `message\nattachment`; "" for none.
     voice_key: String,
@@ -539,6 +552,11 @@ impl UiHub {
             lock_setting_problem: String::new(),
             auto_lock: crate::lock::AutoLock::default(),
             auto_lock_minutes: 0,
+            link: crate::linking::LinkView::default(),
+            link_state: String::new(),
+            link_qr: String::new(),
+            link_problem: String::new(),
+            link_countdown: String::new(),
             voice_key: String::new(),
             voice_state: String::new(),
             voice_progress: 0.0,
@@ -930,6 +948,17 @@ impl UiHub {
     // The app lock (#44). `lockCover`: "" (nothing covers the window), "startup" (the
     // passphrase opens the databases) or "locked". The rest are the lock screen's and the
     // settings' state.
+    // Linking an account (#213). `linkState`: "" (not linking), "waiting" (asked, no code
+    // yet), "showing" (the QR code is up) or "failed" (`linkProblem` says why).
+    // `linkQr` is the code as a `data:` URL; `linkCountdown` the time left, as `4:05`.
+    qproperty!("linkState", Member = link_state, Notify = link_changed);
+    qproperty!("linkQr", Member = link_qr, Notify = link_changed);
+    qproperty!("linkProblem", Member = link_problem, Notify = link_changed);
+    qproperty!(
+        "linkCountdown",
+        Member = link_countdown,
+        Notify = link_changed
+    );
     qproperty!("lockCover", Member = lock_cover, Notify = lock_changed);
     qproperty!(
         "appLockEnabled",
@@ -1066,6 +1095,8 @@ impl UiHub {
     fn voice_changed(&mut self);
     #[qsignal]
     fn lock_changed(&mut self);
+    #[qsignal]
+    fn link_changed(&mut self);
 
     /// A thumbnail arrived (`url`, a `data:` URL) or could not be loaded (`problem`). QML
     /// handlers must not call back into the hub: it is still busy.
@@ -1617,6 +1648,25 @@ impl UiHub {
     #[qslot]
     fn voice_duration(&mut self, message: String, attachment: String) -> String {
         voice::voice_duration(self, message, attachment)
+    }
+
+    /// Links a new account (#213): asks the core for a QR code for the phone to scan.
+    /// `history`: bring the phone's message history.
+    #[qslot]
+    fn start_link(&mut self, device_name: String, history: bool) {
+        link::start_link(self, device_name, history);
+    }
+
+    /// Stops the link that's running, or closes a failed one.
+    #[qslot]
+    fn cancel_link(&mut self) {
+        link::cancel_link(self);
+    }
+
+    /// Each second while the QR code shows: counts down.
+    #[qslot]
+    fn link_tick(&mut self) {
+        link::link_tick(self);
     }
 
     /// The lock screen's passphrase: opens the databases at startup, or unlocks the
