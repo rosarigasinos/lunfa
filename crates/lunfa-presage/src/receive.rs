@@ -56,6 +56,7 @@ pub(crate) async fn run(
     let me = live.me;
     let mut backoff = BACKOFF.0;
     let typists = Typists::default();
+    let mut group_calls = GroupCalls::default();
     let report = Reporter {
         account: &account,
         updates: &updates,
@@ -94,6 +95,12 @@ pub(crate) async fn run(
                             tracing::warn!(%account, "a message could not be decrypted");
                         }
                         Received::Content(content) => {
+                            if content.metadata.sender != ServiceId::from(me)
+                                && crate::requests::blocked(&live, content.metadata.sender).await
+                            {
+                                drop_blocked(&live, &content, me).await;
+                                continue;
+                            }
                             if crate::mutes::storage_changed(&content, me) {
                                 read_mutes(&live, &account, &updates);
                             }
@@ -102,11 +109,16 @@ pub(crate) async fn run(
                             if let Some(signal) = convert::call_signal(&content, me) {
                                 hand_over(&live, mirror::Side::Call(signal));
                             }
+                            if let Some(declined) = convert::group_call_declined(&content, me) {
+                                hand_over(&live, mirror::Side::GroupCallDeclined(declined));
+                            }
                             if let Some(typing) = convert::typing(&content, me) {
                                 typing_changed(&live, &account, &updates, &typists, typing).await;
                                 continue;
                             }
                             let delivered = match convert::text(&content, me) {
+                                // Someone else joining a call that has its row already.
+                                Some(text) if !group_calls.first(&live, &text).await => true,
                                 Some(text) => {
                                     texts += 1;
                                     // A message ends its sender's typing.
@@ -120,6 +132,10 @@ pub(crate) async fn run(
                                             person.as_str().to_owned(),
                                         );
                                     }
+                                    let text = crate::view_once::opened_before_arrival(
+                                        &live, &account, text,
+                                    )
+                                    .await;
                                     hand_over(&live, mirror::Side::Text(text.clone()));
                                     push_text(&live, &account, &updates, text).await
                                 }
@@ -204,6 +220,26 @@ fn read_mutes(live: &Handle, account: &AccountId, updates: &mpsc::Sender<Update>
     ));
 }
 
+/// Drops a message from someone blocked, as Signal does: never shown, and its copy in
+/// presage's store goes too, or the next start's backfill would bring it in.
+async fn drop_blocked(live: &Handle, content: &Content, me: Aci) {
+    tracing::debug!("dropped a message from someone blocked");
+    let (Some(text), Some(time)) = (convert::text(content, me), convert::store_time(content))
+    else {
+        return;
+    };
+    let thread = text.chat.thread(me);
+    if live
+        .store()
+        .clone()
+        .delete_message(&thread, time)
+        .await
+        .is_err()
+    {
+        tracing::warn!("could not delete a blocked person's message from the store");
+    }
+}
+
 /// Gives the mirror what an update can't carry. Never waits: when the mirror is behind
 /// (or not running, with no app database), the item is dropped and logged.
 fn hand_over(live: &Handle, item: mirror::Side) {
@@ -253,7 +289,8 @@ async fn typing_changed(
 }
 
 /// What is neither a text nor a change: receipts for our messages (read ones only if
-/// the account's read receipts are on), deletes for us from
+/// the account's read receipts are on, or the sender is on its list, #85), deletes for
+/// us from
 /// our other devices, and read syncs. Returns false only if the core is gone.
 async fn apply_other(
     live: &Handle,
@@ -262,16 +299,35 @@ async fn apply_other(
     content: &Content,
 ) -> bool {
     if let Some((status, from, ids)) = convert::receipt(content, live.me) {
-        // As in Signal: with read receipts off, we don't see anyone else's either.
-        if status != MessageStatus::Read || live.manager.settings().read_receipts {
+        // As in Signal: with read receipts off, we don't see anyone else's either, but
+        // for the people we send them to (#85). Unlike sending, this doesn't wait for
+        // the phone's settings (presage's default is on): it never did, and showing a
+        // tick early tells no one anything.
+        if status != MessageStatus::Read
+            || live.manager.settings().read_receipts
+            || crate::receipts::listed(live, content.metadata.sender).await
+        {
             hand_over(live, mirror::Side::Receipt(status, from, ids));
         }
         return true;
     }
-    let removed = convert::deleted_for_me(content, live.me);
-    if !removed.is_empty() {
-        hand_over(live, mirror::Side::RemovedForMe(removed));
+    if let Some(opened) = crate::view_once::opened_elsewhere(content, live.me) {
+        hand_over(live, mirror::Side::ViewedElsewhere(opened));
         return true;
+    }
+    let removed = convert::deleted_for_me(content, live.me);
+    let chats = convert::chats_deleted_for_me(content, live.me);
+    if !removed.is_empty() || !chats.is_empty() {
+        if !removed.is_empty() {
+            hand_over(live, mirror::Side::RemovedForMe(removed));
+        }
+        if !chats.is_empty() {
+            hand_over(live, mirror::Side::ChatsRemovedForMe(chats));
+        }
+        return true;
+    }
+    if let Some(news) = crate::requests::news(content, live.me) {
+        return crate::requests::apply(live, account, updates, news).await;
     }
     apply_read_sync(live, account, updates, content).await
 }
@@ -386,6 +442,46 @@ async fn chat_of_message(
 }
 
 /// Pushes the message and its chat row. `false` once nobody listens.
+/// The group calls this run has shown, so each makes one row however many people join
+/// it (#32). The app database keeps the rest ([`AppDb::claim_group_call`]): the mirror
+/// claims a call's row after this hands it over, so an update arriving meanwhile is
+/// caught here.
+///
+/// [`AppDb::claim_group_call`]: lunfa_core::db::AppDb::claim_group_call
+#[derive(Debug, Default)]
+struct GroupCalls(std::collections::HashSet<(ChatId, String)>);
+
+impl GroupCalls {
+    /// Calls remembered before the oldest are forgotten (the database has them).
+    const CAP: usize = 256;
+
+    /// Whether `text` should be shown: true for anything but a group call that already
+    /// has its row (another message).
+    async fn first(&mut self, live: &Handle, text: &Text) -> bool {
+        let (Some(era), Some(chat), Some(id)) = (&text.group_call, text.chat.id(), text.id())
+        else {
+            return true;
+        };
+        let key = (chat, era.clone());
+        if self.0.contains(&key) {
+            return false;
+        }
+        let db = live.app_db.borrow().clone();
+        if let Some(db) = db {
+            match db.group_call(&key.0, era).await {
+                Ok(Some(row)) if row != id => return false,
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "could not read a group call's row"),
+            }
+        }
+        if self.0.len() >= Self::CAP {
+            self.0.clear();
+        }
+        self.0.insert(key);
+        true
+    }
+}
+
 async fn push_text(
     live: &Handle,
     account: &AccountId,
@@ -403,6 +499,10 @@ async fn push_text(
     let mut chat = history::chat_row(store, &text.chat, &text, unread).await;
     if let Some(row) = &mut chat {
         live.fill_local(row).await;
+        // presage's store has the timer this message set; the mirror may not yet (#38).
+        if let (Chat::Direct(person), Some(db)) = (text.chat, live.app_db.borrow().clone()) {
+            row.expire_timer_s = crate::timers::reconcile(store, &db, person).await;
+        }
     }
     let message = history::message(store, &mut history::Names::default(), live.me, text).await;
     let (Some(message), Some(chat)) = (message, chat) else {

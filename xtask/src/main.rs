@@ -598,6 +598,7 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("startup-failed", DEMO_SMOKE_CHAT, "1500", &["--preview-startup", "failed"]),
     ("startup-keyring", DEMO_SMOKE_CHAT, "1500", &["--preview-startup", "keyring"]),
     ("startup-keyring-failed", DEMO_SMOKE_CHAT, "1500", &["--preview-startup", "keyring-failed"]),
+    ("telegram", DEMO_SMOKE_CHAT, "1500", &["--screenshot-telegram"]),
     // One picture in the viewer: the app fails unless the whole picture shows (#33).
     ("viewer", DEMO_ATTACHMENT_CHAT, "3000", &["--screenshot-open-picture", DEMO_PICTURE]),
 ];

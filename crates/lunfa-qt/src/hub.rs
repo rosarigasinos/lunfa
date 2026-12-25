@@ -13,8 +13,8 @@
 //!   the `lastError` property and the `errorOccurred` signal.
 //! - This file holds the QObject surface (properties, signals, slots) and the plumbing.
 //!   The work is in `hub/`, one module per feature: startup, accounts, chats, messages,
-//!   notifications, shortcuts, attachments, voice (voice notes), and `events` for the
-//!   core's events.
+//!   notifications, shortcuts, attachments, voice (voice notes), lock, link (linking an
+//!   account), and `events` for the core's events.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -44,7 +44,19 @@ use crate::timeline::{LOCAL_ID_PREFIX, Timeline};
 #[derive(Debug)]
 enum Pending {
     Ping(Instant),
+    /// A message search (#42); only the latest one's answer counts.
+    Search,
     ListChats,
+    /// Changing the open chat's disappearing-message timer (#38).
+    ChatTimer,
+    /// Opening a view-once photo (#38).
+    ViewOnce,
+    /// The shown account's read-receipt list (#85).
+    GetReceipts,
+    /// A change to it.
+    SetReceipts,
+    /// Accept, block, unblock or delete the open chat (#208).
+    ChatAction(requests::ChatAction),
     /// The shown account's connection state.
     ConnectionState,
     /// Show log.
@@ -103,6 +115,20 @@ enum Pending {
     LockSetting,
     /// Locking the window (#44).
     LockNow,
+    /// Linking a new account from the window (#213).
+    Link,
+    /// A link the person cancelled: its `cancelled` answer is expected, and quiet.
+    LinkCancelling,
+    /// The `cancel_link` for it.
+    CancelLink,
+    /// Reading a Telegram export into staging (#87).
+    TelegramStage,
+    /// The staged Telegram import, to show it again.
+    TelegramGet,
+    /// Where one staged Telegram chat goes.
+    TelegramMatch,
+    /// Dropping the staged Telegram import.
+    TelegramDiscard,
 }
 
 /// Sets a member and emits its notify signal, only if the value changed.
@@ -126,14 +152,21 @@ mod attachments;
 mod chats;
 mod events;
 mod files;
+mod link;
 mod lock;
 mod messages;
 mod notifications;
+mod receipts;
+mod requests;
 mod schedule;
+mod search;
 mod shortcuts;
 mod startup;
+mod telegram;
+mod timer;
 mod typing;
 mod uploads;
+mod view_once;
 mod voice;
 
 use notifications::NoNotifier;
@@ -221,6 +254,19 @@ pub(crate) struct UiHub {
     picked: Vec<files::Picked>,
     /// The chat the picked files are for.
     picked_chat: Option<ChatId>,
+    /// Message search (#42).
+    search: search::Search,
+    /// The hits as QML draws them (JSON), the list's state ("", "searching", "none",
+    /// "found"), and whether more pages wait.
+    search_hits: String,
+    search_state: String,
+    search_more: bool,
+    /// A search hit was opened in another chat: jump to it once the chat has loaded.
+    open_at: Option<(ChatId, MessageId)>,
+    /// The picked photo or video goes as view-once media (#38).
+    picked_once: bool,
+    /// What's picked can go as view-once: one photo or video, in a one-to-one chat.
+    picked_once_allowed: bool,
     /// The chat we told we are typing in (#37), if any.
     typing_to: Option<typing::TypingTo>,
     /// Who is typing to us, per chat.
@@ -270,12 +316,32 @@ pub(crate) struct UiHub {
     current_chat_tint: i32,
     current_chat_badge: String,
     current_chat_muted: bool,
+    /// The open chat's disappearing-message timer in seconds, 0 when off (#38), and in
+    /// words ("1 week", "" when off).
+    current_chat_timer: i32,
+    /// The read-receipt lists (#85), by account, once the core has answered.
+    receipts: HashMap<AccountId, receipts::Receipts>,
+    /// The open chat's ✓✓ switch: "on", "off", or "" when the list doesn't matter
+    /// there (Signal's setting on or unknown, a group, Note to Self).
+    current_chat_receipts: String,
+    /// What the settings screen says about read receipts.
+    read_receipts_note: String,
+    current_chat_timer_text: String,
+    /// What stands in for the composer in the open chat: "request", "blocked" or "".
+    current_chat_gate: String,
     current_chat_typing: String,
     has_older: bool,
     loading_older: bool,
     at_latest: bool,
     editing_text: String,
     chat_scheduled: String,
+    telegram: telegram::Telegram,
+    telegram_state: String,
+    telegram_progress: f64,
+    telegram_problem: String,
+    telegram_chats: String,
+    telegram_summary: String,
+    telegram_targets: String,
     chat_scheduled_count: i32,
     chat_scheduled_attention: i32,
     picked_files: String,
@@ -317,6 +383,8 @@ pub(crate) struct UiHub {
     viewer_height: i32,
     /// The blurhash's colour, for the frame before anything has loaded.
     viewer_color: String,
+    /// The viewer shows a view-once photo (#38): no Save, and it's gone once closed.
+    viewer_once: bool,
 
     /// Where voice notes play (voice.rs): the sound card, or a fake in tests.
     speaker: Box<dyn crate::voice::Speaker>,
@@ -337,6 +405,12 @@ pub(crate) struct UiHub {
     auto_lock: crate::lock::AutoLock,
     /// Its minutes for QML; 0 is off.
     auto_lock_minutes: i32,
+    /// Linking an account from the window (#213), and its state for QML.
+    link: crate::linking::LinkView,
+    link_state: String,
+    link_qr: String,
+    link_problem: String,
+    link_countdown: String,
 
     /// The voice note in `voice`, as `message\nattachment`; "" for none.
     voice_key: String,
@@ -416,6 +490,13 @@ impl UiHub {
             schedules_told: HashSet::new(),
             picked: Vec::new(),
             picked_chat: None,
+            search: search::Search::default(),
+            search_hits: String::from("[]"),
+            search_state: String::new(),
+            search_more: false,
+            open_at: None,
+            picked_once: false,
+            picked_once_allowed: false,
             typing_to: None,
             typists: HashMap::new(),
             editing: None,
@@ -456,12 +537,25 @@ impl UiHub {
             current_chat_tint: 0,
             current_chat_badge: String::new(),
             current_chat_muted: false,
+            current_chat_timer: 0,
+            receipts: HashMap::new(),
+            current_chat_receipts: String::new(),
+            read_receipts_note: String::new(),
+            current_chat_timer_text: String::new(),
+            current_chat_gate: String::new(),
             current_chat_typing: String::new(),
             has_older: false,
             loading_older: false,
             at_latest: true,
             editing_text: String::new(),
             chat_scheduled: String::from("[]"),
+            telegram: telegram::Telegram::default(),
+            telegram_state: String::new(),
+            telegram_progress: -1.0,
+            telegram_problem: String::new(),
+            telegram_chats: String::from("[]"),
+            telegram_summary: String::new(),
+            telegram_targets: String::from("[]"),
             chat_scheduled_count: 0,
             chat_scheduled_attention: 0,
             picked_files: String::from("[]"),
@@ -491,6 +585,7 @@ impl UiHub {
             viewer_width: 0,
             viewer_height: 0,
             viewer_color: String::new(),
+            viewer_once: false,
             speaker: Box::new(crate::voice::DeviceSpeaker::default()),
             voice: None,
             voice_durations: HashMap::new(),
@@ -503,6 +598,11 @@ impl UiHub {
             lock_setting_problem: String::new(),
             auto_lock: crate::lock::AutoLock::default(),
             auto_lock_minutes: 0,
+            link: crate::linking::LinkView::default(),
+            link_state: String::new(),
+            link_qr: String::new(),
+            link_problem: String::new(),
+            link_countdown: String::new(),
             voice_key: String::new(),
             voice_state: String::new(),
             voice_progress: 0.0,
@@ -704,9 +804,72 @@ impl UiHub {
         Member = current_chat_muted,
         Notify = current_chat_changed
     );
+    // Read receipts for a few people (#85): the open chat's ✓✓ switch ("on", "off", ""
+    // when it doesn't apply) and the settings screen's note.
+    qproperty!(
+        "currentChatReceipts",
+        Member = current_chat_receipts,
+        Notify = receipts_changed
+    );
+    qproperty!(
+        "readReceiptsNote",
+        Member = read_receipts_note,
+        Notify = receipts_changed
+    );
+    // The open chat's disappearing-message timer (#38): seconds (0 off), and in words.
+    qproperty!(
+        "currentChatTimer",
+        Member = current_chat_timer,
+        Notify = current_chat_changed
+    );
+    qproperty!(
+        "currentChatTimerText",
+        Member = current_chat_timer_text,
+        Notify = current_chat_changed
+    );
+    // A message request ("request") or a blocked chat ("blocked"): a bar with what to do
+    // stands in for the composer (#208). "" otherwise.
+    qproperty!(
+        "currentChatGate",
+        Member = current_chat_gate,
+        Notify = current_chat_changed
+    );
     // The open chat's scheduled sends (#39), soonest first, as JSON: [{key, text, when,
     // state ("waiting", "missed", "failed"), problem}]; how many; and how many need the
     // person (missed or failed).
+    // The Telegram import screen (#87): state "" (pick a folder), "opening", "reading"
+    // (progress 0..1, or -1 unknown) or "ready"; chats as JSON (hub/telegram.rs);
+    // targets = the Signal chats it can go to, [{chat, title}].
+    qproperty!(
+        "telegramState",
+        Member = telegram_state,
+        Notify = telegram_changed
+    );
+    qproperty!(
+        "telegramProgress",
+        Member = telegram_progress,
+        Notify = telegram_changed
+    );
+    qproperty!(
+        "telegramProblem",
+        Member = telegram_problem,
+        Notify = telegram_changed
+    );
+    qproperty!(
+        "telegramChats",
+        Member = telegram_chats,
+        Notify = telegram_changed
+    );
+    qproperty!(
+        "telegramSummary",
+        Member = telegram_summary,
+        Notify = telegram_changed
+    );
+    qproperty!(
+        "telegramTargets",
+        Member = telegram_targets,
+        Notify = telegram_changed
+    );
     qproperty!(
         "chatScheduled",
         Member = chat_scheduled,
@@ -723,10 +886,28 @@ impl UiHub {
         Notify = chat_scheduled_changed
     );
 
+    // Message search (#42): the hits as JSON ([{chat, who, when, snippet}], snippet as
+    // StyledText), the state ("", "searching", "none", "found") and whether more wait.
+    qproperty!("searchHits", Member = search_hits, Notify = search_changed);
+    qproperty!(
+        "searchState",
+        Member = search_state,
+        Notify = search_changed
+    );
+    qproperty!("searchMore", Member = search_more, Notify = search_changed);
+
     // The files picked for the next send, as JSON: [{name, size}] (#35).
     qproperty!(
         "pickedFiles",
         Member = picked_files,
+        Notify = picked_changed
+    );
+    // The picked photo or video goes as view-once (#38), and whether it may: one photo or
+    // video in a one-to-one chat.
+    qproperty!("pickedOnce", Member = picked_once, Notify = picked_changed);
+    qproperty!(
+        "pickedOnceAllowed",
+        Member = picked_once_allowed,
         Notify = picked_changed
     );
 
@@ -862,6 +1043,17 @@ impl UiHub {
     // The app lock (#44). `lockCover`: "" (nothing covers the window), "startup" (the
     // passphrase opens the databases) or "locked". The rest are the lock screen's and the
     // settings' state.
+    // Linking an account (#213). `linkState`: "" (not linking), "waiting" (asked, no code
+    // yet), "showing" (the QR code is up) or "failed" (`linkProblem` says why).
+    // `linkQr` is the code as a `data:` URL; `linkCountdown` the time left, as `4:05`.
+    qproperty!("linkState", Member = link_state, Notify = link_changed);
+    qproperty!("linkQr", Member = link_qr, Notify = link_changed);
+    qproperty!("linkProblem", Member = link_problem, Notify = link_changed);
+    qproperty!(
+        "linkCountdown",
+        Member = link_countdown,
+        Notify = link_changed
+    );
     qproperty!("lockCover", Member = lock_cover, Notify = lock_changed);
     qproperty!(
         "appLockEnabled",
@@ -908,6 +1100,8 @@ impl UiHub {
         Member = viewer_color,
         Notify = viewer_changed
     );
+    // The viewer shows a view-once photo: no Save as…, and it's gone once closed (#38).
+    qproperty!("viewerOnce", Member = viewer_once, Notify = viewer_changed);
 
     #[qsignal]
     fn backend_changed(&mut self);
@@ -955,7 +1149,13 @@ impl UiHub {
     #[qsignal]
     fn chat_scheduled_changed(&mut self);
     #[qsignal]
+    fn telegram_changed(&mut self);
+    #[qsignal]
     fn picked_changed(&mut self);
+    #[qsignal]
+    fn search_changed(&mut self);
+    #[qsignal]
+    fn receipts_changed(&mut self);
     #[qsignal]
     fn replying_changed(&mut self);
     #[qsignal]
@@ -996,6 +1196,8 @@ impl UiHub {
     fn voice_changed(&mut self);
     #[qsignal]
     fn lock_changed(&mut self);
+    #[qsignal]
+    fn link_changed(&mut self);
 
     /// A thumbnail arrived (`url`, a `data:` URL) or could not be loaded (`problem`). QML
     /// handlers must not call back into the hub: it is still busy.
@@ -1092,6 +1294,31 @@ impl UiHub {
         self.submit(Command::Ping { request_id });
     }
 
+    /// Opens a view-once photo in the viewer, this once (#38). Closing the viewer forgets it.
+    #[qslot]
+    fn open_view_once(&mut self, message: String) {
+        view_once::open_view_once(self, message);
+    }
+
+    /// Sets the open chat's disappearing-message timer, in seconds; 0 turns it off (#38).
+    #[qslot]
+    fn set_chat_timer(&mut self, seconds: i32) {
+        timer::set_chat_timer(self, seconds);
+    }
+
+    /// The ✓✓ switch: puts the open chat's person on the read-receipt list, or takes
+    /// them off (#85).
+    #[qslot]
+    fn set_chat_receipts(&mut self, on: bool) {
+        receipts::set_chat_receipts(self, on);
+    }
+
+    /// The timer's choices for the menu, as JSON: `[{seconds, label}]`, Off first.
+    #[qslot]
+    fn timer_choices(&self) -> String {
+        timer::timer_choices()
+    }
+
     /// Opens a chat: shows its header at once and loads its newest messages.
     #[qslot]
     fn open_chat(&mut self, chat_id: String) {
@@ -1116,6 +1343,34 @@ impl UiHub {
     #[qslot]
     fn close_chat(&mut self) {
         chats::close_chat(self);
+    }
+
+    /// Accepts a message request: we can reply, and they see receipts.
+    /// `account` and `chat`: the ids the bar showed (currentAccount, currentChatId).
+    #[qslot]
+    fn accept_chat(&mut self, account: String, chat: String) {
+        requests::act(self, requests::ChatAction::Accept, &account, &chat);
+    }
+
+    /// Blocks the person; the chat stays, with Unblock.
+    /// `account` and `chat`: the ids the bar showed (currentAccount, currentChatId).
+    #[qslot]
+    fn block_chat(&mut self, account: String, chat: String) {
+        requests::act(self, requests::ChatAction::Block, &account, &chat);
+    }
+
+    /// Unblocks the person (which accepts the chat too).
+    /// `account` and `chat`: the ids the bar showed (currentAccount, currentChatId).
+    #[qslot]
+    fn unblock_chat(&mut self, account: String, chat: String) {
+        requests::act(self, requests::ChatAction::Unblock, &account, &chat);
+    }
+
+    /// Deletes a chat and its messages from all our devices.
+    /// `account` and `chat`: the ids the bar showed (currentAccount, currentChatId).
+    #[qslot]
+    fn delete_chat(&mut self, account: String, chat: String) {
+        requests::act(self, requests::ChatAction::Delete, &account, &chat);
     }
 
     /// Shows only the chats whose name contains `text` (type-to-search); "" shows all.
@@ -1221,6 +1476,36 @@ impl UiHub {
         schedule::schedule_options(self)
     }
 
+    /// Opens the Telegram import screen: the staged import, or a folder to pick.
+    #[qslot]
+    fn open_telegram(&mut self) {
+        telegram::open_telegram(self);
+    }
+
+    /// Reads the Telegram export in `folder` (a `file:` URL or a path).
+    #[qslot]
+    fn stage_telegram(&mut self, folder: String) {
+        telegram::stage_telegram(self, folder);
+    }
+
+    /// Where the staged Telegram chat `key` goes: "signal" (into `chat`), "local", "skip".
+    #[qslot]
+    fn set_telegram_match(&mut self, key: String, to: String, chat: String) {
+        telegram::set_telegram_match(self, key, to, chat);
+    }
+
+    /// Drops the staged Telegram import.
+    #[qslot]
+    fn discard_telegram(&mut self) {
+        telegram::discard_telegram(self);
+    }
+
+    /// The Telegram import screen closed; the staged import stays for next time.
+    #[qslot]
+    fn close_telegram(&mut self) {
+        telegram::close_telegram(self);
+    }
+
     /// Schedules `text` for the open chat at local `date` (YYYY-MM-DD) `hour`:`minute`.
     /// Returns whether it was taken (the composer then clears); says why not otherwise.
     #[qslot]
@@ -1270,6 +1555,31 @@ impl UiHub {
     #[qslot]
     fn remove_file(&mut self, index: i32) {
         files::remove_file(self, index);
+    }
+
+    /// Searches messages for `query` (debounced in QML), of `kind` ("" for any, media,
+    /// files, links, voice), from the first page (#42).
+    #[qslot]
+    fn search_messages(&mut self, query: String, kind: String) {
+        search::search_messages(self, query, kind);
+    }
+
+    /// The next page of hits, when the list reaches its end.
+    #[qslot]
+    fn search_more_hits(&mut self) {
+        search::search_more(self);
+    }
+
+    /// Opens hit `index` in its chat, at the message.
+    #[qslot]
+    fn open_search_hit(&mut self, index: i32) {
+        search::open_search_hit(self, index);
+    }
+
+    /// The ① switch on a picked photo or video: send it as view-once media (#38).
+    #[qslot]
+    fn set_view_once(&mut self, on: bool) {
+        files::set_view_once(self, on);
     }
 
     /// The message menu's Edit: starts editing message `key` of the open chat, if Signal
@@ -1488,6 +1798,25 @@ impl UiHub {
     #[qslot]
     fn voice_duration(&mut self, message: String, attachment: String) -> String {
         voice::voice_duration(self, message, attachment)
+    }
+
+    /// Links a new account (#213): asks the core for a QR code for the phone to scan.
+    /// `history`: bring the phone's message history.
+    #[qslot]
+    fn start_link(&mut self, device_name: String, history: bool) {
+        link::start_link(self, device_name, history);
+    }
+
+    /// Stops the link that's running, or closes a failed one.
+    #[qslot]
+    fn cancel_link(&mut self) {
+        link::cancel_link(self);
+    }
+
+    /// Each second while the QR code shows: counts down.
+    #[qslot]
+    fn link_tick(&mut self) {
+        link::link_tick(self);
     }
 
     /// The lock screen's passphrase: opens the databases at startup, or unlocks the

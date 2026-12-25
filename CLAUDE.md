@@ -88,6 +88,9 @@ this file adds the Claude-specific parts.
   - Audit log and kill switch; local transport only.
   - v1 ships `reader` and `drafter`.
   - Details are in `SPEC.md`.
+- **No quiet sends for now** (D4, Nico, 25/12/2026). Signal has no "send without
+  sound" flag, and `urgent=false` only delays the notification. Wait until Signal adds a
+  real one (#40, Later).
 - **Name: Lunfa.** The EUIPO/USPTO trademark search is still to do (classes 9, 38
   and 42).
 - **App id: `io.github.rosarigasinos.Lunfa`** (D3, Nico, 23/12/2026). Flathub accepts
@@ -99,8 +102,6 @@ this file adds the Claude-specific parts.
 
 ## Open decisions (in `SPEC.md`)
 
-- **D4:** "quiet send" with `urgent=false`. This needs a patch: libsignal-service-rs
-  hard-codes `urgent: true` in `src/websocket/sender.rs`.
 - **D5:** where Link & Sync history is imported: presage's store, or Lunfa's app
   database (M1). See `research/link-and-sync.md`.
 

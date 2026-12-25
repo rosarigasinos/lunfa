@@ -38,6 +38,7 @@ impl Backend for Recorder {
     async fn link_device(
         &self,
         _device_name: &str,
+        _history: bool,
         _on_url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError> {
         Err(BackendError::unsupported("not here"))
@@ -210,6 +211,7 @@ fn files_replies_reactions_and_deletes_for_everyone_go_through_the_list() {
                 files: vec![photo.display().to_string()],
                 text: String::new(),
                 quote: None,
+                view_once: false,
             },
             Command::SendText {
                 request_id: RequestId(1),

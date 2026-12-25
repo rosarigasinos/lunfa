@@ -29,6 +29,13 @@ pub struct ChatLocalState {
     pub draft: Option<String>,
     /// As [`ChatSummary::scroll_anchor`].
     pub scroll_anchor: Option<(MessageId, i32)>,
+    /// As [`ChatSummary::request`], if the chat is a direct one (#208): nobody accepted
+    /// it and we sent nothing there.
+    pub request: bool,
+    /// As [`ChatSummary::blocked`], if the chat is a direct one.
+    pub blocked: bool,
+    /// As [`ChatSummary::expire_timer_s`] (#38).
+    pub expire_timer_s: Option<u32>,
 }
 
 impl ChatLocalState {
@@ -37,6 +44,10 @@ impl ChatLocalState {
         row.muted_until_ms = self.muted_until_ms;
         row.draft = self.draft;
         row.scroll_anchor = self.scroll_anchor;
+        let direct = row.kind == ChatKind::Direct;
+        row.blocked = direct && self.blocked;
+        row.request = direct && self.request && !self.blocked;
+        row.expire_timer_s = self.expire_timer_s;
     }
 }
 
@@ -51,8 +62,13 @@ macro_rules! chat_rows {
                   WHERE u.chat = c.id AND u.from_me = 0 AND u.sent_at_ms > c.read_up_to_ms \
                     AND u.kind NOT IN ('group_update', 'call')) \
                      AS unread, \
-                 m.seq AS last_seq, m.body, a.content_type, a.voice_note \
+                 m.seq AS last_seq, m.body, m.view_once, a.content_type, a.voice_note, \
+                 coalesce(k.blocked, 0) AS blocked, c.expire_timer_s, \
+                 (c.kind = 'direct' AND NOT coalesce(k.accepted, 0) AND NOT EXISTS ( \
+                     SELECT 1 FROM messages s WHERE s.chat = c.id AND s.from_me = 1 \
+                       AND s.kind != 'group_update')) AS request \
              FROM chats c \
+             LEFT JOIN chat_consent k ON k.chat = c.id \
              LEFT JOIN messages m ON m.seq = ( \
                  SELECT seq FROM messages WHERE chat = c.id \
                  ORDER BY sent_at_ms DESC, seq DESC LIMIT 1) \
@@ -199,14 +215,22 @@ impl AppDb {
     /// [`DbError::Sql`] if the database cannot be read, or holds a value it does not allow.
     pub async fn local_state(&self, chat: &ChatId) -> Result<ChatLocalState, DbError> {
         let row = sqlx::query(
-            "SELECT muted_until_ms, draft, scroll_message, scroll_offset_px \
+            "SELECT muted_until_ms, draft, scroll_message, scroll_offset_px, expire_timer_s \
              FROM chats WHERE id = ?",
         )
         .bind(chat.as_str())
         .fetch_optional(&self.pool)
         .await?;
+        // Kept per person, so known before the chat's row is saved (a stranger's first
+        // message is pushed before the mirror saves it).
+        let consent = self.consent(chat).await?;
+        let request = !consent.accepted && !self.has_sent_in(chat).await?;
         let Some(row) = row else {
-            return Ok(ChatLocalState::default());
+            return Ok(ChatLocalState {
+                request,
+                blocked: consent.blocked,
+                ..ChatLocalState::default()
+            });
         };
         Ok(ChatLocalState {
             muted_until_ms: row
@@ -215,6 +239,12 @@ impl AppDb {
                 .transpose()?,
             draft: row.try_get("draft")?,
             scroll_anchor: scroll_anchor(&row)?,
+            request,
+            blocked: consent.blocked,
+            expire_timer_s: row
+                .try_get::<Option<i64>, _>("expire_timer_s")?
+                .map(|v| u32::try_from(v).map_err(|_| corrupt("chats.expire_timer_s")))
+                .transpose()?,
         })
     }
 
@@ -231,6 +261,41 @@ impl AppDb {
             .fetch_optional(&self.pool)
             .await?;
         row.as_ref().map(chat_summary).transpose()
+    }
+
+    /// Every message in `chat` sent at or before `up_to_ms`, oldest first, and whether
+    /// any was sent after it: what another device's "delete this chat" up to that message
+    /// takes.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Invalid`] if the time does not fit; [`DbError::Sql`] if the database
+    /// cannot be read.
+    pub async fn messages_through(
+        &self,
+        chat: &ChatId,
+        up_to_ms: u64,
+    ) -> Result<(Vec<MessageId>, bool), DbError> {
+        let up_to = i64::try_from(up_to_ms).map_err(|_| DbError::Invalid("up_to_ms"))?;
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM messages WHERE chat = ? AND sent_at_ms <= ? \
+             ORDER BY sent_at_ms, seq",
+        )
+        .bind(chat.as_str())
+        .bind(up_to)
+        .fetch_all(&self.pool)
+        .await?;
+        let later: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM messages WHERE chat = ? AND sent_at_ms > ? LIMIT 1")
+                .bind(chat.as_str())
+                .bind(up_to)
+                .fetch_optional(&self.pool)
+                .await?;
+        let ids = ids
+            .into_iter()
+            .map(|id| MessageId::try_from(id).map_err(|_| corrupt("messages.id")))
+            .collect::<Result<_, _>>()?;
+        Ok((ids, later.is_some()))
     }
 
     /// The newest `limit` messages from others in `chat` sent after `after_ms` and up to
@@ -305,6 +370,20 @@ impl AppDb {
         Ok(messages.into_iter().next())
     }
 
+    /// Whether `message` is view-once media (#38), opened or not. False for an unknown
+    /// message.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be read.
+    pub async fn is_view_once(&self, message: &MessageId) -> Result<bool, DbError> {
+        let found: Option<bool> = sqlx::query_scalar("SELECT view_once FROM messages WHERE id = ?")
+            .bind(message.as_str())
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(found.unwrap_or(false))
+    }
+
     /// One attachment of a message in `chat`, with the backend's pointer to fetch it;
     /// `None` if there is no such chat, message or attachment.
     ///
@@ -364,7 +443,7 @@ impl AppDb {
                 concat!(
                     "SELECT m.seq, m.id, m.from_me, m.sent_at_ms, m.body, m.status, r.name, \
                          m.kind, m.edited_at_ms, m.deleted, m.quote_author, \
-                         m.expire_timer_s, m.expires_at_ms, \
+                         m.expire_timer_s, m.expires_at_ms, m.timer_notice_s, m.view_once, m.viewed, \
                          m.quote_sent_at_ms, m.quote_text, m.quote_has_attachments, \
                          q.id AS quote_id, qr.name AS quote_name \
                      FROM messages m LEFT JOIN recipients r ON r.id = m.author \
@@ -492,8 +571,12 @@ fn chat_summary(row: &SqliteRow) -> Result<ChatSummary, DbError> {
     let body: Option<String> = row.try_get("body")?;
     let content_type: Option<String> = row.try_get("content_type")?;
     let voice_note: Option<bool> = row.try_get("voice_note")?;
+    let view_once: Option<bool> = row.try_get("view_once")?;
     let last_message_preview =
         last_seq.and_then(|_| match body.as_deref().filter(|b| !b.trim().is_empty()) {
+            None if view_once == Some(true) => {
+                Some(crate::chat::view_once_preview(content_type.as_deref()).to_owned())
+            }
             Some(body) => Some(preview(body)),
             None => content_type
                 .map(|ct| attachment_preview(&ct, voice_note.unwrap_or(false)).to_owned()),
@@ -511,6 +594,13 @@ fn chat_summary(row: &SqliteRow) -> Result<ChatSummary, DbError> {
             .transpose()?,
         draft: row.try_get("draft")?,
         scroll_anchor: scroll_anchor(row)?,
+        // A blocked chat isn't a request any more: blocking answers it.
+        request: row.try_get::<bool, _>("request")? && !row.try_get::<bool, _>("blocked")?,
+        blocked: row.try_get("blocked")?,
+        expire_timer_s: row
+            .try_get::<Option<i64>, _>("expire_timer_s")?
+            .map(|v| u32::try_from(v).map_err(|_| corrupt("chats.expire_timer_s")))
+            .transpose()?,
     })
 }
 
@@ -542,18 +632,25 @@ fn message(row: &SqliteRow, chat: &ChatId, me: Option<&str>) -> Result<Message, 
         None => None,
         Some(s) => Some(status_from_str(&s).ok_or_else(|| corrupt("messages.status"))?),
     };
+    let sender_name: Option<String> = if from_me { None } else { row.try_get("name")? };
+    let extras = extras(row, me)?;
+    let mut text = row
+        .try_get::<Option<String>, _>("body")?
+        .unwrap_or_default();
+    if extras.kind == MessageKind::TimerChange && text.is_empty() {
+        let who = (!from_me).then(|| sender_name.as_deref().unwrap_or(UNKNOWN_NAME));
+        text = crate::chat::timer_change_text(who, extras.expire_timer_s);
+    }
     Ok(Message {
         id: MessageId::try_from(id).map_err(|_| corrupt("messages.id"))?,
         chat: chat.clone(),
         from_me,
-        sender_name: if from_me { None } else { row.try_get("name")? },
-        text: row
-            .try_get::<Option<String>, _>("body")?
-            .unwrap_or_default(),
+        sender_name,
+        text,
         sent_at_ms: to_u64(row.try_get("sent_at_ms")?, "messages.sent_at_ms")?,
         status,
         attachments: Vec::new(),
-        extras: extras(row, me)?,
+        extras,
     })
 }
 
@@ -587,6 +684,17 @@ fn extras(row: &SqliteRow, me: Option<&str>) -> Result<MessageExtras, DbError> {
             })
         }
     };
+    let notice: Option<i64> = row.try_get("timer_notice_s")?;
+    if let Some(timer) = notice {
+        // A timer notice (schema 10): the new timer, and nothing else.
+        return Ok(MessageExtras {
+            kind: MessageKind::TimerChange,
+            expire_timer_s: u32::try_from(timer)
+                .map_err(|_| corrupt("messages.timer_notice_s"))
+                .map(|t| (t > 0).then_some(t))?,
+            ..MessageExtras::default()
+        });
+    }
     Ok(MessageExtras {
         kind: message_kind_from_str(&kind).ok_or_else(|| corrupt("messages.kind"))?,
         reactions: Vec::new(),
@@ -605,6 +713,8 @@ fn extras(row: &SqliteRow, me: Option<&str>) -> Result<MessageExtras, DbError> {
             .try_get::<Option<i64>, _>("expires_at_ms")?
             .map(|v| to_u64(v, "messages.expires_at_ms"))
             .transpose()?,
+        view_once: row.try_get("view_once")?,
+        viewed: row.try_get("viewed")?,
     })
 }
 

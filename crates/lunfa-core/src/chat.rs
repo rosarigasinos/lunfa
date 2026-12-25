@@ -144,6 +144,36 @@ pub struct ChatSummary {
     /// newest message. Left out of the JSON when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scroll_anchor: Option<(MessageId, i32)>,
+    /// A message request (#208): someone we never accepted wrote first. Until it is
+    /// accepted ([`Command::AcceptChat`](crate::Command::AcceptChat)), here or on another
+    /// of our devices, they get no read receipts, typing or profile from us, and sends to
+    /// it answer `not_allowed`. Left out of the JSON when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub request: bool,
+    /// We blocked them ([`Command::BlockChat`](crate::Command::BlockChat)): nothing is
+    /// sent to them, and sends answer `not_allowed`. Left out of the JSON when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
+    /// The chat's disappearing-message timer, in seconds, if on (#38): new messages in
+    /// it disappear this long after being sent (ours) or read (theirs). Set with
+    /// [`Command::SetChatTimer`](crate::Command::SetChatTimer). Left out when off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire_timer_s: Option<u32>,
+}
+
+impl ChatSummary {
+    /// Why nothing may be sent to this chat now, if so (#208): it is a message request
+    /// not yet accepted, or its person is blocked.
+    #[must_use]
+    pub fn closed_to_sends(&self) -> Option<&'static str> {
+        if self.blocked {
+            Some("this person is blocked: unblock them to send")
+        } else if self.request {
+            Some("this is a message request: accept it to send")
+        } else {
+            None
+        }
+    }
 }
 
 /// [`ChatSummary::muted_until_ms`] for a chat muted until it's unmuted: Signal's
@@ -192,9 +222,8 @@ pub struct Message {
     pub sent_at_ms: u64,
     /// For our own messages: how far it got. `None` for messages from others.
     pub status: Option<MessageStatus>,
-    /// Its attachments, in the sender's order. Left out of the JSON when empty. Never
-    /// holds view-once media (never cached; its own design later) or stickers (their own
-    /// type later).
+    /// Its attachments, in the sender's order. Left out of the JSON when empty. For
+    /// view-once media see [`MessageExtras::view_once`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentSummary>,
     /// Everything beyond text and attachments (#32): what kind of message it is,
@@ -243,6 +272,16 @@ pub struct MessageExtras {
     /// [`Event::MessageRemoved`](crate::Event::MessageRemoved).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
+    /// View-once media (#38): its one photo or video is in `attachments` (for its kind and
+    /// size), but only [`Command::OpenViewOnce`](crate::Command::OpenViewOnce) shows it,
+    /// once; [`Command::LoadAttachment`](crate::Command::LoadAttachment) answers
+    /// `not_allowed`, thumbnails too. Draw it as a "View photo" button.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub view_once: bool,
+    /// View-once media that was opened, here or on another of our devices, or that we
+    /// sent: `attachments` is empty and its bytes are gone. Draw "Viewed".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub viewed: bool,
 }
 
 /// What kind of message a [`Message`] is, so the timeline knows how to draw it.
@@ -262,6 +301,10 @@ pub enum MessageKind {
     /// A reply to a story. `quote` names the story, without a message id (stories are not
     /// in the timeline).
     StoryReply,
+    /// Someone changed the chat's disappearing-message timer, drawn as a centred line.
+    /// `extras.expire_timer_s` is the new timer (absent: turned off) and `from_me` says
+    /// who; `text` is a plain wording to fall back on. It has no timer of its own.
+    TimerChange,
 }
 
 impl MessageKind {
@@ -272,12 +315,51 @@ impl MessageKind {
     }
 
     /// Whether an incoming message of this kind counts toward a chat's unread count.
-    /// Group changes and calls don't: they are centred lines, and Lunfa can't tell a
+    /// Group changes, timer changes and calls don't: they are centred lines, and Lunfa can't tell a
     /// missed call from an answered one yet.
     #[must_use]
     pub fn counts_as_unread(&self) -> bool {
-        !matches!(self, Self::GroupUpdate | Self::Call)
+        !matches!(self, Self::GroupUpdate | Self::Call | Self::TimerChange)
     }
+}
+
+/// A timer notice's plain wording ([`MessageKind::TimerChange`]): "You set
+/// disappearing messages to 1 week", "Ana turned off disappearing messages". `who` is
+/// `None` for us.
+#[must_use]
+pub fn timer_change_text(who: Option<&str>, seconds: Option<u32>) -> String {
+    let who = who.unwrap_or("You");
+    match seconds.filter(|s| *s > 0) {
+        None => format!("{who} turned off disappearing messages"),
+        Some(s) => format!("{who} set disappearing messages to {}", timer_words(s)),
+    }
+}
+
+/// A timer notice's wording when who changed it isn't known (chat-list previews):
+/// "Disappearing messages set to 1 week", "Disappearing messages turned off".
+#[must_use]
+pub fn timer_summary(seconds: Option<u32>) -> String {
+    match seconds.filter(|s| *s > 0) {
+        None => "Disappearing messages turned off".to_owned(),
+        Some(s) => format!("Disappearing messages set to {}", timer_words(s)),
+    }
+}
+
+/// A timer in words, in its largest whole unit: "1 week", "8 hours", "90 seconds".
+fn timer_words(seconds: u32) -> String {
+    const UNITS: [(u32, &str); 5] = [
+        (7 * 24 * 60 * 60, "week"),
+        (24 * 60 * 60, "day"),
+        (60 * 60, "hour"),
+        (60, "minute"),
+        (1, "second"),
+    ];
+    let (size, unit) = UNITS
+        .into_iter()
+        .find(|(size, _)| seconds.is_multiple_of(*size))
+        .unwrap_or((1, "second"));
+    let n = seconds / size;
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 /// Someone's reaction to a message.
@@ -389,6 +471,17 @@ pub enum AttachmentVariant {
     Thumbnail,
     /// The whole file as sent, up to [`ATTACHMENT_DATA_MAX_BYTES`].
     Full,
+}
+
+/// The chat-list preview of view-once media (#38), by its attachment's type; plain
+/// "View-once media" once viewed (the attachment is gone).
+#[must_use]
+pub fn view_once_preview(content_type: Option<&str>) -> &'static str {
+    match content_type {
+        Some(kind) if kind.starts_with("image/") => "View-once photo",
+        Some(kind) if kind.starts_with("video/") => "View-once video",
+        _ => "View-once media",
+    }
 }
 
 /// The MIME type to send a file under, from its name's extension; unknown ones are
@@ -578,5 +671,30 @@ mod tests {
         .unwrap();
         assert_eq!(call.extras.kind, MessageKind::Call);
         assert!(call.extras.deleted);
+    }
+}
+
+#[cfg(test)]
+mod timer_text_tests {
+    use super::timer_change_text;
+
+    #[test]
+    fn timer_notices_read_in_their_largest_unit() {
+        assert_eq!(
+            timer_change_text(None, Some(7 * 24 * 3600)),
+            "You set disappearing messages to 1 week"
+        );
+        assert_eq!(
+            timer_change_text(Some("Ana"), Some(8 * 3600)),
+            "Ana set disappearing messages to 8 hours"
+        );
+        assert_eq!(
+            timer_change_text(None, Some(90)),
+            "You set disappearing messages to 90 seconds"
+        );
+        assert_eq!(
+            timer_change_text(Some("Ana"), None),
+            "Ana turned off disappearing messages"
+        );
     }
 }

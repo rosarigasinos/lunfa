@@ -10,7 +10,7 @@ use futures_util::stream::FuturesUnordered;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -22,7 +22,9 @@ use crate::api::{
     TEXT_MAX_CHARS,
 };
 use crate::app_lock::{Accounts, LockError, MemoryLock};
-use crate::backend::{Backend, BackendError, BackendErrorKind, CatchUp, OutgoingFile, Update};
+use crate::backend::{
+    Backend, BackendError, BackendErrorKind, CatchUp, ChatResponse, OutgoingFile, Update,
+};
 use crate::chat::ATTACHMENT_DATA_MAX_BYTES;
 use crate::chat::{ChatId, Message, MessageId, content_type_for};
 use crate::db::AppDb;
@@ -31,9 +33,13 @@ use crate::guard::SendAllowList;
 use crate::ids::{AccountId, RequestId};
 use crate::passphrase::{Passphrase, PassphraseError};
 use crate::schedule::{self, SCHEDULE_TICK, Scheduler};
+use crate::search::{
+    self, SEARCH_LIMIT_MAX, SEARCH_QUERY_MAX_CHARS, SearchFilters, SearchRequest, SearchResults,
+};
 use crate::secrets::{KeyError, MemorySecretStore, SecretStore, keyring_locked};
 use crate::startup::{OpenError, StartupPlan, open_app_db};
 use crate::storage::InstanceLock;
+use crate::telegram::stage::{self, StagedImport, StagedMessages, StagingStore};
 
 /// How many commands may wait for the core before senders get [`ErrorCode::Busy`].
 pub const COMMAND_QUEUE: usize = 64;
@@ -113,6 +119,16 @@ pub async fn dispatch<B: Backend>(
             request_id: Some(request_id),
             enabled: false,
             locked: false,
+        },
+        // A running core keeps staged Telegram imports (with the accounts' databases or
+        // in memory); alone, dispatch has neither.
+        Command::StageTelegramImport { request_id, .. }
+        | Command::GetTelegramStaged { request_id, .. }
+        | Command::SetTelegramMatch { request_id, .. }
+        | Command::DiscardTelegramImport { request_id, .. } => Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::Unavailable,
+            message: "Telegram imports are staged by the running core".to_owned(),
         },
         // A running core keeps the schedules (with the accounts' databases); alone,
         // dispatch has none.
@@ -210,7 +226,7 @@ pub async fn dispatch<B: Backend>(
             quote,
         } => {
             if let Some(refused) =
-                check_outgoing(backend, allow, request_id, &account, &chat, &text)
+                check_outgoing(backend, allow, request_id, &account, &chat, &text).await
             {
                 return refused;
             }
@@ -234,6 +250,7 @@ pub async fn dispatch<B: Backend>(
             files,
             text,
             quote,
+            view_once,
         } => {
             if files.is_empty() || files.len() > SEND_FILES_MAX {
                 return invalid(
@@ -253,7 +270,14 @@ pub async fn dispatch<B: Backend>(
                     format!("a caption has at most {TEXT_MAX_CHARS} characters"),
                 );
             }
-            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat) {
+            if view_once && !is_view_once_media(&files, &text) {
+                return invalid(
+                    request_id,
+                    "view-once is for one photo or video, with no caption".to_owned(),
+                );
+            }
+            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat).await
+            {
                 return refused;
             }
             let read = match tokio::task::spawn_blocking(move || read_files(&files)).await {
@@ -273,16 +297,24 @@ pub async fn dispatch<B: Backend>(
                     };
                 }
             };
-            match backend
-                .send_files(&account, &chat, &text, read, quote.as_ref())
-                .await
-            {
-                Ok(message) => Event::MessageSent {
-                    request_id,
-                    account,
-                    message,
-                },
-                Err(err) => backend_error(request_id, err),
+            if view_once {
+                // One file: checked above.
+                let Some(file) = read.into_iter().next() else {
+                    return invalid(request_id, "no file to send".to_owned());
+                };
+                match backend
+                    .send_view_once(&account, &chat, file, quote.as_ref())
+                    .await
+                {
+                    Ok(message) => Event::MessageSent {
+                        request_id,
+                        account,
+                        message,
+                    },
+                    Err(err) => backend_error(request_id, err),
+                }
+            } else {
+                send_read_files(backend, allow, request_id, account, chat, text, read, quote).await
             }
         }
         Command::EditText {
@@ -293,7 +325,7 @@ pub async fn dispatch<B: Backend>(
             text,
         } => {
             if let Some(refused) =
-                check_outgoing(backend, allow, request_id, &account, &chat, &text)
+                check_outgoing(backend, allow, request_id, &account, &chat, &text).await
             {
                 return refused;
             }
@@ -323,7 +355,8 @@ pub async fn dispatch<B: Backend>(
                     format!("emoji must be 1 to {REACTION_MAX_CHARS} characters, no spaces"),
                 );
             }
-            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat) {
+            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat).await
+            {
                 return refused;
             }
             match backend
@@ -346,7 +379,8 @@ pub async fn dispatch<B: Backend>(
             for_everyone,
         } => {
             if for_everyone
-                && let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat)
+                && let Some(refused) =
+                    check_allowed(backend, allow, request_id, &account, &chat).await
             {
                 return refused;
             }
@@ -364,6 +398,92 @@ pub async fn dispatch<B: Backend>(
                 Err(err) => backend_error(request_id, err),
             }
         }
+        Command::SetChatTimer {
+            request_id,
+            account,
+            chat,
+            seconds,
+        } => {
+            if seconds.is_some_and(|s| s == 0 || s > crate::CHAT_TIMER_MAX_S) {
+                return Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::InvalidCommand,
+                    message: format!(
+                        "a timer is 1 to {} seconds, or none to turn it off",
+                        crate::CHAT_TIMER_MAX_S
+                    ),
+                };
+            }
+            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat).await
+            {
+                return refused;
+            }
+            match backend.set_chat_timer(&account, &chat, seconds).await {
+                Ok(()) => Event::ChatTimerSet {
+                    request_id,
+                    account,
+                    chat,
+                    seconds,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
+        Command::GetReadReceipts {
+            request_id,
+            account,
+        } => match backend.read_receipts(&account).await {
+            Ok(list) => Event::ReadReceipts {
+                request_id,
+                account,
+                signal: list.signal,
+                people: list.people,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
+        Command::SetReadReceipts {
+            request_id,
+            account,
+            chat,
+            on,
+        } => match backend.set_read_receipts(&account, &chat, on).await {
+            Ok(()) => Event::ReadReceiptsSet {
+                request_id,
+                account,
+                chat,
+                on,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
+        Command::AcceptChat {
+            request_id,
+            account,
+            chat,
+        } => respond(backend, request_id, account, chat, ChatResponse::Accept).await,
+        Command::BlockChat {
+            request_id,
+            account,
+            chat,
+        } => respond(backend, request_id, account, chat, ChatResponse::Block).await,
+        Command::UnblockChat {
+            request_id,
+            account,
+            chat,
+        } => respond(backend, request_id, account, chat, ChatResponse::Unblock).await,
+        Command::DeleteChat {
+            request_id,
+            account,
+            chat,
+        } => respond(backend, request_id, account, chat, ChatResponse::Delete).await,
+        command @ Command::Search { .. } => {
+            let request_id = command.request_id();
+            match search_request(command) {
+                Ok(request) => match backend.search(&request).await {
+                    Ok(found) => search_results(request_id, found),
+                    Err(err) => backend_error(request_id, err),
+                },
+                Err(refused) => invalid(request_id, refused),
+            }
+        }
         Command::SetTyping {
             request_id,
             account,
@@ -372,11 +492,15 @@ pub async fn dispatch<B: Backend>(
         } => {
             // Refused quietly: the UI sends this on every key press.
             let allowed = backend.server().is_none() || allow.allows(&chat);
-            let sent = if allowed {
-                backend.set_typing(&account, &chat, typing).await
-            } else {
+            let sent = if !allowed {
                 tracing::debug!(%account, %chat, "typing not sent: not on the send allow-list");
                 Ok(())
+            } else if let Some(why) = backend.closed_to_sends(&account, &chat).await {
+                // A message request or a blocked chat (#208).
+                tracing::debug!(%account, %chat, why, "typing not sent");
+                Ok(())
+            } else {
+                backend.set_typing(&account, &chat, typing).await
             };
             match sent {
                 Ok(()) => Event::TypingSent {
@@ -443,7 +567,23 @@ pub async fn dispatch<B: Backend>(
             request_id,
             device_name,
             timeout_secs,
-        } => link_device(backend, request_id, &device_name, timeout_secs, progress).await,
+            history,
+        } => {
+            let link = LinkRequest {
+                request_id,
+                device_name: &device_name,
+                timeout_secs,
+                history,
+            };
+            link_device(backend, link, progress).await
+        }
+        // Links run beside the loop in `run`, which answers this while one runs; here
+        // none does.
+        Command::CancelLink { request_id, link } => Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::NotFound,
+            message: format!("no link {link} is running"),
+        },
         Command::LoadAttachment {
             request_id,
             account,
@@ -478,16 +618,46 @@ pub async fn dispatch<B: Backend>(
             }
             Err(err) => backend_error(request_id, err),
         },
+        Command::OpenViewOnce {
+            request_id,
+            account,
+            chat,
+            message,
+        } => match backend.open_view_once(&account, &chat, &message).await {
+            // No size check here: by now the backend has forgotten the media, so it must
+            // refuse what is too large itself, before marking it viewed.
+            Ok(bytes) => Event::ViewOnceOpened {
+                request_id,
+                account,
+                chat,
+                message,
+                content_type: bytes.content_type,
+                data: crate::base64::encode(&bytes.data),
+            },
+            Err(err) => backend_error(request_id, err),
+        },
     }
+}
+
+/// A [`Command::LinkDevice`]'s fields.
+struct LinkRequest<'a> {
+    request_id: RequestId,
+    device_name: &'a str,
+    timeout_secs: u32,
+    history: bool,
 }
 
 async fn link_device<B: Backend>(
     backend: &B,
-    request_id: RequestId,
-    device_name: &str,
-    timeout_secs: u32,
+    link: LinkRequest<'_>,
     progress: &mut dyn FnMut(Event),
 ) -> Event {
+    let LinkRequest {
+        request_id,
+        device_name,
+        timeout_secs,
+        history,
+    } = link;
     let name_chars = device_name.chars().count();
     if device_name.trim().is_empty()
         || name_chars > DEVICE_NAME_MAX_CHARS
@@ -511,17 +681,31 @@ async fn link_device<B: Backend>(
         });
     };
     let limit = Duration::from_secs(u64::from(timeout_secs));
-    match tokio::time::timeout(limit, backend.link_device(device_name, &mut on_url)).await {
+    let linked = tokio::time::timeout(
+        limit,
+        backend.link_device(device_name, history, &mut on_url),
+    )
+    .await;
+    match linked {
         Ok(Ok(account)) => Event::Linked {
             request_id,
             account,
         },
         Ok(Err(err)) => backend_error(request_id, err),
-        Err(_) => Event::Error {
-            request_id: Some(request_id),
-            code: ErrorCode::Timeout,
-            message: format!("no phone scanned the code within {timeout_secs} s"),
-        },
+        Err(_) => {
+            // Timed out just as the phone linked: the account stays.
+            if let Some(account) = backend.link_abandoned().await {
+                return Event::Linked {
+                    request_id,
+                    account,
+                };
+            }
+            Event::Error {
+                request_id: Some(request_id),
+                code: ErrorCode::Timeout,
+                message: format!("no phone scanned the code within {timeout_secs} s"),
+            }
+        }
     }
 }
 
@@ -602,9 +786,44 @@ async fn load_window<B: Backend>(
     }
 }
 
+/// Answers a chat (#208) and names the answer after the response.
+async fn respond<B: Backend>(
+    backend: &B,
+    request_id: RequestId,
+    account: AccountId,
+    chat: ChatId,
+    response: ChatResponse,
+) -> Event {
+    if let Err(err) = backend.respond_to_chat(&account, &chat, response).await {
+        return backend_error(request_id, err);
+    }
+    match response {
+        ChatResponse::Accept => Event::ChatAccepted {
+            request_id,
+            account,
+            chat,
+        },
+        ChatResponse::Block => Event::ChatBlocked {
+            request_id,
+            account,
+            chat,
+        },
+        ChatResponse::Unblock => Event::ChatUnblocked {
+            request_id,
+            account,
+            chat,
+        },
+        ChatResponse::Delete => Event::ChatDeleted {
+            request_id,
+            account,
+            chat,
+        },
+    }
+}
+
 /// The checks every outgoing text passes before the backend sees it: the text rules, and
 /// the send allow-list for a backend that talks to a server. `Some` is the refusal.
-fn check_outgoing<B: Backend>(
+async fn check_outgoing<B: Backend>(
     backend: &B,
     allow: &SendAllowList,
     request_id: RequestId,
@@ -618,18 +837,26 @@ fn check_outgoing<B: Backend>(
             format!("text must be 1 to {TEXT_MAX_CHARS} characters, not only spaces"),
         ));
     }
-    check_allowed(backend, allow, request_id, account, chat)
+    check_allowed(backend, allow, request_id, account, chat).await
 }
 
 /// Refuses an outgoing change to a chat the send allow-list (the testing guard) doesn't
 /// name. Only real servers are guarded: the fake sends nothing anywhere.
-pub(crate) fn check_allowed<B: Backend>(
+pub(crate) async fn check_allowed<B: Backend>(
     backend: &B,
     allow: &SendAllowList,
     request_id: RequestId,
     account: &AccountId,
     chat: &ChatId,
 ) -> Option<Event> {
+    // A message request or a blocked chat takes nothing from us (#208).
+    if let Some(why) = backend.closed_to_sends(account, chat).await {
+        return Some(Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::NotAllowed,
+            message: why.to_owned(),
+        });
+    }
     if backend.server().is_some() && !allow.allows(chat) {
         tracing::warn!(%account, %chat, "send refused by the allow-list");
         return Some(Event::Error {
@@ -644,9 +871,41 @@ pub(crate) fn check_allowed<B: Backend>(
     None
 }
 
+/// Sends files already read, with their caption: [`Command::SendFiles`] once its files
+/// are read, and a scheduled send with files when it comes due (checked again then).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a command's fields, passed on as they are"
+)]
+pub(crate) async fn send_read_files<B: Backend>(
+    backend: &B,
+    allow: &SendAllowList,
+    request_id: RequestId,
+    account: AccountId,
+    chat: ChatId,
+    text: String,
+    files: Vec<OutgoingFile>,
+    quote: Option<MessageId>,
+) -> Event {
+    if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat).await {
+        return refused;
+    }
+    match backend
+        .send_files(&account, &chat, &text, files, quote.as_ref())
+        .await
+    {
+        Ok(message) => Event::MessageSent {
+            request_id,
+            account,
+            message,
+        },
+        Err(err) => backend_error(request_id, err),
+    }
+}
+
 /// Reads the files [`Command::SendFiles`] names, checking each size before reading it.
 /// Errors never name the file: a path can say a lot about someone.
-fn read_files(paths: &[String]) -> Result<Vec<OutgoingFile>, (ErrorCode, String)> {
+pub(crate) fn read_files(paths: &[String]) -> Result<Vec<OutgoingFile>, (ErrorCode, String)> {
     let mut total: u64 = 0;
     let mut read = Vec::with_capacity(paths.len());
     for (n, path) in paths.iter().enumerate() {
@@ -712,6 +971,16 @@ fn read_files(paths: &[String]) -> Result<Vec<OutgoingFile>, (ErrorCode, String)
     Ok(read)
 }
 
+/// Whether a [`Command::SendFiles`] may go as view-once media: one photo or video, by its
+/// name, and no caption.
+fn is_view_once_media(files: &[String], text: &str) -> bool {
+    let [file] = files else {
+        return false;
+    };
+    let kind = crate::content_type_for(file);
+    text.is_empty() && (kind.starts_with("image/") || kind.starts_with("video/"))
+}
+
 fn backend_error(request_id: RequestId, err: BackendError) -> Event {
     let code = match err.kind {
         BackendErrorKind::Failed => ErrorCode::Backend,
@@ -741,6 +1010,7 @@ fn pushed(update: Update) -> Event {
             chat,
             message,
         },
+        Update::ChatRemoved { account, chat } => Event::ChatRemoved { account, chat },
         Update::Typing {
             account,
             chat,
@@ -775,6 +1045,57 @@ fn pushed(update: Update) -> Event {
             account,
             state,
         },
+    }
+}
+
+/// Checks a [`Command::Search`] and turns it into what a search runs on; `Err` says
+/// what is wrong with it.
+fn search_request(command: Command) -> Result<SearchRequest, String> {
+    let Command::Search {
+        query,
+        account,
+        chat,
+        sender,
+        kind,
+        from_ms,
+        to_ms,
+        before,
+        limit,
+        ..
+    } = command
+    else {
+        return Err("not a search".to_owned());
+    };
+    if limit == 0 || limit > SEARCH_LIMIT_MAX {
+        return Err(format!("limit must be 1 to {SEARCH_LIMIT_MAX}"));
+    }
+    if query.chars().count() > SEARCH_QUERY_MAX_CHARS {
+        return Err(format!(
+            "query must be at most {SEARCH_QUERY_MAX_CHARS} characters"
+        ));
+    }
+    Ok(SearchRequest {
+        query,
+        account,
+        filters: SearchFilters {
+            chat,
+            sender,
+            kind,
+            from_ms,
+            to_ms,
+        },
+        before,
+        limit,
+    })
+}
+
+/// The answer to a search.
+fn search_results(request_id: RequestId, found: SearchResults) -> Event {
+    Event::SearchResults {
+        request_id,
+        chats: found.chats,
+        messages: found.page.hits,
+        next: found.page.next,
     }
 }
 
@@ -1069,6 +1390,8 @@ struct Startup<S> {
     schedules: Scheduler,
     /// Whether a backend without databases gave its starting schedules.
     schedules_seeded: bool,
+    /// Staged Telegram imports (#81) without databases (the demo and fake backends).
+    telegram: BTreeMap<AccountId, (StagedImport, StagedMessages)>,
     /// Accounts whose database did not open for a reason of their own (a key gone, a
     /// file the key doesn't open): Lunfa goes on without them, and Retry tries them
     /// again. Nothing of theirs is made anew or written over meanwhile. Each keeps its
@@ -1295,6 +1618,7 @@ impl<S: SecretStore> Startup<S> {
             keyring_locked: false,
             schedules: Scheduler::default(),
             schedules_seeded: false,
+            telegram: BTreeMap::new(),
             broken: Vec::new(),
         }
     }
@@ -1471,6 +1795,8 @@ async fn run_commands<B: Backend, S: SecretStore>(
     // in the demo, a CDN round trip on Signal) must not hold up opening a chat.
     let mut loading = FuturesUnordered::new();
     let mut waiting: VecDeque<Command> = VecDeque::new();
+    // A link runs beside the other commands too (#213): it waits minutes for a phone.
+    let mut linking: Option<Linking<'_>> = None;
     loop {
         let waits = startup.progress.waits_on_backend();
         let seen = startup.progress.seen;
@@ -1554,6 +1880,23 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
                 continue;
             }
+            event = poll_link(&mut linking), if linking.is_some() => {
+                let tried_first = linking.take().and_then(|link| link.tried_first);
+                let linked = match &event {
+                    Event::Linked { account, .. } => Some(account.id.clone()),
+                    _ => None,
+                };
+                if !send(events, cancel, event).await {
+                    break;
+                }
+                // Not again if it was tried before the link and failed: that was said once.
+                if let Some(account) = linked
+                    && tried_first.as_ref() != Some(&account)
+                {
+                    startup.open_linked(backend, &account, events, cancel).await;
+                }
+                continue;
+            }
             Some(event) = loading.next(), if !loading.is_empty() => {
                 if let Some(next) = waiting.pop_front() {
                     loading.push(Box::pin(load_attachment(backend, allow, next)));
@@ -1579,6 +1922,10 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 continue;
             }
             update = backend.next_update() => {
+                if let Update::ChatRemoved { account, chat } = &update {
+                    let store = store_for(startup.plan.is_some(), &startup.databases, account);
+                    schedule::drop_chat(&mut startup.schedules, &store, account, chat).await;
+                }
                 if !send(events, cancel, pushed(update)).await {
                     break;
                 }
@@ -1602,8 +1949,96 @@ async fn run_commands<B: Backend, S: SecretStore>(
             }
             continue;
         }
-        // A new account whose database was opened before its link (#28).
-        let mut tried_first: Option<AccountId> = None;
+        if let Command::CancelLink { request_id, link } = command {
+            let not_running = |message: String| Event::Error {
+                request_id: Some(request_id),
+                code: ErrorCode::NotFound,
+                message,
+            };
+            let answer = match linking.take() {
+                Some(running) if running.request_id == link => {
+                    // Dropping the future stops the link; then what it began goes.
+                    let Linking {
+                        tried_first, run, ..
+                    } = running;
+                    drop(run);
+                    if let Some(account) = backend.link_abandoned().await {
+                        // Too late: the phone had linked it. It stays, as any link.
+                        tracing::info!("a cancel came after the phone linked: kept");
+                        let linked = Event::Linked {
+                            request_id: link,
+                            account: account.clone(),
+                        };
+                        if !send(events, cancel, linked).await {
+                            break;
+                        }
+                        if tried_first.as_ref() != Some(&account.id) {
+                            startup
+                                .open_linked(backend, &account.id, events, cancel)
+                                .await;
+                        }
+                        not_running(format!("link {link} had already finished"))
+                    } else {
+                        tracing::info!("the link was cancelled");
+                        let stopped = Event::Error {
+                            request_id: Some(link),
+                            code: ErrorCode::Cancelled,
+                            message: "the link was cancelled".to_owned(),
+                        };
+                        if !send(events, cancel, stopped).await {
+                            break;
+                        }
+                        Event::LinkCancelled { request_id }
+                    }
+                }
+                other => {
+                    linking = other;
+                    not_running(format!("no link {link} is running"))
+                }
+            };
+            if !send(events, cancel, answer).await {
+                break;
+            }
+            continue;
+        }
+        if let Command::LinkDevice { request_id, .. } = &command {
+            let request_id = *request_id;
+            if linking.is_some() {
+                let busy = Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::Busy,
+                    message: "a link is already running: cancel it first".to_owned(),
+                };
+                if !send(events, cancel, busy).await {
+                    break;
+                }
+                continue;
+            }
+            // A new account's database (and so its key) comes before the link, so the
+            // backend's own store is encrypted from its first write (#28).
+            let mut tried_first = None;
+            if let Some(account) = backend.link_slot().await {
+                startup.open_linked(backend, &account, events, cancel).await;
+                tried_first = Some(account);
+            }
+            linking = Some(Linking {
+                request_id,
+                tried_first,
+                run: Box::pin(async move {
+                    // Progress (the QR code's URL) must not wait on a slow reader, so it
+                    // is queued without waiting; the queue holds EVENT_QUEUE events.
+                    let mut progress = |event: Event| {
+                        if events.try_send(event).is_err() {
+                            tracing::warn!(
+                                "dropped a progress event: the event queue is full or closed"
+                            );
+                        }
+                    };
+                    dispatch(backend, allow, command, &mut progress).await
+                }),
+            });
+            continue;
+        }
         let event = match command {
             Command::GetStartupState { request_id } => startup.progress.event(Some(request_id)),
             Command::UsePassphrase {
@@ -1658,6 +2093,70 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
                 continue;
             }
+            // With a startup plan the app databases are open: search them, not the backend.
+            command @ Command::Search { .. } if startup.plan.is_some() => {
+                let request_id = command.request_id();
+                match search_request(command) {
+                    Ok(request) => {
+                        match search::in_databases(&startup.databases, &request, schedule::now_ms())
+                            .await
+                        {
+                            Ok(found) => search_results(request_id, found),
+                            Err(search::SearchError::BadCursor) => invalid(
+                                request_id,
+                                "before is not a next from an earlier page".to_owned(),
+                            ),
+                            Err(search::SearchError::Db(err)) => {
+                                tracing::warn!(error = %err, "search failed");
+                                Event::Error {
+                                    request_id: Some(request_id),
+                                    code: ErrorCode::Backend,
+                                    message: "could not read the app database".to_owned(),
+                                }
+                            }
+                        }
+                    }
+                    Err(refused) => invalid(request_id, refused),
+                }
+            }
+            command @ (Command::StageTelegramImport { .. }
+            | Command::GetTelegramStaged { .. }
+            | Command::SetTelegramMatch { .. }
+            | Command::DiscardTelegramImport { .. }) => {
+                let Some(account) = stage::account_of(&command).cloned() else {
+                    continue;
+                };
+                let store = if startup.plan.is_some() {
+                    startup
+                        .databases
+                        .iter()
+                        .find(|(id, _)| *id == account)
+                        .map(|(_, db)| StagingStore::Db(db))
+                } else {
+                    Some(StagingStore::Memory(&mut startup.telegram))
+                };
+                match store {
+                    None => Event::Error {
+                        request_id: Some(command.request_id()),
+                        code: ErrorCode::Unavailable,
+                        message: "this account's database is not open".to_owned(),
+                    },
+                    Some(store) => {
+                        // Progress is rare (every 250 ms) and must not wait on a slow
+                        // reader.
+                        let mut progress = |event: Event| {
+                            if events.try_send(event).is_err() {
+                                tracing::warn!("dropped a progress event: the event queue is full");
+                            }
+                        };
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => break,
+                            answer = stage::handle(backend, store, command, &mut progress) => answer,
+                        }
+                    }
+                }
+            }
             command @ (Command::ScheduleSend { .. }
             | Command::ListScheduled { .. }
             | Command::EditScheduled { .. }
@@ -1681,35 +2180,14 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 answer
             }
             command => {
-                // A new account's database (and so its key) comes before the link, so the
-                // backend's own store is encrypted from its first write (#28).
-                if matches!(command, Command::LinkDevice { .. })
-                    && let Some(account) = backend.link_slot().await
-                {
-                    startup.open_linked(backend, &account, events, cancel).await;
-                    tried_first = Some(account);
-                }
-                // Progress must not wait on a slow reader inside the command, so it is
-                // queued without waiting; the queue holds EVENT_QUEUE events and progress
-                // is rare.
-                let mut progress = |event: Event| {
-                    if events.try_send(event).is_err() {
-                        tracing::warn!(
-                            "dropped a progress event: the event queue is full or closed"
-                        );
-                    }
-                };
-                // A long command (link_device) still stops on shutdown.
+                // Commands send no progress: only links do, and they run above.
+                let mut no_progress = |_: Event| {};
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
-                    event = dispatch(backend, allow, command, &mut progress) => event,
+                    event = dispatch(backend, allow, command, &mut no_progress) => event,
                 }
             }
-        };
-        let linked = match &event {
-            Event::Linked { account, .. } => Some(account.id.clone()),
-            _ => None,
         };
         let mut event = event;
         // The backend lists every linked account; the core knows which didn't open.
@@ -1725,12 +2203,22 @@ async fn run_commands<B: Backend, S: SecretStore>(
         if !send(events, cancel, event).await {
             break;
         }
-        // Not again if it was tried before the link and failed: that was said once.
-        if let Some(account) = linked
-            && tried_first.as_ref() != Some(&account)
-        {
-            startup.open_linked(backend, &account, events, cancel).await;
-        }
+    }
+}
+
+/// A [`Command::LinkDevice`] running beside the other commands.
+struct Linking<'a> {
+    request_id: RequestId,
+    /// The new account whose database was opened before the link (#28).
+    tried_first: Option<AccountId>,
+    run: std::pin::Pin<Box<dyn std::future::Future<Output = Event> + 'a>>,
+}
+
+/// The running link's answer; pending while there is none.
+async fn poll_link(linking: &mut Option<Linking<'_>>) -> Event {
+    match linking {
+        Some(link) => link.run.as_mut().await,
+        None => std::future::pending().await,
     }
 }
 
