@@ -133,6 +133,7 @@ mod schedule;
 mod shortcuts;
 mod startup;
 mod typing;
+mod uploads;
 mod voice;
 
 use notifications::NoNotifier;
@@ -301,6 +302,9 @@ pub(crate) struct UiHub {
     muted_mentions: bool,
     muted_replies: bool,
     viewer_open: bool,
+    /// Our messages whose files are uploading (#35): how far, 0..1, by message.
+    uploads: uploads::Uploads,
+    upload_progress: String,
     /// The whole picture as a `data:` URL, once loaded.
     viewer_source: String,
     /// Its thumbnail, shown while the whole picture loads.
@@ -479,6 +483,8 @@ impl UiHub {
             muted_mentions: prefs.muted_mentions,
             muted_replies: prefs.muted_replies,
             viewer_open: false,
+            uploads: uploads::Uploads::default(),
+            upload_progress: String::from("{}"),
             viewer_source: String::new(),
             viewer_preview: String::new(),
             viewer_problem: String::new(),
@@ -828,6 +834,12 @@ impl UiHub {
         Member = muted_replies,
         Notify = muted_prefs_changed
     );
+    // Our files uploading (#35): `{"<message key>": 0..1}` for messages still sending.
+    qproperty!(
+        "uploadProgress",
+        Member = upload_progress,
+        Notify = uploads_changed
+    );
     // The picture viewer (#33): open over the window, showing one picture of the open chat.
     qproperty!("viewerOpen", Member = viewer_open, Notify = viewer_changed);
     qproperty!(
@@ -978,6 +990,8 @@ impl UiHub {
     fn muted_prefs_changed(&mut self);
     #[qsignal]
     fn viewer_changed(&mut self);
+    #[qsignal]
+    fn uploads_changed(&mut self);
     #[qsignal]
     fn voice_changed(&mut self);
     #[qsignal]

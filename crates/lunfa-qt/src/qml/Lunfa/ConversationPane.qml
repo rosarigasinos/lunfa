@@ -12,6 +12,8 @@ Rectangle {
 
     required property var model
     property string chatId: ""
+    // Our uploads, `{message key: 0..1}` (hub uploadProgress), read by each bubble.
+    property var uploads: ({})
     property string title: ""
     property string kind: ""
     property string initials: ""

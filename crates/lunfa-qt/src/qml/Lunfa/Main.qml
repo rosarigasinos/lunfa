@@ -135,6 +135,7 @@ ApplicationWindow {
                 anchors { left: chatList.right; right: parent.right; top: parent.top; bottom: parent.bottom }
                 model: window.messages
                 chatId: window.hub.currentChatId
+                uploads: JSON.parse(window.hub.uploadProgress)
                 title: window.hub.currentChatTitle
                 kind: window.hub.currentChatKind
                 initials: window.hub.currentChatInitials

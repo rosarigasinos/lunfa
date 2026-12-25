@@ -142,8 +142,13 @@ impl UiHub {
             Event::ScheduledUpdated { account, scheduled } => {
                 self.schedule_upserted(account, scheduled, true);
             }
-            // Not drawn yet: the bubble's upload bar is the UI's next step (#35).
-            Event::UploadProgress { .. } => {}
+            Event::UploadProgress {
+                account,
+                message,
+                sent_bytes,
+                total_bytes,
+                ..
+            } => self.upload_progressed(&account, &message, sent_bytes, total_bytes),
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
@@ -388,6 +393,7 @@ impl UiHub {
                 chat,
                 message,
             } => {
+                self.upload_ended(&account, &message);
                 if self.account.as_ref() == Some(&account) && self.timeline.chat() == Some(&chat) {
                     if self.editing.as_ref() == Some(&message) {
                         self.cancel_edit();
@@ -400,6 +406,9 @@ impl UiHub {
                 }
             }
             Event::MessageUpdated { account, message } => {
+                if message.status != Some(lunfa_core::MessageStatus::Sending) {
+                    self.upload_ended(&account, &message.id);
+                }
                 // A reaction to one of ours, in any account.
                 if self.account.as_ref() == Some(&account) || self.others.contains_key(&account) {
                     self.maybe_notify_reactions(&account, &message);

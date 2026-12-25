@@ -27,6 +27,9 @@ Item {
     required property string unread
 
     readonly property var more: extras.length > 0 ? JSON.parse(extras) : ({})
+    // How far our files are uploading, 0..1, or -1 (hub/uploads.rs, via the pane).
+    readonly property real upload: media !== null && media.uploads[key] !== undefined
+        ? media.uploads[key] : -1
     // Group changes and calls: a centred line, not a bubble.
     readonly property bool isEvent: kind === "group_update" || kind === "call"
     readonly property bool isDeleted: kind === "deleted"
@@ -242,16 +245,13 @@ Item {
                         media: message.media
                         fallback: message.stickerImage ? message.text : ""
 
-                        // Our pictures uploading (#35): Signal reports no progress, so a
-                        // spinner until the message is sent.
-                        BusyIndicator {
+                        // Our pictures uploading (#35): a ring that fills as the core
+                        // reports bytes sent; it spins until the first report.
+                        UploadRing {
                             z: 2
                             anchors.centerIn: parent
-                            width: 44
-                            height: 44
-                            running: visible
                             visible: message.mine && message.status === "sending"
-                            Accessible.name: qsTr("Sending")
+                            progress: message.upload
                         }
 
                         // Time and ticks on the picture when there is nothing under it.
@@ -291,6 +291,8 @@ Item {
                                 mine: message.mine
                                 messageKey: message.key
                                 media: message.media
+                                // A file of ours uploading: a thin bar under it (#35).
+                                upload: message.mine && message.status === "sending" ? message.upload : -2
                                 width: fileColumn.width
                                 onSaveRequested: {
                                     if (message.media !== null)
