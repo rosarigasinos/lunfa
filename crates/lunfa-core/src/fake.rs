@@ -2106,6 +2106,12 @@ impl Backend for FakeBackend {
                 "an edited message can't be sent again",
             ));
         }
+        // We keep no copy of view-once media once it's sent (#38).
+        if m.extras.view_once {
+            return Err(BackendError::not_allowed(
+                "view-once media can't be sent again",
+            ));
+        }
         // The demo's retries always get through.
         match &mut m.extras.group_delivery {
             Some(delivery) if m.from_me && !delivery.failed.is_empty() => {
