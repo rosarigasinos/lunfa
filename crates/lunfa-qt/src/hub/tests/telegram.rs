@@ -81,6 +81,48 @@ fn a_choice_is_kept_and_shown_and_reopening_shows_it_again() {
 }
 
 #[test]
+fn bulk_choices_change_many_rows_and_leave_the_rest() {
+    let mut rig = Rig::demo();
+    staged(&mut rig);
+    let before = rows(&rig);
+    let is_group = |r: &serde_json::Value| r["kind"] == "Group" || r["kind"] == "Channel";
+    assert!(before.iter().any(is_group), "{before:?}");
+
+    rig.hub.bulk_telegram(String::from("accept_suggestions"));
+    rig.settle();
+    let after = rows(&rig);
+    for r in after.iter().filter(|r| r["suggestion"] != "") {
+        assert_eq!(r["to"], "signal", "{r}");
+        assert_eq!(r["target"], r["suggestion"], "{r}");
+    }
+
+    rig.hub.bulk_telegram(String::from("skip_groups"));
+    rig.settle();
+    let after = rows(&rig);
+    assert!(
+        after
+            .iter()
+            .filter(|r| is_group(r))
+            .all(|r| r["to"] == "skip")
+    );
+
+    rig.hub.bulk_telegram(String::from("skip_unmatched"));
+    rig.settle();
+    let after = rows(&rig);
+    assert!(after.iter().all(|r| r["to"] != "local"), "{after:?}");
+    assert!(
+        after.iter().any(|r| r["to"] == "signal"),
+        "matched chats are kept"
+    );
+
+    rig.hub.bulk_telegram(String::from("no_such_action"));
+    rig.settle();
+    assert_eq!(rows(&rig), after);
+    assert_eq!(rig.hub.last_error, "");
+    rig.finish();
+}
+
+#[test]
 fn a_gone_signal_chat_is_said_on_the_screen_not_the_error_bar() {
     let mut rig = Rig::demo();
     staged(&mut rig);

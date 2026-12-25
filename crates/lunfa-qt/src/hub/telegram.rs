@@ -123,6 +123,62 @@ pub(super) fn set_telegram_match(hub: &mut UiHub, key: String, to: String, chat:
         "skip" => TelegramChoice::Skip,
         _ => return,
     };
+    send_match(hub, account, batch, key, choice);
+}
+
+/// One choice for many rows at once: `action` is "skip_groups" (groups and channels are
+/// skipped), "skip_unmatched" (chats that would become read-only chats of their own are
+/// skipped) or "accept_suggestions" (every suggested Signal chat is taken, name matches
+/// too). Each changed row is one `SetTelegramMatch`, as if picked by hand.
+pub(super) fn bulk_telegram(hub: &mut UiHub, action: String) {
+    let (Some(account), Some(batch)) = (hub.telegram.account.clone(), hub.telegram.batch.clone())
+    else {
+        return;
+    };
+    let Some(changes) = bulk_choices(&hub.telegram.chats, &action) else {
+        tracing::warn!("unknown Telegram bulk action; nothing changed");
+        return;
+    };
+    for (key, choice) in changes {
+        send_match(hub, account.clone(), batch.clone(), key, choice);
+    }
+}
+
+/// The rows `action` changes, with their new choice; `None` for an unknown action.
+fn bulk_choices(chats: &[StagedChat], action: &str) -> Option<Vec<(String, TelegramChoice)>> {
+    let pick: fn(&StagedChat) -> Option<TelegramChoice> = match action {
+        "skip_groups" => |c| {
+            matches!(c.kind, TelegramChatKind::Group | TelegramChatKind::Channel)
+                .then_some(TelegramChoice::Skip)
+        },
+        "skip_unmatched" => |c| (c.choice == TelegramChoice::Local).then_some(TelegramChoice::Skip),
+        "accept_suggestions" => |c| {
+            c.suggestion
+                .clone()
+                .map(|chat| TelegramChoice::Signal { chat })
+        },
+        _ => return None,
+    };
+    Some(
+        chats
+            .iter()
+            .filter_map(|c| {
+                pick(c)
+                    .filter(|to| *to != c.choice)
+                    .map(|to| (c.key.clone(), to))
+            })
+            .collect(),
+    )
+}
+
+/// Asks core to put the staged chat `key` where `choice` says.
+fn send_match(
+    hub: &mut UiHub,
+    account: AccountId,
+    batch: String,
+    key: String,
+    choice: TelegramChoice,
+) {
     let request_id = hub.request_id();
     hub.pending.insert(request_id, Pending::TelegramMatch);
     hub.submit(Command::SetTelegramMatch {

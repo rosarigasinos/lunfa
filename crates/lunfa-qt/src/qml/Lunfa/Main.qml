@@ -308,6 +308,7 @@ ApplicationWindow {
                         telegramFolder.open()
                 }
                 onMatchChosen: (key, to, chat) => window.hub.setTelegramMatch(key, to, chat)
+                onBulkChosen: (action) => window.hub.bulkTelegram(action)
                 onDiscardRequested: window.hub.discardTelegram()
                 onImportRequested: window.hub.commitTelegram()
                 importDone: window.hub.telegramImportDone

@@ -1521,6 +1521,13 @@ impl UiHub {
         telegram::set_telegram_match(self, key, to, chat);
     }
 
+    /// One choice for many staged Telegram chats: "skip_groups", "skip_unmatched" or
+    /// "accept_suggestions" (hub/telegram.rs, `bulk_telegram`).
+    #[qslot]
+    fn bulk_telegram(&mut self, action: String) {
+        telegram::bulk_telegram(self, action);
+    }
+
     /// Drops the staged Telegram import.
     #[qslot]
     fn discard_telegram(&mut self) {
