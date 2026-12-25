@@ -497,3 +497,44 @@ async fn a_file_over_the_cap_keeps_its_real_size_and_counts_as_too_large() {
     );
     db.close().await;
 }
+
+#[tokio::test]
+async fn imported_messages_of_ours_never_accept_a_message_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let diego = ChatId::try_from(crate::fake::DEMO_REQUEST_CHAT).unwrap();
+    db.save_chat(&NewChat {
+        id: diego.clone(),
+        kind: ChatKind::Direct,
+        title: "Diego".into(),
+    })
+    .await
+    .unwrap();
+    // A message of ours, imported (Telegram), lands in the request somehow.
+    let me = RecipientId::try_from("me-aci").unwrap();
+    let mut tx = db.batch().await.unwrap();
+    let saved = tx
+        .save_imported(
+            &crate::db::NewMessage {
+                id: crate::chat::MessageId::try_from("tg:9000:9005:1").unwrap(),
+                chat: diego.clone(),
+                author: me,
+                from_me: true,
+                sent_at_ms: 1_600_000_000_000,
+                received_at_ms: 1_600_000_000_000,
+                body: Some("hola Diego".into()),
+                status: None,
+                attachments: Vec::new(),
+                extras: crate::db::NewExtras::default(),
+            },
+            "tg-1",
+            &[],
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(saved);
+    // Still a request: no receipts or typing go to Diego, and the request bar stays.
+    assert!(!db.has_sent_in(&diego).await.unwrap());
+    assert!(db.chat(&diego).await.unwrap().unwrap().request);
+}

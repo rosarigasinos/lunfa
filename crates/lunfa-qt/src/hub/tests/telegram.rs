@@ -239,3 +239,16 @@ fn imported_messages_offer_no_reply_react_or_delete() {
     assert_eq!(actions["delete"], false);
     rig.finish();
 }
+
+#[test]
+fn a_message_request_is_never_offered_as_a_target() {
+    let mut rig = Rig::demo();
+    staged(&mut rig);
+    let targets: Vec<serde_json::Value> = serde_json::from_str(&rig.hub.telegram_targets).unwrap();
+    assert!(!targets.is_empty());
+    assert!(
+        targets.iter().all(|t| t["chat"] != "chat-request-diego"),
+        "{targets:?}"
+    );
+    rig.finish();
+}
