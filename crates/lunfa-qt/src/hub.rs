@@ -109,6 +109,10 @@ enum Pending {
     },
     /// A voice note's bytes, to play.
     Voice(ThumbnailKey),
+    /// A video for the viewer (#237): its loopback URL.
+    OpenVideo,
+    /// Letting go of a video the viewer showed.
+    CloseVideo,
     /// The lock screen's passphrase, being checked (#44).
     Unlock,
     /// Turning the app lock on or off, or a new passphrase (#44).
@@ -129,6 +133,16 @@ enum Pending {
     TelegramMatch,
     /// Dropping the staged Telegram import.
     TelegramDiscard,
+    /// Saving the staged Telegram import into the history.
+    TelegramCommit,
+    /// Stopping that save.
+    TelegramCancel,
+    /// The saved Telegram imports, for Settings.
+    TelegramList,
+    /// Removing one saved Telegram import.
+    TelegramRemove,
+    /// Moving one chat of a saved Telegram import.
+    TelegramRematch,
 }
 
 /// Sets a member and emits its notify signal, only if the value changed.
@@ -165,6 +179,8 @@ mod startup;
 mod telegram;
 mod timer;
 mod typing;
+mod uploads;
+mod video;
 mod view_once;
 mod voice;
 
@@ -341,6 +357,12 @@ pub(crate) struct UiHub {
     telegram_chats: String,
     telegram_summary: String,
     telegram_targets: String,
+    telegram_import_done: i32,
+    /// The screen closed while an import was being saved: its end is told as a notice.
+    telegram_closed_while_importing: bool,
+    telegram_import_total: i32,
+    telegram_done_text: String,
+    telegram_imports: String,
     chat_scheduled_count: i32,
     chat_scheduled_attention: i32,
     picked_files: String,
@@ -367,6 +389,14 @@ pub(crate) struct UiHub {
     muted_mentions: bool,
     muted_replies: bool,
     viewer_open: bool,
+    /// The video viewer (#237): the video's loopback URL, or a problem to show.
+    video: video::Video,
+    video_open: bool,
+    video_source: String,
+    video_problem: String,
+    /// Our messages whose files are uploading (#35): how far, 0..1, by message.
+    uploads: uploads::Uploads,
+    upload_progress: String,
     /// The whole picture as a `data:` URL, once loaded.
     viewer_source: String,
     /// Its thumbnail, shown while the whole picture loads.
@@ -552,6 +582,11 @@ impl UiHub {
             telegram_chats: String::from("[]"),
             telegram_summary: String::new(),
             telegram_targets: String::from("[]"),
+            telegram_import_done: 0,
+            telegram_closed_while_importing: false,
+            telegram_import_total: 0,
+            telegram_done_text: String::new(),
+            telegram_imports: String::from("[]"),
             chat_scheduled_count: 0,
             chat_scheduled_attention: 0,
             picked_files: String::from("[]"),
@@ -573,6 +608,12 @@ impl UiHub {
             muted_mentions: prefs.muted_mentions,
             muted_replies: prefs.muted_replies,
             viewer_open: false,
+            video: video::Video::default(),
+            video_open: false,
+            video_source: String::new(),
+            video_problem: String::new(),
+            uploads: uploads::Uploads::default(),
+            upload_progress: String::from("{}"),
             viewer_source: String::new(),
             viewer_preview: String::new(),
             viewer_problem: String::new(),
@@ -864,6 +905,28 @@ impl UiHub {
         Member = telegram_targets,
         Notify = telegram_changed
     );
+    // Importing: messages saved so far and how many; done: what was imported.
+    qproperty!(
+        "telegramImportDone",
+        Member = telegram_import_done,
+        Notify = telegram_changed
+    );
+    qproperty!(
+        "telegramImportTotal",
+        Member = telegram_import_total,
+        Notify = telegram_changed
+    );
+    qproperty!(
+        "telegramDoneText",
+        Member = telegram_done_text,
+        Notify = telegram_changed
+    );
+    // Settings: the saved imports, [{batch, label}].
+    qproperty!(
+        "telegramImports",
+        Member = telegram_imports,
+        Notify = telegram_imports_changed
+    );
     qproperty!(
         "chatScheduled",
         Member = chat_scheduled,
@@ -1009,6 +1072,21 @@ impl UiHub {
         Member = muted_replies,
         Notify = muted_prefs_changed
     );
+    // The video viewer (#237): open over the window; the source is a loopback URL
+    // (hub/video.rs), the problem a sentence to show instead.
+    qproperty!("videoOpen", Member = video_open, Notify = video_changed);
+    qproperty!("videoSource", Member = video_source, Notify = video_changed);
+    qproperty!(
+        "videoProblem",
+        Member = video_problem,
+        Notify = video_changed
+    );
+    // Our files uploading (#35): `{"<message key>": 0..1}` for messages still sending.
+    qproperty!(
+        "uploadProgress",
+        Member = upload_progress,
+        Notify = uploads_changed
+    );
     // The picture viewer (#33): open over the window, showing one picture of the open chat.
     qproperty!("viewerOpen", Member = viewer_open, Notify = viewer_changed);
     qproperty!(
@@ -1139,6 +1217,8 @@ impl UiHub {
     #[qsignal]
     fn telegram_changed(&mut self);
     #[qsignal]
+    fn telegram_imports_changed(&mut self);
+    #[qsignal]
     fn picked_changed(&mut self);
     #[qsignal]
     fn search_changed(&mut self);
@@ -1178,6 +1258,10 @@ impl UiHub {
     fn muted_prefs_changed(&mut self);
     #[qsignal]
     fn viewer_changed(&mut self);
+    #[qsignal]
+    fn video_changed(&mut self);
+    #[qsignal]
+    fn uploads_changed(&mut self);
     #[qsignal]
     fn voice_changed(&mut self);
     #[qsignal]
@@ -1480,10 +1564,48 @@ impl UiHub {
         telegram::set_telegram_match(self, key, to, chat);
     }
 
+    /// One choice for many staged Telegram chats: "skip_groups", "skip_unmatched" or
+    /// "accept_suggestions" (hub/telegram.rs, `bulk_telegram`).
+    #[qslot]
+    fn bulk_telegram(&mut self, action: String) {
+        telegram::bulk_telegram(self, action);
+    }
+
     /// Drops the staged Telegram import.
     #[qslot]
     fn discard_telegram(&mut self) {
         telegram::discard_telegram(self);
+    }
+
+    /// Saves the staged Telegram import into the history.
+    #[qslot]
+    fn commit_telegram(&mut self) {
+        telegram::commit_telegram(self);
+    }
+
+    /// Stops saving the Telegram import: nothing of it is kept, and it stays staged.
+    #[qslot]
+    fn cancel_telegram(&mut self) {
+        telegram::cancel_telegram(self);
+    }
+
+    /// Asks for the saved Telegram imports (Settings).
+    #[qslot]
+    fn list_telegram_imports(&mut self) {
+        telegram::list_telegram_imports(self);
+    }
+
+    /// Moves the chat `key` of the saved import `batch`: `to` is "signal" (into
+    /// `chat`), "local" or "skip".
+    #[qslot]
+    fn rematch_telegram_chat(&mut self, batch: String, key: String, to: String, chat: String) {
+        telegram::rematch_telegram_chat(self, batch, key, to, chat);
+    }
+
+    /// Removes the saved Telegram import `batch` and every message it brought.
+    #[qslot]
+    fn remove_telegram_import(&mut self, batch: String) {
+        telegram::remove_telegram_import(self, batch);
     }
 
     /// The Telegram import screen closed; the staged import stays for next time.
@@ -1765,6 +1887,18 @@ impl UiHub {
     #[qslot]
     fn save_attachment(&mut self, message: String, attachment: String, file_url: String) {
         attachments::save_attachment(self, message, attachment, file_url);
+    }
+
+    /// Opens video `attachment` of message `message` (in the open chat) in the viewer.
+    #[qslot]
+    fn open_video(&mut self, message: String, attachment: String) {
+        video::open_video(self, message, attachment);
+    }
+
+    /// Closes the video viewer and stops serving its video.
+    #[qslot]
+    fn close_video(&mut self) {
+        video::close_video(self);
     }
 
     /// Closes the viewer and lets go of the whole picture.

@@ -139,6 +139,39 @@ fn files_wait_while_editing() {
 }
 
 #[test]
+fn an_upload_reports_how_far_it_is_until_the_message_is_sent() {
+    let mut rig = Rig::demo();
+    rig.hub.open_chat(String::from("chat-ana"));
+    rig.settle();
+    let (dir, a) = temp_file("plan.pdf", 2048);
+    rig.hub.add_files(a);
+    assert!(rig.hub.send_text(String::new()));
+    let seen = std::cell::RefCell::new(Vec::<f64>::new());
+    let progress = |hub: &UiHub| -> Option<f64> {
+        let map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&hub.upload_progress).unwrap();
+        assert!(map.len() <= 1, "{map:?}");
+        map.values().next().and_then(serde_json::Value::as_f64)
+    };
+    let got = rig.pump_until(Duration::from_secs(5), |hub| {
+        if let Some(f) = progress(hub) {
+            seen.borrow_mut().push(f);
+        }
+        !seen.borrow().is_empty() && hub.upload_progress == "{}"
+    });
+    assert!(got, "the message was sent: {:?}", seen.borrow());
+    let seen = seen.into_inner();
+    assert!(seen.iter().all(|f| (0.0..=1.0).contains(f)), "{seen:?}");
+    assert!(
+        seen.windows(2).all(|w| w[0] <= w[1]),
+        "never back: {seen:?}"
+    );
+    assert_eq!(rig.hub.upload_progress, "{}", "gone once sent");
+    let _ = std::fs::remove_dir_all(dir);
+    rig.finish();
+}
+
+#[test]
 fn one_photo_can_go_view_once_without_a_caption() {
     let mut rig = Rig::demo();
     rig.hub.open_chat(String::from("chat-ana"));

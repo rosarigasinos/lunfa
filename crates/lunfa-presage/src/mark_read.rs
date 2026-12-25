@@ -181,11 +181,14 @@ pub(crate) async fn mark_read_in_db(
     chat: &ChatId,
     up_to: &MessageId,
 ) -> Result<(Vec<(ServiceId, u64)>, Option<ChatSummary>), BackendError> {
-    // Not found unless the message is in this chat.
-    Box::pin(db.messages(chat, Some(up_to), 1))
+    // Not found unless the message is in this chat. Its time is the saved one: an
+    // imported message's id (#81) doesn't hold it.
+    let time = db
+        .message(up_to)
         .await
-        .map_err(read_failed)?;
-    let time = convert::message_time(up_to)
+        .map_err(read_failed)?
+        .filter(|m| m.chat == *chat)
+        .map(|m| m.sent_at_ms)
         .ok_or_else(|| BackendError::not_found(format!("no message {up_to}")))?;
     let before = marks.raise(chat, time).await?;
     db.mark_read(chat, time)
