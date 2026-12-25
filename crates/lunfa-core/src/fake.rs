@@ -35,14 +35,15 @@ use crate::api::{
     AccountSummary, ConnectionState, DELETE_WINDOW_MS, EDIT_WINDOW_MS, HistoryImport,
 };
 use crate::backend::{
-    AttachmentBytes, Backend, BackendError, CatchUp, ChatResponse, MessagePage, NewerPage,
-    OutgoingFile, ReadReceipts, Update,
+    AttachmentBytes, Backend, BackendError, CatchUp, ChatResponse, ImportedChat, MessagePage,
+    NewerPage, OutgoingFile, ReadReceipts, Update,
 };
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant, ChatId, ChatKind,
     ChatSummary, Mention, Message, MessageExtras, MessageId, MessageKind, MessageStatus, Quote,
     Reaction, ScheduleId,
 };
+use crate::db::RemovedImport;
 use crate::ids::AccountId;
 use crate::schedule::{ScheduleState, ScheduledSend};
 use crate::search::{
@@ -230,6 +231,17 @@ pub struct FakeBackend {
     receipts_off: bool,
     /// Each account's read-receipt list (#85).
     receipt_people: RefCell<BTreeMap<AccountId, std::collections::BTreeSet<ChatId>>>,
+    /// Telegram imports (#81): each batch's messages, and the chats it made.
+    imported: RefCell<Vec<FakeImport>>,
+}
+
+/// What one demo Telegram import added (#81).
+#[derive(Debug, Clone)]
+struct FakeImport {
+    account: AccountId,
+    batch: String,
+    messages: Vec<MessageId>,
+    made: Vec<ChatId>,
 }
 
 /// How a [`FakeBackend`] catches up at startup.
@@ -1780,6 +1792,87 @@ impl Backend for FakeBackend {
         })
     }
 
+    async fn add_imported(
+        &self,
+        account: &AccountId,
+        batch: &str,
+        chats: Vec<ImportedChat>,
+    ) -> Result<(), BackendError> {
+        self.check_account(account)?;
+        let mut import = FakeImport {
+            account: account.clone(),
+            batch: batch.to_owned(),
+            messages: Vec::new(),
+            made: Vec::new(),
+        };
+        let mut all = self.chats.borrow_mut();
+        for ImportedChat { chat, messages } in chats {
+            let found = all
+                .iter()
+                .position(|c| &c.account == account && c.summary.id == chat.id);
+            let index = if let Some(index) = found {
+                index
+            } else {
+                import.made.push(chat.id.clone());
+                all.push(FakeChat {
+                    account: account.clone(),
+                    summary: chat,
+                    messages: Vec::new(),
+                    people: Vec::new(),
+                });
+                all.len() - 1
+            };
+            let Some(target) = all.get_mut(index) else {
+                continue;
+            };
+            for message in messages {
+                if target.messages.iter().any(|m| m.id == message.id) {
+                    continue;
+                }
+                import.messages.push(message.id.clone());
+                target.messages.push(message);
+            }
+            target.messages.sort_by_key(|m| m.sent_at_ms);
+            refresh_row(target);
+        }
+        self.imported.borrow_mut().push(import);
+        Ok(())
+    }
+
+    async fn remove_imported(
+        &self,
+        account: &AccountId,
+        batch: &str,
+    ) -> Result<RemovedImport, BackendError> {
+        self.check_account(account)?;
+        let mut imports = self.imported.borrow_mut();
+        let Some(index) = imports
+            .iter()
+            .position(|i| &i.account == account && i.batch == batch)
+        else {
+            return Ok(RemovedImport::default());
+        };
+        let import = imports.remove(index);
+        let mut removed = RemovedImport::default();
+        let mut all = self.chats.borrow_mut();
+        for chat in all.iter_mut().filter(|c| &c.account == account) {
+            let before = chat.messages.len();
+            chat.messages.retain(|m| !import.messages.contains(&m.id));
+            let gone = before - chat.messages.len();
+            if gone > 0 {
+                removed.messages += u64::try_from(gone).unwrap_or(u64::MAX);
+                if import.made.contains(&chat.summary.id) && chat.messages.is_empty() {
+                    removed.removed.push(chat.summary.id.clone());
+                } else {
+                    refresh_row(chat);
+                    removed.changed.push(chat.summary.id.clone());
+                }
+            }
+        }
+        all.retain(|c| !(&c.account == account && removed.removed.contains(&c.summary.id)));
+        Ok(removed)
+    }
+
     /// The demo's Sofía has the number of the demo Telegram export's Sofía (#81).
     async fn contact_phones(
         &self,
@@ -2118,6 +2211,16 @@ const LIVE_LINES: &[&str] = &[
 const REACTION_EMOJI: &[&str] = &["❤️", "😂", "👍", "🔥"];
 const REPLY_LINES: &[&str] = &["Dale 👍", "jaja sí", "Ahí te contesto", "Buenísimo", "Ok!"];
 
+/// A demo chat's row after its messages changed: its newest message and time.
+fn refresh_row(chat: &mut FakeChat) {
+    if let Some(last) = chat.messages.last() {
+        chat.summary.last_message_preview = Some(last.text.clone());
+        chat.summary.last_activity_ms = last.sent_at_ms;
+    } else {
+        chat.summary.last_message_preview = None;
+    }
+}
+
 pub(crate) fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
     ChatSummary {
         id: ChatId::new_unchecked(id),
@@ -2132,6 +2235,7 @@ pub(crate) fn summary(id: &str, kind: ChatKind, title: &str) -> ChatSummary {
         request: false,
         blocked: false,
         expire_timer_s: None,
+        local_only: false,
     }
 }
 

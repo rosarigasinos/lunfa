@@ -6,10 +6,19 @@
 
 use crate::api::{AccountSummary, ConnectionState, HistoryImport};
 use crate::chat::{AttachmentId, AttachmentVariant, ChatId, ChatSummary, Message, MessageId};
-use crate::db::{AppDb, DbKey};
+use crate::db::{AppDb, DbKey, RemovedImport};
 use crate::ids::AccountId;
 use crate::search::{SearchRequest, SearchResults};
 use crate::server::Server;
+
+/// A chat's imported history (#81), for [`Backend::add_imported`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedChat {
+    /// Its row: a Signal chat's as it is, or a new Lunfa-only chat's.
+    pub chat: ChatSummary,
+    /// Its imported messages, oldest first.
+    pub messages: Vec<Message>,
+}
 
 /// How we answer a chat ([`Backend::respond_to_chat`]), as Signal's message request
 /// responses do.
@@ -491,6 +500,41 @@ pub trait Backend {
         let _ = request;
         Err(BackendError::unsupported(
             "search needs the app databases, which this run hasn't opened",
+        ))
+    }
+
+    /// Adds a Telegram import's chats and messages (#81), for a backend without app
+    /// databases (the demo). A running core with databases saves imports itself and
+    /// never calls this.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::Unsupported`] by default.
+    async fn add_imported(
+        &self,
+        account: &AccountId,
+        batch: &str,
+        chats: Vec<ImportedChat>,
+    ) -> Result<(), BackendError> {
+        let _ = (account, batch, chats);
+        Err(BackendError::unsupported(
+            "saving an import needs the app databases, which this run hasn't opened",
+        ))
+    }
+
+    /// Removes what [`Backend::add_imported`] added for `batch`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::Unsupported`] by default.
+    async fn remove_imported(
+        &self,
+        account: &AccountId,
+        batch: &str,
+    ) -> Result<RemovedImport, BackendError> {
+        let _ = (account, batch);
+        Err(BackendError::unsupported(
+            "removing an import needs the app databases, which this run hasn't opened",
         ))
     }
 

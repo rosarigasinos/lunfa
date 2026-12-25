@@ -85,6 +85,9 @@ proptest! {
                     CommandKind::StageTelegramImport,
                     CommandKind::GetTelegramStaged,
                     CommandKind::SetTelegramMatch,
+                    CommandKind::CommitTelegramImport,
+                    CommandKind::ListTelegramImports,
+                    CommandKind::RemoveTelegramImport,
                     CommandKind::DiscardTelegramImport,
                 ]
                 .contains(&kind)

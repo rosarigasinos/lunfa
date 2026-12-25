@@ -260,6 +260,14 @@ impl PresageBackend {
         attachment: &AttachmentId,
         stored: &StoredAttachment,
     ) -> Result<Rc<[u8]>, BackendError> {
+        // An imported photo or file (#81) is kept in the database itself.
+        if let Some(bytes) = db
+            .attachment_data(message, attachment)
+            .await
+            .map_err(read_failed)?
+        {
+            return Ok(Rc::from(bytes));
+        }
         let pointer = stored
             .pointer
             .as_deref()
