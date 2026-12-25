@@ -166,10 +166,7 @@ fn extras_json(message: &Message) -> String {
     if let Some(delivery) = extras
         .group_delivery
         .as_ref()
-        // View-once media can't be sent again: no Retry for it.
-        .filter(|d| {
-            message.from_me && !extras.deleted && !extras.view_once && !d.failed.is_empty()
-        })
+        .filter(|d| message.from_me && !extras.deleted && !d.failed.is_empty())
     {
         let names: Vec<&str> = delivery.failed.iter().map(|m| m.name.as_str()).collect();
         out.insert(
@@ -178,6 +175,8 @@ fn extras_json(message: &Message) -> String {
                 "missed": format::names_list(&names),
                 "sent": delivery.sent,
                 "total": delivery.total,
+                // View-once media can't be sent again: who it missed, but no Retry.
+                "retry": !extras.view_once,
             }),
         );
     }

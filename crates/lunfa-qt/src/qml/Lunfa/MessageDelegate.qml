@@ -430,11 +430,13 @@ Item {
                                 : qsTr("Didn't reach %1").arg(deliveryRow.delivery.missed)
                             color: Theme.dangerMine
                             font.pixelSize: Theme.fontSmall
-                            width: Math.min(implicitWidth, message.maxBubble - 2 * Theme.bubblePadding - retryText.implicitWidth - 6)
+                            width: Math.min(implicitWidth, message.maxBubble - 2 * Theme.bubblePadding
+                                            - (retryText.visible ? retryText.implicitWidth + 6 : 0))
                             elide: Text.ElideRight
                         }
                         Text {
                             id: retryText
+                            visible: deliveryRow.delivery !== null && deliveryRow.delivery.retry !== false
                             text: qsTr("Retry")
                             color: Theme.accentMine
                             font.pixelSize: Theme.fontSmall
