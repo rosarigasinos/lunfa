@@ -412,6 +412,12 @@ impl PresageBackend {
                 "an edited message can't be sent again",
             ));
         }
+        // We keep no copy of view-once media once it's sent (#38).
+        if stored.extras.view_once {
+            return Err(BackendError::not_allowed(
+                "view-once media can't be sent again",
+            ));
+        }
         let sent = live
             .store()
             .message(&Chat::Group(key).thread(live.me), stored.sent_at_ms)
@@ -604,14 +610,14 @@ async fn hand_over(
 
 /// A text's @mentions three ways (#255): for the wire, for the app database (by
 /// person), and for the answer (by name).
-struct Tagged {
-    ranges: Vec<BodyRange>,
-    raw: Vec<RawMention>,
-    shown: Vec<Mention>,
+pub(crate) struct Tagged {
+    pub(crate) ranges: Vec<BodyRange>,
+    pub(crate) raw: Vec<RawMention>,
+    pub(crate) shown: Vec<Mention>,
 }
 
 /// Reads `mentions` for a text in `chat`. Only groups take them, as in Signal.
-async fn tagged(
+pub(crate) async fn tagged(
     live: &Handle,
     chat: &Chat,
     mentions: &[OutgoingMention],

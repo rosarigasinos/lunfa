@@ -671,6 +671,28 @@ pub trait Backend {
         ))
     }
 
+    /// Edits one of our texts with @mentions in it (#255), as
+    /// [`Backend::edit_text`]. The core has checked the ranges. The default answers
+    /// `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::edit_text`]; [`BackendErrorKind::NotAllowed`] for a mention of
+    /// someone not in the group.
+    async fn edit_with_mentions(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        text: &str,
+        mentions: &[crate::chat::OutgoingMention],
+    ) -> Result<Message, BackendError> {
+        let _ = (account, chat, message, text, mentions);
+        Err(BackendError::unsupported(
+            "this backend can't edit messages with mentions yet",
+        ))
+    }
+
     /// Keeps `text` as the chat's unsent draft on this device, or clears it with `None`.
     /// Rows of the chat carry it from then on ([`ChatSummary::draft`]). The core has
     /// already checked the length. The default answers `unsupported`.

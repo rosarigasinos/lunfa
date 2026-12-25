@@ -151,6 +151,22 @@ fn we_send_view_once_media_we_cannot_open() {
         },
     );
     assert_eq!(code(&opened), ErrorCode::NotFound, "ours can't be opened");
+    // Our copy is gone once sent, so it can't go again to anyone it missed.
+    let retry = run(
+        &rt,
+        &backend,
+        Command::RetrySend {
+            request_id: RequestId(6),
+            account: account(),
+            chat: ana.clone(),
+            message: message.id.clone(),
+        },
+    );
+    assert!(
+        matches!(&retry, Event::Error { code: ErrorCode::NotAllowed, message, .. }
+            if message.contains("view-once")),
+        "{retry:?}"
+    );
 
     // Only one photo or video, with no caption.
     let notes = dir.path().join("notes.txt").display().to_string();

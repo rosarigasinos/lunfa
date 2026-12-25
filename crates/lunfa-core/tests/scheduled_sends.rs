@@ -679,6 +679,7 @@ fn an_imported_message_cannot_be_edited() {
         chat: chat(),
         message: lunfa_core::MessageId::try_from("tg:_:9001:3").unwrap(),
         text: "otra cosa".into(),
+        mentions: Vec::new(),
     };
     let answer = rt.block_on(dispatch(
         &FakeBackend::demo_static(),
