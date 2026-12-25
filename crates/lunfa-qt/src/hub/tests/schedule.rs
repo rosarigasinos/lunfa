@@ -159,11 +159,9 @@ fn a_missed_schedule_is_reported_once_and_marked() {
 #[test]
 fn picked_files_are_scheduled_with_an_empty_caption_and_listed() {
     let mut rig = open_ana();
-    let dir = std::env::temp_dir().join(format!("lunfa-schedule-files-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("plan.pdf");
-    std::fs::write(&path, vec![7u8; 2048]).unwrap();
-    rig.hub.add_files(format!("file://{}", path.display()));
+    // A file URL as the file dialog gives it, on Windows too (`file:///C:/...`).
+    let (dir, url) = super::files::temp_file("plan.pdf", 2048);
+    rig.hub.add_files(url);
     assert!(
         rig.hub
             .schedule_send(String::new(), "2099-01-01".into(), 20, 0),
@@ -195,11 +193,8 @@ fn picked_files_are_scheduled_with_an_empty_caption_and_listed() {
 #[test]
 fn a_view_once_photo_is_not_scheduled() {
     let mut rig = open_ana();
-    let dir = std::env::temp_dir().join(format!("lunfa-schedule-once-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("beach.jpg");
-    std::fs::write(&path, vec![7u8; 2048]).unwrap();
-    rig.hub.add_files(format!("file://{}", path.display()));
+    let (dir, url) = super::files::temp_file("beach.jpg", 2048);
+    rig.hub.add_files(url);
     rig.hub.set_view_once(true);
     assert!(
         rig.hub.picked_once,
