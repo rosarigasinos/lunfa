@@ -5,6 +5,8 @@
 // Reads the hub's `accountList` (hub.rs, sync_accounts): [{id, label, menuText, initials,
 // unread, current, problem}]. Ctrl+Shift+1..9 picks an account by its place.
 //
+// The "+" under them links one more account (the link dialog, #213).
+//
 // An account that didn't open at startup (`problem` says why) is greyed out with a red
 // mark; a click on it tries it again instead of showing its (empty) chats.
 import QtQuick
@@ -17,6 +19,8 @@ Rectangle {
     property var accounts: []
 
     signal accountPicked(string accountId)
+    // The "+" under the accounts: link another one.
+    signal addRequested()
     // An account that didn't open was clicked: try opening it again.
     signal retryRequested()
     function choose(entry) {
@@ -147,6 +151,52 @@ Rectangle {
                     onActivated: rail.choose(entry.modelData)
                 }
             }
+        }
+
+        // Link another account.
+        Item {
+            id: add
+            width: 44
+            height: 44
+
+            activeFocusOnTab: true
+            Keys.onReturnPressed: rail.addRequested()
+            Keys.onEnterPressed: rail.addRequested()
+            Keys.onSpacePressed: rail.addRequested()
+            Accessible.role: Accessible.Button
+            Accessible.name: qsTr("Add account")
+            Accessible.onPressAction: rail.addRequested()
+
+            FocusRing { ringRadius: 22 }
+
+            Rectangle {
+                anchors.centerIn: parent
+                width: 40
+                height: 40
+                radius: 20
+                color: addArea.containsMouse ? Theme.hover : "transparent"
+                border.color: Theme.divider
+                border.width: 1
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "+"
+                    color: Theme.secondary
+                    font.pixelSize: 22
+                }
+            }
+
+            MouseArea {
+                id: addArea
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: rail.addRequested()
+            }
+
+            ToolTip.visible: addArea.containsMouse
+            ToolTip.delay: 400
+            ToolTip.text: qsTr("Add account")
         }
     }
 }

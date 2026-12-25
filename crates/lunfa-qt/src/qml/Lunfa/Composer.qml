@@ -405,8 +405,12 @@ Rectangle {
 
         Menu {
             id: sendMenu
+            // A view-once photo can't wait for later (hub/schedule.rs says why): say so
+            // here, before a time is picked for nothing.
             MenuItem {
-                text: qsTr("Schedule message…")
+                text: composer.pickedOnce ? qsTr("Schedule message… (not with view-once)")
+                                          : qsTr("Schedule message…")
+                enabled: !composer.pickedOnce
                 onTriggered: composer.scheduleRequested(field.text)
             }
         }

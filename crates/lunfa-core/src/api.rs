@@ -607,6 +607,35 @@ pub enum Command {
         /// A thumbnail (images only) or the whole file.
         variant: AttachmentVariant,
     },
+    /// Play a video attachment in the app (#237). The answer is [`Event::VideoReady`]
+    /// with a `http://127.0.0.1` URL for the player: the core serves the decrypted video
+    /// from memory on a loopback port, under a random token, with byte ranges for
+    /// seeking. Nothing touches the disk. It fetches the video first if needed (its state
+    /// is pushed as for [`Command::LoadAttachment`]). Up to
+    /// [`VIDEO_MAX_BYTES`](crate::chat::VIDEO_MAX_BYTES); a non-video answers
+    /// `unsupported`, a fourth open video `busy`, and the app locked `not_allowed`. Send
+    /// [`Command::CloseVideo`] when the player closes; the core also forgets every video
+    /// when it stops or the app locks.
+    OpenVideo {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// The message the video belongs to.
+        message: MessageId,
+        /// Which of its attachments.
+        attachment: AttachmentId,
+    },
+    /// Stop serving a video [`Command::OpenVideo`] opened, freeing its memory. An unknown
+    /// URL is fine (already closed). The answer is [`Event::VideoClosed`].
+    CloseVideo {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The URL [`Event::VideoReady`] gave.
+        url: String,
+    },
     /// Open someone's view-once photo or video (#38), once. The answer is
     /// [`Event::ViewOnceOpened`] with the bytes, fetched first if need be. Then it is gone
     /// from this device: the message is pushed as [`Event::MessageUpdated`], `viewed`,
@@ -734,6 +763,8 @@ pub const SEND_FILE_MAX_BYTES: u64 = 100 * 1024 * 1024;
 /// The most bytes one [`Command::SendFiles`] sends in all. The files are held in memory
 /// until they are uploaded, so this keeps one send from taking gigabytes.
 pub const SEND_FILES_TOTAL_MAX_BYTES: u64 = 300 * 1024 * 1024;
+/// The most often [`Event::UploadProgress`] is pushed for one message, in ms.
+pub const UPLOAD_PROGRESS_EVERY_MS: u64 = 250;
 /// How often [`Command::SetTyping`] repeats Signal's "started" while we keep typing.
 pub const TYPING_REFRESH_MS: u64 = 10_000;
 /// How long an [`Event::Typing`] with `typing: true` lasts without a refresh; then the
@@ -826,6 +857,8 @@ impl Command {
             | Self::SetDraft { request_id, .. }
             | Self::SetScrollAnchor { request_id, .. }
             | Self::LoadAttachment { request_id, .. }
+            | Self::OpenVideo { request_id, .. }
+            | Self::CloseVideo { request_id, .. }
             | Self::OpenViewOnce { request_id, .. }
             | Self::StageTelegramImport { request_id, .. }
             | Self::GetTelegramStaged { request_id, .. }
@@ -1325,6 +1358,30 @@ pub enum Event {
         /// encoding.
         data: String,
     },
+    /// Answer to [`Command::OpenVideo`]: where the player reads the video.
+    VideoReady {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// From the command.
+        message: MessageId,
+        /// From the command.
+        attachment: AttachmentId,
+        /// `http://127.0.0.1:<port>/<token>`, valid until [`Command::CloseVideo`].
+        url: String,
+        /// The video's MIME type.
+        content_type: String,
+        /// Its size in bytes.
+        size_bytes: u64,
+    },
+    /// Answer to [`Command::CloseVideo`].
+    VideoClosed {
+        /// From the command.
+        request_id: RequestId,
+    },
     /// Answer to [`Command::OpenViewOnce`]: the photo or video, this once. Keep it in
     /// memory only while it shows.
     ViewOnceOpened {
@@ -1393,6 +1450,24 @@ pub enum Event {
         /// Typing now, or stopped.
         typing: bool,
     },
+    /// Pushed: how far the upload of a message's files has gone (#35), at most every
+    /// [`UPLOAD_PROGRESS_EVERY_MS`] and once at the end, while the message is `sending`.
+    /// Counts the message's files together, encrypted and padded, so `total_bytes` is a
+    /// little more than their sizes and can grow a little as each file's upload starts.
+    /// The last one has `sent_bytes == total_bytes`; the message's own update follows
+    /// when it is sent. A failed upload just stops.
+    UploadProgress {
+        /// Whose message.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// Which message.
+        message: MessageId,
+        /// Bytes handed to the network so far.
+        sent_bytes: u64,
+        /// Bytes to send in all.
+        total_bytes: u64,
+    },
     /// Pushed: a chat-list row changed (new message, unread count, title).
     ChatUpdated {
         /// Whose chat.
@@ -1442,6 +1517,8 @@ impl Event {
             | Self::MarkedRead { request_id, .. }
             | Self::ChatStateSaved { request_id, .. }
             | Self::AttachmentData { request_id, .. }
+            | Self::VideoReady { request_id, .. }
+            | Self::VideoClosed { request_id, .. }
             | Self::ViewOnceOpened { request_id, .. }
             | Self::TelegramStaged { request_id, .. }
             | Self::TelegramMatchSet { request_id, .. }
@@ -1460,6 +1537,7 @@ impl Event {
             | Self::MessageRemoved { .. }
             | Self::ChatRemoved { .. }
             | Self::Typing { .. }
+            | Self::UploadProgress { .. }
             | Self::ScheduledSent { .. }
             | Self::ScheduledUpdated { .. }
             | Self::ChatUpdated { .. }
@@ -1840,6 +1918,14 @@ impl CommandKind {
                 "Load an attachment's thumbnail or whole file, in memory (base64).",
                 EventKind::AttachmentData,
             ),
+            Self::OpenVideo => (
+                "Serve a video attachment to the player on a loopback URL, from memory.",
+                EventKind::VideoReady,
+            ),
+            Self::CloseVideo => (
+                "Stop serving a video opened with open_video.",
+                EventKind::VideoClosed,
+            ),
             Self::OpenViewOnce => (
                 "Open a view-once photo or video, once (base64); then it is gone.",
                 EventKind::ViewOnceOpened,
@@ -2092,6 +2178,17 @@ impl CommandKind {
                 message: MessageId::new_unchecked(crate::fake::DEMO_ATTACHMENT_MESSAGE),
                 attachment: AttachmentId::new_unchecked(crate::fake::DEMO_ATTACHMENT),
                 variant: AttachmentVariant::Thumbnail,
+            },
+            Self::OpenVideo => Command::OpenVideo {
+                request_id,
+                account: example_account(),
+                chat: ChatId::new_unchecked(crate::fake::DEMO_ATTACHMENT_CHAT),
+                message: MessageId::new_unchecked(crate::fake::DEMO_VIDEO_MESSAGE),
+                attachment: AttachmentId::new_unchecked(crate::fake::DEMO_VIDEO_ATTACHMENT),
+            },
+            Self::CloseVideo => Command::CloseVideo {
+                request_id,
+                url: "http://127.0.0.1:1/v/0".to_owned(),
             },
             Self::OpenViewOnce => Command::OpenViewOnce {
                 request_id,
