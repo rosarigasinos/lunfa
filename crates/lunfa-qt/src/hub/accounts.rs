@@ -70,6 +70,7 @@ impl UiHub {
         self.sync_uploads();
         self.close_viewer();
         video::close_video(self);
+        find::close_find(self);
         self.stop_voice();
         self.account_connection = None;
         self.notifications

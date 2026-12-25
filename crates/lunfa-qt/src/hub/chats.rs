@@ -14,6 +14,7 @@ pub(super) fn open_chat(hub: &mut UiHub, chat_id: String) {
         hub.recent.opened(&chat);
     }
     hub.save_chat_state();
+    find::close_find(hub);
     let (draft, cursor) = hub.drafts.get(&chat).cloned().unwrap_or_default();
     hub.restore_scroll = hub.scroll_anchors.get(&chat).cloned();
     let summary = hub.chats.get(&chat);
@@ -55,6 +56,7 @@ pub(super) fn close_chat(hub: &mut UiHub) {
         return;
     }
     hub.stop_voice();
+    find::close_find(hub);
     let ops = hub.timeline.open(None, false, 0);
     hub.jump_returns.clear();
     hub.sync_jump_back();

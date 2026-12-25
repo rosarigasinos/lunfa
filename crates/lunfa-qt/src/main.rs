@@ -93,6 +93,10 @@ struct Args {
     /// fail unless its chats show (`cargo smoke`, #87).
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_telegram: bool,
+    /// With --screenshot: find "lago" in the open chat, step to the second hit, and fail
+    /// unless the bar counts it (`cargo smoke`, #42).
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_find: bool,
     /// With --screenshot: open the settings screen, waiting for new keys for search
     /// (`cargo smoke`). Changes nothing.
     #[arg(long, requires = "screenshot", hide = true)]
@@ -522,6 +526,7 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
         .or_else(|| text(&args.screenshot_open_picture, "open-picture"))
         .or_else(|| text(&args.screenshot_video, "video"))
         .or_else(|| flag(args.screenshot_telegram, "telegram"))
+        .or_else(|| flag(args.screenshot_find, "find"))
         .unwrap_or(("", ""))
 }
 
@@ -613,6 +618,7 @@ mod tests {
         assert_eq!(mode(&["--screenshot-compose"]), m("compose", ""));
         assert_eq!(mode(&["--screenshot-shortcuts"]), m("shortcuts", ""));
         assert_eq!(mode(&["--screenshot-telegram"]), m("telegram", ""));
+        assert_eq!(mode(&["--screenshot-find"]), m("find", ""));
         assert_eq!(
             mode(&["--demo-fail-sends", "--screenshot-failed-send", "hi"]),
             m("failed-send", "hi")

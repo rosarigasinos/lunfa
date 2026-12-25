@@ -581,6 +581,8 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("edit-jump", DEMO_KINDS_CHAT, "1500", &["--screenshot-edit-jump"]),
     // A send that fails: the error shows and covers no message, at the smallest and a large window size (#60).
     ("failed-send", DEMO_SMOKE_CHAT, "1500", &["--demo-fail-sends", "--screenshot-failed-send", FAILED_SEND_TEXT]),
+    // Find in this chat: the bar counts the hits and steps to the second (#42).
+    ("find", DEMO_SMOKE_CHAT, "1500", &["--screenshot-find"]),
     // The history import banner, held in one state (#31).
     ("history-downloading", DEMO_SMOKE_CHAT, "1500", &["--preview-history", "downloading"]),
     ("history-failed", DEMO_SMOKE_CHAT, "1500", &["--preview-history", "failed"]),

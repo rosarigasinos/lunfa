@@ -152,6 +152,14 @@ ApplicationWindow {
                 typing: window.hub.currentChatTyping
                 unreadBadge: window.hub.currentChatBadge
                 muted: window.hub.currentChatMuted
+                findKeys: window.keysFor("find_in_chat").join(", ")
+                findState: window.hub.findState
+                findPosition: window.hub.findPosition
+                findOlder: window.hub.findOlder
+                findNewer: window.hub.findNewer
+                onFindRequested: (query) => window.hub.findInChat(query)
+                onFindStepped: (older) => window.hub.findStep(older)
+                onFindClosed: window.hub.closeFind()
                 timer: window.hub.currentChatTimer
                 timerText: window.hub.currentChatTimerText
                 timerChoices: window.hub.timerChoices()
@@ -482,6 +490,11 @@ ApplicationWindow {
         onActivated: chatList.startSearch("")
     }
     Shortcut {
+        enabled: window.unlocked && window.hub.currentChatId.length > 0
+        sequences: window.keysFor("find_in_chat")
+        onActivated: conversation.openFind()
+    }
+    Shortcut {
         enabled: window.unlocked
         sequences: window.keysFor("recent_chat")
         onActivated: window.hub.walkRecentChats(false)
@@ -521,7 +534,7 @@ ApplicationWindow {
                     window.hub.closeVideo()
             } else if (viewer.open)
                 window.hub.closeViewer()
-            else if (!conversation.closeError() && !conversation.cancelEdit() && !conversation.cancelReply()
+            else if (!conversation.closeError() && !conversation.closeFind() && !conversation.cancelEdit() && !conversation.cancelReply()
                      && !chatList.clearSearch())
                 window.hub.closeChat()
         }

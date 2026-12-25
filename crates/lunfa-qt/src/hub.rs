@@ -46,6 +46,8 @@ enum Pending {
     Ping(Instant),
     /// A message search (#42); only the latest one's answer counts.
     Search,
+    /// Find in the open chat (#42); only the latest one's answer counts.
+    Find,
     ListChats,
     /// Changing the open chat's disappearing-message timer (#38).
     ChatTimer,
@@ -168,6 +170,7 @@ mod attachments;
 mod chats;
 mod events;
 mod files;
+mod find;
 mod link;
 mod lock;
 mod messages;
@@ -278,6 +281,11 @@ pub(crate) struct UiHub {
     search_hits: String,
     search_state: String,
     search_more: bool,
+    find: find::Find,
+    find_state: String,
+    find_position: String,
+    find_older: bool,
+    find_newer: bool,
     /// A search hit was opened in another chat: jump to it once the chat has loaded.
     open_at: Option<(ChatId, MessageId)>,
     /// The picked photo or video goes as view-once media (#38).
@@ -522,6 +530,11 @@ impl UiHub {
             search_hits: String::from("[]"),
             search_state: String::new(),
             search_more: false,
+            find: find::Find::default(),
+            find_state: String::new(),
+            find_position: String::new(),
+            find_older: false,
+            find_newer: false,
             open_at: None,
             picked_once: false,
             picked_once_allowed: false,
@@ -955,6 +968,17 @@ impl UiHub {
     );
     qproperty!("searchMore", Member = search_more, Notify = search_changed);
 
+    // Find in this chat (#42): the state ("", "searching", "none", "found"), "3 of 12",
+    // and whether there's an older and a newer hit to step to.
+    qproperty!("findState", Member = find_state, Notify = find_changed);
+    qproperty!(
+        "findPosition",
+        Member = find_position,
+        Notify = find_changed
+    );
+    qproperty!("findOlder", Member = find_older, Notify = find_changed);
+    qproperty!("findNewer", Member = find_newer, Notify = find_changed);
+
     // The files picked for the next send, as JSON: [{name, size}] (#35).
     qproperty!(
         "pickedFiles",
@@ -1224,6 +1248,8 @@ impl UiHub {
     fn picked_changed(&mut self);
     #[qsignal]
     fn search_changed(&mut self);
+    #[qsignal]
+    fn find_changed(&mut self);
     #[qsignal]
     fn receipts_changed(&mut self);
     #[qsignal]
@@ -1690,6 +1716,24 @@ impl UiHub {
     #[qslot]
     fn open_search_hit(&mut self, index: i32) {
         search::open_search_hit(self, index);
+    }
+
+    /// Finds `query` in the open chat (debounced in QML) and shows the newest hit (#42).
+    #[qslot]
+    fn find_in_chat(&mut self, query: String) {
+        find::find_in_chat(self, query);
+    }
+
+    /// Steps to the next older hit (`older`), or back to a newer one.
+    #[qslot]
+    fn find_step(&mut self, older: bool) {
+        find::find_step(self, older);
+    }
+
+    /// The find bar closed.
+    #[qslot]
+    fn close_find(&mut self) {
+        find::close_find(self);
     }
 
     /// The ① switch on a picked photo or video: send it as view-once media (#38).
