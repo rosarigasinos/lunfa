@@ -570,7 +570,10 @@ pub(crate) mod tests {
         assert_eq!(files[2]["note"], "");
         assert_eq!(left_out_note(0), "Not imported");
         let plain: serde_json::Value = serde_json::from_str(&describe(&all)).unwrap();
-        assert_eq!(plain["album"]["tiles"][0]["state"], "failed", "Signal's own stay failed");
+        assert_eq!(
+            plain["album"]["tiles"][0]["state"], "failed",
+            "Signal's own stay failed"
+        );
     }
 
     pub(crate) fn picture(id: &str, w: Option<u32>, h: Option<u32>) -> AttachmentSummary {
