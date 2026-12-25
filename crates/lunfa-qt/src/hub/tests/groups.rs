@@ -157,3 +157,28 @@ fn an_edit_keeps_the_mentions_left_in_its_text_and_takes_new_ones() {
     );
     rig.finish();
 }
+
+#[test]
+fn view_once_media_that_missed_someone_offers_no_retry() {
+    use lunfa_core::DEMO_RETRY_MESSAGE;
+    let mut rig = open_asado();
+    let id = MessageId::try_from(DEMO_RETRY_MESSAGE).unwrap();
+    let mut message = rig.hub.timeline.find(&id).cloned().expect("loaded");
+    message.extras.view_once = true;
+    rig.hub.apply(Event::MessageUpdated {
+        account: Rig::account(),
+        message,
+    });
+    let row = rig
+        .models
+        .messages
+        .borrow()
+        .iter()
+        .find(|r| r.key == DEMO_RETRY_MESSAGE)
+        .cloned()
+        .expect("row");
+    assert!(!row.extras.contains("delivery"), "{}", row.extras);
+    rig.hub.retry_send(DEMO_RETRY_MESSAGE.to_owned());
+    assert!(rig.hub.pending.is_empty(), "nothing sent");
+    rig.finish();
+}

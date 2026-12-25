@@ -370,6 +370,7 @@ pub(super) fn retry_send(hub: &mut UiHub, key: String) {
     let Some(message) = message_by_key(hub, &key).filter(|m| {
         m.from_me
             && !m.extras.deleted
+            && !m.extras.view_once
             && m.extras
                 .group_delivery
                 .as_ref()
