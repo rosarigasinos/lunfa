@@ -117,10 +117,10 @@ impl PresageBackend {
             .await
             .map_err(|err| BackendError::new(format!("could not load the account: {err}")))?;
         let me = manager.registration_data().service_ids.aci();
-        let marks = Marks::open(
+        let marks = Marks::new(
             &lunfa_core::storage::account_dir(&self.server_dir, &account).join(MARKS_FILE),
-        )
-        .await?;
+            self.app_db_watch(&account).subscribe(),
+        );
         let (drained_tx, drained) = watch::channel(false);
         // `offline` until the loop starts, so its first `connecting` is pushed.
         let (connection_tx, connection) = watch::channel(ConnectionState::Offline);
