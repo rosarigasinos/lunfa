@@ -220,6 +220,13 @@ pub enum Update {
         /// Where it is now.
         progress: HistoryImport,
     },
+    /// A backup import moved on; see [`Event::BackupImport`](crate::Event::BackupImport).
+    BackupImport {
+        /// Whose.
+        account: AccountId,
+        /// Where it is now.
+        progress: HistoryImport,
+    },
     /// An account's summary changed, for example its owner's profile name became known.
     AccountUpdated {
         /// The account as it is now.
@@ -654,6 +661,30 @@ pub trait Backend {
         let _ = (account, chat, message);
         Err(BackendError::unsupported(format!(
             "the {} backend cannot open view-once media yet",
+            self.name()
+        )))
+    }
+
+    /// Starts importing the newest Signal on-device backup in `folder` into `account`'s
+    /// history (#45), once it is found and `key` opens it, and returns which backup.
+    /// The import runs on in the background and pushes [`Update::BackupImport`]:
+    /// `importing`, then one end state. One import per account at a time.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` for an unknown account or a folder with no backup in it;
+    /// `not_allowed` when `key` doesn't open it (the wrong key, or another account's
+    /// backup) or an import is already running; others when the folder can't be read.
+    /// The default is unsupported.
+    async fn import_backup(
+        &self,
+        account: &AccountId,
+        folder: &std::path::Path,
+        key: &crate::backup::RecoveryKey,
+    ) -> Result<crate::backup::BackupFound, BackendError> {
+        let _ = (account, folder, key);
+        Err(BackendError::unsupported(format!(
+            "the {} backend cannot import backups yet",
             self.name()
         )))
     }

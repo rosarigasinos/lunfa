@@ -281,6 +281,7 @@ pub(crate) async fn run(
             Job::Update(
                 Update::ConnectionState { .. }
                 | Update::HistoryImport { .. }
+                | Update::BackupImport { .. }
                 | Update::AccountUpdated { .. }
                 | Update::MessageRemoved { .. }
                 | Update::ChatRemoved { .. }

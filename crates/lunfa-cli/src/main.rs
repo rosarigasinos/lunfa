@@ -122,6 +122,19 @@ enum Cmd {
         /// The text.
         text: String,
     },
+    /// Import a Signal on-device backup into an account's history (#45): the newest
+    /// backup in a `SignalBackups` folder from Signal for Android, iOS or Desktop. Reads
+    /// the account's recovery key (Settings > Chats > Backups on the phone) from stdin,
+    /// never from the command line: pipe it in (`keepassxc-cli show -a password … |`), or
+    /// type it at the prompt. Waits until the import is done.
+    Import {
+        /// The `SignalBackups` folder, or one `signal-backup-…` folder in it.
+        #[arg(long, value_name = "FOLDER")]
+        backup: std::path::PathBuf,
+        /// Into which account; needed only when several are linked.
+        #[arg(long, value_parser = parse_account)]
+        account: Option<AccountId>,
+    },
     /// Read commands as JSON lines on stdin and print events as JSON lines on stdout.
     ///
     /// Each command is answered before the next line is read, so the output order is
@@ -180,6 +193,9 @@ fn main() -> Result<()> {
             },
             text,
         ),
+        Cmd::Import { backup, account } => {
+            import_backup(&cli.opts, &mut out, io::stdin().lock(), &backup, account)
+        }
         Cmd::Session => session(&cli.opts, io::stdin().lock(), &mut out),
     }
 }
@@ -649,6 +665,101 @@ fn send(
     }
     writeln!(out, "sent: {}", sent.id)?;
     Ok(())
+}
+
+/// `import --backup`: reads the recovery key from `input`, starts the import, and prints
+/// where it got to.
+fn import_backup(
+    opts: &Opts,
+    out: &mut impl Write,
+    mut input: impl io::BufRead,
+    folder: &std::path::Path,
+    account: Option<AccountId>,
+) -> Result<()> {
+    use lunfa_core::backup::RecoveryKey;
+    use lunfa_core::{ErrorCode, HistoryImport};
+
+    let folder = std::path::absolute(folder)
+        .with_context(|| format!("can't resolve {}", folder.display()))?
+        .display()
+        .to_string();
+    if io::IsTerminal::is_terminal(&io::stdin()) {
+        // No hidden prompt without another dependency: say so, and offer the pipe.
+        let mut err = io::stderr().lock();
+        write!(
+            err,
+            "Recovery key (64 letters and digits; it shows as you type, or pipe it in): "
+        )
+        .and_then(|()| err.flush())
+        .context("could not write to stderr")?;
+    }
+    let mut line = String::new();
+    input
+        .read_line(&mut line)
+        .context("could not read the recovery key from stdin")?;
+    let key = RecoveryKey::new(line).map_err(|err| anyhow::anyhow!("{err}"))?;
+
+    let mut client = Client::start(opts)?;
+    client.drain_startup(|_| Ok(()))?;
+    let account = match account {
+        Some(account) => account,
+        None => only_account(&mut client)?,
+    };
+    let command = Command::ImportBackup {
+        request_id: RequestId(2),
+        account: account.clone(),
+        folder,
+        recovery_key: key,
+    };
+    match client.request(command, |_| Ok(()))? {
+        Event::BackupImportStarted { snapshot, .. } => {
+            writeln!(out, "importing: {snapshot}")?;
+            out.flush().context("could not write to stdout")?;
+        }
+        Event::Error { code, message, .. } => {
+            client.finish()?;
+            if code == ErrorCode::NotAllowed {
+                bail!("{message}");
+            }
+            bail!("{message} ({})", <&str>::from(code))
+        }
+        other => {
+            client.finish()?;
+            bail!("the core answered import_backup with {:?}", other.kind())
+        }
+    }
+    let end = loop {
+        if let Event::BackupImport {
+            account: of,
+            progress,
+        } = client.next_event()?
+            && of == account
+        {
+            match progress {
+                HistoryImport::Done { .. } | HistoryImport::Failed { .. } => break progress,
+                _ => {}
+            }
+        }
+    };
+    client.finish()?;
+    match end {
+        HistoryImport::Done {
+            chats,
+            messages,
+            skipped,
+        } => {
+            writeln!(
+                out,
+                "imported: {chats} chats, {messages} messages ({skipped} left out: disappearing, view-once and the like)"
+            )?;
+            Ok(())
+        }
+        HistoryImport::Failed { reason } => bail!(
+            "the import stopped ({}); what was saved stays, and importing again fills the rest",
+            <&str>::from(reason)
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// The one linked account, or an error saying to pick one.

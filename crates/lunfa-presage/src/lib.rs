@@ -44,6 +44,7 @@
 mod accounts;
 mod archive;
 mod attachments;
+mod backup;
 mod changes;
 mod convert;
 mod expire;
@@ -163,6 +164,9 @@ pub struct PresageBackend {
     sides: RefCell<HashMap<AccountId, mpsc::Receiver<mirror::Side>>>,
     /// Attachments already fetched this run, decrypted, in memory only.
     attachment_cache: RefCell<attachments::Cache>,
+    /// Backup imports (#45), one per account at most; stopped if the backend goes away
+    /// first.
+    backup_imports: RefCell<HashMap<AccountId, Transfer>>,
 }
 
 impl PresageBackend {
@@ -192,6 +196,7 @@ impl PresageBackend {
             mirrors: RefCell::new(HashMap::new()),
             sides: RefCell::new(HashMap::new()),
             attachment_cache: RefCell::new(attachments::Cache::default()),
+            backup_imports: RefCell::new(HashMap::new()),
         }
     }
 
@@ -454,6 +459,15 @@ impl Backend for PresageBackend {
         Box::pin(self.forget_expired(account, messages)).await;
     }
 
+    async fn import_backup(
+        &self,
+        account: &AccountId,
+        folder: &std::path::Path,
+        key: &lunfa_core::backup::RecoveryKey,
+    ) -> Result<lunfa_core::backup::BackupFound, BackendError> {
+        Box::pin(self.start_backup_import(account, folder, key)).await
+    }
+
     async fn connection_state(&self, account: &AccountId) -> Result<ConnectionState, BackendError> {
         let live = self.linked(account).await?;
         let state = *live.connection.borrow();
@@ -494,6 +508,7 @@ impl Backend for PresageBackend {
             // message is already gone from it).
             Update::ConnectionState { .. }
             | Update::HistoryImport { .. }
+            | Update::BackupImport { .. }
             | Update::AccountUpdated { .. }
             | Update::MessageRemoved { .. }
             | Update::ChatRemoved { .. }

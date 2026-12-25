@@ -13,6 +13,7 @@
 use serde::{Deserialize, Serialize};
 use strum::{EnumDiscriminants, EnumIter, IntoEnumIterator, IntoStaticStr};
 
+use crate::backup::RecoveryKey;
 use crate::chat::{
     AttachmentId, AttachmentVariant, ChatId, ChatSummary, Message, MessageId, ScheduleId,
 };
@@ -623,6 +624,25 @@ pub enum Command {
         /// The view-once message.
         message: MessageId,
     },
+    /// Import a Signal on-device backup (#45) into the account's history: the newest
+    /// backup in a `SignalBackups` folder made by Signal for Android, iOS or Desktop.
+    /// Answers [`Event::BackupImportStarted`] once the backup is found and the recovery
+    /// key opens it; the import then runs beside everything else and pushes
+    /// [`Event::BackupImport`] as it goes. Merges, never duplicates: importing the same
+    /// backup again changes nothing. A backup of another account, or the wrong key,
+    /// answers `not_allowed`; no backup in the folder, `not_found`.
+    ImportBackup {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The account to import into: the one the backup was made for.
+        account: AccountId,
+        /// The `SignalBackups` folder, or one `signal-backup-…` folder in it, a plain
+        /// local path. The demo takes [`DEMO_BACKUP_PATH`](crate::backup::DEMO_BACKUP_PATH).
+        folder: String,
+        /// The account's recovery key: 64 letters and digits, spaces allowed. Never
+        /// logged or echoed.
+        recovery_key: RecoveryKey,
+    },
     /// Read a Telegram Desktop export (#81) into the account's staging area and suggest
     /// where each Telegram chat goes. Nothing shows in any chat until it is committed.
     /// Reading pushes [`Event::TelegramStaging`]; staging again replaces the account's
@@ -791,6 +811,7 @@ impl Command {
             | Self::SetScrollAnchor { request_id, .. }
             | Self::LoadAttachment { request_id, .. }
             | Self::OpenViewOnce { request_id, .. }
+            | Self::ImportBackup { request_id, .. }
             | Self::StageTelegramImport { request_id, .. }
             | Self::GetTelegramStaged { request_id, .. }
             | Self::SetTelegramMatch { request_id, .. }
@@ -1245,6 +1266,29 @@ pub enum Event {
         /// The bytes, as [`Event::AttachmentData`]'s `data`.
         data: String,
     },
+    /// Answer to [`Command::ImportBackup`]: the backup was found and the key opens it;
+    /// the import runs on, and [`Event::BackupImport`] follows.
+    BackupImportStarted {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// Which backup is imported: its folder's name, such as
+        /// `signal-backup-2026-12-20-10-00-00` (the time it was made, on the phone's
+        /// clock).
+        snapshot: String,
+    },
+    /// Pushed: how a backup import ([`Command::ImportBackup`]) is going. The states are a
+    /// part of [`Event::HistoryImport`]'s: `importing`, then exactly one of `done` or
+    /// `failed` (`archive` when the backup can't be read, `not_saved` when the database
+    /// refused it). Messages saved before a failure stay; importing again fills the
+    /// rest. On `done`, list the chats again.
+    BackupImport {
+        /// Which account.
+        account: AccountId,
+        /// Where the import is.
+        progress: HistoryImport,
+    },
     /// Pushed: a message arrived or was sent (from any of our devices).
     MessageAdded {
         /// Whose chat.
@@ -1347,6 +1391,7 @@ impl Event {
             | Self::ChatStateSaved { request_id, .. }
             | Self::AttachmentData { request_id, .. }
             | Self::ViewOnceOpened { request_id, .. }
+            | Self::BackupImportStarted { request_id, .. }
             | Self::TelegramStaged { request_id, .. }
             | Self::TelegramMatchSet { request_id, .. }
             | Self::TelegramImportDiscarded { request_id, .. }
@@ -1366,6 +1411,7 @@ impl Event {
             | Self::ChatUpdated { .. }
             | Self::AccountUpdated { .. }
             | Self::HistoryImport { .. }
+            | Self::BackupImport { .. }
             | Self::TelegramStaging { .. } => None,
         }
     }
@@ -1744,6 +1790,10 @@ impl CommandKind {
                 "Open a view-once photo or video, once (base64); then it is gone.",
                 EventKind::ViewOnceOpened,
             ),
+            Self::ImportBackup => (
+                "Import a Signal on-device backup folder into an account's history; progress follows as backup_import.",
+                EventKind::BackupImportStarted,
+            ),
             Self::StageTelegramImport => (
                 "Read a Telegram Desktop export into staging and suggest a Signal chat for each of its chats.",
                 EventKind::TelegramStaged,
@@ -1986,6 +2036,12 @@ impl CommandKind {
                 account: example_account(),
                 chat: ChatId::new_unchecked(crate::fake::DEMO_ATTACHMENT_CHAT),
                 message: MessageId::new_unchecked(crate::fake::DEMO_VIEW_ONCE_MESSAGE),
+            },
+            Self::ImportBackup => Command::ImportBackup {
+                request_id,
+                account: example_account(),
+                folder: crate::backup::DEMO_BACKUP_PATH.to_owned(),
+                recovery_key: crate::backup::demo_recovery_key(),
             },
             Self::StageTelegramImport => Command::StageTelegramImport {
                 request_id,

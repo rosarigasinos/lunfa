@@ -67,6 +67,7 @@ fn drain_drop(backend: &FakeBackend, rt: &tokio::runtime::Runtime) -> Vec<String
             Update::ChatUpdated { .. } => {}
             Update::MessageUpdated { .. } => panic!("nothing of ours is in flight"),
             Update::HistoryImport { .. } => panic!("nothing was linked"),
+            Update::BackupImport { .. } => panic!("no backup was imported"),
             Update::AccountUpdated { .. } => panic!("the fake's account never changes"),
             Update::MessageRemoved { .. } => panic!("nothing was deleted"),
             Update::ChatRemoved { .. } => panic!("no chat was deleted"),

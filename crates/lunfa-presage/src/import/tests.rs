@@ -217,7 +217,7 @@ fn archive(frames: &[u8]) -> Vec<u8> {
     out
 }
 
-fn sample() -> Vec<u8> {
+pub(crate) fn sample() -> Vec<u8> {
     let mut f = Vec::new();
     recipient(&mut f, 1, 5, &[]); // Self
     recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
@@ -281,13 +281,13 @@ fn sample() -> Vec<u8> {
     archive(&f)
 }
 
-async fn open(dir: &tempfile::TempDir) -> AppDb {
+pub(crate) async fn open(dir: &tempfile::TempDir) -> AppDb {
     AppDb::open(&dir.path().join(APP_DB_FILE), &DbKey::from_bytes([3; 32]))
         .await
         .unwrap()
 }
 
-fn me() -> Aci {
+pub(crate) fn me() -> Aci {
     Aci::from_uuid_bytes(ME)
 }
 

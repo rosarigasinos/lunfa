@@ -48,6 +48,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `set_scroll_anchor` | `chat_state_saved` | Keep where a chat's timeline was left on this device (no message clears it). |
 | `load_attachment` | `attachment_data` | Load an attachment's thumbnail or whole file, in memory (base64). |
 | `open_view_once` | `view_once_opened` | Open a view-once photo or video, once (base64); then it is gone. |
+| `import_backup` | `backup_import_started` | Import a Signal on-device backup folder into an account's history; progress follows as backup_import. |
 | `stage_telegram_import` | `telegram_staged` | Read a Telegram Desktop export into staging and suggest a Signal chat for each of its chats. |
 | `get_telegram_staged` | `telegram_staged` | Show the account's staged Telegram import again. |
 | `set_telegram_match` | `telegram_match_set` | Choose where one staged Telegram chat goes: a Signal chat, a local chat, or nowhere. |
@@ -98,6 +99,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"set_scroll_anchor","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0000","offset":-24}
 {"type":"load_attachment","request_id":1,"account":"demo-1","chat":"chat-sofia","message":"chat-sofia-0000","attachment":"sofia-sunset","variant":"thumbnail"}
 {"type":"open_view_once","request_id":1,"account":"demo-1","chat":"chat-sofia","message":"chat-sofia-0005"}
+{"type":"import_backup","request_id":1,"account":"demo-1","folder":"/demo/SignalBackups","recovery_key":"0000000000000000000000000000000000000000000000000000000000000000"}
 {"type":"stage_telegram_import","request_id":1,"account":"demo-1","path":"demo:telegram"}
 {"type":"get_telegram_staged","request_id":1,"account":"demo-1"}
 {"type":"set_telegram_match","request_id":1,"account":"demo-1","batch":"tg-demo","chat":"9002","choice":{"to":"signal","chat":"chat-martin"}}

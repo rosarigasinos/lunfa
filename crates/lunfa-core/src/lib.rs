@@ -8,6 +8,7 @@
 pub mod api;
 mod app_lock;
 pub mod backend;
+pub mod backup;
 mod base64;
 pub mod chat;
 pub mod db;

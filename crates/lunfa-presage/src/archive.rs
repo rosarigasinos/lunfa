@@ -143,7 +143,7 @@ impl ArchiveKeys {
     /// `aes || hmac`, the layout libsignal-service's attachment cipher takes: the tests
     /// encrypt with it, so decrypting is checked against another implementation.
     #[cfg(test)]
-    fn cipher_key(&self) -> Zeroizing<[u8; 64]> {
+    pub(crate) fn cipher_key(&self) -> Zeroizing<[u8; 64]> {
         let mut key = Zeroizing::new([0_u8; 64]);
         let (aes, hmac) = key.split_at_mut(32);
         aes.copy_from_slice(self.aes.as_slice());
