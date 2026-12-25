@@ -366,6 +366,15 @@ fn service_messages_read_as_sentences() {
             "{json}"
         );
     }
+    let many: Vec<String> = (1..=300).map(|n| format!("\"P{n}\"")).collect();
+    let bulk = format!(
+        r#"{{"id":1,"action":"invite_members","members":[{}]}}"#,
+        many.join(",")
+    );
+    assert_eq!(
+        line(&bulk).1,
+        "Martín added P1, P2, P3, P4, P5 and 295 others"
+    );
     assert_eq!(
         line(r#"{"id":1,"action":"phone_call","discard_reason":"missed"}"#),
         (MessageKind::Call, "Missed call".to_owned())

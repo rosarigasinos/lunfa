@@ -499,8 +499,16 @@ fn service_line(raw: &RawMessage, who: &str) -> (MessageKind, String) {
     (MessageKind::GroupUpdate, line)
 }
 
-/// "Ana", "Ana and Martín", "Ana, Martín and Lucía".
+/// "Ana", "Ana and Martín", "Ana, Martín and Lucía"; past [`NAMES_SHOWN`], "Ana, …,
+/// Pedro and 295 others" (a bulk add can name hundreds).
 fn names_list(names: &[&str]) -> String {
+    /// The most names a line spells out.
+    const NAMES_SHOWN: usize = 5;
+    if names.len() > NAMES_SHOWN {
+        let others = names.len() - NAMES_SHOWN;
+        let shown = names.get(..NAMES_SHOWN).unwrap_or_default().join(", ");
+        return format!("{shown} and {others} others");
+    }
     match names {
         [] => "someone".to_owned(),
         [one] => (*one).to_owned(),
