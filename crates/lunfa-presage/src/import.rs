@@ -16,9 +16,10 @@
 //!   attachments' descriptions; replies' quotes; @mentions; reactions; delivery status
 //!   of our messages; read state. Stickers, as the live path saves them: their emoji,
 //!   no image yet (#32). Messages deleted for everyone, as "deleted" rows, as a live
-//!   delete leaves them.
+//!   delete leaves them. 1:1 and group calls as call lines, and replies to stories in
+//!   1:1 chats as story replies (quoting a story that isn't kept).
 //! - **Skipped, and counted:** disappearing messages (their timers are enforced in #38,
-//!   and a message must not outlive its timer), view-once media, chat updates,
+//!   and a message must not outlive its timer), view-once media, other chat updates,
 //!   payments, polls and the rest of `ChatItem.item`; SMS history; frames that don't
 //!   decode (one bad frame costs only itself).
 //! - **Attachments** are described (type, size, dimensions, blurhash), and those the
@@ -321,7 +322,13 @@ impl Importer<'_> {
             Some(Item::RemoteDeletedMessage(_) | Item::AdminDeletedMessage(_)) => Content::Deleted,
             Some(Item::UpdateMessage(proto::ChatUpdateMessage {
                 individual_call: Some(call),
+                ..
             })) => Content::Call(call),
+            Some(Item::UpdateMessage(proto::ChatUpdateMessage {
+                group_call: Some(call),
+                ..
+            })) => Content::GroupCall(call),
+            Some(Item::DirectStoryReplyMessage(reply)) => Content::StoryReply(reply),
             other => {
                 self.report.skip(match other {
                     Some(Item::ViewOnceMessage(_)) => "view_once",
@@ -355,6 +362,36 @@ impl Importer<'_> {
                     return Ok(());
                 }
             },
+            // Also directionless: its row is by whoever started it (or rang us).
+            (Content::GroupCall(call), _, _) => {
+                let starter = [
+                    call.started_call_recipient_id,
+                    call.ringer_recipient_id,
+                    Some(item.author_id),
+                ]
+                .into_iter()
+                .flatten()
+                .find_map(|id| match self.recipients.get(&id) {
+                    Some(Who::Me) => Some((ServiceId::from(self.me), true)),
+                    Some(Who::Person(person, _)) => Some((*person, false)),
+                    _ => None,
+                });
+                match (starter, &target) {
+                    (Some(starter), Chat::Group(_)) => starter,
+                    (None, _) => {
+                        self.report.skip("no_author");
+                        return Ok(());
+                    }
+                    (Some(_), _) => {
+                        self.report.skip("group_call_not_group");
+                        return Ok(());
+                    }
+                }
+            }
+            (Content::StoryReply(_), _, _) if !matches!(target, Chat::Direct(_)) => {
+                self.report.skip("story_reply_not_direct");
+                return Ok(());
+            }
             (_, Some(Who::Me), Some(Direction::Outgoing(_))) => (ServiceId::from(self.me), true),
             (_, Some(Who::Person(id, _)), Some(Direction::Incoming(_))) => (*id, false),
             _ => {
@@ -435,6 +472,54 @@ impl Importer<'_> {
                 Vec::new(),
                 Vec::new(),
             ),
+            Content::GroupCall(call) => {
+                let name = self.recipients.values().find_map(|who| match who {
+                    Who::Person(person, name) if *person == author => Some(name.as_str()),
+                    _ => None,
+                });
+                (
+                    MessageKind::Call,
+                    Some(call.text(from_me, name)),
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                )
+            }
+            Content::StoryReply(reply) => {
+                use proto::direct_story_reply_message::Reply;
+                let (body, mentions) = match reply.reply {
+                    Some(Reply::TextReply(proto::TextReply { text: Some(text) })) => {
+                        let mentions = mentions(&text.body_ranges);
+                        (text.body, mentions)
+                    }
+                    Some(Reply::Emoji(emoji)) => (emoji, Vec::new()),
+                    _ => (String::new(), Vec::new()),
+                };
+                if body.trim().is_empty() {
+                    self.report.skip("empty");
+                    return Ok(());
+                }
+                // It quotes the story: ours if they replied, theirs if we did. Which
+                // story isn't kept, so its time is 0 (the quote links nowhere anyway).
+                let story_author = match (&target, from_me) {
+                    (Chat::Direct(person), true) => recipient_id(*person),
+                    _ => recipient_id(ServiceId::from(self.me)),
+                };
+                (
+                    MessageKind::StoryReply,
+                    Some(body),
+                    mentions,
+                    Some(NewQuote {
+                        author: story_author,
+                        sent_at_ms: 0,
+                        text: String::new(),
+                        has_attachments: false,
+                    }),
+                    Vec::new(),
+                    reply.reactions,
+                )
+            }
             Content::Deleted => (
                 MessageKind::Text,
                 None,
@@ -568,6 +653,24 @@ enum Content {
     Deleted,
     /// A 1:1 voice or video call.
     Call(proto::IndividualCall),
+    /// A group call.
+    GroupCall(proto::GroupCall),
+    /// A reply to a story, in a 1:1 chat.
+    StoryReply(proto::DirectStoryReplyMessage),
+}
+
+impl proto::GroupCall {
+    /// Its row's text, as the live path words it (`convert`): `State.DECLINED` (5) is
+    /// "Declined", `MISSED` and `MISSED_NOTIFICATION_PROFILE` (6, 7) "Missed"; otherwise
+    /// who started it. `name` is the starter's, when not us.
+    fn text(&self, from_me: bool, name: Option<&str>) -> String {
+        match (self.state, from_me) {
+            (5, _) => convert::DECLINED_GROUP_CALL.to_owned(),
+            (6 | 7, _) => convert::MISSED_GROUP_CALL.to_owned(),
+            (_, true) => convert::GROUP_CALL_WE_STARTED.to_owned(),
+            (_, false) => convert::group_call_started(name),
+        }
+    }
 }
 
 impl proto::IndividualCall {
@@ -729,7 +832,7 @@ fn file_attachment(
     let stored = pointer
         .locator_info
         .as_ref()
-        .and_then(|l| stored_pointer(l, &content_type, files))
+        .and_then(|l| stored_pointer(l, pointer, &content_type, files))
         .map(|p| p.to_bytes());
     Some(NewAttachment {
         size_bytes: pointer
@@ -756,11 +859,12 @@ fn file_attachment(
 /// neither, no key, or nothing to check the bytes against.
 fn stored_pointer(
     locator: &proto::LocatorInfo,
+    file: &proto::FilePointer,
     content_type: &str,
     files: Option<&Path>,
 ) -> Option<StoredPointer> {
     let local = files.and_then(|files| local_copy(locator, files));
-    let cdn = cdn_pointer(locator, content_type);
+    let cdn = cdn_pointer(locator, file, content_type);
     if cdn.is_none() && local.is_none() {
         return None;
     }
@@ -809,7 +913,11 @@ fn local_copy(locator: &proto::LocatorInfo, files: &Path) -> Option<(String, Vec
 
 /// Where a transit-CDN copy of the attachment is; `None` without one, a key, or
 /// something to check the bytes against.
-fn cdn_pointer(locator: &proto::LocatorInfo, content_type: &str) -> Option<StoredPointer> {
+fn cdn_pointer(
+    locator: &proto::LocatorInfo,
+    file: &proto::FilePointer,
+    content_type: &str,
+) -> Option<StoredPointer> {
     let cdn_key = locator.transit_cdn_key.clone().filter(|k| !k.is_empty())?;
     let cdn_number = locator.transit_cdn_number?;
     if locator.key.len() != 64 {
@@ -832,6 +940,14 @@ fn cdn_pointer(locator: &proto::LocatorInfo, content_type: &str) -> Option<Store
             key: Some(locator.key.clone()),
             size: Some(locator.size),
             digest,
+            // Kept as a live message keeps them, so a video imported now can stream once
+            // Lunfa can (#238). Both or neither: one is no use without the other.
+            incremental_mac: file.incremental_mac.clone().filter(|mac| {
+                !mac.is_empty() && file.incremental_mac_chunk_size.is_some_and(|s| s > 0)
+            }),
+            chunk_size: file
+                .incremental_mac_chunk_size
+                .filter(|s| *s > 0 && file.incremental_mac.as_ref().is_some_and(|m| !m.is_empty())),
             ..AttachmentPointer::default()
         }),
         plaintext_hash,
@@ -946,12 +1062,54 @@ mod proto {
         }
     }
 
-    /// `ChatUpdateMessage`: only its `individualCall` (tag 7) is read; the other
-    /// updates are skipped.
+    /// `ChatUpdateMessage`: only its `individualCall` (tag 7) and `groupCall` (tag 8)
+    /// are read; the other updates are skipped.
     #[derive(Clone, PartialEq, prost::Message)]
     pub(super) struct ChatUpdateMessage {
         #[prost(message, optional, tag = "7")]
         pub(super) individual_call: Option<IndividualCall>,
+        #[prost(message, optional, tag = "8")]
+        pub(super) group_call: Option<GroupCall>,
+    }
+
+    /// `GroupCall`, with its state as a number (see `GroupCall::text`).
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct GroupCall {
+        #[prost(int32, tag = "2")]
+        pub(super) state: i32,
+        #[prost(uint64, optional, tag = "3")]
+        pub(super) ringer_recipient_id: Option<u64>,
+        #[prost(uint64, optional, tag = "4")]
+        pub(super) started_call_recipient_id: Option<u64>,
+        #[prost(uint64, tag = "5")]
+        pub(super) started_call_timestamp: u64,
+    }
+
+    /// `DirectStoryReplyMessage`: a reply, in a 1:1 chat, to the other person's story or
+    /// ours. Its story isn't named (`storySentTimestamp` is reserved).
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct DirectStoryReplyMessage {
+        #[prost(oneof = "direct_story_reply_message::Reply", tags = "1, 2")]
+        pub(super) reply: Option<direct_story_reply_message::Reply>,
+        #[prost(message, repeated, tag = "3")]
+        pub(super) reactions: Vec<Reaction>,
+    }
+
+    pub(super) mod direct_story_reply_message {
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub(in super::super) enum Reply {
+            #[prost(message, tag = "1")]
+            TextReply(super::TextReply),
+            #[prost(string, tag = "2")]
+            Emoji(String),
+        }
+    }
+
+    /// `DirectStoryReplyMessage.TextReply`: its `longText` file isn't read.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(super) struct TextReply {
+        #[prost(message, optional, tag = "1")]
+        pub(super) text: Option<Text>,
     }
 
     /// `IndividualCall`, with its enums as numbers (see `IndividualCall::text`).
@@ -1039,7 +1197,7 @@ mod proto {
             #[prost(message, tag = "18")]
             ViewOnceMessage(super::Opaque),
             #[prost(message, tag = "19")]
-            DirectStoryReplyMessage(super::Opaque),
+            DirectStoryReplyMessage(super::DirectStoryReplyMessage),
             #[prost(message, tag = "20")]
             Poll(super::Opaque),
             #[prost(message, tag = "22")]
@@ -1181,6 +1339,12 @@ mod proto {
     pub(super) struct FilePointer {
         #[prost(string, optional, tag = "4")]
         pub(super) content_type: Option<String>,
+        /// What lets a video play while it downloads (#238): MACs over each
+        /// `incremental_mac_chunk_size` bytes. Kept, never checked here.
+        #[prost(bytes = "vec", optional, tag = "5")]
+        pub(super) incremental_mac: Option<Vec<u8>>,
+        #[prost(uint32, optional, tag = "6")]
+        pub(super) incremental_mac_chunk_size: Option<u32>,
         #[prost(string, optional, tag = "7")]
         pub(super) file_name: Option<String>,
         #[prost(uint32, optional, tag = "8")]

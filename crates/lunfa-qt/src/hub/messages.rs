@@ -257,13 +257,16 @@ pub(super) fn start_edit(hub: &mut UiHub, key: String) -> String {
 /// [`MessageActions`]). Every field is false for a message not in the window.
 pub(super) fn message_actions(hub: &UiHub, key: &str) -> String {
     let now = hub.clock.now_ms();
+    // Groups take text and replies only for now (#255): reactions, edits and deletes
+    // there come with the core's next part.
+    let text_only = hub.open_is_group();
     let actions = message_by_key(hub, key).map(|m| MessageActions {
         copy: !copy_text(m).is_empty(),
-        edit: crate::timeline::can_edit(m, now),
+        edit: !text_only && crate::timeline::can_edit(m, now) && !is_imported(m),
         reply: can_reply(m),
-        react: can_react(m),
-        delete: is_stored(m),
-        delete_for_everyone: can_delete_for_everyone(m, now),
+        react: !text_only && can_react(m),
+        delete: !text_only && is_stored(m) && !is_imported(m),
+        delete_for_everyone: !text_only && can_delete_for_everyone(m, now),
         reaction: our_reaction(m).unwrap_or_default().to_owned(),
     });
     serde_json::to_string(&actions.unwrap_or_default()).unwrap_or_default()
@@ -359,6 +362,33 @@ pub(super) fn react(hub: &mut UiHub, key: String, emoji: String) {
     });
 }
 
+/// Retry on our group message that missed someone: the core sends it again to them and
+/// answers with the message as it is now (`SendRetried`), which redraws its row.
+pub(super) fn retry_send(hub: &mut UiHub, key: String) {
+    let Some(message) = message_by_key(hub, &key).filter(|m| {
+        m.from_me
+            && !m.extras.deleted
+            && m.extras
+                .group_delivery
+                .as_ref()
+                .is_some_and(|d| !d.failed.is_empty())
+    }) else {
+        return;
+    };
+    let id = message.id.clone();
+    let (Some(account), Some(chat)) = (hub.account.clone(), hub.timeline.chat().cloned()) else {
+        return;
+    };
+    let request_id = hub.request_id();
+    hub.pending.insert(request_id, Pending::Retry);
+    hub.submit(Command::RetrySend {
+        request_id,
+        account,
+        chat,
+        message: id,
+    });
+}
+
 pub(super) fn delete_message(hub: &mut UiHub, key: String, for_everyone: bool) {
     let now = hub.clock.now_ms();
     let Some(message) = message_by_key(hub, &key).filter(|m| {
@@ -443,7 +473,15 @@ fn has_reached_signal(message: &Message) -> bool {
 }
 
 fn can_reply(message: &Message) -> bool {
-    is_stored(message) && is_conversation(message) && has_reached_signal(message)
+    is_stored(message)
+        && !is_imported(message)
+        && is_conversation(message)
+        && has_reached_signal(message)
+}
+
+/// Brought in from Telegram (#87): only the whole import can be removed, in Settings.
+fn is_imported(message: &Message) -> bool {
+    message.extras.imported_from.is_some()
 }
 
 fn can_react(message: &Message) -> bool {
@@ -454,6 +492,7 @@ fn can_react(message: &Message) -> bool {
 fn can_delete_for_everyone(message: &Message, now_ms: u64) -> bool {
     message.from_me
         && is_stored(message)
+        && !is_imported(message)
         && is_conversation(message)
         && has_reached_signal(message)
         && now_ms.saturating_sub(message.sent_at_ms) <= DELETE_WINDOW_MS

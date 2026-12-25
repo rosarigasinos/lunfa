@@ -42,7 +42,7 @@ fn extras(row: &MessageRow) -> serde_json::Value {
 #[test]
 fn the_menu_offers_edit_and_delete_for_everyone_only_on_ours() {
     let mut rig = Rig::demo();
-    rig.hub.open_chat(String::from("group-asado"));
+    rig.hub.open_chat(String::from("chat-ana"));
     rig.settle();
     let (ours, theirs) = ours_and_theirs(&rig);
     let mine = actions(&mut rig, &ours);
@@ -67,7 +67,7 @@ fn the_menu_offers_edit_and_delete_for_everyone_only_on_ours() {
 #[test]
 fn edit_from_the_menu_works_on_ours_only() {
     let mut rig = Rig::demo();
-    rig.hub.open_chat(String::from("group-asado"));
+    rig.hub.open_chat(String::from("chat-ana"));
     rig.settle();
     let (ours, theirs) = ours_and_theirs(&rig);
     assert_eq!(rig.hub.start_edit(theirs), "");
@@ -81,7 +81,7 @@ fn edit_from_the_menu_works_on_ours_only() {
 #[test]
 fn a_reply_quotes_the_message_and_the_bar_clears_after_sending() {
     let mut rig = Rig::demo();
-    rig.hub.open_chat(String::from("group-asado"));
+    rig.hub.open_chat(String::from("chat-ana"));
     rig.settle();
     let (_, theirs) = ours_and_theirs(&rig);
     let quoted_text = row(&rig, &theirs).unwrap().text;
@@ -109,7 +109,7 @@ fn a_reply_quotes_the_message_and_the_bar_clears_after_sending() {
 #[test]
 fn replying_and_editing_take_turns_and_a_chat_switch_ends_a_reply() {
     let mut rig = Rig::demo();
-    rig.hub.open_chat(String::from("group-asado"));
+    rig.hub.open_chat(String::from("chat-ana"));
     rig.settle();
     let (ours, theirs) = ours_and_theirs(&rig);
     assert!(rig.hub.start_reply(theirs.clone()));
@@ -121,7 +121,7 @@ fn replying_and_editing_take_turns_and_a_chat_switch_ends_a_reply() {
     assert_eq!(rig.hub.replying_name, "");
     let (_, theirs) = ours_and_theirs(&rig);
     rig.hub.start_reply(theirs);
-    rig.hub.open_chat(DEMO_EXAMPLE_CHAT.to_owned());
+    rig.hub.open_chat(String::from("group-asado"));
     rig.settle();
     assert!(
         rig.hub.replying.is_none(),
@@ -134,7 +134,7 @@ fn replying_and_editing_take_turns_and_a_chat_switch_ends_a_reply() {
 #[test]
 fn a_reaction_shows_and_picking_it_again_takes_it_off() {
     let mut rig = Rig::demo();
-    rig.hub.open_chat(String::from("group-asado"));
+    rig.hub.open_chat(String::from("chat-ana"));
     rig.settle();
     let (_, theirs) = ours_and_theirs(&rig);
     let ours_on = |rig: &Rig| -> Option<String> {
@@ -166,7 +166,7 @@ fn a_reaction_shows_and_picking_it_again_takes_it_off() {
 #[test]
 fn delete_for_me_takes_the_row_out_and_for_everyone_leaves_a_line() {
     let mut rig = Rig::demo();
-    rig.hub.open_chat(String::from("group-asado"));
+    rig.hub.open_chat(String::from("chat-ana"));
     rig.settle();
     let (ours, theirs) = ours_and_theirs(&rig);
     let count = rig.models.message_count();
@@ -189,7 +189,7 @@ fn delete_for_me_takes_the_row_out_and_for_everyone_leaves_a_line() {
 #[test]
 fn ctrl_up_and_down_walk_the_message_to_reply_to() {
     let mut rig = Rig::demo();
-    rig.hub.open_chat(String::from("group-asado"));
+    rig.hub.open_chat(String::from("chat-ana"));
     rig.settle();
     assert_eq!(
         rig.hub.step_reply(false),

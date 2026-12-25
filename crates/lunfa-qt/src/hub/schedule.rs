@@ -116,6 +116,13 @@ pub(super) fn schedule_send(
     if text.is_empty() && hub.picked.is_empty() {
         return false;
     }
+    if hub.open_is_group() {
+        hub.report_error(
+            None,
+            String::from("Lunfa can't schedule messages to groups yet: send it now."),
+        );
+        return false;
+    }
     // A schedule keeps no view-once flag: it would go as a normal photo, to keep.
     if hub.picked_once && !hub.picked.is_empty() {
         hub.report_error(

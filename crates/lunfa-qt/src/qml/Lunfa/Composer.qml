@@ -73,6 +73,8 @@ Rectangle {
     property var pickedFiles: []
     readonly property bool hasFiles: pickedFiles.length > 0
     signal attachRequested()
+    // Groups take text only for now (#255): no 📎 there.
+    property bool filesAllowed: true
     signal fileRemoved(int index)
     // View-once (#38): the picked photo or video goes once, and whether it may (one photo
     // or video in a one-to-one chat; hub.rs pickedOnce, pickedOnceAllowed).
@@ -303,7 +305,7 @@ Rectangle {
     Text {
         id: attachButton
         anchors { left: parent.left; leftMargin: 14; bottom: parent.bottom; bottomMargin: 17 }
-        visible: !composer.editing
+        visible: !composer.editing && composer.filesAllowed
         width: visible ? 24 : 0
         horizontalAlignment: Text.AlignHCenter
         text: "📎"

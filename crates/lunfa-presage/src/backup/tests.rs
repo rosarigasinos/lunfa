@@ -267,10 +267,11 @@ async fn photos_in_the_backup_load_from_its_media_folder_in_memory() {
     let (pointer, size) = imported_photo(&db).await;
     let pointer = pointer.expect("the backup's copy is kept");
     assert!(pointer.pointer.is_none(), "no CDN copy");
-    let read = crate::attachments::read_local(&pointer, size)
-        .await
-        .unwrap()
-        .unwrap();
+    let read =
+        crate::attachments::read_local(&pointer, size, lunfa_core::ATTACHMENT_DATA_MAX_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(read, photo);
 
     // A copy that was changed fails its hash, and one that was moved away is gone.
@@ -280,13 +281,13 @@ async fn photos_in_the_backup_load_from_its_media_folder_in_memory() {
     bytes[last] ^= 1;
     std::fs::write(&file, &bytes).unwrap();
     assert!(
-        crate::attachments::read_local(&pointer, size)
+        crate::attachments::read_local(&pointer, size, lunfa_core::ATTACHMENT_DATA_MAX_BYTES)
             .await
             .unwrap()
             .is_err()
     );
     std::fs::remove_file(&file).unwrap();
-    let err = crate::attachments::read_local(&pointer, size)
+    let err = crate::attachments::read_local(&pointer, size, lunfa_core::ATTACHMENT_DATA_MAX_BYTES)
         .await
         .unwrap()
         .unwrap_err();
@@ -299,7 +300,11 @@ async fn photos_in_the_backup_load_from_its_media_folder_in_memory() {
         if made.is_ok_and(|s| s.success()) {
             let read = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                crate::attachments::read_local(&pointer, size),
+                crate::attachments::read_local(
+                    &pointer,
+                    size,
+                    lunfa_core::ATTACHMENT_DATA_MAX_BYTES,
+                ),
             )
             .await
             .expect("a FIFO doesn't hang the load");

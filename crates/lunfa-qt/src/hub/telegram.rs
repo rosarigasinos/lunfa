@@ -4,6 +4,7 @@
 
 use lunfa_core::ErrorCode;
 use lunfa_core::telegram::TelegramChatKind;
+use lunfa_core::telegram::commit::TelegramImportSummary;
 use lunfa_core::telegram::stage::{MatchReason, StagedChat, TelegramChoice};
 use serde::Serialize;
 
@@ -53,6 +54,8 @@ struct TargetJson<'a> {
     title: &'a str,
     /// "direct", "group" or "note": a person's chat goes to a direct chat or notes.
     kind: &'static str,
+    /// A Lunfa-only chat an earlier import made: not a Signal chat to move into.
+    local: bool,
 }
 
 /// Opens the screen: the staged import if there is one, else the folder picker asks.
@@ -122,6 +125,62 @@ pub(super) fn set_telegram_match(hub: &mut UiHub, key: String, to: String, chat:
         "skip" => TelegramChoice::Skip,
         _ => return,
     };
+    send_match(hub, account, batch, key, choice);
+}
+
+/// One choice for many rows at once: `action` is "skip_groups" (groups and channels are
+/// skipped), "skip_unmatched" (chats that would become read-only chats of their own are
+/// skipped) or "accept_suggestions" (every suggested Signal chat is taken, name matches
+/// too). Each changed row is one `SetTelegramMatch`, as if picked by hand.
+pub(super) fn bulk_telegram(hub: &mut UiHub, action: String) {
+    let (Some(account), Some(batch)) = (hub.telegram.account.clone(), hub.telegram.batch.clone())
+    else {
+        return;
+    };
+    let Some(changes) = bulk_choices(&hub.telegram.chats, &action) else {
+        tracing::warn!("unknown Telegram bulk action; nothing changed");
+        return;
+    };
+    for (key, choice) in changes {
+        send_match(hub, account.clone(), batch.clone(), key, choice);
+    }
+}
+
+/// The rows `action` changes, with their new choice; `None` for an unknown action.
+fn bulk_choices(chats: &[StagedChat], action: &str) -> Option<Vec<(String, TelegramChoice)>> {
+    let pick: fn(&StagedChat) -> Option<TelegramChoice> = match action {
+        "skip_groups" => |c| {
+            matches!(c.kind, TelegramChatKind::Group | TelegramChatKind::Channel)
+                .then_some(TelegramChoice::Skip)
+        },
+        "skip_unmatched" => |c| (c.choice == TelegramChoice::Local).then_some(TelegramChoice::Skip),
+        "accept_suggestions" => |c| {
+            c.suggestion
+                .clone()
+                .map(|chat| TelegramChoice::Signal { chat })
+        },
+        _ => return None,
+    };
+    Some(
+        chats
+            .iter()
+            .filter_map(|c| {
+                pick(c)
+                    .filter(|to| *to != c.choice)
+                    .map(|to| (c.key.clone(), to))
+            })
+            .collect(),
+    )
+}
+
+/// Asks core to put the staged chat `key` where `choice` says.
+fn send_match(
+    hub: &mut UiHub,
+    account: AccountId,
+    batch: String,
+    key: String,
+    choice: TelegramChoice,
+) {
     let request_id = hub.request_id();
     hub.pending.insert(request_id, Pending::TelegramMatch);
     hub.submit(Command::SetTelegramMatch {
@@ -151,8 +210,112 @@ pub(super) fn discard_telegram(hub: &mut UiHub) {
     hub.sync_telegram();
 }
 
-/// The screen closed: the staged import stays in the core, for next time.
+/// Saves the staged import into the history. The screen shows the progress; closing it
+/// lets the import go on.
+pub(super) fn commit_telegram(hub: &mut UiHub) {
+    let (Some(account), Some(batch)) = (hub.telegram.account.clone(), hub.telegram.batch.clone())
+    else {
+        return;
+    };
+    let request_id = hub.request_id();
+    hub.pending.insert(request_id, Pending::TelegramCommit);
+    hub.submit(Command::CommitTelegramImport {
+        request_id,
+        account,
+        batch,
+    });
+    hub.telegram_state = String::from("importing");
+    hub.telegram_import_done = 0;
+    hub.telegram_import_total = 0;
+    hub.telegram_problem.clear();
+    hub.sync_telegram();
+}
+
+/// Stops the save that is running. The core undoes it, keeps the import staged, and
+/// then answers the save with `cancelled`, which takes the screen back to the choices.
+pub(super) fn cancel_telegram(hub: &mut UiHub) {
+    if hub.telegram_state != "importing" {
+        return;
+    }
+    let (Some(account), Some(batch)) = (hub.telegram.account.clone(), hub.telegram.batch.clone())
+    else {
+        return;
+    };
+    let request_id = hub.request_id();
+    hub.pending.insert(request_id, Pending::TelegramCancel);
+    hub.submit(Command::CancelTelegramImport {
+        request_id,
+        account,
+        batch,
+    });
+    hub.telegram_state = String::from("cancelling");
+    hub.sync_telegram();
+}
+
+/// Asks for the shown account's saved imports (Settings).
+pub(super) fn list_telegram_imports(hub: &mut UiHub) {
+    let Some(account) = hub.account.clone() else {
+        return;
+    };
+    let request_id = hub.request_id();
+    hub.pending.insert(request_id, Pending::TelegramList);
+    hub.submit(Command::ListTelegramImports {
+        request_id,
+        account,
+    });
+}
+
+/// Moves one chat of a saved import (Settings): `to` is "signal" (into `chat`), "local"
+/// (a Lunfa-only chat of its own) or "skip" (its messages are removed).
+pub(super) fn rematch_telegram_chat(
+    hub: &mut UiHub,
+    batch: String,
+    key: String,
+    to: String,
+    chat: String,
+) {
+    let Some(account) = hub.account.clone() else {
+        return;
+    };
+    let choice = match to.as_str() {
+        "signal" => match ChatId::try_from(chat) {
+            Ok(chat) => TelegramChoice::Signal { chat },
+            Err(_) => return,
+        },
+        "local" => TelegramChoice::Local,
+        "skip" => TelegramChoice::Skip,
+        _ => return,
+    };
+    let request_id = hub.request_id();
+    hub.pending.insert(request_id, Pending::TelegramRematch);
+    hub.submit(Command::SetTelegramImportMatch {
+        request_id,
+        account,
+        batch,
+        chat: key,
+        choice,
+    });
+}
+
+/// Removes a saved import and what it brought; Settings' list follows.
+pub(super) fn remove_telegram_import(hub: &mut UiHub, batch: String) {
+    let Some(account) = hub.account.clone() else {
+        return;
+    };
+    let request_id = hub.request_id();
+    hub.pending.insert(request_id, Pending::TelegramRemove);
+    hub.submit(Command::RemoveTelegramImport {
+        request_id,
+        account,
+        batch,
+    });
+}
+
+/// The screen closed: the staged import stays in the core, for next time. An import
+/// that is being saved goes on; its end is told as a notice then.
 pub(super) fn close_telegram(hub: &mut UiHub) {
+    hub.telegram_closed_while_importing =
+        hub.telegram_state == "importing" || hub.telegram_state == "cancelling";
     hub.telegram = Telegram::default();
     hub.telegram_state = String::new();
     hub.telegram_problem.clear();
@@ -212,6 +375,166 @@ impl UiHub {
         }
     }
 
+    /// Saving: `done` of `total` messages so far.
+    pub(super) fn telegram_committing(
+        &mut self,
+        account: &AccountId,
+        batch: &str,
+        done: u64,
+        total: u64,
+    ) {
+        if self.telegram_state != "importing"
+            || self.telegram.account.as_ref() != Some(account)
+            || self.telegram.batch.as_deref() != Some(batch)
+        {
+            return;
+        }
+        let count = |n: u64| i32::try_from(n).unwrap_or(i32::MAX);
+        self.telegram_import_done = count(done.min(total));
+        self.telegram_import_total = count(total);
+        self.telegram_changed();
+    }
+
+    /// Saved: the screen (or, when it was closed, a notice) says what came in.
+    pub(super) fn telegram_imported(
+        &mut self,
+        account: &AccountId,
+        chats: u64,
+        messages: u64,
+        media: u64,
+        left_out: LeftOut,
+    ) {
+        let text = imported_text(chats, messages, media, left_out);
+        // A cancel that came too late (the save had ended) changes nothing: it's saved.
+        let saving = self.telegram_state == "importing" || self.telegram_state == "cancelling";
+        if self.telegram.account.as_ref() == Some(account) && saving {
+            self.telegram.batch = None;
+            self.telegram.chats.clear();
+            self.telegram_state = String::from("done");
+            self.telegram_done_text = text;
+            self.sync_telegram();
+        } else if std::mem::take(&mut self.telegram_closed_while_importing) {
+            self.notice(format!("Telegram import done. {text}"));
+        }
+    }
+
+    /// Settings' list of saved imports.
+    pub(super) fn telegram_imports_listed(
+        &mut self,
+        account: &AccountId,
+        imports: &[TelegramImportSummary],
+    ) {
+        if self.account.as_ref() != Some(account) {
+            return;
+        }
+        #[derive(Serialize)]
+        struct SavedJson<'a> {
+            key: &'a str,
+            /// `Martín · Person · 12 messages`.
+            label: String,
+            /// `In Martín` or `In a Lunfa-only chat`.
+            place: String,
+            /// The chat its messages are in now.
+            chat: &'a str,
+            /// That chat is a Lunfa-only one.
+            local: bool,
+            /// "Person", "Group"…: a person's chat can't go into a group.
+            kind: &'static str,
+        }
+        #[derive(Serialize)]
+        struct ImportJson<'a> {
+            batch: &'a str,
+            /// `24 Dec 2026 · 5 chats · 1,204 messages`.
+            label: String,
+            chats: Vec<SavedJson<'a>>,
+        }
+        let rows: Vec<ImportJson<'_>> = imports
+            .iter()
+            .map(|i| ImportJson {
+                batch: &i.batch,
+                label: format!(
+                    "{} · {} · {}",
+                    format::day_of(&*self.clock, i.imported_at_ms)
+                        .map(|d| d.strftime("%-d %b %Y").to_string())
+                        .unwrap_or_default(),
+                    plural(i.chats, "chat", "chats"),
+                    plural(i.messages, "message", "messages"),
+                ),
+                chats: i
+                    .saved_chats
+                    .iter()
+                    .map(|c| {
+                        let now = self.chats.get(&c.chat);
+                        let local = now.is_none_or(|n| n.local_only);
+                        SavedJson {
+                            key: &c.key,
+                            // Saved Messages has no name of its own.
+                            label: [
+                                c.name.trim().to_owned(),
+                                kind_text(c.kind).to_owned(),
+                                plural(c.messages, "message", "messages"),
+                            ]
+                            .into_iter()
+                            .filter(|p| !p.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                            place: match now {
+                                Some(n) if !n.local_only => format!("In {}", n.title),
+                                _ => String::from("In a Lunfa-only chat"),
+                            },
+                            chat: c.chat.as_str(),
+                            local,
+                            kind: kind_text(c.kind),
+                        }
+                    })
+                    .collect(),
+            })
+            .collect();
+        let json = serde_json::to_string(&rows).unwrap_or_else(|_| String::from("[]"));
+        update!(self.telegram_imports = json, telegram_imports_changed);
+        // The chats a saved one can move into, for Settings' picker.
+        self.sync_telegram();
+    }
+
+    /// One saved import is gone: say so, and list again.
+    /// A saved import's chat moved: Settings' list is read again, and a notice says so.
+    pub(super) fn telegram_import_rematched(
+        &mut self,
+        account: &AccountId,
+        moved_to: Option<&ChatId>,
+        messages: u64,
+        not_moved: u64,
+    ) {
+        if self.account.as_ref() != Some(account) {
+            return;
+        }
+        let what = plural(messages, "message", "messages");
+        let mut text = match moved_to.and_then(|id| self.chats.get(id)) {
+            None if moved_to.is_none() => format!("Removed {what} imported from Telegram."),
+            Some(chat) if !chat.local_only => format!("Moved {what} into {}.", chat.title),
+            _ => format!("Moved {what} into a Lunfa-only chat."),
+        };
+        // Rare: their author had no free millisecond there, so they stayed.
+        if not_moved > 0 {
+            text.push_str(&format!(
+                " {} stayed in the old chat.",
+                plural(not_moved, "message", "messages")
+            ));
+        }
+        self.notice(text);
+        list_telegram_imports(self);
+    }
+
+    pub(super) fn telegram_import_removed(&mut self, account: &AccountId, messages: u64) {
+        self.notice(format!(
+            "Removed the Telegram import: {}.",
+            plural(messages, "message", "messages")
+        ));
+        if self.account.as_ref() == Some(account) {
+            list_telegram_imports(self);
+        }
+    }
+
     /// A Telegram command failed: the screen says why. Returns the error bar's text
     /// instead when the screen has nothing to show it on.
     pub(super) fn telegram_failed(&mut self, pending: &Pending, code: ErrorCode, message: &str) {
@@ -242,13 +565,73 @@ impl UiHub {
             Pending::TelegramMatch => {
                 self.telegram_problem = if code == ErrorCode::NotFound {
                     String::from("That Signal chat is gone. Pick another one.")
+                } else if code == ErrorCode::NotAllowed {
+                    // Written for people: a group into a one-to-one chat, or a request.
+                    message.to_owned()
                 } else {
                     format!("Couldn't change where it goes: {message}")
                 };
                 self.sync_telegram();
             }
-            // Discarding is quiet: the screen already moved on.
-            _ => tracing::debug!(?code, "discard_telegram_import failed"),
+            // Cancelled: nothing was kept and it's still staged, so the choices show
+            // again, as they were. Closed meanwhile: there is nothing to tell.
+            Pending::TelegramCommit if code == ErrorCode::Cancelled => {
+                self.telegram_closed_while_importing = false;
+                if self.telegram_state == "cancelling" || self.telegram_state == "importing" {
+                    self.telegram_state = String::from("ready");
+                    self.telegram_import_done = 0;
+                    self.telegram_import_total = 0;
+                    self.sync_telegram();
+                }
+            }
+            // The save had already ended: its own answer says how.
+            Pending::TelegramCancel if code == ErrorCode::NotFound => {}
+            Pending::TelegramCancel => {
+                if self.telegram_state == "cancelling" {
+                    self.telegram_state = String::from("importing");
+                    self.telegram_problem = format!("Couldn't stop the import: {message}");
+                    self.sync_telegram();
+                }
+            }
+            Pending::TelegramCommit => {
+                let why = match code {
+                    ErrorCode::Busy => String::from(
+                        "Another Telegram import is being saved: wait for it, then try again.",
+                    ),
+                    ErrorCode::TooLarge => String::from(
+                        "There isn't room to save it all. Nothing was kept: free some disk space, then try again.",
+                    ),
+                    _ => format!(
+                        "Couldn't import: {message}. Nothing was kept, so you can try again."
+                    ),
+                };
+                if self.telegram_state == "importing" || self.telegram_state == "cancelling" {
+                    self.telegram_state = String::from("ready");
+                    self.telegram_problem = why;
+                    self.sync_telegram();
+                } else {
+                    self.telegram_closed_while_importing = false;
+                    self.report_error(None, why);
+                }
+            }
+            Pending::TelegramRematch => {
+                let why = if code == ErrorCode::NotFound {
+                    String::from("Couldn't move it: that chat or import is gone.")
+                } else if code == ErrorCode::NotAllowed {
+                    message.to_owned()
+                } else {
+                    format!("Couldn't move the Telegram chat: {message}")
+                };
+                self.report_error(None, why);
+            }
+            Pending::TelegramRemove => {
+                self.report_error(
+                    None,
+                    format!("Couldn't remove the Telegram import: {message}"),
+                );
+            }
+            // Listing and discarding are quiet: Settings shows no list, the screen moved on.
+            _ => tracing::debug!(?code, "a Telegram command failed"),
         }
     }
 
@@ -304,6 +687,8 @@ impl UiHub {
         let mut targets: Vec<TargetJson<'_>> = ids
             .iter()
             .filter_map(|id| self.chats.get(id))
+            // The core refuses a message request or a blocked chat as a target.
+            .filter(|c| !c.request && !c.blocked)
             .map(|c| TargetJson {
                 chat: c.id.as_str(),
                 title: &c.title,
@@ -312,6 +697,7 @@ impl UiHub {
                     lunfa_core::ChatKind::Group => "group",
                     lunfa_core::ChatKind::NoteToSelf => "note",
                 },
+                local: c.local_only,
             })
             .collect();
         targets.sort_by_key(|t| crate::chats::fold(t.title));
@@ -349,6 +735,56 @@ fn counts_text(chat: &StagedChat) -> String {
             size_text(chat.media_bytes)
         ),
     }
+}
+
+/// `1 chat`, `1,204 messages`.
+fn plural(n: u64, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{} {many}", thousands(n))
+    }
+}
+
+/// The files an import left out: all of them, and how many of those were too big.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct LeftOut {
+    pub(super) all: u64,
+    pub(super) too_large: u64,
+}
+
+/// `Imported 1,204 messages into 5 chats, with 87 photos and files. 2 files over 100 MB
+/// were left out. 1 file wasn't in the export.`
+fn imported_text(chats: u64, messages: u64, media: u64, left_out: LeftOut) -> String {
+    let mut text = format!(
+        "Imported {} into {}",
+        plural(messages, "message", "messages"),
+        plural(chats, "chat", "chats")
+    );
+    if media > 0 {
+        text.push_str(&format!(
+            ", with {}",
+            plural(media, "photo or file", "photos and files")
+        ));
+    }
+    text.push('.');
+    let too_large = left_out.too_large.min(left_out.all);
+    let missing = left_out.all - too_large;
+    if too_large > 0 {
+        text.push_str(&format!(
+            " {} over 100 MB {} left out.",
+            plural(too_large, "file", "files"),
+            if too_large == 1 { "was" } else { "were" }
+        ));
+    }
+    if missing > 0 {
+        text.push_str(&format!(
+            " {} {} in the export.",
+            plural(missing, "file", "files"),
+            if missing == 1 { "wasn't" } else { "weren't" }
+        ));
+    }
+    text
 }
 
 /// `1204` as `1,204`.
@@ -425,4 +861,45 @@ fn summary_text(chats: &[StagedChat], skipped_messages: u64, skipped_chats: u64)
         ));
     }
     parts.join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LeftOut, imported_text};
+
+    #[test]
+    fn the_done_line_tells_too_big_files_from_ones_the_export_lacked() {
+        let none = imported_text(2, 1204, 87, LeftOut::default());
+        assert_eq!(
+            none,
+            "Imported 1,204 messages into 2 chats, with 87 photos and files."
+        );
+        let both = imported_text(
+            1,
+            3,
+            0,
+            LeftOut {
+                all: 3,
+                too_large: 2,
+            },
+        );
+        assert_eq!(
+            both,
+            "Imported 3 messages into 1 chat. 2 files over 100 MB were left out. \
+             1 file wasn't in the export."
+        );
+        let missing = imported_text(
+            1,
+            1,
+            0,
+            LeftOut {
+                all: 2,
+                too_large: 0,
+            },
+        );
+        assert!(
+            missing.ends_with(" 2 files weren't in the export."),
+            "{missing}"
+        );
+    }
 }

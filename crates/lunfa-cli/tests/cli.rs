@@ -517,3 +517,28 @@ fn import_reads_the_recovery_key_from_stdin_and_waits_for_the_end() {
     assert!(err.contains("64 letters and digits"), "{err}");
     assert!(!err.contains("not-a-key"), "{err}");
 }
+
+#[test]
+fn video_prints_the_demo_clip_s_loopback_url() {
+    let out = run(
+        &[
+            "--backend",
+            "demo",
+            "video",
+            "--chat",
+            "chat-sofia",
+            "--message",
+            "chat-sofia-0006",
+            "--attachment",
+            "sofia-video",
+            "--seconds",
+            "1",
+        ],
+        "",
+    );
+    let fields: Vec<&str> = out.trim_end().split('\t').collect();
+    assert_eq!(fields.len(), 3, "{out}");
+    assert!(fields[0].starts_with("http://127.0.0.1:"), "{out}");
+    assert_eq!(fields[1], "video/mp4");
+    assert!(fields[2].parse::<u64>().unwrap() > 0);
+}

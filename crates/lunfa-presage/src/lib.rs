@@ -48,6 +48,7 @@ mod backup;
 mod changes;
 mod convert;
 mod expire;
+mod groups;
 mod history;
 mod import;
 mod live;
@@ -363,6 +364,15 @@ impl Backend for PresageBackend {
         Box::pin(self.send_edit(account, chat, message, text)).await
     }
 
+    async fn retry_send(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+    ) -> Result<Message, BackendError> {
+        Box::pin(self.retry_group_send(account, chat, message)).await
+    }
+
     async fn contact_phones(
         &self,
         account: &AccountId,
@@ -455,6 +465,16 @@ impl Backend for PresageBackend {
         Box::pin(self.attachment_bytes(account, chat, message, attachment, variant)).await
     }
 
+    async fn load_video(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<AttachmentBytes, BackendError> {
+        Box::pin(self.video_bytes(account, chat, message, attachment)).await
+    }
+
     async fn forget_messages(&self, account: &AccountId, messages: &[(ChatId, MessageId)]) {
         Box::pin(self.forget_expired(account, messages)).await;
     }
@@ -504,15 +524,16 @@ impl Backend for PresageBackend {
                 let account = account.clone();
                 self.queue_mirror(&account, mirror::Job::Update(update.clone()));
             }
-            // Nothing the app database keeps (an import writes it itself, and a removed
-            // message is already gone from it).
+            // Nothing the app database keeps (an import writes it itself, a removed
+            // message is already gone from it, and upload progress is only shown).
             Update::ConnectionState { .. }
             | Update::HistoryImport { .. }
             | Update::BackupImport { .. }
             | Update::AccountUpdated { .. }
             | Update::MessageRemoved { .. }
             | Update::ChatRemoved { .. }
-            | Update::Typing { .. } => {}
+            | Update::Typing { .. }
+            | Update::UploadProgress { .. } => {}
         }
         update
     }

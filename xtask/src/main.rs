@@ -113,6 +113,8 @@ const DEMO_SMOKE_CHAT: &str = "chat-ana";
 /// The demo chat with attachments (#33), and a picture in it to open in the viewer.
 const DEMO_ATTACHMENT_CHAT: &str = "chat-sofia";
 const DEMO_PICTURE: &str = "chat-sofia-0000/sofia-sunset";
+/// A video in that chat, to play in the video viewer (#237).
+const DEMO_VIDEO: &str = "chat-sofia-0006/sofia-video";
 
 /// Crates that mean "Qt" or "the binding".
 const QT_CRATES: &[&str] = &[
@@ -574,7 +576,7 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     // Pictures, a file and a voice note (#33). The demo answers one load at a time, 400 ms each the first time.
     ("attachments", DEMO_ATTACHMENT_CHAT, "3000", &[]),
     // The message menu opens; a reply and a reaction show (#36).
-    ("compose", DEMO_KINDS_CHAT, "1500", &["--screenshot-compose"]),
+    ("compose", DEMO_SMOKE_CHAT, "1500", &["--screenshot-compose"]),
     // Click a reply's quote: its message lights up; Up edits our last message (#41).
     ("edit-jump", DEMO_KINDS_CHAT, "1500", &["--screenshot-edit-jump"]),
     // A send that fails: the error shows and covers no message, at the smallest and a large window size (#60).
@@ -599,6 +601,9 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("startup-keyring", DEMO_SMOKE_CHAT, "1500", &["--preview-startup", "keyring"]),
     ("startup-keyring-failed", DEMO_SMOKE_CHAT, "1500", &["--preview-startup", "keyring-failed"]),
     ("telegram", DEMO_SMOKE_CHAT, "1500", &["--screenshot-telegram"]),
+    // The demo's clip in the video viewer: the app fails unless it plays past 1 s, so
+    // this proves Qt Multimedia decodes H.264 and AAC on each OS (#237).
+    ("video", DEMO_ATTACHMENT_CHAT, "3000", &["--screenshot-video", DEMO_VIDEO]),
     // One picture in the viewer: the app fails unless the whole picture shows (#33).
     ("viewer", DEMO_ATTACHMENT_CHAT, "3000", &["--screenshot-open-picture", DEMO_PICTURE]),
 ];

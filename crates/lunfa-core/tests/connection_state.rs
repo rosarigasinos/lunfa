@@ -72,6 +72,7 @@ fn drain_drop(backend: &FakeBackend, rt: &tokio::runtime::Runtime) -> Vec<String
             Update::MessageRemoved { .. } => panic!("nothing was deleted"),
             Update::ChatRemoved { .. } => panic!("no chat was deleted"),
             Update::Typing { .. } => panic!("nothing was sent"),
+            Update::UploadProgress { .. } => panic!("no files were sent"),
         }
     }
 }

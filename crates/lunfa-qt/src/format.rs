@@ -181,6 +181,18 @@ pub(crate) fn unread_badge(count: u32) -> String {
     }
 }
 
+/// Names as a short list: "Ana", "Ana and Lucas", "Ana, Lucas and Tomi", then
+/// "Ana, Lucas and 3 others" from four on.
+pub(crate) fn names_list(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [a, b] => format!("{a} and {b}"),
+        [a, b, c] => format!("{a}, {b} and {c}"),
+        [a, b, rest @ ..] => format!("{a}, {b} and {} others", rest.len()),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -248,6 +260,18 @@ pub(crate) mod tests {
         assert_eq!(day_label(&CLOCK, NOW), "Today");
         assert_eq!(day_label(&CLOCK, NOW - 4 * DAY), "2 December");
         assert_eq!(day_label(&CLOCK, NOW - 400 * DAY), "1 November 2025");
+    }
+
+    #[test]
+    fn names_list_says_others_from_four_on() {
+        assert_eq!(names_list(&[]), "");
+        assert_eq!(names_list(&["Ana"]), "Ana");
+        assert_eq!(names_list(&["Ana", "Lucas"]), "Ana and Lucas");
+        assert_eq!(names_list(&["Ana", "Lucas", "Tomi"]), "Ana, Lucas and Tomi");
+        assert_eq!(
+            names_list(&["Ana", "Lucas", "Tomi", "Nacho"]),
+            "Ana, Lucas and 2 others"
+        );
     }
 
     #[test]

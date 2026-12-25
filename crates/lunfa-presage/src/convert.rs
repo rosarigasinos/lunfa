@@ -179,6 +179,10 @@ pub(crate) struct Text {
     pub(crate) attachments: Vec<RawAttachment>,
     /// A disappearing message's timer, in seconds (#38).
     pub(crate) expire_timer_s: Option<u32>,
+    /// For a group call's row, the call's era id. Everyone who joins a group call sends
+    /// the group an update naming its era; only the first one seen makes a row
+    /// ([`AppDb::claim_group_call`](lunfa_core::db::AppDb::claim_group_call)).
+    pub(crate) group_call: Option<String>,
     /// View-once media (#38).
     pub(crate) view_once: bool,
 }
@@ -270,6 +274,77 @@ pub(crate) const MISSED_VIDEO_CALL: &str = "Missed video call";
 pub(crate) const DECLINED_VOICE_CALL: &str = "Declined voice call";
 /// See [`INCOMING_VOICE_CALL`].
 pub(crate) const DECLINED_VIDEO_CALL: &str = "Declined video call";
+/// A group call we started, as Link & Sync history says (it names who started it).
+pub(crate) const GROUP_CALL_WE_STARTED: &str = "You started a group call";
+/// A group call whose first update we saw came from us: we joined it, here or on another
+/// of our devices. Maybe we started it too, but someone else's update may not have reached
+/// us (linked after it began, say), so the line says only what we know.
+pub(crate) const GROUP_CALL_WE_JOINED: &str = "You joined a group call";
+/// A group call that rang us and we missed (Link & Sync only: live, Lunfa can't tell).
+pub(crate) const MISSED_GROUP_CALL: &str = "Missed group call";
+/// A group call that rang us and we declined (Link & Sync only).
+pub(crate) const DECLINED_GROUP_CALL: &str = "Declined group call";
+
+/// The id our phone's call events give a group call: RingRTC's `RingId::from_era_id`
+/// (ringrtc `src/rust/src/core/group_call.rs`), as Signal Desktop's `getCallIdFromEra`
+/// uses it. Era ids are 16 hex digits; anything else is hashed.
+pub(crate) fn group_call_id(era: &str) -> u64 {
+    if era.len() == 16
+        && let Ok(id) = u64::from_str_radix(era, 16)
+    {
+        // RingRTC keeps 0 for "no id" and uses -1 for it.
+        return if id == 0 { u64::MAX } else { id };
+    }
+    use sha2::Digest as _;
+    let hash: [u8; 32] = sha2::Sha256::digest(era.as_bytes()).into();
+    let [a, b, c, d, e, f, g, h, ..] = hash;
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
+}
+
+/// What our phone's call event says about a group call (#32): we declined its ring.
+/// Group calls have no other ending we can see (their end is read from the call server).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GroupCallDeclined {
+    /// The group's chat.
+    pub(crate) chat: ChatId,
+    /// The call, as [`group_call_id`] names it.
+    pub(crate) call_id: u64,
+}
+
+/// The group call our phone declined, from its call event.
+pub(crate) fn group_call_declined(content: &Content, me: Aci) -> Option<GroupCallDeclined> {
+    use sync_message::call_event::{Direction, Event, Type};
+    let ContentBody::SynchronizeMessage(sync) = &content.body else {
+        return None;
+    };
+    if content.metadata.sender != ServiceId::Aci(me) {
+        return None;
+    }
+    let Some(sync_message::Content::CallEvent(event)) = &sync.content else {
+        return None;
+    };
+    if event.r#type() != Type::GroupCall
+        || event.direction() != Direction::Incoming
+        || event.event() != Event::NotAccepted
+    {
+        return None;
+    }
+    let group = event
+        .conversation_id
+        .as_deref()
+        .filter(|id| id.len() == 32)?;
+    Some(GroupCallDeclined {
+        chat: ChatId::try_from(format!("group:{}", hex(group))).ok()?,
+        call_id: event.call_id?,
+    })
+}
+
+/// The line for a group call someone else started (#32): "Ana started a group call", or
+/// "Someone …" when their name isn't known. A centred line shows no author, so the name
+/// is in the text, filled in where names are known ([`crate::history::line_text`]).
+pub(crate) fn group_call_started(name: Option<&str>) -> String {
+    format!("{} started a group call", name.unwrap_or("Someone"))
+}
 
 /// What a content says about a 1:1 call someone placed to us (#32): that it rings, or
 /// how it ended. Signal names a call by its caller and a call id, which the offer, the
@@ -462,9 +537,11 @@ pub(crate) fn thread_of(
 /// device sent as a plain data message from us, addressed to `metadata.destination`.
 ///
 /// Texts, stickers, story replies and group changes are messages, with their quotes and
-/// mentions. So are 1:1 calls: an offer someone sends us, or the call event our other
-/// device syncs for a call it placed. Reactions, deletions, edits, receipts, typing,
-/// group calls and stories give `None`: the first three change another message (see
+/// mentions; a story reply quotes the story, and a reaction to a story is a story reply
+/// whose body is the emoji. So are calls: a 1:1 offer someone sends us, the call event our
+/// other device syncs for a 1:1 call it placed, and each group call update (one row per
+/// call: see [`Text::group_call`]). Reactions, deletions, edits, receipts, typing and
+/// stories themselves give `None`: the first three change another message (see
 /// [`change`]). A message with only attachments is a text with an empty body.
 /// `DataMessage.Flags.EXPIRATION_TIMER_UPDATE`: the message sets the chat's timer.
 pub(crate) const EXPIRATION_TIMER_UPDATE: u32 = 2;
@@ -515,7 +592,7 @@ pub(crate) fn text(content: &Content, me: Aci) -> Option<Text> {
 
 /// A call we made on another of our devices, from the call event it syncs (#32). Only
 /// 1:1 voice and video calls we placed make a row: an incoming call already made one from
-/// its offer, and group calls are not in the timeline yet. Like every message, it is filed
+/// its offer, and a group call's row comes from the update our device sent the group. Like every message, it is filed
 /// at its envelope's time, so history pages by the same key.
 fn outgoing_call(event: &sync_message::CallEvent, me: ServiceId, sent_at_ms: u64) -> Option<Text> {
     use sync_message::call_event::{Direction, Event, Type};
@@ -554,6 +631,7 @@ fn call_row(chat: Chat, author: ServiceId, me: ServiceId, sent_at_ms: u64, video
         mentions: Vec::new(),
         attachments: Vec::new(),
         expire_timer_s: None,
+        group_call: None,
         view_once: false,
     }
 }
@@ -565,10 +643,26 @@ fn from_data(
     me: ServiceId,
     sent_at_ms: u64,
 ) -> Option<Text> {
-    if data.reaction.is_some() || data.delete.is_some() {
+    if data.delete.is_some() {
         return None;
     }
-    let body = data.body.as_deref().filter(|body| !body.is_empty());
+    let chat = master_key(data.group_v2.as_ref()).map_or(direct, Chat::Group);
+    // A reaction to a story is a reply to it: stories are not in the timeline, so it has
+    // no message to sit on (Signal shows it the same way). Taking one back changes nothing.
+    let story_reaction = match (&data.reaction, &data.story_context) {
+        (None, _) => None,
+        (Some(reaction), Some(_)) if !reaction.remove() => {
+            Some(reaction.emoji.clone().filter(|e| !e.is_empty())?)
+        }
+        (Some(_), _) => return None,
+    };
+    if data.group_call_update.is_some() {
+        return group_call(data, chat, author, me, sent_at_ms);
+    }
+    let body = story_reaction
+        .as_deref()
+        .or(data.body.as_deref())
+        .filter(|body| !body.is_empty());
     let group_change = data
         .group_v2
         .as_ref()
@@ -625,17 +719,30 @@ fn from_data(
             .collect(),
         _ => Vec::new(),
     };
-    let chat = master_key(data.group_v2.as_ref()).map_or(direct, Chat::Group);
-    let quote = data.quote.as_ref().and_then(|quote| {
-        let author = quote.parse_author_aci();
-        Some(RawQuote {
-            sent_at_ms: quote.id?,
-            author,
-            from_me: author.is_some_and(|a| ServiceId::Aci(a) == me),
-            text: quote.text.clone().unwrap_or_default(),
-            has_attachments: !quote.attachments.is_empty(),
-        })
-    });
+    let quote = match &data.story_context {
+        // A story reply quotes the story, which Lunfa doesn't keep: who posted it, and
+        // when.
+        Some(story) => story.sent_timestamp.map(|sent_at_ms| {
+            let author = story.parse_author_aci();
+            RawQuote {
+                sent_at_ms,
+                author,
+                from_me: author.is_some_and(|a| ServiceId::Aci(a) == me),
+                text: String::new(),
+                has_attachments: false,
+            }
+        }),
+        None => data.quote.as_ref().and_then(|quote| {
+            let author = quote.parse_author_aci();
+            Some(RawQuote {
+                sent_at_ms: quote.id?,
+                author,
+                from_me: author.is_some_and(|a| ServiceId::Aci(a) == me),
+                text: quote.text.clone().unwrap_or_default(),
+                has_attachments: !quote.attachments.is_empty(),
+            })
+        }),
+    };
     let mentions = match kind {
         MessageKind::Text | MessageKind::StoryReply => mentions(&data.body_ranges, me),
         _ => Vec::new(),
@@ -655,7 +762,48 @@ fn from_data(
         expire_timer_s: data
             .expire_timer
             .filter(|t| *t > 0 && kind != MessageKind::GroupUpdate && kind != MessageKind::Call),
+        group_call: None,
         view_once,
+    })
+}
+
+/// A group call's row (#32), from the update someone who joined it sent the group. Every
+/// joiner sends one, so all of them carry the call's era: the first one seen keeps the
+/// row, and its sender is who started the call. One with no era, or outside a group, is
+/// dropped.
+fn group_call(
+    data: &DataMessage,
+    chat: Chat,
+    author: ServiceId,
+    me: ServiceId,
+    sent_at_ms: u64,
+) -> Option<Text> {
+    if !matches!(chat, Chat::Group(_)) {
+        return None;
+    }
+    let era = data
+        .group_call_update
+        .as_ref()?
+        .era_id
+        .clone()
+        .filter(|era| !era.is_empty())?;
+    let from_me = author == me;
+    Some(Text {
+        chat,
+        author,
+        from_me,
+        body: match from_me {
+            true => GROUP_CALL_WE_JOINED.to_owned(),
+            false => group_call_started(None),
+        },
+        sent_at_ms,
+        kind: MessageKind::Call,
+        quote: None,
+        mentions: Vec::new(),
+        attachments: Vec::new(),
+        expire_timer_s: None,
+        group_call: Some(era),
+        view_once: false,
     })
 }
 
@@ -940,6 +1088,10 @@ fn data_change(
 ) -> Option<Changed> {
     let chat = master_key(data.group_v2.as_ref()).map_or(direct, Chat::Group);
     if let Some(reaction) = &data.reaction {
+        // A reaction to a story is a message of its own ([`from_data`]).
+        if data.story_context.is_some() {
+            return None;
+        }
         let removed = reaction.remove.unwrap_or(false);
         return Some(Changed::Reaction {
             chat,
@@ -1310,6 +1462,155 @@ pub(crate) mod tests {
                 (MessageKind::GroupUpdate, GROUP_UPDATED.to_owned()),
             ]
         );
+    }
+
+    /// A group call update for era `era` in the test group.
+    fn group_call_update(era: Option<&str>, timestamp: u64) -> DataMessage {
+        let mut d = data("", timestamp);
+        d.body = None;
+        d.group_v2 = Some(GroupContextV2 {
+            master_key: Some(vec![7; 32]),
+            revision: Some(2),
+            group_change: None,
+        });
+        d.group_call_update = Some(presage::proto::data_message::GroupCallUpdate {
+            era_id: era.map(str::to_owned),
+        });
+        d
+    }
+
+    #[test]
+    fn a_group_call_update_is_a_call_line_carrying_its_era() {
+        let theirs = text(
+            &content(
+                aci(THEM),
+                ContentBody::DataMessage(group_call_update(Some("era-1"), 50)),
+            ),
+            aci(ME),
+        )
+        .unwrap();
+        assert_eq!(theirs.kind, MessageKind::Call);
+        assert_eq!(theirs.body, "Someone started a group call");
+        assert_eq!(theirs.group_call.as_deref(), Some("era-1"));
+        assert!(matches!(theirs.chat, Chat::Group(_)));
+        assert!(!theirs.from_me);
+
+        // Ours, synced from the phone that joined.
+        let sent = sent_sync(None, group_call_update(Some("era-2"), 51));
+        let ours = text(&content(aci(ME), sent), aci(ME)).unwrap();
+        assert_eq!(ours.body, GROUP_CALL_WE_JOINED);
+        assert!(ours.from_me);
+
+        // No era, or outside a group: nothing to keep it to one row by.
+        let no_era = group_call_update(None, 52);
+        assert!(
+            text(
+                &content(aci(THEM), ContentBody::DataMessage(no_era)),
+                aci(ME)
+            )
+            .is_none()
+        );
+        let mut direct = group_call_update(Some("era-3"), 53);
+        direct.group_v2 = None;
+        assert!(
+            text(
+                &content(aci(THEM), ContentBody::DataMessage(direct)),
+                aci(ME)
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_group_calls_id_is_ringrtcs_from_its_era() {
+        assert_eq!(group_call_id("0123456789abcdef"), 0x0123_4567_89ab_cdef);
+        assert_eq!(group_call_id("0000000000000000"), u64::MAX);
+        // Not 16 hex digits: the first 8 bytes of its SHA-256, little-endian.
+        use sha2::Digest as _;
+        let hash = sha2::Sha256::digest(b"era-1");
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&hash[..8]);
+        assert_eq!(group_call_id("era-1"), u64::from_le_bytes(first));
+    }
+
+    #[test]
+    fn our_phone_declining_a_group_ring_names_the_group_and_call() {
+        use sync_message::call_event::{Direction, Event, Type};
+        let event = |r#type: Type, direction: Direction, what: Event| {
+            let mut e = sync_message::CallEvent {
+                conversation_id: Some(vec![0xab; 32]),
+                call_id: Some(77),
+                ..Default::default()
+            };
+            e.set_type(r#type);
+            e.set_direction(direction);
+            e.set_event(what);
+            content(
+                aci(ME),
+                ContentBody::SynchronizeMessage(SyncMessage {
+                    content: Some(sync_message::Content::CallEvent(e)),
+                    ..Default::default()
+                }),
+            )
+        };
+        let declined = group_call_declined(
+            &event(Type::GroupCall, Direction::Incoming, Event::NotAccepted),
+            aci(ME),
+        )
+        .unwrap();
+        assert_eq!(declined.call_id, 77);
+        assert_eq!(declined.chat.as_str(), format!("group:{}", "ab".repeat(32)));
+        for other in [
+            event(Type::GroupCall, Direction::Incoming, Event::Accepted),
+            event(Type::GroupCall, Direction::Outgoing, Event::NotAccepted),
+            event(Type::AudioCall, Direction::Incoming, Event::NotAccepted),
+        ] {
+            assert!(group_call_declined(&other, aci(ME)).is_none());
+        }
+    }
+
+    #[test]
+    fn story_replies_and_reactions_quote_the_story() {
+        let story = presage::proto::data_message::StoryContext {
+            author_aci: Some(aci(ME).service_id_string()),
+            sent_timestamp: Some(30),
+            ..Default::default()
+        };
+        let mut reply = data("¡qué lindo!", 60);
+        reply.story_context = Some(story.clone());
+        let t = text(
+            &content(aci(THEM), ContentBody::DataMessage(reply)),
+            aci(ME),
+        )
+        .unwrap();
+        assert_eq!(t.kind, MessageKind::StoryReply);
+        let quote = t.quote.unwrap();
+        assert_eq!((quote.sent_at_ms, quote.from_me), (30, true));
+        assert!(quote.text.is_empty());
+
+        // A reaction to the story is a reply whose text is the emoji, not a reaction
+        // waiting for a message that never comes.
+        let mut reaction = data("", 61);
+        reaction.body = None;
+        reaction.story_context = Some(story.clone());
+        reaction.reaction = Some(presage::proto::data_message::Reaction {
+            emoji: Some("❤️".to_owned()),
+            remove: Some(false),
+            target_author_aci: Some(aci(ME).service_id_string()),
+            target_sent_timestamp: Some(30),
+            ..Default::default()
+        });
+        let reacted = content(aci(THEM), ContentBody::DataMessage(reaction.clone()));
+        let t = text(&reacted, aci(ME)).unwrap();
+        assert_eq!((t.kind, t.body.as_str()), (MessageKind::StoryReply, "❤️"));
+        assert!(t.quote.is_some());
+        assert!(change(&reacted, aci(ME)).is_none());
+
+        // Taking it back changes nothing.
+        reaction.reaction.as_mut().unwrap().remove = Some(true);
+        let removed = content(aci(THEM), ContentBody::DataMessage(reaction));
+        assert!(text(&removed, aci(ME)).is_none());
+        assert!(change(&removed, aci(ME)).is_none());
     }
 
     #[test]

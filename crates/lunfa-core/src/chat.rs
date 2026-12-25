@@ -159,19 +159,68 @@ pub struct ChatSummary {
     /// [`Command::SetChatTimer`](crate::Command::SetChatTimer). Left out when off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expire_timer_s: Option<u32>,
+    /// Why we can't write in this group now (#255), if so: show the composer off with
+    /// the reason. Left out of the JSON when `None`, which every 1:1 chat is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_blocked: Option<SendBlocked>,
+    /// A Lunfa-only chat (#81): history brought in by an import (a Telegram group, or a
+    /// person with no Signal chat). Read-only: nothing can be sent to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
+}
+
+/// Why a group takes no messages from us ([`ChatSummary::send_blocked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendBlocked {
+    /// We aren't a member: we left or were removed, or the group ended. Also a group we
+    /// were only invited to.
+    NotMember,
+    /// Only admins may send, and we aren't one.
+    AdminsOnly,
+}
+
+impl SendBlocked {
+    /// The name in the database and on the wire.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotMember => "not_member",
+            Self::AdminsOnly => "admins_only",
+        }
+    }
+
+    /// From [`SendBlocked::as_str`].
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "not_member" => Some(Self::NotMember),
+            "admins_only" => Some(Self::AdminsOnly),
+            _ => None,
+        }
+    }
 }
 
 impl ChatSummary {
-    /// Why nothing may be sent to this chat now, if so (#208): it is a message request
-    /// not yet accepted, or its person is blocked.
+    /// Why nothing may be sent to this chat now, if so: it is Lunfa-only (#81), a
+    /// message request not yet accepted (#208), its person is blocked, or a group that
+    /// takes no messages from us (#255).
     #[must_use]
     pub fn closed_to_sends(&self) -> Option<&'static str> {
-        if self.blocked {
+        if self.local_only {
+            Some("this chat holds imported history only: nothing can be sent to it")
+        } else if self.blocked {
             Some("this person is blocked: unblock them to send")
         } else if self.request {
             Some("this is a message request: accept it to send")
         } else {
-            None
+            match self.send_blocked {
+                Some(SendBlocked::NotMember) => Some("you're not a member of this group"),
+                Some(SendBlocked::AdminsOnly) => {
+                    Some("only admins can send messages to this group")
+                }
+                None => None,
+            }
         }
     }
 }
@@ -282,6 +331,37 @@ pub struct MessageExtras {
     /// sent: `attachments` is empty and its bytes are gone. Draw "Viewed".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub viewed: bool,
+    /// Where an imported message came from, so the timeline can mark it: `"telegram"`
+    /// for a Telegram import (#81). `None` for Signal's own messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_from: Option<String>,
+    /// For our own message in a group, sent from this device (#255): how many members it
+    /// reached and who it missed. Show "Sent to 4 of 5" with a retry when `failed` isn't
+    /// empty ([`Command::RetrySend`](crate::Command::RetrySend)). Absent for everything
+    /// else, our messages sent from the phone too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_delivery: Option<GroupDelivery>,
+}
+
+/// How far our message in a group got ([`MessageExtras::group_delivery`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupDelivery {
+    /// Members it reached.
+    pub sent: u32,
+    /// Members it was for (not us).
+    pub total: u32,
+    /// Members it missed, to name in the retry line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<DeliveryMiss>,
+}
+
+/// A member a group message missed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryMiss {
+    /// Who, as the id of their one-to-one chat (whether or not it has messages).
+    pub recipient: ChatId,
+    /// Their name as the UI shows it.
+    pub name: String,
 }
 
 /// What kind of message a [`Message`] is, so the timeline knows how to draw it.
@@ -520,6 +600,10 @@ pub const THUMBNAIL_MAX_PX: u32 = 512;
 /// [`ErrorCode::TooLarge`](crate::ErrorCode::TooLarge): large videos and files get their
 /// own design later.
 pub const ATTACHMENT_DATA_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The largest video [`Command::OpenVideo`](crate::Command::OpenVideo) plays: above
+/// Signal's 100 MiB attachment limit, so any video someone could send.
+pub const VIDEO_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests {

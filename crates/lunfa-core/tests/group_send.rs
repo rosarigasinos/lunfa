@@ -1,0 +1,180 @@
+//! Sending to groups (#255) through the core on the demo backend: a group we may write in
+//! takes texts and replies like any chat; one that doesn't take ours says why in its
+//! chat-list row and refuses every send.
+
+#![cfg(test)]
+
+use lunfa_core::{
+    ChatSummary, Command, DEMO_ACCOUNT, DEMO_SECOND_ACCOUNT, ErrorCode, Event, FakeBackend,
+    MessageStatus, SendAllowList, SendBlocked, dispatch,
+};
+use serde_json::json;
+
+/// The demo's group with every kind of message, which we may write in.
+const OPEN_GROUP: &str = "group-asado";
+/// The second demo account's group where only admins send.
+const ADMINS_ONLY: &str = "two-futbol";
+
+fn run(backend: &FakeBackend, command: serde_json::Value) -> Event {
+    let command: Command = serde_json::from_value(command).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(dispatch(
+            backend,
+            &SendAllowList::default(),
+            command,
+            &mut |_| {},
+        ))
+}
+
+fn chat(backend: &FakeBackend, account: &str, id: &str) -> ChatSummary {
+    let Event::Chats { chats, .. } = run(
+        backend,
+        json!({"type": "list_chats", "request_id": 3, "account": account}),
+    ) else {
+        panic!("no chats");
+    };
+    chats.into_iter().find(|c| c.id.as_str() == id).unwrap()
+}
+
+fn newest(backend: &FakeBackend, account: &str, id: &str) -> String {
+    let Event::Messages { messages, .. } = run(
+        backend,
+        json!({"type": "load_messages", "request_id": 4, "account": account, "chat": id, "limit": 1}),
+    ) else {
+        panic!("no messages");
+    };
+    messages.last().unwrap().id.to_string()
+}
+
+#[test]
+fn a_group_we_may_write_in_takes_texts_and_replies() {
+    let backend = FakeBackend::demo_static_two_accounts();
+    assert_eq!(chat(&backend, DEMO_ACCOUNT, OPEN_GROUP).send_blocked, None);
+    let sent = run(
+        &backend,
+        json!({"type": "send_text", "request_id": 1, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP, "text": "Llevo el vino"}),
+    );
+    let Event::MessageSent { message, .. } = sent else {
+        panic!("not sent: {sent:?}");
+    };
+    assert_eq!(message.status, Some(MessageStatus::Sent));
+
+    let quote = newest(&backend, DEMO_ACCOUNT, OPEN_GROUP);
+    let reply = run(
+        &backend,
+        json!({"type": "send_text", "request_id": 2, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP, "text": "Y hielo", "quote": quote}),
+    );
+    assert!(matches!(reply, Event::MessageSent { .. }), "{reply:?}");
+}
+
+#[test]
+fn an_admins_only_group_says_so_and_refuses_our_sends() {
+    let backend = FakeBackend::demo_static_two_accounts();
+    let row = chat(&backend, DEMO_SECOND_ACCOUNT, ADMINS_ONLY);
+    assert_eq!(row.send_blocked, Some(SendBlocked::AdminsOnly));
+    assert_eq!(
+        serde_json::to_value(&row).unwrap()["send_blocked"],
+        "admins_only"
+    );
+
+    let quote = newest(&backend, DEMO_SECOND_ACCOUNT, ADMINS_ONLY);
+    for command in [
+        json!({"type": "send_text", "request_id": 1, "account": DEMO_SECOND_ACCOUNT, "chat": ADMINS_ONLY, "text": "Voy"}),
+        json!({"type": "send_text", "request_id": 2, "account": DEMO_SECOND_ACCOUNT, "chat": ADMINS_ONLY, "text": "Voy", "quote": quote}),
+    ] {
+        let event = run(&backend, command);
+        let Event::Error { code, message, .. } = &event else {
+            panic!("sent: {event:?}");
+        };
+        assert_eq!(*code, ErrorCode::NotAllowed);
+        assert!(message.contains("only admins"), "{message}");
+    }
+}
+
+#[test]
+fn a_chat_that_takes_sends_leaves_send_blocked_out_of_its_json() {
+    let backend = FakeBackend::demo_static_two_accounts();
+    let row = chat(&backend, DEMO_ACCOUNT, OPEN_GROUP);
+    assert!(
+        serde_json::to_value(&row)
+            .unwrap()
+            .get("send_blocked")
+            .is_none()
+    );
+}
+
+#[test]
+fn a_group_message_that_missed_someone_names_them_and_a_retry_reaches_them() {
+    use lunfa_core::DEMO_RETRY_MESSAGE;
+    let backend = FakeBackend::demo_static_two_accounts();
+    let Event::Messages { messages, .. } = run(
+        &backend,
+        json!({"type": "load_messages", "request_id": 1, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP, "limit": 50}),
+    ) else {
+        panic!("no messages");
+    };
+    let missed = messages
+        .iter()
+        .find(|m| m.id.as_str() == DEMO_RETRY_MESSAGE)
+        .unwrap();
+    let delivery = missed.extras.group_delivery.as_ref().unwrap();
+    assert_eq!((delivery.sent, delivery.total), (2, 3));
+    assert_eq!(
+        delivery.failed.first().map(|m| m.name.as_str()),
+        Some("Ana")
+    );
+
+    let retry = || {
+        run(
+            &backend,
+            json!({"type": "retry_send", "request_id": 2, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP, "message": DEMO_RETRY_MESSAGE}),
+        )
+    };
+    let Event::SendRetried { message, .. } = retry() else {
+        panic!("not retried");
+    };
+    let delivery = message.extras.group_delivery.unwrap();
+    assert_eq!((delivery.sent, delivery.total), (3, 3));
+    assert!(delivery.failed.is_empty());
+
+    let again = retry();
+    assert!(
+        matches!(
+            &again,
+            Event::Error {
+                code: ErrorCode::NotAllowed,
+                ..
+            }
+        ),
+        "nobody left to reach: {again:?}"
+    );
+}
+
+#[test]
+fn a_message_deleted_for_everyone_is_never_sent_again() {
+    use lunfa_core::DEMO_RETRY_MESSAGE;
+    let backend = FakeBackend::demo_static_two_accounts();
+    let deleted = run(
+        &backend,
+        json!({"type": "delete_message", "request_id": 1, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP, "message": DEMO_RETRY_MESSAGE, "for_everyone": true}),
+    );
+    assert!(!matches!(deleted, Event::Error { .. }), "{deleted:?}");
+    let retry = run(
+        &backend,
+        json!({"type": "retry_send", "request_id": 2, "account": DEMO_ACCOUNT, "chat": OPEN_GROUP, "message": DEMO_RETRY_MESSAGE}),
+    );
+    assert!(
+        matches!(
+            &retry,
+            Event::Error {
+                code: ErrorCode::NotAllowed,
+                ..
+            }
+        ),
+        "{retry:?}"
+    );
+}

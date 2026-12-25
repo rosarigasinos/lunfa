@@ -41,8 +41,8 @@ unknown-registry = "deny"
 unknown-git = "deny"
 # presage and its Signal dependencies come from git (SPEC.md, D2). Exactly these repos.
 allow-git = [
-    "https://github.com/whisperfish/presage",
-    "https://github.com/whisperfish/libsignal-service-rs",
+    "https://github.com/rosarigasinos/presage",               # Lunfa's fork (docs/forks.md)
+    "https://github.com/rosarigasinos/libsignal-service-rs",  # Lunfa's fork (docs/forks.md)
     "https://github.com/whisperfish/rusqlite",          # SQLCipher build of libsqlite3-sys
     "https://github.com/signalapp/libsignal",
     "https://github.com/signalapp/SparsePostQuantumRatchet.git",

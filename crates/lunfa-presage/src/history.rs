@@ -246,6 +246,15 @@ impl Names {
     }
 }
 
+/// A text's body with the names it needs: a group call someone else started names them
+/// ([`convert::group_call_started`]); anything else is its body.
+pub(crate) async fn line_text(store: &SqliteStore, text: &Text) -> String {
+    if text.group_call.is_none() || text.from_me {
+        return text.body.clone();
+    }
+    convert::group_call_started(person_name(store, &text.author).await.as_deref())
+}
+
 /// A text as the UI sees it. `None` if its ids cannot be built (a bug; logged).
 pub(crate) async fn message(
     store: &SqliteStore,
@@ -261,6 +270,7 @@ pub(crate) async fn message(
         true => None,
         false => Some(names.of(store, &text.author).await),
     };
+    let body = line_text(store, &text).await;
     let quote = match &text.quote {
         Some(quote) => Some(self::quote(store, names, me, &text.chat, quote).await),
         None => None,
@@ -314,7 +324,7 @@ pub(crate) async fn message(
         chat,
         from_me: text.from_me,
         sender_name,
-        text: text.body,
+        text: body,
         sent_at_ms: text.sent_at_ms,
         // No receipts yet: our own messages stay "sent".
         status: text.from_me.then_some(MessageStatus::Sent),
@@ -424,6 +434,8 @@ pub(crate) async fn chat_row(
         request: false,
         blocked: false,
         expire_timer_s: None,
+        send_blocked: None,
+        local_only: false,
     })
 }
 
@@ -448,7 +460,7 @@ pub(crate) async fn chat_title(store: &SqliteStore, chat: &Chat) -> String {
 }
 
 /// A contact's name from presage's store (synced from the phone), if it has a usable one.
-async fn person_name(store: &SqliteStore, person: &ServiceId) -> Option<String> {
+pub(crate) async fn person_name(store: &SqliteStore, person: &ServiceId) -> Option<String> {
     match store.contact_by_id(person).await {
         Ok(contact) => contact.and_then(|c| convert::display_name(&c.name)),
         Err(error) => {
