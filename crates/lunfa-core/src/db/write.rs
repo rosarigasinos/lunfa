@@ -268,6 +268,39 @@ impl AppDb {
         save_chat(&mut *self.pool.acquire().await?, chat).await
     }
 
+    /// Saves which members our group message `message` reached (#255): `true` for each
+    /// it reached. A retry passes the members it went to; the others keep their row.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::NotFound`] if the message is not saved; [`DbError::Sql`] if the
+    /// database cannot be written.
+    pub async fn set_group_delivery(
+        &self,
+        message: &MessageId,
+        members: &[(RecipientId, bool)],
+    ) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        let seq: Option<i64> = sqlx::query_scalar("SELECT seq FROM messages WHERE id = ?")
+            .bind(message.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let seq = seq.ok_or(DbError::NotFound("message"))?;
+        for (recipient, delivered) in members {
+            sqlx::query(
+                "INSERT INTO group_delivery (message, recipient, delivered) VALUES (?, ?, ?) \
+                 ON CONFLICT (message, recipient) DO UPDATE SET delivered = excluded.delivered",
+            )
+            .bind(seq)
+            .bind(recipient.as_str())
+            .bind(delivered)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Saves why a group takes no messages from us (#255), or that it does (`None`).
     /// `true` if that changed, so the row is pushed again; `false` too for an unknown
     /// chat.

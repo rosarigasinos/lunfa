@@ -446,6 +446,11 @@ impl UiHub {
                 request_id,
                 account,
                 message,
+            }
+            | Event::SendRetried {
+                request_id,
+                account,
+                message,
             } => {
                 self.pending.remove(&request_id);
                 if self.account.as_ref() == Some(&account) {

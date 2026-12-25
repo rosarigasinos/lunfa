@@ -40,8 +40,8 @@ use crate::backend::{
 };
 use crate::chat::{
     AttachmentId, AttachmentState, AttachmentSummary, AttachmentVariant, ChatId, ChatKind,
-    ChatSummary, Mention, Message, MessageExtras, MessageId, MessageKind, MessageStatus, Quote,
-    Reaction, ScheduleId,
+    ChatSummary, DeliveryMiss, GroupDelivery, Mention, Message, MessageExtras, MessageId,
+    MessageKind, MessageStatus, Quote, Reaction, ScheduleId,
 };
 use crate::ids::AccountId;
 use crate::schedule::{ScheduleState, ScheduledSend};
@@ -71,6 +71,9 @@ pub const DEMO_EXAMPLE_MESSAGE: &str = "chat-ana-0000";
 /// One of our own messages in [`DEMO_EXAMPLE_CHAT`], sent 10 minutes before the demo
 /// starts: recent enough to edit.
 pub const DEMO_EDITABLE_MESSAGE: &str = "chat-ana-0299";
+/// Our message in the demo group that missed one member (#255), for
+/// [`Command::RetrySend`](crate::Command::RetrySend).
+pub const DEMO_RETRY_MESSAGE: &str = "group-asado-0003";
 /// A scheduled send the demo starts with, to Ana, a day ahead.
 pub const DEMO_SCHEDULED: &str = "demo-scheduled-1";
 /// A second one, two days ahead.
@@ -1875,6 +1878,45 @@ impl Backend for FakeBackend {
         Ok(edited)
     }
 
+    async fn retry_send(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+    ) -> Result<Message, BackendError> {
+        self.check_account(account)?;
+        let mut chats = self.chats.borrow_mut();
+        let c = chats
+            .iter_mut()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        let m = c
+            .messages
+            .iter_mut()
+            .find(|m| &m.id == message)
+            .ok_or_else(|| BackendError::not_found(format!("no message {message} in {chat}")))?;
+        // The demo's retries always get through.
+        match &mut m.extras.group_delivery {
+            Some(delivery) if m.from_me && !delivery.failed.is_empty() => {
+                delivery.sent = delivery.total;
+                delivery.failed.clear();
+            }
+            _ => {
+                return Err(BackendError::not_allowed("this message didn't miss anyone"));
+            }
+        }
+        let retried = m.clone();
+        drop(chats);
+        self.schedule(
+            Duration::ZERO,
+            Pending::Ready(Box::new(Update::MessageUpdated {
+                account: account.clone(),
+                message: retried.clone(),
+            })),
+        );
+        Ok(retried)
+    }
+
     async fn set_draft(
         &self,
         account: &AccountId,
@@ -2361,6 +2403,15 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
                 reaction("👍", Some("Lucía"), ago(234)),
                 reaction("🎉", Some("Martín"), ago(233)),
             ];
+            // It missed Ana (#255): the UI's "Sent to 2 of 3" line and retry.
+            m.extras.group_delivery = Some(GroupDelivery {
+                sent: 2,
+                total: 3,
+                failed: vec![DeliveryMiss {
+                    recipient: ChatId::new_unchecked(DEMO_EXAMPLE_CHAT),
+                    name: "Ana".to_owned(),
+                }],
+            });
         })
         .say(Some("Martín"), "Voy, llevo el vino", ago(200))
         .with(|m| {

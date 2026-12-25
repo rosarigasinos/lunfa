@@ -325,6 +325,33 @@ pub struct MessageExtras {
     /// sent: `attachments` is empty and its bytes are gone. Draw "Viewed".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub viewed: bool,
+    /// For our own message in a group, sent from this device (#255): how many members it
+    /// reached and who it missed. Show "Sent to 4 of 5" with a retry when `failed` isn't
+    /// empty ([`Command::RetrySend`](crate::Command::RetrySend)). Absent for everything
+    /// else, our messages sent from the phone too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_delivery: Option<GroupDelivery>,
+}
+
+/// How far our message in a group got ([`MessageExtras::group_delivery`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupDelivery {
+    /// Members it reached.
+    pub sent: u32,
+    /// Members it was for (not us).
+    pub total: u32,
+    /// Members it missed, to name in the retry line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<DeliveryMiss>,
+}
+
+/// A member a group message missed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryMiss {
+    /// Who, as the id of their one-to-one chat (whether or not it has messages).
+    pub recipient: ChatId,
+    /// Their name as the UI shows it.
+    pub name: String,
 }
 
 /// What kind of message a [`Message`] is, so the timeline knows how to draw it.

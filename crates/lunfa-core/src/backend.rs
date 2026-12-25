@@ -527,6 +527,29 @@ pub trait Backend {
         Ok(())
     }
 
+    /// Sends our group message `message` again to the members it missed (#255), and
+    /// returns it with its [`group_delivery`](crate::MessageExtras::group_delivery) as it
+    /// is now (also pushed as [`Update::MessageUpdated`]). Same message and time, so it
+    /// shows once for everyone. The core has checked the send allow-list. The default
+    /// answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account, chat or message;
+    /// [`BackendErrorKind::NotAllowed`] when nobody is missing (someone else's message,
+    /// one sent from the phone, or one that reached everyone); others on failure.
+    async fn retry_send(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+    ) -> Result<Message, BackendError> {
+        let _ = (account, chat, message);
+        Err(BackendError::unsupported(
+            "this backend can't retry group sends yet",
+        ))
+    }
+
     /// Replaces the text of one of our sent messages and returns the message as it is
     /// now. The core has already checked the text and the send allow-list; the backend
     /// checks the rest ([`EDIT_WINDOW_MS`](crate::EDIT_WINDOW_MS), ours, sent). The
