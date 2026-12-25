@@ -184,6 +184,20 @@ pub enum Update {
         /// Typing now, or stopped.
         typing: bool,
     },
+    /// A message's files are uploading; see
+    /// [`Event::UploadProgress`](crate::Event::UploadProgress).
+    UploadProgress {
+        /// Whose.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// Which message.
+        message: MessageId,
+        /// Bytes handed to the network so far.
+        sent_bytes: u64,
+        /// Bytes to send in all.
+        total_bytes: u64,
+    },
     /// A chat-list row changed.
     ChatUpdated {
         /// Whose.

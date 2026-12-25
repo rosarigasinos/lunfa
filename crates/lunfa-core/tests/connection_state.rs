@@ -70,6 +70,7 @@ fn drain_drop(backend: &FakeBackend, rt: &tokio::runtime::Runtime) -> Vec<String
             Update::AccountUpdated { .. } => panic!("the fake's account never changes"),
             Update::MessageRemoved { .. } => panic!("nothing was deleted"),
             Update::Typing { .. } => panic!("nothing was sent"),
+            Update::UploadProgress { .. } => panic!("no files were sent"),
         }
     }
 }

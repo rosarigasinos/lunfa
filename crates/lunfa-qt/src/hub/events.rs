@@ -142,6 +142,8 @@ impl UiHub {
             Event::ScheduledUpdated { account, scheduled } => {
                 self.schedule_upserted(account, scheduled, true);
             }
+            // Not drawn yet: the bubble's upload bar is the UI's next step (#35).
+            Event::UploadProgress { .. } => {}
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
             }

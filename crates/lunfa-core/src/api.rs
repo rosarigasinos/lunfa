@@ -473,6 +473,8 @@ pub const SEND_FILE_MAX_BYTES: u64 = 100 * 1024 * 1024;
 /// The most bytes one [`Command::SendFiles`] sends in all. The files are held in memory
 /// until they are uploaded, so this keeps one send from taking gigabytes.
 pub const SEND_FILES_TOTAL_MAX_BYTES: u64 = 300 * 1024 * 1024;
+/// The most often [`Event::UploadProgress`] is pushed for one message, in ms.
+pub const UPLOAD_PROGRESS_EVERY_MS: u64 = 250;
 /// How often [`Command::SetTyping`] repeats Signal's "started" while we keep typing.
 pub const TYPING_REFRESH_MS: u64 = 10_000;
 /// How long an [`Event::Typing`] with `typing: true` lasts without a refresh; then the
@@ -889,6 +891,24 @@ pub enum Event {
         /// Typing now, or stopped.
         typing: bool,
     },
+    /// Pushed: how far the upload of a message's files has gone (#35), at most every
+    /// [`UPLOAD_PROGRESS_EVERY_MS`] and once at the end, while the message is `sending`.
+    /// Counts the message's files together, encrypted and padded, so `total_bytes` is a
+    /// little more than their sizes and can grow a little as each file's upload starts.
+    /// The last one has `sent_bytes == total_bytes`; the message's own update follows
+    /// when it is sent. A failed upload just stops.
+    UploadProgress {
+        /// Whose message.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+        /// Which message.
+        message: MessageId,
+        /// Bytes handed to the network so far.
+        sent_bytes: u64,
+        /// Bytes to send in all.
+        total_bytes: u64,
+    },
     /// Pushed: a chat-list row changed (new message, unread count, title).
     ChatUpdated {
         /// Whose chat.
@@ -939,6 +959,7 @@ impl Event {
             | Self::MessageUpdated { .. }
             | Self::MessageRemoved { .. }
             | Self::Typing { .. }
+            | Self::UploadProgress { .. }
             | Self::ScheduledSent { .. }
             | Self::ScheduledUpdated { .. }
             | Self::ChatUpdated { .. }
