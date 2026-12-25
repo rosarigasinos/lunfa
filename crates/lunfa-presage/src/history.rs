@@ -305,8 +305,8 @@ pub(crate) async fn message(
             .filter(|_| text.from_me)
             .map(|t| text.sent_at_ms.saturating_add(u64::from(t) * 1000)),
         view_once: text.view_once,
-        // We can't open our own (#38).
-        viewed: text.view_once && text.from_me,
+        // We can't open our own (#38), nor one opened elsewhere before it came.
+        viewed: text.view_once && (text.from_me || text.attachments.is_empty()),
         ..MessageExtras::default()
     };
     Some(Message {

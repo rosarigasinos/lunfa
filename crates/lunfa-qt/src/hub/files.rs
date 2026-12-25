@@ -83,6 +83,16 @@ pub(super) fn add_files(hub: &mut UiHub, urls: String) {
     }
 }
 
+/// The ① switch: the picked photo or video goes as view-once media (#38). Only when
+/// [`UiHub::picked_once_allowed`].
+pub(super) fn set_view_once(hub: &mut UiHub, on: bool) {
+    let on = on && hub.picked_once_allowed;
+    if hub.picked_once != on {
+        hub.picked_once = on;
+        hub.picked_changed();
+    }
+}
+
 /// The ✕ on a picked file.
 pub(super) fn remove_file(hub: &mut UiHub, index: i32) {
     if let Ok(index) = usize::try_from(index)
@@ -91,6 +101,12 @@ pub(super) fn remove_file(hub: &mut UiHub, index: i32) {
         hub.picked.remove(index);
         hub.sync_picked();
     }
+}
+
+/// A photo or video by its name, as the core decides what may go view-once.
+fn is_photo_or_video(name: &str) -> bool {
+    let kind = lunfa_core::content_type_for(name);
+    kind.starts_with("image/") || kind.starts_with("video/")
 }
 
 impl UiHub {
@@ -112,7 +128,31 @@ impl UiHub {
             })
             .collect();
         let json = serde_json::to_string(&json).unwrap_or_else(|_| String::from("[]"));
-        update!(self.picked_files = json, picked_changed);
+        // View-once is one photo or video, in a one-to-one chat (the core's rule; groups
+        // can't send yet).
+        let allowed = self.current_chat_kind == "direct"
+            && matches!(self.picked.as_slice(), [one] if is_photo_or_video(&one.name));
+        let once = self.picked_once && allowed;
+        if self.picked_files != json
+            || self.picked_once != once
+            || self.picked_once_allowed != allowed
+        {
+            self.picked_files = json;
+            self.picked_once = once;
+            self.picked_once_allowed = allowed;
+            self.picked_changed();
+        }
+    }
+
+    /// Takes the picked files out, as paths for the core (a scheduled send, #39).
+    pub(super) fn take_picked(&mut self) -> Vec<String> {
+        let files = self
+            .picked
+            .drain(..)
+            .map(|p| p.path.to_string_lossy().into_owned())
+            .collect();
+        self.sync_picked();
+        files
     }
 
     /// Sends the picked files with `text` as their caption, quoting `quote`. The message
@@ -122,6 +162,16 @@ impl UiHub {
         else {
             return false;
         };
+        let view_once = self.picked_once;
+        if view_once && !text.is_empty() {
+            self.report_error(
+                None,
+                String::from(
+                    "A view-once photo goes without a caption: clear the text, or turn view-once off.",
+                ),
+            );
+            return false;
+        }
         let files = self
             .picked
             .drain(..)
@@ -140,7 +190,7 @@ impl UiHub {
             files,
             text: text.to_owned(),
             quote,
-            view_once: false,
+            view_once,
         });
         true
     }

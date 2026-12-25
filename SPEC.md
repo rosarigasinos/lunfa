@@ -129,6 +129,13 @@ How imports work:
     official apps can restore it.
   - Like Signal, leave out disappearing messages with timers of 24 hours or less.
 
+**Telegram history (#81)** has its own importer, from Telegram Desktop's JSON export.
+It is staged first (encrypted, in the app database) and lands in no chat until the user
+confirms where each Telegram chat goes. A phone-number match and Saved Messages → Note
+to Self are pre-selected; a name-only match is only suggested; anything else goes to a
+local read-only chat (coordinator's call, 24/12, to confirm with Nico). Each import is a
+batch that can be removed whole.
+
 ## Search (first class)
 
 - **One box** for chats, messages, people, files, links and voice-note transcripts.
@@ -137,6 +144,10 @@ How imports work:
 - **Filters:** chat, sender, type (media, files, links, voice), date range and account.
   Every result opens in context.
 - **No hit cap.** FTS5 with a tokenizer that handles diacritics and CJK text.
+- **Built (#42, core):** the `search` command over every account's app database, word
+  prefixes and quoted phrases, all filters, pages newest first, matching chat titles.
+  Deleted and expired messages never show. Not yet: CJK words (needs a trigram index),
+  people without a chat, and transcripts (with voice-to-text).
 
 ## Scheduled and quiet sends
 
@@ -145,16 +156,22 @@ How imports work:
   - A send missed while the app was closed asks at the next start: send now, edit or
     drop.
   - Schedules are stored encrypted, per account.
+  - Files can be scheduled too. They are read when scheduled and kept in the encrypted
+    app database until sent or cancelled, never as plain files (at most 500 MiB per
+    account). Saving and sending briefly hold two or three copies in memory. The
+    database file doesn't shrink after they go: its free pages stay, encrypted, until
+    a vacuum (a follow-up).
   - Later: a headless Lunfa on an always-on machine could fire them.
 - **Known gap: a failed send may have gone out.** libsignal-service sends to the
   recipient first, then the copy to our own devices, and fails the whole send if only
   the copy fails. Lunfa then shows the message failed though it arrived, and a retry
   sends it twice. A failed scheduled send says "it may have gone out"; the fix needs a
   presage patch.
-- **Silent sends.** Signal's protocol has no "notify without sound" flag. The only
-  lever is the `urgent=false` delivery hint, which delays the recipient's notification
-  instead of muting it. v1 offers this as **"quiet send"**, with that caveat shown in
-  the UI. No private extensions to the protocol (D4).
+- **Silent sends: not for now (D4, decided).** Signal's protocol has no "notify
+  without sound" flag. The only lever, the `urgent=false` delivery hint, delays the
+  recipient's notification instead of muting it, so Lunfa doesn't offer it. Scheduled
+  sends cover "don't wake them". Quiet sends wait until Signal adds a real flag (#40,
+  Later). No private extensions to the protocol.
 
 ## Voice-to-text and AI (opt-in)
 
@@ -252,6 +269,19 @@ Not possible on Signal, because they depend on the server or the protocol: bigge
 uploads, custom or animated emoji, message effects, emoji status, stories features,
 gifts, badges, last-seen options, and enforced no-forwarding.
 
+## Linking (#213)
+
+- **From the app:** a first-run screen shows the QR code, which the UI draws from the
+  `sgnl://linkdevice` URL. The URL is never logged.
+- **History is a choice:** `link_device{history}` asks the phone for Link & Sync, and
+  the phone still asks the person. Its progress shows as `history_import`.
+- **The app stays usable while it waits:** the link runs beside the other commands, one
+  at a time (a second answers `busy`).
+- **Cancel leaves nothing behind:** `cancel_link` stops it, the link answers
+  `cancelled`, and the half-made store and its marker are removed. The new account's
+  app database stays, empty, for the next link.
+- **Production linking stays refused** until Nico decides otherwise.
+
 ## Startup
 
 A visible state machine:
@@ -338,12 +368,16 @@ keyring → open database → show UI from the database → connect → drain qu
     Note to Self timers.
   - View-once media opens once, then its bytes, pointer and presage's copy are gone, on
     every one of our devices. Not yet: view-once from Link & Sync (skipped, as Signal
-    skips it), videos over 16 MiB (`too_large`, left unopened), and an "opened" sync
-    from another of our devices that comes before the message (it's ignored).
+    skips it), and videos over 16 MiB (`too_large`, left unopened). An "opened" sync that
+    comes before its message is kept, and the message arrives opened.
   - Message requests (#208): a chat from someone we never wrote to takes no reply,
     reaction, receipt or typing until it is accepted; block, unblock and delete, in step
-    with the phone.
-  - Scheduled and quiet sends.
+    with the phone (a chat deleted there goes here, up to the newest message it saw).
+  - Read receipts for a few people (#85): with Signal's read-receipt setting off, the
+    people on an account's list still get read receipts for what we read in Lunfa, and
+    only their read ticks show. The phone follows Signal's setting alone. Not yet: the
+    settings screen.
+  - Scheduled sends.
 - **M3, Telegram feel.**
   - The must-haves, first-class search, the account switcher and app lock.
   - Backup import and backup creation.
@@ -412,7 +446,7 @@ The aim is to beat Signal Desktop on all four.
     when one of these happens: more than about three patches, or patches in both
     crates at once; upstream refuses or sits on a change a milestone needs; or an
     upstream bump keeps breaking our patches.
-  - Known patches: our own user agent; `urgent=false` for quiet sends (D4); faro's
+  - Known patches: our own user agent; faro's
     fixes for contact lists from other presage clients and attachment `uploadLength`
     (its D151, D159) when we need them.
 - **D3, public name and app id: name decided 05/12/2026 → Lunfa.**
@@ -423,8 +457,9 @@ The aim is to beat Signal Desktop on all four.
     no domain to buy or renew. It names the `.desktop` file and icon, the Wayland app id,
     notifications' `desktop-entry` hint and the Windows AppUserModelID. Changing it after
     the first release would break pinned launchers and notification settings.
-- **D4, quiet send.** Ship "quiet send" with the `urgent=false` delivery hint and an
-  honest label, or drop silent sends until Signal adds a real flag?
+- **D4, quiet send: decided 25/12/2026 → not until Signal adds a real flag.**
+  `urgent=false` only delays the notification, and it still sounds. Scheduled sends
+  cover the case. #40 moved to Later.
 - **D5, where imported history lives.** presage's store, or Lunfa's app database (M1)?
   Recommended: the app database, with contacts' and groups' keys also written to
   presage's store, as faro does (`research/link-and-sync.md`).

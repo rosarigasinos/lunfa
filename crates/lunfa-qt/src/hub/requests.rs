@@ -80,6 +80,8 @@ impl UiHub {
         let key = (account.clone(), chat.clone());
         self.unsaved_drafts.remove(&key);
         self.unsaved_anchors.remove(&key);
+        // A deleted chat's person leaves the read-receipt list (#85).
+        self.forget_receipts(account);
         if self.account.as_ref() == Some(account) {
             self.drafts.remove(chat);
             self.scroll_anchors.remove(chat);

@@ -27,11 +27,21 @@ Item {
     required property string unread
 
     readonly property var more: extras.length > 0 ? JSON.parse(extras) : ({})
-    // Group changes and calls: a centred line, not a bubble.
-    readonly property bool isEvent: kind === "group_update" || kind === "call"
+    // Group changes, timer changes and calls: a centred line, not a bubble.
+    readonly property bool isEvent: kind === "group_update" || kind === "timer" || kind === "call"
     readonly property bool isDeleted: kind === "deleted"
     readonly property bool isSticker: kind === "sticker"
     readonly property var reactions: more.reactions || []
+    // View-once media (#38): {state: "unopened" | "viewed", media: "photo" | "video" | "media"}.
+    readonly property var viewOnce: more.viewOnce !== undefined ? more.viewOnce : null
+    readonly property bool canOpenOnce: viewOnce !== null && viewOnce.state === "unopened" && viewOnce.media === "photo"
+    // Ours can't be opened, so it says what went rather than "Viewed".
+    readonly property string viewOnceText: viewOnce === null ? ""
+        : mine ? (viewOnce.media === "video" ? qsTr("View-once video") : qsTr("View-once photo"))
+        : viewOnce.state === "viewed" ? qsTr("Viewed")
+        : viewOnce.media === "photo" ? qsTr("View photo")
+        : viewOnce.media === "video" ? qsTr("View-once video: open it on your phone")
+        : qsTr("View-once media: open it on your phone")
 
     // Space left and right of the messages (ListView sets the delegate's x itself).
     property real sideMargin: 16
@@ -166,7 +176,7 @@ Item {
                     width: Math.min(implicitWidth, eventPill.width - 24)
                     // The core wrote this text ("Lucía added Ana"), but names come from
                     // strangers: plain text.
-                    text: (message.kind === "call" ? "📞 " : "") + message.text + "  ·  " + message.time
+                    text: (message.kind === "call" ? "📞 " : message.kind === "timer" ? "⏱ " : "") + message.text + "  ·  " + message.time
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
                     horizontalAlignment: Text.AlignHCenter
@@ -202,6 +212,7 @@ Item {
                     : Math.min(message.maxBubble, Math.max(message.hasText ? body.implicitWidth : 0,
                                                            nameText.visible ? nameText.implicitWidth : 0,
                                                            message.files.length > 0 ? message.fileRowWidth : 0,
+                                                           onceRow.visible ? onceRow.implicitWidth : 0,
                                                            quote.visible ? quote.implicitWidth : 0,
                                                            reactionRow.visible ? reactionRow.implicitWidth : 0,
                                                            meta.implicitWidth) + 2 * Theme.bubblePadding)
@@ -270,6 +281,7 @@ Item {
                                 time: message.time
                                 status: message.status
                                 mine: message.mine
+                                disappears: message.more.disappears === true
                                 onPicture: true
                             }
                         }
@@ -296,6 +308,41 @@ Item {
                                     if (message.media !== null)
                                         message.media.saveAttachment(message.key, modelData.key)
                                 }
+                            }
+                        }
+                    }
+
+                    // View-once (#38): opens once in the viewer, then reads "Viewed".
+                    Row {
+                        id: onceRow
+                        visible: message.viewOnce !== null
+                        x: Theme.bubblePadding
+                        spacing: 8
+
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: message.viewOnce !== null && message.viewOnce.media === "video" ? "🎥" : "①"
+                            color: message.canOpenOnce ? Theme.accent : Theme.secondary
+                            font.pixelSize: Theme.fontBody + 2
+                            Accessible.ignored: true
+                        }
+                        Text {
+                            id: onceLabel
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: message.viewOnceText
+                            color: message.canOpenOnce ? (message.mine ? Theme.accentMine : Theme.accent) : (message.mine ? Theme.secondaryMine : Theme.secondary)
+                            font.pixelSize: Theme.fontBody
+                            font.weight: message.canOpenOnce ? Font.DemiBold : Font.Normal
+                            font.italic: message.viewOnce !== null && message.viewOnce.state === "viewed"
+                            Accessible.role: message.canOpenOnce ? Accessible.Button : Accessible.StaticText
+                            Accessible.name: text
+                            Accessible.onPressAction: if (message.canOpenOnce && message.media !== null) message.media.openViewOnce(message.key)
+
+                            MouseArea {
+                                anchors.fill: parent
+                                enabled: message.canOpenOnce
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: if (message.media !== null) message.media.openViewOnce(message.key)
                             }
                         }
                     }
@@ -363,6 +410,7 @@ Item {
                         time: message.time
                         status: message.status
                         mine: message.mine
+                        disappears: message.more.disappears === true
                     }
                 }
             }

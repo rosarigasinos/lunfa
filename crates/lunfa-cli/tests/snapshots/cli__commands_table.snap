@@ -17,8 +17,10 @@ get_log              -> log              Read this run's newest log lines (no me
 get_connection_state -> connection_state Ask whether an account is offline, connecting, catching up or connected.
 list_accounts        -> accounts         List the Signal accounts Lunfa has linked.
 link_device          -> linked           Link to a Signal account as a secondary device (sends link_url first).
+cancel_link          -> link_cancelled   Stop a running link; it answers cancelled and leaves nothing behind.
 list_chats           -> chats            List an account's chats, most recent activity first.
 load_messages        -> messages         Load a window of a chat's messages, oldest first (`before`/`after` scroll, `around` jumps).
+search               -> search_results   Search messages and chat titles across accounts, offline, newest first.
 send_text            -> message_sent     Send a text message, optionally replying to one; progress follows as message_updated.
 send_files           -> message_sent     Send files as one message with an optional caption; the upload follows as message_updated.
 edit_text            -> message_edited   Edit one of our sent text messages (within 24 hours of sending).
@@ -30,6 +32,8 @@ unblock_chat         -> chat_unblocked   Unblock the person in a direct chat.
 delete_chat          -> chat_deleted     Delete a chat and its messages from this device (chat_removed is pushed).
 set_typing           -> typing_sent      Say whether we are typing in a chat (the core throttles it).
 set_chat_timer       -> chat_timer_set   Set or turn off a chat's disappearing-message timer.
+get_read_receipts    -> read_receipts    Ask an account's read-receipt list and its Signal read-receipt setting.
+set_read_receipts    -> read_receipts_set Put a person on the read-receipt list (they get receipts with Signal's setting off), or take them off.
 schedule_send        -> scheduled        Schedule a text for later; Lunfa sends it while running (scheduled_sent is pushed then).
 list_scheduled       -> scheduled_sends  List an account's scheduled sends, soonest first.
 edit_scheduled       -> scheduled        Change a scheduled send's text and time; a missed or failed one waits again.
@@ -40,3 +44,7 @@ set_draft            -> chat_state_saved Keep a chat's unsent draft on this devi
 set_scroll_anchor    -> chat_state_saved Keep where a chat's timeline was left on this device (no message clears it).
 load_attachment      -> attachment_data  Load an attachment's thumbnail or whole file, in memory (base64).
 open_view_once       -> view_once_opened Open a view-once photo or video, once (base64); then it is gone.
+stage_telegram_import -> telegram_staged  Read a Telegram Desktop export into staging and suggest a Signal chat for each of its chats.
+get_telegram_staged  -> telegram_staged  Show the account's staged Telegram import again.
+set_telegram_match   -> telegram_match_set Choose where one staged Telegram chat goes: a Signal chat, a local chat, or nowhere.
+discard_telegram_import -> telegram_import_discarded Drop a staged Telegram import.

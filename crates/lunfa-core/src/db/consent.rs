@@ -97,15 +97,17 @@ impl AppDb {
             .bind(chat.as_str())
             .execute(&mut *tx)
             .await?;
+            drop_receipt_person(&mut tx, chat).await?;
             changed.push(chat.clone());
         }
         tx.commit().await?;
         Ok(changed)
     }
 
-    /// Deletes `chat` from this device: its messages, attachments, row and read mark.
-    /// What is kept about its person ([`AppDb::consent`]) stays, so a request deleted
-    /// comes back as a request if they write again. Returns whether the chat was saved.
+    /// Deletes `chat` from this device: its messages, attachments, row and read mark,
+    /// and its person's place on the read-receipt list (#85). What is kept about its
+    /// person ([`AppDb::consent`]) stays, so a request deleted comes back as a request if
+    /// they write again. Returns whether the chat was saved.
     ///
     /// # Errors
     ///
@@ -118,6 +120,7 @@ impl AppDb {
             .bind(chat.as_str())
             .execute(&mut *tx)
             .await?;
+        drop_receipt_person(&mut tx, chat).await?;
         let done = sqlx::query("DELETE FROM chats WHERE id = ?")
             .bind(chat.as_str())
             .execute(&mut *tx)
@@ -139,11 +142,24 @@ impl Batch {
     }
 }
 
+/// Takes `chat`'s person off the read-receipt list (#85): blocking or deleting them
+/// does, so no read receipt goes to someone blocked, nor to someone quietly forgotten.
+async fn drop_receipt_person(conn: &mut SqliteConnection, chat: &ChatId) -> Result<(), DbError> {
+    sqlx::query("DELETE FROM receipt_people WHERE chat = ?")
+        .bind(chat.as_str())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 async fn set_consent(
     conn: &mut SqliteConnection,
     chat: &ChatId,
     consent: Consent,
 ) -> Result<bool, DbError> {
+    if consent.blocked {
+        drop_receipt_person(&mut *conn, chat).await?;
+    }
     let done = sqlx::query(
         "INSERT INTO chat_consent (chat, accepted, blocked) VALUES (?, ?, ?) \
          ON CONFLICT (chat) DO UPDATE SET accepted = excluded.accepted, \
