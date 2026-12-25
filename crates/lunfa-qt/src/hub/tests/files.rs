@@ -3,7 +3,7 @@
 use super::*;
 
 /// A file of `len` bytes in a fresh temp dir: (the dir, to remove after; the file's URL).
-fn temp_file(name: &str, len: usize) -> (std::path::PathBuf, String) {
+pub(super) fn temp_file(name: &str, len: usize) -> (std::path::PathBuf, String) {
     // Tests run in parallel: each file gets its own dir.
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
