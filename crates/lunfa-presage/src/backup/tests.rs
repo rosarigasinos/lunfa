@@ -291,6 +291,21 @@ async fn photos_in_the_backup_load_from_its_media_folder_in_memory() {
         .unwrap()
         .unwrap_err();
     assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound);
+
+    // A FIFO in its place is refused at once, not opened (which would wait for a writer).
+    #[cfg(unix)]
+    {
+        let made = std::process::Command::new("mkfifo").arg(&file).status();
+        if made.is_ok_and(|s| s.success()) {
+            let read = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                crate::attachments::read_local(&pointer, size),
+            )
+            .await
+            .expect("a FIFO doesn't hang the load");
+            assert!(read.unwrap().is_err());
+        }
+    }
     db.close().await;
 }
 

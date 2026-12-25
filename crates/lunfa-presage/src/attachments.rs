@@ -389,6 +389,14 @@ async fn read_local_file(
         .min(ATTACHMENT_DATA_MAX_BYTES)
         .saturating_add(size / 8)
         .saturating_add(4096);
+    // Checked before opening: opening a FIFO (or a device) would block until a writer
+    // came. A symlink to a regular file is harmless: the key and hash still decide.
+    let meta = tokio::fs::metadata(&path).await.map_err(gone)?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(BackendError::new(
+            "the backup's copy is larger than it should be, or not a file",
+        ));
+    }
     let file = tokio::fs::File::open(&path).await.map_err(gone)?;
     let meta = file.metadata().await.map_err(gone)?;
     if !meta.is_file() || meta.len() > limit {
