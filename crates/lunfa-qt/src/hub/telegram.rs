@@ -229,6 +229,27 @@ pub(super) fn commit_telegram(hub: &mut UiHub) {
     hub.sync_telegram();
 }
 
+/// Stops the save that is running. The core undoes it, keeps the import staged, and
+/// then answers the save with `cancelled`, which takes the screen back to the choices.
+pub(super) fn cancel_telegram(hub: &mut UiHub) {
+    if hub.telegram_state != "importing" {
+        return;
+    }
+    let (Some(account), Some(batch)) = (hub.telegram.account.clone(), hub.telegram.batch.clone())
+    else {
+        return;
+    };
+    let request_id = hub.request_id();
+    hub.pending.insert(request_id, Pending::TelegramCancel);
+    hub.submit(Command::CancelTelegramImport {
+        request_id,
+        account,
+        batch,
+    });
+    hub.telegram_state = String::from("cancelling");
+    hub.sync_telegram();
+}
+
 /// Asks for the shown account's saved imports (Settings).
 pub(super) fn list_telegram_imports(hub: &mut UiHub) {
     let Some(account) = hub.account.clone() else {
@@ -259,7 +280,8 @@ pub(super) fn remove_telegram_import(hub: &mut UiHub, batch: String) {
 /// The screen closed: the staged import stays in the core, for next time. An import
 /// that is being saved goes on; its end is told as a notice then.
 pub(super) fn close_telegram(hub: &mut UiHub) {
-    hub.telegram_closed_while_importing = hub.telegram_state == "importing";
+    hub.telegram_closed_while_importing =
+        hub.telegram_state == "importing" || hub.telegram_state == "cancelling";
     hub.telegram = Telegram::default();
     hub.telegram_state = String::new();
     hub.telegram_problem.clear();
@@ -349,7 +371,9 @@ impl UiHub {
         left_out: LeftOut,
     ) {
         let text = imported_text(chats, messages, media, left_out);
-        if self.telegram.account.as_ref() == Some(account) && self.telegram_state == "importing" {
+        // A cancel that came too late (the save had ended) changes nothing: it's saved.
+        let saving = self.telegram_state == "importing" || self.telegram_state == "cancelling";
+        if self.telegram.account.as_ref() == Some(account) && saving {
             self.telegram.batch = None;
             self.telegram.chats.clear();
             self.telegram_state = String::from("done");
@@ -439,6 +463,26 @@ impl UiHub {
                 };
                 self.sync_telegram();
             }
+            // Cancelled: nothing was kept and it's still staged, so the choices show
+            // again, as they were. Closed meanwhile: there is nothing to tell.
+            Pending::TelegramCommit if code == ErrorCode::Cancelled => {
+                self.telegram_closed_while_importing = false;
+                if self.telegram_state == "cancelling" || self.telegram_state == "importing" {
+                    self.telegram_state = String::from("ready");
+                    self.telegram_import_done = 0;
+                    self.telegram_import_total = 0;
+                    self.sync_telegram();
+                }
+            }
+            // The save had already ended: its own answer says how.
+            Pending::TelegramCancel if code == ErrorCode::NotFound => {}
+            Pending::TelegramCancel => {
+                if self.telegram_state == "cancelling" {
+                    self.telegram_state = String::from("importing");
+                    self.telegram_problem = format!("Couldn't stop the import: {message}");
+                    self.sync_telegram();
+                }
+            }
             Pending::TelegramCommit => {
                 let why = match code {
                     ErrorCode::Busy => String::from(
@@ -451,7 +495,7 @@ impl UiHub {
                         "Couldn't import: {message}. Nothing was kept, so you can try again."
                     ),
                 };
-                if self.telegram_state == "importing" {
+                if self.telegram_state == "importing" || self.telegram_state == "cancelling" {
                     self.telegram_state = String::from("ready");
                     self.telegram_problem = why;
                     self.sync_telegram();

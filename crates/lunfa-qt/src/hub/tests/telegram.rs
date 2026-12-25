@@ -239,3 +239,66 @@ fn imported_messages_offer_no_reply_react_or_delete() {
     assert_eq!(actions["delete"], false);
     rig.finish();
 }
+
+#[test]
+fn stopping_an_import_goes_back_to_the_choices_and_a_late_stop_changes_nothing() {
+    let mut rig = Rig::demo();
+    staged(&mut rig);
+    rig.hub.commit_telegram();
+    rig.hub.cancel_telegram();
+    assert_eq!(rig.hub.telegram_state, "cancelling");
+    let commit = rig
+        .hub
+        .pending
+        .iter()
+        .find(|(_, p)| matches!(p, Pending::TelegramCommit))
+        .map(|(id, _)| *id)
+        .expect("the save is waiting");
+    // The core undid the save: the choices show again, with no problem.
+    rig.hub
+        .pending
+        .retain(|_, p| !matches!(p, Pending::TelegramCancel));
+    rig.hub.apply(Event::Error {
+        request_id: Some(commit),
+        code: ErrorCode::Cancelled,
+        message: String::from("cancelled"),
+    });
+    assert_eq!(rig.hub.telegram_state, "ready");
+    assert_eq!(rig.hub.telegram_problem, "");
+    assert_eq!(rig.hub.last_error, "");
+    assert!(!rows(&rig).is_empty(), "the staged chats are still there");
+    rig.settle();
+    rig.finish();
+
+    // In the demo the save is quick: a stop either undoes it or comes after it ended,
+    // and then the save's answer wins, quietly.
+    let mut rig = Rig::demo();
+    staged(&mut rig);
+    rig.hub.commit_telegram();
+    rig.hub.cancel_telegram();
+    rig.settle();
+    assert!(
+        rig.hub.telegram_state == "done" || rig.hub.telegram_state == "ready",
+        "{}",
+        rig.hub.telegram_state
+    );
+    assert_eq!(rig.hub.telegram_problem, "");
+    assert_eq!(rig.hub.last_error, "");
+    rig.finish();
+}
+
+#[test]
+fn stop_does_nothing_unless_an_import_is_saving() {
+    let mut rig = Rig::demo();
+    staged(&mut rig);
+    rig.hub.cancel_telegram();
+    assert_eq!(rig.hub.telegram_state, "ready");
+    assert!(
+        !rig.hub
+            .pending
+            .values()
+            .any(|p| matches!(p, Pending::TelegramCancel)),
+        "nothing sent"
+    );
+    rig.finish();
+}

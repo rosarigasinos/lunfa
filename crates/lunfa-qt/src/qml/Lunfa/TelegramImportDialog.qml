@@ -9,7 +9,8 @@ import QtQuick.Layouts
 Dialog {
     id: dialog
 
-    // "" (pick a folder), "opening", "reading", "ready", "importing" or "done".
+    // "" (pick a folder), "opening", "reading", "ready", "importing", "cancelling" or
+    // "done".
     property string state_: ""
     // Reading: 0..1, or -1 when the size isn't known yet.
     property real progress: -1
@@ -31,6 +32,7 @@ Dialog {
     signal bulkChosen(string action)
     signal discardRequested()
     signal importRequested()
+    signal cancelRequested()
 
     // The choices one row offers, with the current one marked.
     function options(row) {
@@ -84,6 +86,12 @@ Dialog {
                 visible: dialog.state_ === "ready"
                 onClicked: dialog.discardRequested()
             }
+            Button {
+                text: dialog.state_ === "cancelling" ? qsTr("Stopping…") : qsTr("Stop import")
+                visible: dialog.state_ === "importing" || dialog.state_ === "cancelling"
+                enabled: dialog.state_ === "importing"
+                onClicked: dialog.cancelRequested()
+            }
             Item { Layout.fillWidth: true }
             Button {
                 text: dialog.state_ === "done" ? qsTr("Done") : qsTr("Close")
@@ -136,13 +144,14 @@ Dialog {
         anchors.centerIn: parent
         width: parent.width * 0.7
         visible: dialog.state_ === "opening" || dialog.state_ === "reading"
-            || dialog.state_ === "importing"
+            || dialog.state_ === "importing" || dialog.state_ === "cancelling"
         spacing: 10
 
         Label {
             Layout.alignment: Qt.AlignHCenter
             color: Theme.secondary
             text: dialog.state_ === "reading" ? qsTr("Reading the export…")
+                : dialog.state_ === "cancelling" ? qsTr("Stopping the import…")
                 : dialog.state_ === "importing"
                 ? (dialog.importTotal > 0
                    ? qsTr("Importing %1 of %2 messages…").arg(dialog.importDone.toLocaleString(Qt.locale(), "f", 0))
@@ -153,7 +162,8 @@ Dialog {
         ProgressBar {
             Layout.fillWidth: true
             visible: dialog.state_ === "reading" || dialog.state_ === "importing"
-            indeterminate: dialog.state_ === "reading"
+                || dialog.state_ === "cancelling"
+            indeterminate: dialog.state_ === "reading" || dialog.state_ === "cancelling"
                 ? dialog.progress < 0 || dialog.progress >= 1
                 : dialog.importTotal <= 0
             value: dialog.state_ === "reading" ? Math.max(0, dialog.progress)
@@ -167,7 +177,16 @@ Dialog {
             wrapMode: Text.Wrap
             color: Theme.secondary
             font.pixelSize: Theme.fontSmall
-            text: qsTr("You can close this: the import goes on, and the chats fill in as it saves.")
+            text: qsTr("You can close this: the import goes on, and the chats fill in as it saves. Stop it and nothing of it is kept; your choices stay for next time.")
+        }
+        Label {
+            Layout.fillWidth: true
+            visible: (dialog.state_ === "importing" || dialog.state_ === "cancelling")
+                && dialog.problem.length > 0
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+            color: Theme.danger
+            text: dialog.problem
         }
     }
 

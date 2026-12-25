@@ -311,6 +311,7 @@ ApplicationWindow {
                 onBulkChosen: (action) => window.hub.bulkTelegram(action)
                 onDiscardRequested: window.hub.discardTelegram()
                 onImportRequested: window.hub.commitTelegram()
+                onCancelRequested: window.hub.cancelTelegram()
                 importDone: window.hub.telegramImportDone
                 importTotal: window.hub.telegramImportTotal
                 doneText: window.hub.telegramDoneText

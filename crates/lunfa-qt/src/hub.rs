@@ -131,6 +131,8 @@ enum Pending {
     TelegramDiscard,
     /// Saving the staged Telegram import into the history.
     TelegramCommit,
+    /// Stopping that save.
+    TelegramCancel,
     /// The saved Telegram imports, for Settings.
     TelegramList,
     /// Removing one saved Telegram import.
@@ -1538,6 +1540,12 @@ impl UiHub {
     #[qslot]
     fn commit_telegram(&mut self) {
         telegram::commit_telegram(self);
+    }
+
+    /// Stops saving the Telegram import: nothing of it is kept, and it stays staged.
+    #[qslot]
+    fn cancel_telegram(&mut self) {
+        telegram::cancel_telegram(self);
     }
 
     /// Asks for the saved Telegram imports (Settings).

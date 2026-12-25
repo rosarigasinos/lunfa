@@ -696,6 +696,7 @@ impl UiHub {
                         | Pending::TelegramMatch
                         | Pending::TelegramDiscard
                         | Pending::TelegramCommit
+                        | Pending::TelegramCancel
                         | Pending::TelegramList
                         | Pending::TelegramRemove),
                     ) => {
