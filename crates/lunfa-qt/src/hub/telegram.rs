@@ -346,9 +346,9 @@ impl UiHub {
         chats: u64,
         messages: u64,
         media: u64,
-        skipped_media: u64,
+        left_out: LeftOut,
     ) {
-        let text = imported_text(chats, messages, media, skipped_media);
+        let text = imported_text(chats, messages, media, left_out);
         if self.telegram.account.as_ref() == Some(account) && self.telegram_state == "importing" {
             self.telegram.batch = None;
             self.telegram.chats.clear();
@@ -579,9 +579,16 @@ fn plural(n: u64, one: &str, many: &str) -> String {
     }
 }
 
+/// The files an import left out: all of them, and how many of those were too big.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct LeftOut {
+    pub(super) all: u64,
+    pub(super) too_large: u64,
+}
+
 /// `Imported 1,204 messages into 5 chats, with 87 photos and files. 2 files over 100 MB
-/// were left out.`
-fn imported_text(chats: u64, messages: u64, media: u64, skipped_media: u64) -> String {
+/// were left out. 1 file wasn't in the export.`
+fn imported_text(chats: u64, messages: u64, media: u64, left_out: LeftOut) -> String {
     let mut text = format!(
         "Imported {} into {}",
         plural(messages, "message", "messages"),
@@ -594,11 +601,20 @@ fn imported_text(chats: u64, messages: u64, media: u64, skipped_media: u64) -> S
         ));
     }
     text.push('.');
-    if skipped_media > 0 {
+    let too_large = left_out.too_large.min(left_out.all);
+    let missing = left_out.all - too_large;
+    if too_large > 0 {
         text.push_str(&format!(
             " {} over 100 MB {} left out.",
-            plural(skipped_media, "file", "files"),
-            if skipped_media == 1 { "was" } else { "were" }
+            plural(too_large, "file", "files"),
+            if too_large == 1 { "was" } else { "were" }
+        ));
+    }
+    if missing > 0 {
+        text.push_str(&format!(
+            " {} {} in the export.",
+            plural(missing, "file", "files"),
+            if missing == 1 { "wasn't" } else { "weren't" }
         ));
     }
     text
@@ -678,4 +694,45 @@ fn summary_text(chats: &[StagedChat], skipped_messages: u64, skipped_chats: u64)
         ));
     }
     parts.join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LeftOut, imported_text};
+
+    #[test]
+    fn the_done_line_tells_too_big_files_from_ones_the_export_lacked() {
+        let none = imported_text(2, 1204, 87, LeftOut::default());
+        assert_eq!(
+            none,
+            "Imported 1,204 messages into 2 chats, with 87 photos and files."
+        );
+        let both = imported_text(
+            1,
+            3,
+            0,
+            LeftOut {
+                all: 3,
+                too_large: 2,
+            },
+        );
+        assert_eq!(
+            both,
+            "Imported 3 messages into 1 chat. 2 files over 100 MB were left out. \
+             1 file wasn't in the export."
+        );
+        let missing = imported_text(
+            1,
+            1,
+            0,
+            LeftOut {
+                all: 2,
+                too_large: 0,
+            },
+        );
+        assert!(
+            missing.ends_with(" 2 files weren't in the export."),
+            "{missing}"
+        );
+    }
 }

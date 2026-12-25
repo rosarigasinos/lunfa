@@ -1266,8 +1266,13 @@ pub enum Event {
         /// Photos and files the export left out, or that are missing, unreadable,
         /// outside the export folder or larger than
         /// [`TELEGRAM_MEDIA_MAX_BYTES`](crate::TELEGRAM_MEDIA_MAX_BYTES). Their messages
-        /// are saved without them.
+        /// are saved without them. Each stays on its message as a `failed` attachment,
+        /// with its size: the real one when the file is there, else the export's.
         skipped_media: u64,
+        /// Of `skipped_media`, those larger than
+        /// [`TELEGRAM_MEDIA_MAX_BYTES`](crate::TELEGRAM_MEDIA_MAX_BYTES) (by the file, or
+        /// by the size the export gives). The rest were not in the export folder.
+        too_large_media: u64,
     },
     /// Answer to [`Command::ListTelegramImports`].
     TelegramImports {
