@@ -16,9 +16,20 @@ Item {
     // The message's key, and the conversation pane that knows what is playing.
     property string messageKey: ""
     property var media: null
+    // Our file uploading (#35): 0..1 fills the bar under the row, -1 is not known yet
+    // (an empty track), and below that there is no bar.
+    property real upload: -2
 
     // Save as… was clicked; the conversation pane asks where.
     signal saveRequested()
+
+    // ▶: a voice note plays here, a video opens in the viewer (#237).
+    function play() {
+        if (row.video)
+            row.media.openVideo(row.messageKey, row.info.key)
+        else
+            row.media.toggleVoice(row.messageKey, row.info.key)
+    }
 
     readonly property bool voice: info.kind === "voice" || info.kind === "audio"
     // This row's sound is the one loading, playing or paused.
@@ -29,7 +40,8 @@ Item {
     readonly property string duration: voice && media !== null
                                        ? (media.voiceState, media.voiceDuration(messageKey, info.key))
                                        : ""
-    readonly property bool canPlay: voice && media !== null && info.state !== "failed"
+    readonly property bool video: info.kind === "video"
+    readonly property bool canPlay: (voice || video) && media !== null && info.state !== "failed"
         && info.state !== "not_imported"
 
     implicitWidth: 240
@@ -82,13 +94,14 @@ Item {
             enabled: row.canPlay
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
-            onClicked: row.media.toggleVoice(row.messageKey, row.info.key)
+            onClicked: row.play()
         }
 
         Accessible.role: Accessible.Button
-        Accessible.name: row.playState === "playing" ? qsTr("Pause") : qsTr("Play")
-        Accessible.ignored: !row.voice
-        Accessible.onPressAction: if (row.canPlay) row.media.toggleVoice(row.messageKey, row.info.key)
+        Accessible.name: row.video ? qsTr("Play video")
+            : row.playState === "playing" ? qsTr("Pause") : qsTr("Play")
+        Accessible.ignored: !row.voice && !row.video
+        Accessible.onPressAction: if (row.canPlay) row.play()
     }
 
     Column {
@@ -160,5 +173,28 @@ Item {
         ToolTip.delay: 300
         ToolTip.text: qsTr("Save as…")
         onClicked: row.saveRequested()
+    }
+
+    Rectangle {
+        id: uploadTrack
+        visible: row.upload > -2
+        anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+        height: 3
+        radius: 1.5
+        color: Theme.divider
+        clip: true
+        Accessible.role: Accessible.ProgressBar
+        Accessible.name: row.upload >= 0 ? qsTr("Sending, %1%").arg(Math.round(row.upload * 100))
+                                         : qsTr("Sending")
+
+        Rectangle {
+            id: uploadFill
+            property real shown: Math.max(0, row.upload)
+            Behavior on shown { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+            height: parent.height
+            radius: parent.radius
+            color: Theme.accent
+            width: parent.width * shown
+        }
     }
 }

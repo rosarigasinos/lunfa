@@ -18,6 +18,7 @@ pub mod fake;
 pub mod guard;
 pub mod ids;
 pub mod logging;
+pub mod media_server;
 pub mod passphrase;
 pub mod schedule;
 pub mod search;

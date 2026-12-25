@@ -28,6 +28,8 @@ pub(super) struct Search {
 #[derive(serde::Serialize)]
 struct HitJson<'a> {
     chat: &'a str,
+    /// The account it's in, when that isn't the shown one: "" otherwise.
+    account: String,
     when: String,
     /// StyledText, escaped: "Who: " and the snippet with its matches in bold.
     snippet: String,
@@ -167,6 +169,11 @@ impl UiHub {
                 let text = highlighted(&h.snippet, &spans);
                 HitJson {
                     chat: &h.chat_title,
+                    account: if self.account.as_ref() == Some(&h.account) {
+                        String::new()
+                    } else {
+                        self.account_label(&h.account).unwrap_or_default()
+                    },
                     when: format::list_time(&*self.clock, h.sent_at_ms),
                     snippet: match who {
                         Some(who) => format!("{}: {text}", crate::timeline::escape(who)),

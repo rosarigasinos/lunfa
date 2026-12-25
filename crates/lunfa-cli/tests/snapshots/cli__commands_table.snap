@@ -43,6 +43,8 @@ mark_read            -> marked_read      Mark a chat read up to a message; the n
 set_draft            -> chat_state_saved Keep a chat's unsent draft on this device (empty clears it).
 set_scroll_anchor    -> chat_state_saved Keep where a chat's timeline was left on this device (no message clears it).
 load_attachment      -> attachment_data  Load an attachment's thumbnail or whole file, in memory (base64).
+open_video           -> video_ready      Serve a video attachment to the player on a loopback URL, from memory.
+close_video          -> video_closed     Stop serving a video opened with open_video.
 open_view_once       -> view_once_opened Open a view-once photo or video, once (base64); then it is gone.
 stage_telegram_import -> telegram_staged  Read a Telegram Desktop export into staging and suggest a Signal chat for each of its chats.
 get_telegram_staged  -> telegram_staged  Show the account's staged Telegram import again.

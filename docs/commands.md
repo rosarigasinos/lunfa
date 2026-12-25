@@ -47,6 +47,8 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `set_draft` | `chat_state_saved` | Keep a chat's unsent draft on this device (empty clears it). |
 | `set_scroll_anchor` | `chat_state_saved` | Keep where a chat's timeline was left on this device (no message clears it). |
 | `load_attachment` | `attachment_data` | Load an attachment's thumbnail or whole file, in memory (base64). |
+| `open_video` | `video_ready` | Serve a video attachment to the player on a loopback URL, from memory. |
+| `close_video` | `video_closed` | Stop serving a video opened with open_video. |
 | `open_view_once` | `view_once_opened` | Open a view-once photo or video, once (base64); then it is gone. |
 | `stage_telegram_import` | `telegram_staged` | Read a Telegram Desktop export into staging and suggest a Signal chat for each of its chats. |
 | `get_telegram_staged` | `telegram_staged` | Show the account's staged Telegram import again. |
@@ -100,6 +102,8 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"set_draft","request_id":1,"account":"demo-1","chat":"chat-ana","text":"nos vemos el sáb"}
 {"type":"set_scroll_anchor","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0000","offset":-24}
 {"type":"load_attachment","request_id":1,"account":"demo-1","chat":"chat-sofia","message":"chat-sofia-0000","attachment":"sofia-sunset","variant":"thumbnail"}
+{"type":"open_video","request_id":1,"account":"demo-1","chat":"chat-sofia","message":"chat-sofia-0006","attachment":"sofia-video"}
+{"type":"close_video","request_id":1,"url":"http://127.0.0.1:1/v/0"}
 {"type":"open_view_once","request_id":1,"account":"demo-1","chat":"chat-sofia","message":"chat-sofia-0005"}
 {"type":"stage_telegram_import","request_id":1,"account":"demo-1","path":"demo:telegram"}
 {"type":"get_telegram_staged","request_id":1,"account":"demo-1"}

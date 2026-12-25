@@ -67,7 +67,9 @@ impl UiHub {
             self.others.insert(previous, list);
         }
         self.account = account.clone();
+        self.sync_uploads();
         self.close_viewer();
+        video::close_video(self);
         self.stop_voice();
         self.account_connection = None;
         self.notifications
@@ -76,6 +78,8 @@ impl UiHub {
             .as_ref()
             .and_then(|a| self.others.remove(a))
             .unwrap_or_default();
+        // The search box's text still filters the list it shows now.
+        let _ = self.chats.set_filter(&self.chat_filter.clone());
         self.sink.chats(vec![ModelOp::Reset(self.chats.rows())]);
         let ops = self.timeline.open(None, false, 0);
         self.jump_returns.clear();

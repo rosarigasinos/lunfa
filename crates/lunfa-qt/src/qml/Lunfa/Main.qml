@@ -144,6 +144,7 @@ ApplicationWindow {
                 anchors { left: chatList.right; right: parent.right; top: parent.top; bottom: parent.bottom }
                 model: window.messages
                 chatId: window.hub.currentChatId
+                uploads: JSON.parse(window.hub.uploadProgress)
                 title: window.hub.currentChatTitle
                 kind: window.hub.currentChatKind
                 initials: window.hub.currentChatInitials
@@ -217,6 +218,7 @@ ApplicationWindow {
                 voiceTime: window.hub.voiceTime
                 voiceDuration: function (message, attachment) { return window.hub.voiceDuration(message, attachment) }
                 onVoiceToggled: (message, attachment) => window.hub.toggleVoice(message, attachment)
+                onVideoOpened: (message, attachment) => window.hub.openVideo(message, attachment)
                 onDraftEdited: (text, cursor) => window.hub.setDraft(text, cursor)
                 onScrollAnchorChanged: (key, offset) => window.hub.setScrollAnchor(key, offset)
             }
@@ -246,6 +248,63 @@ ApplicationWindow {
                     const keys = window.hub.viewerKeys()
                     if (keys.length === 2)
                         saveDialog.ask(keys[0], keys[1])
+                }
+            }
+
+            // A video (#237). Loaded only when one opens, so a Qt without Qt Multimedia
+            // loses the video viewer, not the window: the note below says what's missing.
+            Loader {
+                id: videoLoader
+                anchors.fill: parent
+                z: 11
+                active: window.hub.videoOpen
+                source: "VideoViewer.qml"
+                onLoaded: item.forceActiveFocus()
+            }
+            Binding {
+                target: videoLoader.item
+                property: "open"
+                value: window.hub.videoOpen
+                when: videoLoader.status === Loader.Ready
+            }
+            Binding {
+                target: videoLoader.item
+                property: "source"
+                value: window.hub.videoSource
+                when: videoLoader.status === Loader.Ready
+            }
+            Binding {
+                target: videoLoader.item
+                property: "problem"
+                value: window.hub.videoProblem
+                when: videoLoader.status === Loader.Ready
+            }
+            Connections {
+                target: videoLoader.item
+                ignoreUnknownSignals: true
+                function onCloseRequested() { window.hub.closeVideo() }
+            }
+            Rectangle {
+                anchors.fill: parent
+                z: 11
+                visible: window.hub.videoOpen && videoLoader.status === Loader.Error
+                color: "#f0000000"
+                focus: visible
+                Keys.onEscapePressed: window.hub.closeVideo()
+
+                Text {
+                    anchors.centerIn: parent
+                    width: Math.min(parent.width - 80, implicitWidth)
+                    text: qsTr("Playing videos needs Qt Multimedia with its FFmpeg backend, and this Qt has none. On Arch Linux that's the qt6-multimedia-ffmpeg package.")
+                    color: "white"
+                    wrapMode: Text.Wrap
+                    horizontalAlignment: Text.AlignHCenter
+                    font.pixelSize: Theme.fontBody
+                }
+                // a11y: backdrop (Esc closes it)
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: window.hub.closeVideo()
                 }
             }
 
@@ -452,7 +511,13 @@ ApplicationWindow {
         sequences: window.keysFor("close")
         enabled: window.unlocked && (!shortcutsSheet.opened && !settingsScreen.opened)
         onActivated: {
-            if (viewer.open)
+            // The video viewer: out of full screen first, then closed.
+            if (window.hub.videoOpen) {
+                if (videoLoader.item !== null && videoLoader.item.fullScreen)
+                    videoLoader.item.toggleFullScreen()
+                else
+                    window.hub.closeVideo()
+            } else if (viewer.open)
                 window.hub.closeViewer()
             else if (!conversation.closeError() && !conversation.cancelEdit() && !conversation.cancelReply()
                      && !chatList.clearSearch())
@@ -642,6 +707,7 @@ ApplicationWindow {
         chatList: chatList
         conversation: conversation
         viewer: viewer
+        video: videoLoader
         settingsScreen: settingsScreen
         shortcutsSheet: shortcutsSheet
         path: window.screenshotPath
