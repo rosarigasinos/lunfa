@@ -14,6 +14,7 @@ pub(super) fn open_chat(hub: &mut UiHub, chat_id: String) {
         hub.recent.opened(&chat);
     }
     hub.save_chat_state();
+    find::close_find(hub);
     let (draft, cursor) = hub.drafts.get(&chat).cloned().unwrap_or_default();
     hub.restore_scroll = hub.scroll_anchors.get(&chat).cloned();
     let summary = hub.chats.get(&chat);
@@ -22,6 +23,7 @@ pub(super) fn open_chat(hub: &mut UiHub, chat_id: String) {
     hub.close_viewer();
     hub.stop_voice();
     let ops = hub.timeline.open(Some(chat.clone()), group, unread);
+    super::mentions::chat_opened(hub, &chat, group);
     hub.jump_returns.clear();
     hub.sync_jump_back();
     hub.sink.messages(ops);
@@ -55,6 +57,7 @@ pub(super) fn close_chat(hub: &mut UiHub) {
         return;
     }
     hub.stop_voice();
+    find::close_find(hub);
     let ops = hub.timeline.open(None, false, 0);
     hub.jump_returns.clear();
     hub.sync_jump_back();
@@ -86,15 +89,6 @@ pub(super) fn open_first_match(hub: &mut UiHub) -> bool {
 }
 
 impl UiHub {
-    /// Whether the open chat is a group. Groups take text only for now (#255): files,
-    /// reactions, edits, deletes and schedules there wait for the core.
-    pub(super) fn open_is_group(&self) -> bool {
-        self.timeline
-            .chat()
-            .and_then(|chat| self.chats.get(chat))
-            .is_some_and(|c| c.kind == ChatKind::Group)
-    }
-
     /// Copies the open chat's list row into the header properties.
     pub(super) fn sync_header(&mut self) {
         let (id, title, kind, initials, tint) = match self.timeline.chat() {

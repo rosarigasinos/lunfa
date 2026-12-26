@@ -471,6 +471,7 @@ fn backend_updates_are_pushed_without_a_request() {
             chat: lunfa_core::ChatId::try_from("chat-martin").unwrap(),
             text: "dale".into(),
             quote: None,
+            mentions: Vec::new(),
         })
         .unwrap();
     let mut seen = Vec::new();

@@ -651,6 +651,7 @@ fn send(
             chat,
             text,
             quote,
+            mentions: Vec::new(),
         }
     } else {
         // The core wants absolute paths: it may run with another working directory.

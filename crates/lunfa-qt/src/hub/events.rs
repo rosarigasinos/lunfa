@@ -321,7 +321,13 @@ impl UiHub {
                 messages,
                 next,
                 ..
-            } => self.search_results(request_id, messages, next),
+            } => {
+                if matches!(self.pending.get(&request_id), Some(Pending::Find)) {
+                    self.find_results(request_id, messages, next);
+                } else {
+                    self.search_results(request_id, messages, next);
+                }
+            }
             Event::Typing {
                 account,
                 chat,
@@ -537,6 +543,15 @@ impl UiHub {
                 }
             }
             // The UI doesn't send edits yet (#41); the pushed MessageUpdated redraws it.
+            Event::GroupMembers {
+                request_id,
+                chat,
+                members,
+                ..
+            } => {
+                self.pending.remove(&request_id);
+                super::mentions::members_listed(self, chat, members);
+            }
             Event::MessageEdited {
                 request_id,
                 account,
@@ -739,6 +754,11 @@ impl UiHub {
                     Some(Pending::Search) => {
                         tracing::debug!(?code, "search failed");
                         self.search_failed(request_id);
+                        return;
+                    }
+                    Some(Pending::Find) => {
+                        tracing::debug!(?code, "find failed");
+                        self.find_failed(request_id);
                         return;
                     }
                     // The link dialog says so, with Try again.

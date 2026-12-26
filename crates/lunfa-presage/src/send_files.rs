@@ -20,9 +20,10 @@ use presage::libsignal_service::sender::AttachmentSpec;
 use presage::proto::DataMessage;
 use tokio::sync::mpsc;
 
-use crate::convert::{self, RawAttachment, RawQuote, Text};
+use crate::convert::{self, Chat, RawAttachment, RawQuote, Text};
 use crate::live::Handle;
-use crate::send::{Recipient, quote_proto, sent_message, shown_quote};
+use crate::send::Reached;
+use crate::send::{quote_proto, sent_message, shown_quote};
 use crate::{PresageBackend, history, mirror, now_ms};
 
 /// A file ready to upload, with what the message shows of it.
@@ -47,13 +48,14 @@ impl PresageBackend {
         view_once: bool,
     ) -> Result<Message, BackendError> {
         let live = self.linked(account).await?;
-        let recipient = live.recipient(chat)?;
+        // Groups too (#255), if we may write there.
+        let recipient = live.text_chat(chat).await?;
         let quoted = match quote {
             Some(quote) => Some(self.quoted(account, &live, chat, quote).await?),
             None => None,
         };
         let sent_at_ms = now_ms()?;
-        let timer = live.chat_timer(&recipient.chat).await;
+        let timer = live.chat_timer(&recipient).await;
         let mut message = sent_message(
             &live,
             chat,
@@ -103,7 +105,7 @@ impl PresageBackend {
                 tracing::warn!(%account, "could not save the files being sent");
             }
         }
-        self.push_chat_row(account, &live, &recipient.chat, chat, preview, sent_at_ms)
+        self.push_chat_row(account, &live, &recipient, chat, preview, sent_at_ms)
             .await;
         tracing::info!(%account, %chat, files = uploads.len(), "sending files");
         self.typing_ended(account, chat);
@@ -129,7 +131,7 @@ impl PresageBackend {
 struct Background {
     account: AccountId,
     live: Handle,
-    recipient: Recipient,
+    recipient: Chat,
     /// The message as answered, `sending`.
     message: Message,
     quote: Option<(RawQuote, presage::proto::data_message::Quote)>,
@@ -159,7 +161,7 @@ impl Background {
         )
         .await;
         match outcome {
-            Ok(saved) => {
+            Ok((saved, reached)) => {
                 tracing::info!(%account, chat = %message.chat, view_once, "sent files");
                 if view_once {
                     // presage keeps what it sent, pointer and key included: not ours to
@@ -167,13 +169,19 @@ impl Background {
                     forget_sent(&live, &recipient, message.sent_at_ms).await;
                 }
                 message.status = Some(MessageStatus::Sent);
+                // In a group, who it reached (#255), as for a text.
+                if let Some(reached) = &reached {
+                    message.extras.group_delivery =
+                        Some(crate::send::delivery(live.store(), reached).await);
+                }
+                let rows = reached.as_ref().map(crate::send::delivery_rows);
                 // With an app database, the mirror saves it with its pointers (so it
                 // loads after a restart too), then pushes it.
                 // This task can wait for room in the queue: a full one must not lose
                 // the saved copy.
                 let has_db = live.app_db.borrow().is_some();
                 if has_db {
-                    match live.side.send(mirror::Side::SentFiles(saved)).await {
+                    match live.side.send(mirror::Side::SentFiles(saved, rows)).await {
                         Ok(()) => return,
                         Err(_) => tracing::warn!(
                             %account,
@@ -212,12 +220,12 @@ impl Background {
 async fn send(
     account: &AccountId,
     live: &Handle,
-    recipient: &Recipient,
+    recipient: &Chat,
     message: &Message,
     quote: Option<&(RawQuote, presage::proto::data_message::Quote)>,
     uploads: Vec<Upload>,
     updates: &mpsc::Sender<Update>,
-) -> Result<Text, BackendError> {
+) -> Result<(Text, Option<Reached>), BackendError> {
     // Set on the message when it was made, before the upload started.
     let view_once = message.extras.view_once;
     let (specs, kept): (Vec<_>, Vec<_>) = uploads
@@ -261,10 +269,9 @@ async fn send(
         is_view_once: view_once.then_some(true),
         ..Default::default()
     };
-    live.deliver(account, recipient.to, data, message.sent_at_ms)
-        .await?;
-    Ok(Text {
-        chat: recipient.chat,
+    let reached = Box::pin(live.deliver_in(account, recipient, data, message.sent_at_ms)).await?;
+    let text = Text {
+        chat: *recipient,
         author: live.me.into(),
         from_me: true,
         body: message.text.clone(),
@@ -276,7 +283,8 @@ async fn send(
         expire_timer_s: message.extras.expire_timer_s,
         group_call: None,
         view_once,
-    })
+    };
+    Ok((text, reached))
 }
 
 /// Watches the uploads of one message's files and pushes [`Update::UploadProgress`].
@@ -380,10 +388,10 @@ impl UploadWatch {
 }
 
 /// Deletes our sent view-once media from presage's store.
-async fn forget_sent(live: &Handle, recipient: &Recipient, sent_at_ms: u64) {
+async fn forget_sent(live: &Handle, recipient: &Chat, sent_at_ms: u64) {
     use presage::store::ContentsStore as _;
     let mut store = live.store().clone();
-    let thread = recipient.chat.thread(live.me);
+    let thread = recipient.thread(live.me);
     if let Err(err) = store.delete_message(&thread, sent_at_ms).await {
         tracing::warn!(error = %err, "could not delete sent view-once media from the store");
     }
@@ -392,13 +400,13 @@ async fn forget_sent(live: &Handle, recipient: &Recipient, sent_at_ms: u64) {
 /// What the chat list says about this send, built as a received text would be.
 fn text_of(
     live: &Handle,
-    recipient: &Recipient,
+    recipient: &Chat,
     body: &str,
     sent_at_ms: u64,
     uploads: &[Upload],
 ) -> Text {
     Text {
-        chat: recipient.chat,
+        chat: *recipient,
         author: live.me.into(),
         from_me: true,
         body: body.to_owned(),

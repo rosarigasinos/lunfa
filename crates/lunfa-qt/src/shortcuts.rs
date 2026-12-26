@@ -65,6 +65,11 @@ pub(crate) const ACTIONS: &[Action] = &[
         keys: &["Ctrl+F", "Ctrl+K"],
     },
     Action {
+        id: "find_in_chat",
+        label: "Find in this chat (Enter for older, Shift+Enter for newer)",
+        keys: &["Ctrl+Shift+F"],
+    },
+    Action {
         id: "close",
         label: "Close one layer: this list, an error, the search, then the chat",
         keys: &["Esc"],
