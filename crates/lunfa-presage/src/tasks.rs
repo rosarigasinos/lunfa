@@ -29,6 +29,38 @@ impl Drop for Transfer {
     }
 }
 
+/// A backup import's task, and the flag that ends its decryption pass, which runs off
+/// the core's thread where aborting the task can't reach it. Dropping it stops both.
+#[derive(Debug)]
+pub(crate) struct BackupTask {
+    task: Transfer,
+    stop: StopOnDrop,
+}
+
+/// Sets its flag when dropped.
+#[derive(Debug)]
+struct StopOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl BackupTask {
+    /// Whether the import has ended.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
+
+    /// Stops the import and waits until its task is gone.
+    pub(crate) async fn stop(self) {
+        let Self { task, stop } = self;
+        drop(stop);
+        task.stop().await;
+    }
+}
+
 impl Transfer {
     /// Whether the task has ended.
     pub(crate) fn is_finished(&self) -> bool {
@@ -75,18 +107,29 @@ impl PresageBackend {
             updates: self.updates_tx.clone(),
             account: account.clone(),
         };
-        let task = tokio::task::spawn_local(backup::run(found, me, db, progress));
-        self.backup_imports
-            .borrow_mut()
-            .insert(account.clone(), Transfer(task));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = tokio::task::spawn_local(backup::run(
+            found,
+            me,
+            db,
+            progress,
+            std::sync::Arc::clone(&stop),
+        ));
+        self.backup_imports.borrow_mut().insert(
+            account.clone(),
+            BackupTask {
+                task: Transfer(task),
+                stop: StopOnDrop(stop),
+            },
+        );
         Ok(answer)
     }
 
     /// [`lunfa_core::Backend::cancel_backup_import`]: stops the account's backup import
     /// task. It saves in batches, one transaction each: the batch it was filling (up to
     /// 500 messages) is taken back, every earlier one stays, and importing again fills
-    /// in the rest. A decryption pass already running off the core's thread finishes
-    /// on its own before its result is dropped.
+    /// in the rest. A decryption pass already running off the core's thread stops
+    /// at its next chunk.
     pub(crate) async fn cancel_backup(
         &self,
         account: &AccountId,

@@ -168,7 +168,7 @@ pub struct PresageBackend {
     attachment_cache: RefCell<attachments::Cache>,
     /// Backup imports (#45), one per account at most; stopped if the backend goes away
     /// first.
-    backup_imports: RefCell<HashMap<AccountId, Transfer>>,
+    backup_imports: RefCell<HashMap<AccountId, tasks::BackupTask>>,
 }
 
 impl PresageBackend {

@@ -140,11 +140,18 @@ impl Progress {
 }
 
 /// Imports `found` into `db`, reporting `importing` and then one end state.
-pub(crate) async fn run(found: Found, aci: Aci, db: AppDb, progress: Progress) {
+/// Setting `stop` ends the decryption pass early (the task itself is aborted).
+pub(crate) async fn run(
+    found: Found,
+    aci: Aci,
+    db: AppDb,
+    progress: Progress,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     progress
         .report(HistoryImport::Importing { messages: 0 })
         .await;
-    let ended = import_main(found, aci, &db).await;
+    let ended = import_main(found, aci, &db, stop).await;
     let end = match ended {
         Ok(report) => {
             tracing::info!(
@@ -173,6 +180,7 @@ async fn import_main(
     found: Found,
     aci: Aci,
     db: &AppDb,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<ImportReport, HistoryImportFailure> {
     let Found {
         main, keys, files, ..
@@ -180,7 +188,7 @@ async fn import_main(
     // The HMAC pass reads the whole file: off the core's thread.
     let compressed = tokio::task::spawn_blocking(move || {
         let file = std::fs::File::open(&main).map_err(archive::ArchiveError::Decompress)?;
-        archive::decrypt(file, &keys)
+        archive::decrypt_unless(file, &keys, &stop)
     })
     .await
     .map_err(|_| HistoryImportFailure::Archive)?
