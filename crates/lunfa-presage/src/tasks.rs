@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::live::Handle;
 use crate::transfer::{self, HistoryReport, HistoryTransfer};
-use crate::{PresageBackend, Registered, mirror};
+use crate::{PresageBackend, Registered, backup, mirror};
 
 /// Written in the account directory once presage's store has been copied into the app
 /// database in full; after that, startup copies only what's new.
@@ -30,6 +30,11 @@ impl Drop for Transfer {
 }
 
 impl Transfer {
+    /// Whether the task has ended.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.0.is_finished()
+    }
+
     /// Aborts the task and waits until it is gone, so whatever it held (database
     /// connections) is dropped.
     pub(crate) async fn stop(mut self) {
@@ -39,6 +44,44 @@ impl Transfer {
 }
 
 impl PresageBackend {
+    /// [`lunfa_core::Backend::import_backup`]: finds the backup and checks the key, then
+    /// imports it in a task beside the receive loop.
+    pub(crate) async fn start_backup_import(
+        &self,
+        account: &AccountId,
+        folder: &std::path::Path,
+        key: &lunfa_core::backup::RecoveryKey,
+    ) -> Result<lunfa_core::backup::BackupFound, lunfa_core::BackendError> {
+        if self
+            .backup_imports
+            .borrow()
+            .get(account)
+            .is_some_and(|running| !running.is_finished())
+        {
+            return Err(lunfa_core::BackendError::not_allowed(
+                "a backup import is already running for this account",
+            ));
+        }
+        let me = self.linked(account).await?.me;
+        let Some(db) = self.app_db_watch(account).borrow().clone() else {
+            return Err(lunfa_core::BackendError::new(
+                "the account's database isn't open yet: try again in a moment",
+            ));
+        };
+        let found = backup::find(folder, key, &me).await?;
+        let answer = found.found.clone();
+        tracing::info!(snapshot = %answer.snapshot, "importing a Signal backup");
+        let progress = backup::Progress {
+            updates: self.updates_tx.clone(),
+            account: account.clone(),
+        };
+        let task = tokio::task::spawn_local(backup::run(found, me, db, progress));
+        self.backup_imports
+            .borrow_mut()
+            .insert(account.clone(), Transfer(task));
+        Ok(answer)
+    }
+
     /// Pushes the end state of a transfer that ended before it started.
     pub(crate) fn push_history_end(&self, account: AccountId, ended: &HistoryReport) {
         let progress = transfer::end_state(ended, None);

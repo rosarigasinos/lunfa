@@ -44,7 +44,7 @@ async fn story_replies_come_in_quoting_whose_story_it_was() {
     as_story_reply(Item::outgoing(10, 2000, 3, story_reply(None, Some("❤️")))).write(&mut f);
     as_story_reply(Item::incoming(10, 2, 3000, story_reply(None, None))).write(&mut f);
     as_story_reply(Item::incoming(11, 2, 4000, story_reply(Some("hola"), None))).write(&mut f);
-    let report = import(&*archive(&f), me(), &db).await.unwrap();
+    let report = import(&*archive(&f), me(), &db, None).await.unwrap();
     assert_eq!(report.messages_inserted, 2);
     assert_eq!(report.skipped.get("empty"), Some(&1));
     assert_eq!(report.skipped.get("story_reply_not_direct"), Some(&1));

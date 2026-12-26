@@ -503,7 +503,7 @@ impl Pending {
             .map_err(|err| {
                 BackendError::new(format!("could not read the history archive: {err}"))
             })?;
-        let report = import::import(compressed, aci, &db)
+        let report = import::import(compressed, aci, &db, None)
             .await
             .map_err(|err| BackendError::new(format!("could not import the history: {err}")))?;
         tracing::info!(

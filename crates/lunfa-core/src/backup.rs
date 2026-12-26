@@ -1,0 +1,146 @@
+//! Signal on-device backups (#45, `SPEC.md` "History: import and backups"): the recovery
+//! key that opens one.
+//!
+//! Signal for Android, iOS and Desktop write on-device backups into a `SignalBackups`
+//! folder: one `signal-backup-YYYY-MM-DD-HH-MM-SS` folder per backup (`main`, the
+//! encrypted Backups.proto frames; `metadata`; `files`, the list of media it uses) and
+//! a shared `files` folder of deduplicated media. They are encrypted with keys derived
+//! from the account's recovery key (libsignal's "account entropy pool"), the 64
+//! letters and digits Signal shows under Settings > Chats > Backups.
+
+use std::fmt;
+
+use zeroize::Zeroizing;
+
+/// The folder the demo backend imports a made-up backup from.
+pub const DEMO_BACKUP_PATH: &str = "/demo/SignalBackups";
+/// The made-up backup's name in the demo.
+pub const DEMO_BACKUP_SNAPSHOT: &str = "signal-backup-2026-12-20-10-00-00";
+
+/// The recovery key the demo's backup takes (any well-formed key does).
+#[must_use]
+pub fn demo_recovery_key() -> RecoveryKey {
+    RecoveryKey(Zeroizing::new("0".repeat(RECOVERY_KEY_CHARS)))
+}
+
+/// The length of a recovery key, without spaces.
+pub const RECOVERY_KEY_CHARS: usize = 64;
+
+/// An account's recovery key. Wiped on drop; never printed. On the wire (the
+/// `import_backup` command) a plain JSON string; [`RecoveryKey::new`] checks it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecoveryKey(Zeroizing<String>);
+
+/// Why a recovery key was refused. Never holds the key or a part of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidRecoveryKey {
+    /// Not 64 letters and digits once spaces and dashes are taken out.
+    #[error("a recovery key is {RECOVERY_KEY_CHARS} letters and digits; this one has {0}")]
+    Length(usize),
+    /// Something other than a letter, a digit, a space or a dash.
+    #[error("a recovery key has only letters and digits")]
+    Character,
+}
+
+impl RecoveryKey {
+    /// Reads a recovery key as people type or paste it: Signal shows it in groups of
+    /// four, so spaces, line breaks and dashes are dropped, and capitals made small.
+    /// Takes the text by value, so the caller's copy is the one wiped.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidRecoveryKey`] if what is left is not 64 letters and digits.
+    pub fn new(text: String) -> Result<Self, InvalidRecoveryKey> {
+        let text = Zeroizing::new(text);
+        let mut key = Zeroizing::new(String::with_capacity(RECOVERY_KEY_CHARS));
+        for c in text.chars() {
+            if c.is_whitespace() || c == '-' {
+                continue;
+            }
+            if !c.is_ascii_alphanumeric() {
+                return Err(InvalidRecoveryKey::Character);
+            }
+            key.push(c.to_ascii_lowercase());
+        }
+        if key.len() == RECOVERY_KEY_CHARS {
+            Ok(Self(key))
+        } else {
+            Err(InvalidRecoveryKey::Length(key.len()))
+        }
+    }
+
+    /// The 64 small letters and digits.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+impl fmt::Debug for RecoveryKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RecoveryKey(..)")
+    }
+}
+
+impl serde::Serialize for RecoveryKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RecoveryKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = Zeroizing::new(String::deserialize(deserializer)?);
+        Self::new(String::clone(&text)).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A backup an import started from ([`crate::Event::BackupImportStarted`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupFound {
+    /// The backup's folder name, such as `signal-backup-2026-12-20-10-00-00`: which of
+    /// the backups in the folder was picked (the newest).
+    pub snapshot: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqr";
+
+    #[test]
+    fn a_key_is_read_as_signal_shows_it() {
+        let grouped: String = KEY
+            .as_bytes()
+            .chunks(4)
+            .map(|c| std::str::from_utf8(c).unwrap().to_ascii_uppercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let key = RecoveryKey::new(grouped).unwrap();
+        assert_eq!(key.as_bytes(), KEY.as_bytes());
+        assert_eq!(RecoveryKey::new(format!("{KEY}\n")).unwrap(), key);
+    }
+
+    #[test]
+    fn a_wrong_key_is_refused_without_echoing_it() {
+        assert_eq!(
+            RecoveryKey::new("abc".to_owned()),
+            Err(InvalidRecoveryKey::Length(3))
+        );
+        let bad = format!("{}!", KEY.get(1..).unwrap());
+        let err = RecoveryKey::new(bad).unwrap_err();
+        assert_eq!(err, InvalidRecoveryKey::Character);
+        assert!(!err.to_string().contains("0123"));
+        let key = RecoveryKey::new(KEY.to_owned()).unwrap();
+        assert_eq!(format!("{key:?}"), "RecoveryKey(..)");
+    }
+
+    #[test]
+    fn a_key_round_trips_through_json() {
+        let key = RecoveryKey::new(KEY.to_owned()).unwrap();
+        let json = serde_json::to_string(&key).unwrap();
+        assert_eq!(serde_json::from_str::<RecoveryKey>(&json).unwrap(), key);
+        assert!(serde_json::from_str::<RecoveryKey>("\"short\"").is_err());
+    }
+}

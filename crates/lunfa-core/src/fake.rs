@@ -1537,6 +1537,42 @@ impl Backend for FakeBackend {
         Ok(sent)
     }
 
+    /// The demo has one made-up backup, at
+    /// [`DEMO_BACKUP_PATH`](crate::backup::DEMO_BACKUP_PATH), that any well-formed key
+    /// opens. Its import adds nothing: the demo's chats are already there.
+    async fn import_backup(
+        &self,
+        account: &AccountId,
+        folder: &std::path::Path,
+        key: &crate::backup::RecoveryKey,
+    ) -> Result<crate::backup::BackupFound, BackendError> {
+        let _ = key;
+        self.check_account(account)?;
+        if folder != std::path::Path::new(crate::backup::DEMO_BACKUP_PATH) {
+            return Err(BackendError::not_found("no Signal backup in that folder"));
+        }
+        let steps = [
+            HistoryImport::Importing { messages: 0 },
+            HistoryImport::Done {
+                chats: 0,
+                messages: 0,
+                skipped: 0,
+            },
+        ];
+        for (n, progress) in (1_u32..).zip(steps) {
+            self.schedule(
+                HISTORY_STEP * n,
+                Pending::Ready(Box::new(Update::BackupImport {
+                    account: account.clone(),
+                    progress,
+                })),
+            );
+        }
+        Ok(crate::backup::BackupFound {
+            snapshot: crate::backup::DEMO_BACKUP_SNAPSHOT.to_owned(),
+        })
+    }
+
     async fn open_view_once(
         &self,
         account: &AccountId,
@@ -3332,6 +3368,7 @@ mod tests {
                 }
                 Update::ConnectionState { .. } => "connection".to_owned(),
                 Update::HistoryImport { .. } => "history".to_owned(),
+                Update::BackupImport { .. } => "backup".to_owned(),
                 Update::AccountUpdated { .. } => "account".to_owned(),
                 Update::MessageRemoved { .. } => "removed".to_owned(),
                 Update::ChatRemoved { .. } => "chat removed".to_owned(),

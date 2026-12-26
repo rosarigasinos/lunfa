@@ -20,7 +20,7 @@ async fn a_chats_timer_comes_in_at_its_version() {
     recipient(&mut f, 1, 5, &[]);
     recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
     timed_chat(&mut f, 10, 2, 7 * 24 * 3600 * 1000, 4);
-    import(&*archive(&f), me(), &db).await.unwrap();
+    import(&*archive(&f), me(), &db, None).await.unwrap();
 
     let ana = Chat::Direct(Aci::from_uuid_bytes(ANA).into()).id().unwrap();
     assert_eq!(
@@ -39,7 +39,7 @@ async fn a_chats_timer_comes_in_at_its_version() {
     recipient(&mut f, 1, 5, &[]);
     recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
     timed_chat(&mut f, 10, 2, 0, 5);
-    import(&*archive(&f), me(), &db).await.unwrap();
+    import(&*archive(&f), me(), &db, None).await.unwrap();
     assert_eq!(db.chat_timer(&ana).await.unwrap(), Some((None, 5)));
     db.close().await;
 }
@@ -74,7 +74,7 @@ async fn presage_takes_an_imported_timer_before_sending() {
     recipient(&mut f, 1, 5, &[]);
     recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
     timed_chat(&mut f, 10, 2, 3600 * 1000, 2);
-    import(&*archive(&f), me(), &db).await.unwrap();
+    import(&*archive(&f), me(), &db, None).await.unwrap();
 
     assert_eq!(
         crate::timers::reconcile(&store, &db, person).await,

@@ -34,7 +34,7 @@ async fn one_to_one_calls_come_in_as_call_rows_worded_as_live_ones() {
     call(10, 2, 3500, 1, 0, 4).write(&mut f); // unknown direction: incoming; auto-declined
     call(10, 1, 4000, 2, 2, 1).write(&mut f); // ours, video
     call(11, 2, 5000, 1, 1, 1).write(&mut f); // not a 1:1 chat
-    let report = import(&*archive(&f), me(), &db).await.unwrap();
+    let report = import(&*archive(&f), me(), &db, None).await.unwrap();
     assert_eq!(report.messages_inserted, 5);
     assert_eq!(report.skipped.get("call_not_direct"), Some(&1));
 
@@ -91,7 +91,7 @@ async fn group_calls_come_in_as_call_rows_naming_who_started_them() {
     group_call(11, 2, 3000, 6).write(&mut f); // Ana rang us; we missed it
     group_call(11, 2, 4000, 5).write(&mut f); // declined
     group_call(10, 2, 5000, 1).write(&mut f); // not a group
-    let report = import(&*archive(&f), me(), &db).await.unwrap();
+    let report = import(&*archive(&f), me(), &db, None).await.unwrap();
     assert_eq!(report.messages_inserted, 4);
     assert_eq!(report.skipped.get("group_call_not_group"), Some(&1));
 

@@ -56,6 +56,11 @@ Where code is copied, the original copyright notice is kept in the file.
   (ts/services/backups/crypto.preload.ts), followed in
   crates/lunfa-presage/src/archive.rs and transfer.rs. Copyright Signal
   Messenger, LLC, AGPL-3.0-only.
+- Signal-Desktop (rev 2ad75a9), ts/services/backups/util/localBackup.node.ts and
+  util/mediaId.preload.ts, and libsignal rust/message-backup/src/proto/LocalBackup.proto
+  and rust/account-keys/src/backup.rs (rev 956e1ca): the on-device backup folder layout,
+  its metadata file and the recovery key's derivations, followed in
+  crates/lunfa-presage/src/backup.rs. Copyright Signal Messenger, LLC, AGPL-3.0-only.
 - blurhash (https://github.com/woltapp/blurhash, MIT, Copyright (c) 2018 Wolt
   Enterprises), Algorithm.md and C/decode.c: the decoding algorithm, written anew in
   crates/lunfa-qt/src/blurhash.rs.
