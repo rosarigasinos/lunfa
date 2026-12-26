@@ -856,6 +856,18 @@ pub trait Backend {
         )))
     }
 
+    /// Stops the account's backup import ([`Backend::import_backup`]), keeping what it
+    /// saved; pushes nothing more for it. Answers whether one was running. The default
+    /// has none to stop.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` for an unknown account.
+    async fn cancel_backup_import(&self, account: &AccountId) -> Result<bool, BackendError> {
+        let _ = account;
+        Ok(false)
+    }
+
     /// Where the backend is in catching up: at once when it differs from `seen` (always
     /// for `None`), otherwise when it next changes. A backend with no account to connect
     /// answers [`CatchUp::Drained`]. The core asks until it gets `Drained`, then never

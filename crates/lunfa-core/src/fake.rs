@@ -192,6 +192,11 @@ enum Pending {
     },
     /// The running group call in a chat ends (#32).
     CallEnds { chat: ChatId },
+    /// A step of a demo backup import, unless it was cancelled.
+    BackupStep {
+        account: AccountId,
+        progress: HistoryImport,
+    },
     /// An account's connection moves on.
     Connection {
         account: AccountId,
@@ -242,6 +247,8 @@ pub struct FakeBackend {
     sent_files: RefCell<BTreeMap<AttachmentId, AttachmentBytes>>,
     /// How many file sends there were, to fail every [`DEMO_UPLOAD_FAILS_EVERY`]th.
     uploads: Cell<u64>,
+    /// Accounts whose demo backup import is running.
+    backups: RefCell<std::collections::BTreeSet<AccountId>>,
     /// The demo account's starting scheduled sends, in place of the demo's two
     /// ([`FakeBackend::with_scheduled`]).
     scheduled: Option<Vec<ScheduledSend>>,
@@ -754,6 +761,19 @@ impl FakeBackend {
         match pending {
             Pending::Ready(update) => vec![*update],
             Pending::CallEnds { chat } => self.end_call(&chat).into_iter().collect(),
+            Pending::BackupStep { account, progress } => {
+                let mut running = self.backups.borrow_mut();
+                if !running.contains(&account) {
+                    return Vec::new();
+                }
+                if matches!(
+                    progress,
+                    HistoryImport::Done { .. } | HistoryImport::Failed { .. }
+                ) {
+                    running.remove(&account);
+                }
+                vec![Update::BackupImport { account, progress }]
+            }
             Pending::Imported { chats } => {
                 let updates = chats
                     .iter()
@@ -1559,18 +1579,28 @@ impl Backend for FakeBackend {
                 skipped: 0,
             },
         ];
+        if !self.backups.borrow_mut().insert(account.clone()) {
+            return Err(BackendError::not_allowed(
+                "a backup import is already running for this account",
+            ));
+        }
         for (n, progress) in (1_u32..).zip(steps) {
             self.schedule(
                 HISTORY_STEP * n,
-                Pending::Ready(Box::new(Update::BackupImport {
+                Pending::BackupStep {
                     account: account.clone(),
                     progress,
-                })),
+                },
             );
         }
         Ok(crate::backup::BackupFound {
             snapshot: crate::backup::DEMO_BACKUP_SNAPSHOT.to_owned(),
         })
+    }
+
+    async fn cancel_backup_import(&self, account: &AccountId) -> Result<bool, BackendError> {
+        self.check_account(account)?;
+        Ok(self.backups.borrow_mut().remove(account))
     }
 
     async fn open_view_once(

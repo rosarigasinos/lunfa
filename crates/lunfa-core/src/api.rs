@@ -708,6 +708,16 @@ pub enum Command {
         /// logged or echoed.
         recovery_key: RecoveryKey,
     },
+    /// Stop the account's backup import ([`Command::ImportBackup`]). What it saved
+    /// stays, and importing the same backup again fills in the rest. Answers
+    /// [`Event::BackupImportCancelled`]; no further [`Event::BackupImport`] comes for
+    /// that import.
+    CancelBackupImport {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose import.
+        account: AccountId,
+    },
     /// Read a Telegram Desktop export (#81) into the account's staging area and suggest
     /// where each Telegram chat goes. Nothing shows in any chat until it is committed.
     /// Reading pushes [`Event::TelegramStaging`]; staging again replaces the account's
@@ -952,6 +962,7 @@ impl Command {
             | Self::CloseVideo { request_id, .. }
             | Self::OpenViewOnce { request_id, .. }
             | Self::ImportBackup { request_id, .. }
+            | Self::CancelBackupImport { request_id, .. }
             | Self::StageTelegramImport { request_id, .. }
             | Self::GetTelegramStaged { request_id, .. }
             | Self::SetTelegramMatch { request_id, .. }
@@ -1550,6 +1561,15 @@ pub enum Event {
         /// clock).
         snapshot: String,
     },
+    /// Answer to [`Command::CancelBackupImport`].
+    BackupImportCancelled {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// Whether an import was running: `false` if it had ended already.
+        stopped: bool,
+    },
     /// Pushed: how a backup import ([`Command::ImportBackup`]) is going. The states are a
     /// part of [`Event::HistoryImport`]'s: `importing`, then exactly one of `done` or
     /// `failed` (`archive` when the backup can't be read, `not_saved` when the database
@@ -1686,6 +1706,7 @@ impl Event {
             | Self::VideoClosed { request_id, .. }
             | Self::ViewOnceOpened { request_id, .. }
             | Self::BackupImportStarted { request_id, .. }
+            | Self::BackupImportCancelled { request_id, .. }
             | Self::TelegramStaged { request_id, .. }
             | Self::TelegramMatchSet { request_id, .. }
             | Self::TelegramImportDiscarded { request_id, .. }
@@ -2111,6 +2132,10 @@ impl CommandKind {
                 "Import a Signal on-device backup folder into an account's history; progress follows as backup_import.",
                 EventKind::BackupImportStarted,
             ),
+            Self::CancelBackupImport => (
+                "Stop an account's backup import; what it saved stays.",
+                EventKind::BackupImportCancelled,
+            ),
             Self::StageTelegramImport => (
                 "Read a Telegram Desktop export into staging and suggest a Signal chat for each of its chats.",
                 EventKind::TelegramStaged,
@@ -2403,6 +2428,10 @@ impl CommandKind {
                 account: example_account(),
                 folder: crate::backup::DEMO_BACKUP_PATH.to_owned(),
                 recovery_key: crate::backup::demo_recovery_key(),
+            },
+            Self::CancelBackupImport => Command::CancelBackupImport {
+                request_id,
+                account: example_account(),
             },
             Self::StageTelegramImport => Command::StageTelegramImport {
                 request_id,

@@ -49,6 +49,7 @@ open_video           -> video_ready      Serve a video attachment to the player 
 close_video          -> video_closed     Stop serving a video opened with open_video.
 open_view_once       -> view_once_opened Open a view-once photo or video, once (base64); then it is gone.
 import_backup        -> backup_import_started Import a Signal on-device backup folder into an account's history; progress follows as backup_import.
+cancel_backup_import -> backup_import_cancelled Stop an account's backup import; what it saved stays.
 stage_telegram_import -> telegram_staged  Read a Telegram Desktop export into staging and suggest a Signal chat for each of its chats.
 get_telegram_staged  -> telegram_staged  Show the account's staged Telegram import again.
 set_telegram_match   -> telegram_match_set Choose where one staged Telegram chat goes: a Signal chat, a local chat, or nowhere.
