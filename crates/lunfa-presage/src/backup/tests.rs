@@ -67,7 +67,14 @@ fn backups(root: &Path) -> PathBuf {
 async fn run_to_end(found: Found, db: &AppDb) -> Vec<HistoryImport> {
     let (updates, mut rx) = mpsc::channel(16);
     let account = AccountId::try_from("acc-1").unwrap();
-    run(found, me(), db.clone(), Progress { updates, account }).await;
+    run(
+        found,
+        me(),
+        db.clone(),
+        Progress { updates, account },
+        std::sync::Arc::default(),
+    )
+    .await;
     let mut seen = Vec::new();
     while let Ok(update) = rx.try_recv() {
         let Update::BackupImport { progress, .. } = update else {
