@@ -14,6 +14,9 @@
 //! - The content type is checked to be a plain `type/subtype`, so a sender's type can't
 //!   add headers. URLs carry the token, so they are never logged.
 //! - [`MediaServer::forget`] takes a clip away; dropping the server stops it.
+//! - A clip can also grow while it is served ([`VideoFeed`], #238): a request for bytes
+//!   that haven't arrived waits for them, and one the feed fails is cut off, so a player
+//!   never gets a byte the feed didn't hand over.
 //!
 //! Plain `std` threads: no async runtime, so the UI can own one without a tokio context.
 
@@ -21,7 +24,7 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 /// The longest request head read (request line and headers).
@@ -33,11 +36,180 @@ const CHUNK_BYTES: usize = 64 * 1024;
 /// Connections answered at once; more are closed at once. A player opens one or two.
 pub const CONNECTIONS_MAX: usize = 8;
 
+/// How long a request waits for a [`VideoFeed`] that hands over nothing new.
+const FEED_WAIT: Duration = Duration::from_secs(60);
+
 /// One clip: its bytes and their MIME type.
 #[derive(Clone)]
 struct Clip {
-    bytes: Arc<[u8]>,
+    body: Body,
     content_type: String,
+}
+
+/// A clip's bytes: all of them, or a feed that is still filling.
+#[derive(Clone)]
+enum Body {
+    Whole(Arc<[u8]>),
+    Feed(Arc<VideoFeed>),
+}
+
+impl Body {
+    fn len(&self) -> usize {
+        match self {
+            Self::Whole(bytes) => bytes.len(),
+            Self::Feed(feed) => feed.total,
+        }
+    }
+
+    /// Stops a feed when its clip is taken away, so its download can stop too.
+    fn forgotten(&self) {
+        if let Self::Feed(feed) = self {
+            feed.cancel();
+        }
+    }
+}
+
+/// The bytes of a clip that arrive while it is served (#238): a backend pushes each
+/// checked piece, in order, and the server answers requests from what has arrived.
+#[derive(Debug)]
+pub struct VideoFeed {
+    /// The clip's whole size, known up front (players need it).
+    total: usize,
+    state: Mutex<FeedState>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct FeedState {
+    bytes: Vec<u8>,
+    end: FeedEnd,
+}
+
+/// Where a feed got to.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum FeedEnd {
+    /// Still filling.
+    #[default]
+    Open,
+    /// Every byte is in.
+    Done,
+    /// A piece failed its check, or the download stopped: nothing more comes.
+    Failed,
+    /// No one is watching any more (closed, or the app locked).
+    Cancelled,
+}
+
+impl VideoFeed {
+    /// An empty feed for a clip of `total` bytes.
+    #[must_use]
+    pub fn new(total: usize) -> Arc<Self> {
+        Arc::new(Self {
+            total,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        })
+    }
+
+    /// The clip's whole size.
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.total
+    }
+
+    /// How many bytes have arrived.
+    #[must_use]
+    pub fn received(&self) -> usize {
+        self.lock().bytes.len()
+    }
+
+    /// Hands over the next checked bytes; any past [`Self::total`] are dropped. Returns
+    /// `false` once the feed has ended or been cancelled: stop sending.
+    pub fn push(&self, bytes: &[u8]) -> bool {
+        let mut state = self.lock();
+        if state.end != FeedEnd::Open {
+            return false;
+        }
+        let room = self.total.saturating_sub(state.bytes.len());
+        state
+            .bytes
+            .extend_from_slice(bytes.get(..room.min(bytes.len())).unwrap_or_default());
+        drop(state);
+        self.changed.notify_all();
+        true
+    }
+
+    /// Every byte is in. A feed short of [`Self::total`] fails instead.
+    pub fn finish(&self) {
+        let mut state = self.lock();
+        if state.end == FeedEnd::Open {
+            state.end = if state.bytes.len() == self.total {
+                FeedEnd::Done
+            } else {
+                FeedEnd::Failed
+            };
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Nothing more comes: requests waiting for more are cut off.
+    pub fn fail(&self) {
+        self.end_with(FeedEnd::Failed);
+    }
+
+    /// No one wants the clip any more: [`Self::push`] answers `false` from now on.
+    pub fn cancel(&self) {
+        self.end_with(FeedEnd::Cancelled);
+    }
+
+    /// Whether every byte is in.
+    #[must_use]
+    pub fn is_done(&self) -> bool {
+        self.lock().end == FeedEnd::Done
+    }
+
+    /// Whether more may still come.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.lock().end == FeedEnd::Open
+    }
+
+    fn end_with(&self, end: FeedEnd) {
+        let mut state = self.lock();
+        if state.end == FeedEnd::Open {
+            state.end = end;
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FeedState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Up to [`CHUNK_BYTES`] from `at` (below `end`), waiting up to `wait` for each new
+    /// piece; `None` if the feed ends without them, or nothing new comes in time.
+    fn read_at(&self, at: usize, end: usize, wait: Duration) -> Option<Vec<u8>> {
+        let mut state = self.lock();
+        loop {
+            let have = state.bytes.len();
+            if have > at {
+                let to = have.min(end).min(at.saturating_add(CHUNK_BYTES));
+                return state.bytes.get(at..to).map(<[u8]>::to_vec);
+            }
+            if state.end != FeedEnd::Open {
+                return None;
+            }
+            let (next, timeout) = self
+                .changed
+                .wait_timeout(state, wait)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = next;
+            if timeout.timed_out() && state.bytes.len() <= at {
+                return None;
+            }
+        }
+    }
 }
 
 type Clips = Arc<Mutex<HashMap<String, Clip>>>;
@@ -74,11 +246,29 @@ impl MediaServer {
     ///
     /// When the OS has no randomness for the token.
     pub fn serve(&self, bytes: Arc<[u8]>, content_type: &str) -> Result<String, getrandom::Error> {
+        self.serve_body(Body::Whole(bytes), content_type)
+    }
+
+    /// Serves a clip whose bytes are still arriving through `feed` (#238), until
+    /// [`forget`](Self::forget), and returns its URL. Forgetting it cancels the feed.
+    ///
+    /// # Errors
+    ///
+    /// When the OS has no randomness for the token.
+    pub fn serve_feed(
+        &self,
+        feed: Arc<VideoFeed>,
+        content_type: &str,
+    ) -> Result<String, getrandom::Error> {
+        self.serve_body(Body::Feed(feed), content_type)
+    }
+
+    fn serve_body(&self, body: Body, content_type: &str) -> Result<String, getrandom::Error> {
         let mut raw = [0_u8; 16];
         getrandom::fill(&mut raw)?;
         let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let clip = Clip {
-            bytes,
+            body,
             content_type: plain_type(content_type),
         };
         self.clips
@@ -90,20 +280,29 @@ impl MediaServer {
 
     /// Stops serving the clip at `url`. Requests already sending it finish.
     pub fn forget(&self, url: &str) {
-        if let Some(token) = url.rsplit('/').next() {
-            self.clips
+        if let Some(token) = url.rsplit('/').next()
+            && let Some(clip) = self
+                .clips
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .remove(token);
+                .remove(token)
+        {
+            clip.body.forgotten();
         }
     }
 
     /// Stops serving every clip (the app locked). Requests already sending one finish.
     pub fn clear(&self) {
-        self.clips
+        let gone: Vec<Clip> = self
+            .clips
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+            .drain()
+            .map(|(_, clip)| clip)
+            .collect();
+        for clip in gone {
+            clip.body.forgotten();
+        }
     }
 
     /// How many clips are being served.
@@ -133,10 +332,7 @@ impl std::fmt::Debug for MediaServer {
 impl Drop for MediaServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.clips
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        self.clear();
         // Wakes the accept loop so it sees the stop.
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
     }
@@ -228,7 +424,7 @@ fn answer(stream: TcpStream, clips: &Clips, host: &str) -> io::Result<()> {
     let Some(clip) = clip else {
         return respond_empty(&mut out, "404 Not Found");
     };
-    let total = clip.bytes.len();
+    let total = clip.body.len();
     let (status, start, end) = match request.range.as_deref().map(|r| parse_range(r, total)) {
         None => ("200 OK", 0, total),
         Some(Some((start, end))) => ("206 Partial Content", start, end),
@@ -255,13 +451,29 @@ fn answer(stream: TcpStream, clips: &Clips, host: &str) -> io::Result<()> {
     head.push_str("\r\n");
     out.write_all(head.as_bytes())?;
     if !request.head_only {
-        for chunk in clip
-            .bytes
-            .get(start..end)
-            .unwrap_or_default()
-            .chunks(CHUNK_BYTES)
-        {
-            out.write_all(chunk)?;
+        match &clip.body {
+            Body::Whole(bytes) => {
+                for chunk in bytes
+                    .get(start..end)
+                    .unwrap_or_default()
+                    .chunks(CHUNK_BYTES)
+                {
+                    out.write_all(chunk)?;
+                }
+            }
+            Body::Feed(feed) => {
+                let mut at = start;
+                while at < end {
+                    // Cut off (the response stays short) when the feed fails: the player
+                    // sees an error, never a byte that didn't come through the feed.
+                    let chunk = feed
+                        .read_at(at, end, FEED_WAIT)
+                        .ok_or_else(|| io::Error::other("the video stopped arriving"))?;
+                    out.write_all(&chunk)?;
+                    out.flush()?;
+                    at = at.saturating_add(chunk.len());
+                }
+            }
         }
     }
     out.flush()
@@ -376,6 +588,80 @@ mod tests {
         let bytes: Vec<u8> = (0..=255).cycle().take(200_000).collect();
         let url = server.serve(Arc::from(bytes.clone()), "video/mp4").unwrap();
         (server, url, bytes)
+    }
+
+    #[test]
+    fn a_feed_is_served_as_its_bytes_arrive() {
+        let server = MediaServer::start().unwrap();
+        let bytes: Vec<u8> = (0..=255).cycle().take(300_000).collect();
+        let feed = VideoFeed::new(bytes.len());
+        let url = server.serve_feed(Arc::clone(&feed), "video/mp4").unwrap();
+        let pusher = {
+            let (feed, bytes) = (Arc::clone(&feed), bytes.clone());
+            std::thread::spawn(move || {
+                for piece in bytes.chunks(70_000) {
+                    std::thread::sleep(Duration::from_millis(20));
+                    assert!(feed.push(piece));
+                }
+                feed.finish();
+            })
+        };
+        // Asked for before it has arrived: the answer waits for it.
+        let (head, tail) = fetch(&url, "Range: bytes=250000-\r\n");
+        assert!(
+            head.contains("Content-Range: bytes 250000-299999/300000"),
+            "{head}"
+        );
+        assert_eq!(tail, bytes[250_000..]);
+        pusher.join().unwrap();
+        assert!(feed.is_done());
+        let (head, whole) = fetch(&url, "");
+        assert!(head.contains("Content-Length: 300000"), "{head}");
+        assert_eq!(whole, bytes);
+    }
+
+    #[test]
+    fn a_failed_feed_cuts_the_answer_short() {
+        let server = MediaServer::start().unwrap();
+        let feed = VideoFeed::new(1000);
+        let url = server.serve_feed(Arc::clone(&feed), "video/mp4").unwrap();
+        assert!(feed.push(&[7; 100]));
+        let failer = {
+            let feed = Arc::clone(&feed);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                feed.fail();
+            })
+        };
+        let (head, body) = fetch(&url, "");
+        failer.join().unwrap();
+        assert!(head.contains("Content-Length: 1000"), "{head}");
+        assert_eq!(body, [7; 100], "only what came through the feed");
+        assert!(!feed.push(&[1]), "a failed feed takes nothing more");
+    }
+
+    #[test]
+    fn forgetting_a_feed_cancels_it() {
+        let server = MediaServer::start().unwrap();
+        let feed = VideoFeed::new(10);
+        let url = server.serve_feed(Arc::clone(&feed), "video/mp4").unwrap();
+        assert!(feed.push(&[1, 2]));
+        server.forget(&url);
+        assert!(!feed.push(&[3]), "no one is watching");
+        let other = VideoFeed::new(10);
+        server.serve_feed(Arc::clone(&other), "video/mp4").unwrap();
+        server.clear();
+        assert!(!other.is_open());
+        // Past its size, bytes are dropped.
+        let small = VideoFeed::new(3);
+        assert!(small.push(&[1, 2, 3, 4, 5]));
+        assert_eq!(small.received(), 3);
+        small.finish();
+        assert!(small.is_done());
+        let short = VideoFeed::new(3);
+        assert!(short.push(&[1]));
+        short.finish();
+        assert!(!short.is_done(), "a short feed fails");
     }
 
     #[test]

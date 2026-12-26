@@ -46,6 +46,8 @@ enum Pending {
     Ping(Instant),
     /// A message search (#42); only the latest one's answer counts.
     Search,
+    /// Find in the open chat (#42); only the latest one's answer counts.
+    Find,
     ListChats,
     /// Changing the open chat's disappearing-message timer (#38).
     ChatTimer,
@@ -133,6 +135,12 @@ enum Pending {
     TelegramStage,
     /// The staged Telegram import, to show it again.
     TelegramGet,
+    /// Starting a Signal backup import (#45).
+    BackupImport,
+    /// Counting a backup folder's photos and files before the import.
+    BackupInspect,
+    /// Stopping a backup import.
+    BackupCancel,
     /// Where one staged Telegram chat goes.
     TelegramMatch,
     /// Dropping the staged Telegram import.
@@ -167,9 +175,11 @@ macro_rules! update {
 // and the helpers live in plain `impl UiHub` blocks next to them.
 mod accounts;
 mod attachments;
+mod backup;
 mod chats;
 mod events;
 mod files;
+mod find;
 mod link;
 mod lock;
 mod mentions;
@@ -281,6 +291,11 @@ pub(crate) struct UiHub {
     search_hits: String,
     search_state: String,
     search_more: bool,
+    find: find::Find,
+    find_state: String,
+    find_position: String,
+    find_older: bool,
+    find_newer: bool,
     /// A search hit was opened in another chat: jump to it once the chat has loaded.
     open_at: Option<(ChatId, MessageId)>,
     /// The picked photo or video goes as view-once media (#38).
@@ -358,6 +373,25 @@ pub(crate) struct UiHub {
     editing_text: String,
     chat_scheduled: String,
     telegram: telegram::Telegram,
+    /// The Signal backup import screen (#45).
+    backup: backup::Backup,
+    /// "" (pick a folder and type the key), "starting", "importing", "copying",
+    /// "cancelling", "stopped", "done", "failed".
+    backup_state: String,
+    /// What a copy of the backup's photos and files takes, once the folder is counted.
+    backup_media: String,
+    /// Files the backup lacks, as a warning.
+    backup_missing: String,
+    /// Copy the photos and files into Lunfa (the default), or leave them in the folder.
+    backup_copy: bool,
+    /// How far the copy is, 0..1; -1 while there's nothing to measure.
+    backup_fraction: f64,
+    /// The folder picked, as a path.
+    backup_folder: String,
+    /// What the import is doing, or its result.
+    backup_progress: String,
+    /// Why it can't go on, for the screen.
+    backup_problem: String,
     telegram_state: String,
     telegram_progress: f64,
     telegram_problem: String,
@@ -401,6 +435,8 @@ pub(crate) struct UiHub {
     video_open: bool,
     video_source: String,
     video_problem: String,
+    /// How much of the video has arrived, 0..1 (1 unless it streams, #238).
+    video_arrived: f64,
     /// Our messages whose files are uploading (#35): how far, 0..1, by message.
     uploads: uploads::Uploads,
     upload_progress: String,
@@ -527,6 +563,11 @@ impl UiHub {
             search_hits: String::from("[]"),
             search_state: String::new(),
             search_more: false,
+            find: find::Find::default(),
+            find_state: String::new(),
+            find_position: String::new(),
+            find_older: false,
+            find_newer: false,
             open_at: None,
             picked_once: false,
             mentions: mentions::Mentions::default(),
@@ -584,6 +625,15 @@ impl UiHub {
             editing_text: String::new(),
             chat_scheduled: String::from("[]"),
             telegram: telegram::Telegram::default(),
+            backup: backup::Backup::default(),
+            backup_state: String::new(),
+            backup_media: String::new(),
+            backup_missing: String::new(),
+            backup_copy: true,
+            backup_fraction: -1.0,
+            backup_folder: String::new(),
+            backup_progress: String::new(),
+            backup_problem: String::new(),
             telegram_state: String::new(),
             telegram_progress: -1.0,
             telegram_problem: String::new(),
@@ -620,6 +670,7 @@ impl UiHub {
             video_open: false,
             video_source: String::new(),
             video_problem: String::new(),
+            video_arrived: 1.0,
             uploads: uploads::Uploads::default(),
             upload_progress: String::from("{}"),
             viewer_source: String::new(),
@@ -899,6 +950,42 @@ impl UiHub {
         Notify = telegram_changed
     );
     qproperty!(
+        "backupState",
+        Member = backup_state,
+        Notify = backup_changed
+    );
+    qproperty!(
+        "backupFolder",
+        Member = backup_folder,
+        Notify = backup_changed
+    );
+    qproperty!(
+        "backupProgress",
+        Member = backup_progress,
+        Notify = backup_changed
+    );
+    qproperty!(
+        "backupProblem",
+        Member = backup_problem,
+        Notify = backup_changed
+    );
+    qproperty!(
+        "backupMedia",
+        Member = backup_media,
+        Notify = backup_changed
+    );
+    qproperty!(
+        "backupMissing",
+        Member = backup_missing,
+        Notify = backup_changed
+    );
+    qproperty!("backupCopy", Member = backup_copy, Notify = backup_changed);
+    qproperty!(
+        "backupFraction",
+        Member = backup_fraction,
+        Notify = backup_changed
+    );
+    qproperty!(
         "telegramChats",
         Member = telegram_chats,
         Notify = telegram_changed
@@ -960,6 +1047,17 @@ impl UiHub {
         Notify = search_changed
     );
     qproperty!("searchMore", Member = search_more, Notify = search_changed);
+
+    // Find in this chat (#42): the state ("", "searching", "none", "found"), "3 of 12",
+    // and whether there's an older and a newer hit to step to.
+    qproperty!("findState", Member = find_state, Notify = find_changed);
+    qproperty!(
+        "findPosition",
+        Member = find_position,
+        Notify = find_changed
+    );
+    qproperty!("findOlder", Member = find_older, Notify = find_changed);
+    qproperty!("findNewer", Member = find_newer, Notify = find_changed);
 
     // The files picked for the next send, as JSON: [{name, size}] (#35).
     qproperty!(
@@ -1084,6 +1182,12 @@ impl UiHub {
     // (hub/video.rs), the problem a sentence to show instead.
     qproperty!("videoOpen", Member = video_open, Notify = video_changed);
     qproperty!("videoSource", Member = video_source, Notify = video_changed);
+    // How much of a streaming video has arrived, 0..1 (#238): the seek bar's lighter fill.
+    qproperty!(
+        "videoArrived",
+        Member = video_arrived,
+        Notify = video_changed
+    );
     qproperty!(
         "videoProblem",
         Member = video_problem,
@@ -1225,11 +1329,15 @@ impl UiHub {
     #[qsignal]
     fn telegram_changed(&mut self);
     #[qsignal]
+    fn backup_changed(&mut self);
+    #[qsignal]
     fn telegram_imports_changed(&mut self);
     #[qsignal]
     fn picked_changed(&mut self);
     #[qsignal]
     fn search_changed(&mut self);
+    #[qsignal]
+    fn find_changed(&mut self);
     #[qsignal]
     fn receipts_changed(&mut self);
     #[qsignal]
@@ -1573,6 +1681,42 @@ impl UiHub {
         schedule::schedule_options(self)
     }
 
+    /// Opens the Signal backup import screen (#45).
+    #[qslot]
+    fn open_backup(&mut self) {
+        backup::open_backup(self);
+    }
+
+    /// The backup folder picker chose `folder` (a `file:` URL).
+    #[qslot]
+    fn choose_backup_folder(&mut self, folder: String) {
+        backup::choose_backup_folder(self, &folder);
+    }
+
+    /// Imports the picked backup with recovery key `key`. Returns whether it started.
+    #[qslot]
+    fn start_backup_import(&mut self, key: String) -> bool {
+        backup::start_backup_import(self, key)
+    }
+
+    /// Closes the backup import screen; a running import goes on.
+    #[qslot]
+    fn close_backup(&mut self) {
+        backup::close_backup(self);
+    }
+
+    /// Copy the backup's photos and files into Lunfa (`true`), or leave them in its folder.
+    #[qslot]
+    fn set_backup_copy(&mut self, copy: bool) {
+        backup::set_backup_copy(self, copy);
+    }
+
+    /// Stops the running backup import; what it saved stays.
+    #[qslot]
+    fn cancel_backup_import(&mut self) {
+        backup::cancel_backup_import(self);
+    }
+
     /// Opens the Telegram import screen: the staged import, or a folder to pick.
     #[qslot]
     fn open_telegram(&mut self) {
@@ -1709,6 +1853,24 @@ impl UiHub {
     #[qslot]
     fn open_search_hit(&mut self, index: i32) {
         search::open_search_hit(self, index);
+    }
+
+    /// Finds `query` in the open chat (debounced in QML) and shows the newest hit (#42).
+    #[qslot]
+    fn find_in_chat(&mut self, query: String) {
+        find::find_in_chat(self, query);
+    }
+
+    /// Steps to the next older hit (`older`), or back to a newer one.
+    #[qslot]
+    fn find_step(&mut self, older: bool) {
+        find::find_step(self, older);
+    }
+
+    /// The find bar closed.
+    #[qslot]
+    fn close_find(&mut self) {
+        find::close_find(self);
     }
 
     /// The ① switch on a picked photo or video: send it as view-once media (#38).

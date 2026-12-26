@@ -91,6 +91,7 @@ Rectangle {
     // ⋮ → Settings.
     signal settingsRequested()
     signal telegramImportRequested()
+    signal backupImportRequested()
     signal addAccountRequested()
 
     color: Theme.sidebar
@@ -195,6 +196,10 @@ Rectangle {
                 MenuItem {
                     text: qsTr("Add account…")
                     onTriggered: pane.addAccountRequested()
+                }
+                MenuItem {
+                    text: qsTr("Import Signal backup…")
+                    onTriggered: pane.backupImportRequested()
                 }
                 MenuItem {
                     text: qsTr("Import from Telegram…")

@@ -32,6 +32,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aes::cipher::{BlockModeDecrypt as _, KeyIvInit as _};
 use hkdf::Hkdf;
@@ -211,8 +212,18 @@ pub(crate) fn read(encrypted: Vec<u8>, keys: &ArchiveKeys) -> Result<ArchiveSumm
 /// unauthenticated comes out. `source` must not change between them (the transfer's
 /// own file in the account directory, or bytes in memory).
 pub(crate) fn decrypt<R: Read + Seek>(
+    source: R,
+    keys: &ArchiveKeys,
+) -> Result<impl Read + use<R>, ArchiveError> {
+    decrypt_unless(source, keys, &AtomicBool::new(false))
+}
+
+/// [`decrypt`], giving up between chunks of its HMAC pass once `stop` is set (a backup
+/// import was cancelled: the pass reads the whole file, off the core's thread).
+pub(crate) fn decrypt_unless<R: Read + Seek>(
     mut source: R,
     keys: &ArchiveKeys,
+    stop: &AtomicBool,
 ) -> Result<impl Read + use<R>, ArchiveError> {
     let io_failed = |err: io::Error| ArchiveError::Decompress(err);
     let total = source.seek(SeekFrom::End(0)).map_err(io_failed)?;
@@ -240,6 +251,11 @@ pub(crate) fn decrypt<R: Read + Seek>(
     let mut covered = (&mut source).take(body - HMAC_LEN);
     let mut chunk = vec![0_u8; CHUNK_BYTES];
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(ArchiveError::Decompress(io::Error::other(
+                "the import was cancelled",
+            )));
+        }
         let n = covered.read(&mut chunk).map_err(io_failed)?;
         if n == 0 {
             break;
@@ -1096,6 +1112,17 @@ mod tests {
                 .unwrap();
             assert_eq!(out, plain, "length {len}");
         }
+    }
+
+    #[test]
+    fn a_set_stop_flag_ends_the_hmac_pass() {
+        let keys = sample_keys();
+        let archive = encrypt(gzip(&sample_frames(), 0), &keys);
+        let stop = AtomicBool::new(true);
+        let ended = decrypt_unless(io::Cursor::new(archive.clone()), &keys, &stop);
+        assert!(matches!(ended, Err(ArchiveError::Decompress(_))));
+        stop.store(false, Ordering::Relaxed);
+        assert!(decrypt_unless(io::Cursor::new(archive), &keys, &stop).is_ok());
     }
 
     #[test]

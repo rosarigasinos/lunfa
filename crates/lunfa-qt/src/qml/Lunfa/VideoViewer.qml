@@ -19,6 +19,8 @@ Rectangle {
     property string source: ""
     // A problem the hub found (no URL then), shown instead of the video.
     property string problem: ""
+    // How much has arrived, 0..1: a video still downloading plays as it comes (#238).
+    property real arrived: 1
 
     signal closeRequested()
 
@@ -226,6 +228,21 @@ Rectangle {
                 restoreMode: Binding.RestoreNone
             }
             onMoved: player.position = value
+
+            // What has arrived so far, a lighter fill along the groove, while it downloads.
+            Rectangle {
+                id: arrivedFill
+                visible: viewer.arrived < 1
+                x: seek.leftPadding
+                y: seek.topPadding + seek.availableHeight / 2 - height / 2
+                width: seek.availableWidth * Math.max(0, Math.min(1, viewer.arrived))
+                height: 4
+                radius: 2
+                color: "white"
+                opacity: 0.5
+                Accessible.role: Accessible.ProgressBar
+                Accessible.name: qsTr("Downloaded: %1%").arg(Math.round(viewer.arrived * 100))
+            }
         }
 
         Row {

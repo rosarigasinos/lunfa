@@ -128,6 +128,19 @@ fn banner(state: HistoryImport) -> Banner {
             ),
             -1.0,
         ),
+        // Only a backup import copies media; its own screen (#266) shows the numbers.
+        HistoryImport::CopyingMedia {
+            copied_bytes,
+            total_bytes,
+            ..
+        } => working(
+            "Copying photos and files from the backup".to_owned(),
+            if total_bytes > 0 {
+                share(copied_bytes, total_bytes)
+            } else {
+                -1.0
+            },
+        ),
         HistoryImport::Done {
             chats,
             messages,

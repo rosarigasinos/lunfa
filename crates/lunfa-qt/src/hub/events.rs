@@ -47,10 +47,13 @@ impl UiHub {
                 self.pending.remove(&request_id);
             }
             Event::VideoReady {
-                request_id, url, ..
+                request_id,
+                url,
+                streaming,
+                ..
             } => {
                 self.pending.remove(&request_id);
-                self.video_ready(request_id, url);
+                self.video_ready(request_id, url, streaming);
             }
             Event::VideoClosed { request_id } => {
                 self.pending.remove(&request_id);
@@ -128,8 +131,36 @@ impl UiHub {
             } => self.app_lock_reported(request_id, enabled, locked),
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}
-            // The backup import screen (#45) is not built yet; lunfa-cli drives it.
-            Event::BackupImportStarted { .. } | Event::BackupImport { .. } => {}
+            // The backup import screen (#45).
+            Event::BackupImportStarted {
+                request_id,
+                account,
+                snapshot,
+            } => {
+                self.pending.remove(&request_id);
+                self.backup_started(&account, &snapshot);
+            }
+            Event::BackupImport { account, progress } => {
+                self.backup_progressed(account, progress);
+            }
+            Event::BackupInspected {
+                request_id,
+                media_files,
+                media_bytes,
+                missing_files,
+                ..
+            } => {
+                self.pending.remove(&request_id);
+                self.backup_inspected(request_id, media_files, media_bytes, missing_files);
+            }
+            Event::BackupImportCancelled {
+                request_id,
+                account,
+                stopped,
+            } => {
+                self.pending.remove(&request_id);
+                self.backup_cancelled(&account, stopped);
+            }
             // Message requests (#208): the chat_updated or chat_removed push before each
             // answer redraws the chat.
             // Blocking takes the person off the read-receipt list (#85): ask for it again.
@@ -205,6 +236,12 @@ impl UiHub {
                 total_bytes,
                 ..
             } => self.upload_progressed(&account, &message, sent_bytes, total_bytes),
+            // A buffered bar is the UI's follow-up to #238.
+            Event::VideoProgress {
+                url,
+                have_bytes,
+                size_bytes,
+            } => self.video_progressed(&url, have_bytes, size_bytes),
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
@@ -302,7 +339,13 @@ impl UiHub {
                 messages,
                 next,
                 ..
-            } => self.search_results(request_id, messages, next),
+            } => {
+                if matches!(self.pending.get(&request_id), Some(Pending::Find)) {
+                    self.find_results(request_id, messages, next);
+                } else {
+                    self.search_results(request_id, messages, next);
+                }
+            }
             Event::Typing {
                 account,
                 chat,
@@ -731,6 +774,11 @@ impl UiHub {
                         self.search_failed(request_id);
                         return;
                     }
+                    Some(Pending::Find) => {
+                        tracing::debug!(?code, "find failed");
+                        self.find_failed(request_id);
+                        return;
+                    }
                     // The link dialog says so, with Try again.
                     Some(Pending::Link) => {
                         self.link_failed(code, &message);
@@ -750,6 +798,15 @@ impl UiHub {
                     Some(Pending::LockNow) => {
                         self.lock_now_failed();
                         message
+                    }
+                    // The backup screen says why, beside the key.
+                    Some(Pending::BackupInspect) => {
+                        self.backup_inspect_failed(request_id, code, &message);
+                        return;
+                    }
+                    Some(Pending::BackupImport) => {
+                        self.backup_failed(code, &message);
+                        return;
                     }
                     Some(
                         pending @ (Pending::TelegramStage

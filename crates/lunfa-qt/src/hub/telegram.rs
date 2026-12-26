@@ -738,7 +738,7 @@ fn counts_text(chat: &StagedChat) -> String {
 }
 
 /// `1 chat`, `1,204 messages`.
-fn plural(n: u64, one: &str, many: &str) -> String {
+pub(super) fn plural(n: u64, one: &str, many: &str) -> String {
     if n == 1 {
         format!("1 {one}")
     } else {
@@ -788,7 +788,7 @@ fn imported_text(chats: u64, messages: u64, media: u64, left_out: LeftOut) -> St
 }
 
 /// `1204` as `1,204`.
-fn thousands(n: u64) -> String {
+pub(super) fn thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {

@@ -29,6 +29,38 @@ impl Drop for Transfer {
     }
 }
 
+/// A backup import's task, and the flag that ends its decryption pass, which runs off
+/// the core's thread where aborting the task can't reach it. Dropping it stops both.
+#[derive(Debug)]
+pub(crate) struct BackupTask {
+    task: Transfer,
+    stop: StopOnDrop,
+}
+
+/// Sets its flag when dropped.
+#[derive(Debug)]
+struct StopOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl BackupTask {
+    /// Whether the import has ended.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
+
+    /// Stops the import and waits until its task is gone.
+    pub(crate) async fn stop(self) {
+        let Self { task, stop } = self;
+        drop(stop);
+        task.stop().await;
+    }
+}
+
 impl Transfer {
     /// Whether the task has ended.
     pub(crate) fn is_finished(&self) -> bool {
@@ -51,6 +83,7 @@ impl PresageBackend {
         account: &AccountId,
         folder: &std::path::Path,
         key: &lunfa_core::backup::RecoveryKey,
+        media: lunfa_core::backup::BackupMedia,
     ) -> Result<lunfa_core::backup::BackupFound, lunfa_core::BackendError> {
         if self
             .backup_imports
@@ -68,18 +101,55 @@ impl PresageBackend {
                 "the account's database isn't open yet: try again in a moment",
             ));
         };
-        let found = backup::find(folder, key, &me).await?;
+        let found = backup::find(folder, key, &me, media).await?;
         let answer = found.found.clone();
         tracing::info!(snapshot = %answer.snapshot, "importing a Signal backup");
         let progress = backup::Progress {
             updates: self.updates_tx.clone(),
             account: account.clone(),
         };
-        let task = tokio::task::spawn_local(backup::run(found, me, db, progress));
-        self.backup_imports
-            .borrow_mut()
-            .insert(account.clone(), Transfer(task));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = tokio::task::spawn_local(backup::run(
+            found,
+            me,
+            db,
+            progress,
+            std::sync::Arc::clone(&stop),
+        ));
+        self.backup_imports.borrow_mut().insert(
+            account.clone(),
+            BackupTask {
+                task: Transfer(task),
+                stop: StopOnDrop(stop),
+            },
+        );
         Ok(answer)
+    }
+
+    /// [`lunfa_core::Backend::cancel_backup_import`]: stops the account's backup import
+    /// task. It saves in batches, one transaction each: the batch it was filling (up to
+    /// 500 messages) is taken back, every earlier one stays, and importing again fills
+    /// in the rest. A decryption pass already running off the core's thread stops
+    /// at its next chunk.
+    pub(crate) async fn cancel_backup(
+        &self,
+        account: &AccountId,
+    ) -> Result<bool, lunfa_core::BackendError> {
+        if crate::accounts::slot_number(account).is_none() {
+            return Err(lunfa_core::BackendError::not_found(format!(
+                "no account {account}"
+            )));
+        }
+        let running = self.backup_imports.borrow_mut().remove(account);
+        let Some(running) = running else {
+            return Ok(false);
+        };
+        let stopped = !running.is_finished();
+        running.stop().await;
+        if stopped {
+            tracing::info!(%account, "cancelled a backup import");
+        }
+        Ok(stopped)
     }
 
     /// Pushes the end state of a transfer that ended before it started.

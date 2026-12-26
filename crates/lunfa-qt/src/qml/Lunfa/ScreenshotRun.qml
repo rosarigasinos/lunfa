@@ -51,6 +51,24 @@ Item {
         // to the newest message from someone else and react to it, and fail unless the
         // menu opened, the reply bar shows and our reaction is drawn (#36).
         "compose": (arg) => composeCheck.start(),
+        // `--screenshot-backup`: import the demo's made-up Signal backup, photos and files
+        // copied, and fail unless it finishes (#45; the demo takes about 5 s).
+        "backup": (arg) => {
+            run.grabbed = run.appWindow.contentItem.parent.parent
+            run.appWindow.openBackupImport()
+            run.appWindow.hub.chooseBackupFolder("demo:backup")
+            if (!run.appWindow.hub.startBackupImport("0".repeat(64))) {
+                console.error("the backup import did not start")
+                Qt.exit(1)
+            }
+            backupCheck.start()
+        },
+        // `--screenshot-find`: find in the open chat, step to the second hit, and fail
+        // unless the bar counts it (#42).
+        "find": (arg) => {
+            run.conversation.openFind("lago")
+            findCheck.start()
+        },
         // `--screenshot-telegram`: Import from Telegram on the demo's made-up export, and
         // fail unless its chats show (#87).
         "telegram": (arg) => {
@@ -115,6 +133,45 @@ Item {
         }
     }
 
+    Timer {
+        id: backupCheck
+        property int tries: 0
+        interval: 100
+        repeat: true
+        onTriggered: {
+            if (run.appWindow.hub.backupState === "done") {
+                stop()
+                Qt.callLater(run.takeScreenshot)
+            } else if (++tries > 120) {
+                stop()
+                console.error("the backup import did not finish: " + run.appWindow.hub.backupProblem)
+                Qt.exit(1)
+            }
+        }
+    }
+    Timer {
+        id: findCheck
+        property int tries: 0
+        property bool stepped: false
+        interval: 100
+        repeat: true
+        onTriggered: {
+            const hub = run.appWindow.hub
+            if (!stepped && hub.findState === "found") {
+                stepped = true
+                hub.findStep(true)
+            } else if (stepped && hub.findPosition.startsWith("2 of ")) {
+                stop()
+                // The timeline scrolls to the hit first.
+                Qt.callLater(run.takeScreenshot)
+            } else if (++tries > 50) {
+                stop()
+                console.error("find in chat did not reach its second hit: " + hub.findState
+                    + " " + hub.findPosition)
+                Qt.exit(1)
+            }
+        }
+    }
     Timer {
         id: telegramCheck
         property int tries: 0

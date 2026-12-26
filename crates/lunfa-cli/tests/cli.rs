@@ -500,8 +500,20 @@ fn import_reads_the_recovery_key_from_stdin_and_waits_for_the_end() {
     );
     assert_eq!(
         out,
-        "importing: signal-backup-2026-12-20-10-00-00\nimported: 0 chats, 0 messages (0 left out: disappearing, view-once and the like)\n"
+        "importing: signal-backup-2026-12-20-10-00-00\ncopied: 119 photos and files (1 left in the backup folder)\nimported: 0 chats, 0 messages (0 left out: disappearing, view-once and the like)\n"
     );
+    let out = run(
+        &[
+            "--backend",
+            "demo",
+            "import",
+            "--media-in-folder",
+            "--backup",
+            lunfa_core::backup::DEMO_BACKUP_PATH,
+        ],
+        key,
+    );
+    assert!(!out.contains("copied"), "{out}");
     let out = Run::new().output(
         &[
             "--backend",

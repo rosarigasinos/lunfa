@@ -1,7 +1,9 @@
 //! Videos inside Lunfa (#237): the player is Qt Multimedia's `MediaPlayer` (QML), which
 //! only takes a URL. The core serves the decrypted video from memory on loopback
 //! (`OpenVideo` answers `VideoReady` with the URL), so nothing decrypted touches the disk.
-//! The viewer opens at once with a spinner; closing it sends `CloseVideo`.
+//! The viewer opens at once with a spinner; closing it sends `CloseVideo`. A video still
+//! downloading plays as it arrives (#238): `VideoProgress` moves the seek bar's lighter
+//! fill, the share that has arrived.
 
 use super::*;
 
@@ -32,6 +34,7 @@ pub(super) fn open_video(hub: &mut UiHub, message: String, attachment: String) {
     hub.video_open = true;
     hub.video_source = String::new();
     hub.video_problem = String::new();
+    hub.video_arrived = 1.0;
     hub.video_changed();
     hub.submit(Command::OpenVideo {
         request_id,
@@ -64,7 +67,7 @@ impl UiHub {
     }
 
     /// `OpenVideo` answered: play it, unless the viewer closed or moved on meanwhile.
-    pub(super) fn video_ready(&mut self, request_id: RequestId, url: String) {
+    pub(super) fn video_ready(&mut self, request_id: RequestId, url: String, streaming: bool) {
         if self.video.waiting != Some(request_id) {
             self.send_close_video(url);
             return;
@@ -73,7 +76,23 @@ impl UiHub {
         self.video.url = Some(url.clone());
         self.video_source = url;
         self.video_problem = String::new();
+        self.video_arrived = if streaming { 0.0 } else { 1.0 };
         self.video_changed();
+    }
+
+    /// A streamed video's download moved on: only the shown one counts, and the fill
+    /// never goes back.
+    pub(super) fn video_progressed(&mut self, url: &str, have_bytes: u64, size_bytes: u64) {
+        if self.video.url.as_deref() != Some(url) || size_bytes == 0 {
+            return;
+        }
+        // In thousandths: exact integers, then one lossless step to f64.
+        let permille = u128::from(have_bytes.min(size_bytes)) * 1000 / u128::from(size_bytes);
+        let share = f64::from(u32::try_from(permille).unwrap_or(1000)) / 1000.0;
+        if share > self.video_arrived {
+            self.video_arrived = share;
+            self.video_changed();
+        }
     }
 
     /// `OpenVideo` failed: the viewer says why, in plain words.

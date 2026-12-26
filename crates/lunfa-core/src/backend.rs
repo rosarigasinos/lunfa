@@ -782,6 +782,29 @@ pub trait Backend {
         )))
     }
 
+    /// A video that plays while it downloads (#238), for
+    /// [`Command::OpenVideo`](crate::Command::OpenVideo): its type and a
+    /// [`VideoFeed`](crate::media_server::VideoFeed) the backend fills, in order, with
+    /// bytes it has already checked. `None` when it can't stream this one (no piece-by-piece
+    /// check, already kept, …): the core then asks [`Backend::load_video`]. The same
+    /// rules as that: never write the decrypted bytes to disk, and refuse what it refuses.
+    /// A piece that fails its check fails the feed: no unchecked byte may reach it. The
+    /// default streams nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::load_video`].
+    async fn stream_video(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<Option<StreamedVideo>, BackendError> {
+        let _ = (account, chat, message, attachment);
+        Ok(None)
+    }
+
     /// A video attachment's whole bytes, for [`Command::OpenVideo`](crate::Command::OpenVideo):
     /// as [`Backend::load_attachment`] with [`AttachmentVariant::Full`], but up to
     /// [`VIDEO_MAX_BYTES`](crate::chat::VIDEO_MAX_BYTES), and only for a `video/*`
@@ -848,12 +871,43 @@ pub trait Backend {
         account: &AccountId,
         folder: &std::path::Path,
         key: &crate::backup::RecoveryKey,
+        media: crate::backup::BackupMedia,
     ) -> Result<crate::backup::BackupFound, BackendError> {
-        let _ = (account, folder, key);
+        let _ = (account, folder, key, media);
         Err(BackendError::unsupported(format!(
             "the {} backend cannot import backups yet",
             self.name()
         )))
+    }
+
+    /// Stops the account's backup import ([`Backend::import_backup`]), keeping what it
+    /// saved; pushes nothing more for it. Answers whether one was running. The default
+    /// has none to stop.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` for an unknown account.
+    /// Counts the photos and files of the newest backup in `folder`, and their size
+    /// ([`crate::Command::InspectBackup`]), without opening it.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` when there is no backup in `folder`; others when it can't be read.
+    /// The default is unsupported.
+    async fn inspect_backup(
+        &self,
+        folder: &std::path::Path,
+    ) -> Result<crate::backup::BackupInspected, BackendError> {
+        let _ = folder;
+        Err(BackendError::unsupported(format!(
+            "the {} backend cannot read backups yet",
+            self.name()
+        )))
+    }
+
+    async fn cancel_backup_import(&self, account: &AccountId) -> Result<bool, BackendError> {
+        let _ = account;
+        Ok(false)
     }
 
     /// Where the backend is in catching up: at once when it differs from `seen` (always
@@ -1032,4 +1086,13 @@ pub trait Backend {
     /// cleanup and the app crashes on quit. The default does nothing: a backend that
     /// keeps nothing open.
     async fn close(&self) {}
+}
+
+/// A video that is still downloading ([`Backend::stream_video`]).
+#[derive(Debug, Clone)]
+pub struct StreamedVideo {
+    /// Its MIME type.
+    pub content_type: String,
+    /// Its checked bytes, as they arrive; its size is known up front.
+    pub feed: std::sync::Arc<crate::media_server::VideoFeed>,
 }

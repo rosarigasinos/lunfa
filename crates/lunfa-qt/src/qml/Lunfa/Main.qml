@@ -136,6 +136,7 @@ ApplicationWindow {
                 onSearchHitOpened: (index) => window.hub.openSearchHit(index)
                 onSettingsRequested: settingsScreen.open()
                 onTelegramImportRequested: window.openTelegramImport()
+                onBackupImportRequested: window.openBackupImport()
                 onAddAccountRequested: linkDialog.begin()
             }
 
@@ -152,6 +153,14 @@ ApplicationWindow {
                 typing: window.hub.currentChatTyping
                 unreadBadge: window.hub.currentChatBadge
                 muted: window.hub.currentChatMuted
+                findKeys: window.keysFor("find_in_chat").join(", ")
+                findState: window.hub.findState
+                findPosition: window.hub.findPosition
+                findOlder: window.hub.findOlder
+                findNewer: window.hub.findNewer
+                onFindRequested: (query) => window.hub.findInChat(query)
+                onFindStepped: (older) => window.hub.findStep(older)
+                onFindClosed: window.hub.closeFind()
                 timer: window.hub.currentChatTimer
                 timerText: window.hub.currentChatTimerText
                 timerChoices: window.hub.timerChoices()
@@ -278,6 +287,12 @@ ApplicationWindow {
             }
             Binding {
                 target: videoLoader.item
+                property: "arrived"
+                value: window.hub.videoArrived
+                when: videoLoader.status === Loader.Ready
+            }
+            Binding {
+                target: videoLoader.item
                 property: "problem"
                 value: window.hub.videoProblem
                 when: videoLoader.status === Loader.Ready
@@ -346,6 +361,35 @@ ApplicationWindow {
 
                 onAccepted: window.hub.saveAttachment(saveDialog.messageKey, saveDialog.attachmentKey,
                                                       saveDialog.selectedFile.toString())
+            }
+
+            // Import a Signal backup (#45): the SignalBackups folder and the recovery key.
+            FolderDialog {
+                id: backupFolder
+                title: qsTr("SignalBackups folder")
+                onAccepted: window.hub.chooseBackupFolder(backupFolder.selectedFolder.toString())
+            }
+            BackupImportDialog {
+                id: backupDialog
+                state_: window.hub.backupState
+                folder: window.hub.backupFolder
+                progress: window.hub.backupProgress
+                problem: window.hub.backupProblem
+                media: window.hub.backupMedia
+                missing: window.hub.backupMissing
+                copy: window.hub.backupCopy
+                fraction: window.hub.backupFraction
+                onCopyChosen: (copy) => window.hub.setBackupCopy(copy)
+                onCancelRequested: window.hub.cancelBackupImport()
+                // The demo has no backup on disk: it takes its own made-up one.
+                onFolderRequested: {
+                    if (window.hub.backend.startsWith("demo"))
+                        window.hub.chooseBackupFolder("demo:backup")
+                    else
+                        backupFolder.open()
+                }
+                start: function (key) { return window.hub.startBackupImport(key) }
+                onClosed_: window.hub.closeBackup()
             }
 
             // Import from Telegram (#87): the export's folder, then where each chat goes.
@@ -484,6 +528,11 @@ ApplicationWindow {
         onActivated: chatList.startSearch("")
     }
     Shortcut {
+        enabled: window.unlocked && window.hub.currentChatId.length > 0
+        sequences: window.keysFor("find_in_chat")
+        onActivated: conversation.openFind()
+    }
+    Shortcut {
         enabled: window.unlocked
         sequences: window.keysFor("recent_chat")
         onActivated: window.hub.walkRecentChats(false)
@@ -523,7 +572,7 @@ ApplicationWindow {
                     window.hub.closeVideo()
             } else if (viewer.open)
                 window.hub.closeViewer()
-            else if (!conversation.closeMentions() && !conversation.closeError() && !conversation.cancelEdit() && !conversation.cancelReply()
+            else if (!conversation.closeMentions() && !conversation.closeError() && !conversation.closeFind() && !conversation.cancelEdit() && !conversation.cancelReply()
                      && !chatList.clearSearch())
                 window.hub.closeChat()
         }
@@ -699,6 +748,12 @@ ApplicationWindow {
     }
 
     // Screenshot runs (`cargo smoke`): the mode's steps, then the picture.
+    // Import a Signal backup (#45).
+    function openBackupImport() {
+        window.hub.openBackup()
+        backupDialog.open()
+    }
+
     // Import from Telegram (#87): the staged import, or the folder step.
     function openTelegramImport() {
         window.hub.openTelegram()
