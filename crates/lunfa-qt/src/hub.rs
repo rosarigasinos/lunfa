@@ -296,6 +296,8 @@ pub(crate) struct UiHub {
     find_position: String,
     find_older: bool,
     find_newer: bool,
+    /// The shown hit's message key, so its bubble marks the match.
+    find_key: String,
     /// A search hit was opened in another chat: jump to it once the chat has loaded.
     open_at: Option<(ChatId, MessageId)>,
     /// The picked photo or video goes as view-once media (#38).
@@ -568,6 +570,7 @@ impl UiHub {
             find_position: String::new(),
             find_older: false,
             find_newer: false,
+            find_key: String::new(),
             open_at: None,
             picked_once: false,
             mentions: mentions::Mentions::default(),
@@ -1058,6 +1061,7 @@ impl UiHub {
     );
     qproperty!("findOlder", Member = find_older, Notify = find_changed);
     qproperty!("findNewer", Member = find_newer, Notify = find_changed);
+    qproperty!("findKey", Member = find_key, Notify = find_changed);
 
     // The files picked for the next send, as JSON: [{name, size}] (#35).
     qproperty!(
@@ -1865,6 +1869,13 @@ impl UiHub {
     #[qslot]
     fn find_step(&mut self, older: bool) {
         find::find_step(self, older);
+    }
+
+    /// The shown find hit's text with its matches marked, as rich text; "" for any
+    /// other message.
+    #[qslot]
+    fn find_styled(&self, key: String) -> String {
+        find::find_styled(self, &key)
     }
 
     /// The find bar closed.
