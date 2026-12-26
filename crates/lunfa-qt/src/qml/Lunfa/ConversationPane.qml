@@ -6,6 +6,7 @@
 // signals and Main.qml calls the hub.
 import QtQuick
 import QtQuick.Controls.Fusion
+import QtQuick.Layouts
 
 Rectangle {
     id: pane
@@ -69,6 +70,41 @@ Rectangle {
     // in a one-to-one chat (hub.rs currentChatReceipts), "" when the switch doesn't apply.
     property string receipts: ""
     signal receiptsToggled(bool on)
+
+    // Find in this chat (#42): the bar under the header. The hub searches (debounced
+    // here), steps through the hits and opens the timeline at each.
+    property string findKeys: ""
+    property string findState: ""
+    property string findPosition: ""
+    property bool findOlder: false
+    property bool findNewer: false
+    signal findRequested(string query)
+    signal findStepped(bool older)
+    signal findClosed()
+    readonly property bool finding: findBar.visible
+    // `text`, when given, is typed in for you (the smoke run).
+    function openFind(text) {
+        if (!pane.open)
+            return
+        findBar.visible = true
+        findField.forceActiveFocus()
+        if (text !== undefined) {
+            findField.text = text
+            pane.findRequested(text)
+        }
+        findField.selectAll()
+    }
+    // Esc: closes the bar; false when it wasn't open.
+    function closeFind() {
+        if (!findBar.visible)
+            return false
+        findBar.visible = false
+        findField.clear()
+        findDebounce.stop()
+        pane.findClosed()
+        pane.focusComposer()
+        return true
+    }
     property int timer: 0
     property string timerText: ""
     property string timerChoices: "[]"
@@ -386,6 +422,85 @@ Rectangle {
 
     color: Theme.backdrop
 
+    // ---------------------------------------------------------------- find bar
+    Rectangle {
+        id: findBar
+        visible: false
+        anchors { left: parent.left; right: parent.right; top: header.bottom }
+        height: 44
+        color: Theme.header
+        z: 1
+
+        Rectangle {
+            anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+            height: 1
+            color: Theme.divider
+        }
+        Timer {
+            id: findDebounce
+            interval: 200
+            onTriggered: pane.findRequested(findField.text)
+        }
+        RowLayout {
+            anchors { fill: parent; leftMargin: 14; rightMargin: 8 }
+            spacing: 4
+
+            TextField {
+                id: findField
+                Layout.fillWidth: true
+                placeholderText: qsTr("Find in this chat")
+                Accessible.name: qsTr("Find in this chat")
+                onTextEdited: findDebounce.restart()
+                // Enter: the next older hit; Shift+Enter: back to a newer one.
+                function step(event) {
+                    // A query still in the debounce goes first (it's ignored if unchanged).
+                    findDebounce.stop()
+                    pane.findRequested(findField.text)
+                    pane.findStepped(!(event.modifiers & Qt.ShiftModifier))
+                }
+                Keys.onReturnPressed: (event) => step(event)
+                Keys.onEnterPressed: (event) => step(event)
+                Keys.onUpPressed: pane.findStepped(true)
+                Keys.onDownPressed: pane.findStepped(false)
+                Keys.onEscapePressed: pane.closeFind()
+            }
+            Label {
+                text: pane.findState === "searching" ? qsTr("Searching…")
+                    : pane.findState === "none" ? qsTr("No results")
+                    : pane.findPosition
+                color: pane.findState === "none" ? Theme.danger : Theme.secondary
+                font.pixelSize: Theme.fontSmall
+                Layout.minimumWidth: 64
+                horizontalAlignment: Text.AlignHCenter
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
+            }
+            ToolButton {
+                text: "▲"
+                enabled: pane.findOlder
+                Accessible.name: qsTr("Older result")
+                ToolTip.visible: hovered
+                ToolTip.delay: 600
+                ToolTip.text: qsTr("Older (Enter)")
+                onClicked: pane.findStepped(true)
+            }
+            ToolButton {
+                text: "▼"
+                enabled: pane.findNewer
+                Accessible.name: qsTr("Newer result")
+                ToolTip.visible: hovered
+                ToolTip.delay: 600
+                ToolTip.text: qsTr("Newer (Shift+Enter)")
+                onClicked: pane.findStepped(false)
+            }
+            ToolButton {
+                text: "✕"
+                Accessible.name: qsTr("Close find")
+                onClicked: pane.closeFind()
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- header
     Rectangle {
         id: header
@@ -445,7 +560,7 @@ Rectangle {
         }
 
         Column {
-            anchors { left: headerAvatar.right; leftMargin: 10; right: receiptsButton.left; rightMargin: 14; verticalCenter: parent.verticalCenter }
+            anchors { left: headerAvatar.right; leftMargin: 10; right: findButton.left; rightMargin: 14; verticalCenter: parent.verticalCenter }
             spacing: 1
 
             Text {
@@ -469,6 +584,21 @@ Rectangle {
                 Accessible.role: Accessible.StaticText
                 Accessible.name: text
             }
+        }
+
+        // 🔍: find in this chat (#42).
+        Button {
+            id: findButton
+            anchors { right: receiptsButton.left; rightMargin: 2; verticalCenter: parent.verticalCenter }
+            flat: true
+            text: "🔍"
+            font.pixelSize: Theme.fontTitle
+            palette.buttonText: findBar.visible ? Theme.accent : Theme.secondary
+            Accessible.name: qsTr("Find in this chat")
+            ToolTip.visible: hovered
+            ToolTip.delay: 600
+            ToolTip.text: qsTr("Find in this chat (%1)").arg(pane.findKeys)
+            onClicked: findBar.visible ? pane.closeFind() : pane.openFind()
         }
 
         // ✓✓: send this person read receipts though Signal's setting is off (#85).
@@ -1097,6 +1227,11 @@ Rectangle {
     // A new chat: start at the bottom with an empty field, ready to type. An error
     // belongs to the chat it happened in, so switching chats closes it.
     onChatIdChanged: {
+        // The hub closed the find when the chat changed.
+        if (findBar.visible) {
+            findBar.visible = false
+            findField.clear()
+        }
         errorTimer.stop()
         errorBar.message = ""
         timeline.stick = true
