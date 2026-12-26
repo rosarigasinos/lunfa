@@ -38,6 +38,12 @@ use super::{BACKUPS_FOLDER, EncryptedBackupId, ID_IV_BYTES, METADATA_VERSION, Me
 use crate::archive::ArchiveKeys;
 use crate::convert::{Target, group_identifier, parse_chat};
 
+/// A hidden folder a backup is written into before it is renamed into place.
+const PARTIAL_SUFFIX: &str = ".partial";
+/// A `.partial` folder older than this is left from a run that never finished (a crash
+/// or power cut), and the next backup removes it. A live run never takes this long to
+/// write; a younger one may be another account's or process's, so it stays.
+const STALE_PARTIAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 /// Messages read from the app database at a time.
 const PAGE: usize = 500;
 /// The `Backups.proto` version written.
@@ -178,15 +184,22 @@ pub(crate) async fn make(
             "a backup of that name is already there",
         )));
     }
-    let partial = folder.join(format!(".{snapshot}.partial"));
-    let _ = tokio::fs::remove_dir_all(&partial).await;
+    sweep_stale_partials(&folder).await;
+    // A random part, so two runs never share one, whatever the time.
+    let partial = folder.join(format!(
+        ".{snapshot}.{:016x}{PARTIAL_SUFFIX}",
+        rand::rng().next_u64()
+    ));
     tokio::fs::create_dir(&partial).await?;
     let made = write_into(db, owner, known, &partial, reporter).await;
     let made = match made {
-        Ok(counts) => tokio::fs::rename(&partial, &done)
-            .await
-            .map(|()| counts)
-            .map_err(MakeError::from),
+        Ok(counts) => match tokio::fs::rename(&partial, &done).await {
+            Ok(()) => {
+                sync_dir(&folder).await;
+                Ok(counts)
+            }
+            Err(err) => Err(MakeError::from(err)),
+        },
         Err(err) => Err(err),
     };
     match made {
@@ -200,6 +213,79 @@ pub(crate) async fn make(
             Err(err)
         }
     }
+}
+
+/// Removes `.signal-backup-….partial` folders a run that never finished left behind.
+async fn sweep_stale_partials(folder: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(folder).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !(name.starts_with(&format!(".{}", super::SNAPSHOT_PREFIX))
+            && name.ends_with(PARTIAL_SUFFIX))
+        {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .await
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age >= STALE_PARTIAL);
+        if stale {
+            match tokio::fs::remove_dir_all(entry.path()).await {
+                Ok(()) => tracing::info!("removed a backup an earlier run didn't finish"),
+                Err(error) => tracing::warn!(%error, "could not remove an unfinished backup"),
+            }
+        }
+    }
+}
+
+/// Makes a rename in `folder` last through a power cut, where the system allows it
+/// (Windows can't open a folder as a file; NTFS logs the rename anyway).
+async fn sync_dir(folder: &Path) {
+    if let Ok(dir) = tokio::fs::File::open(folder).await {
+        let _ = dir.sync_all().await;
+    }
+}
+
+/// Refuses a folder that already holds another account's backups: a `SignalBackups`
+/// folder is one account's, its shared `files/` media included, and a phone restoring
+/// from it would pick between the two. Each backup's metadata says whose it is.
+///
+/// # Errors
+///
+/// `not_allowed` when one there isn't this account's (or another recovery key's).
+pub(crate) async fn check_folder(
+    target: &Path,
+    backup_key: &[u8; 32],
+    me: &Aci,
+) -> Result<(), lunfa_core::BackendError> {
+    let folder = backups_folder(target);
+    let Ok(mut entries) = tokio::fs::read_dir(&folder).await else {
+        return Ok(());
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !super::snapshot_name(&name) || !super::is_snapshot(&entry.path()).await {
+            continue;
+        }
+        let theirs = match super::read_small(&entry.path().join("metadata")).await {
+            Ok(file) => super::check_metadata(&file, backup_key, me).is_err(),
+            Err(_) => true,
+        };
+        if theirs {
+            return Err(lunfa_core::BackendError::not_allowed(
+                "that folder holds Signal backups of another account, or ones this account's key doesn't open: pick another folder",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `target` itself when it is a `SignalBackups` folder, otherwise the one inside it.

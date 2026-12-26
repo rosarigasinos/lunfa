@@ -287,3 +287,142 @@ async fn replies_mentions_deletes_and_timers_pass_the_check() {
     assert_eq!((made.messages, made.skipped), (8, 3), "{made:?}");
     db.close().await;
 }
+
+#[tokio::test]
+async fn a_backup_the_check_refuses_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = sample_db(&dir).await;
+    let target = tempfile::tempdir().unwrap();
+    let mut known = known();
+    for group in known.groups.values_mut() {
+        group.master_key = vec![7; 5];
+    }
+    let (updates, _rx) = mpsc::channel(64);
+    let reporter = Reporter {
+        updates,
+        account: AccountId::try_from("acc-1").unwrap(),
+    };
+    let made = make(
+        &db,
+        &owner(),
+        &known,
+        target.path(),
+        "signal-backup-2026-12-26-10-00-00",
+        &reporter,
+    )
+    .await;
+    assert!(matches!(made, Err(MakeError::Check(_))), "{made:?}");
+    assert_eq!(made.unwrap_err().reason(), BackupCreateFailure::CheckFailed);
+    let left: Vec<_> = std::fs::read_dir(target.path().join(BACKUPS_FOLDER))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(left, ["files"]);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn telegram_imports_local_chats_and_view_once_stay_out() {
+    use lunfa_core::db::{NewChat, NewExtras, NewMessage, RecipientId};
+    let dir = tempfile::tempdir().unwrap();
+    let db = sample_db(&dir).await;
+    let ana = crate::convert::Chat::Direct(Aci::from_uuid_bytes(ANA).into())
+        .id()
+        .unwrap();
+    let ana_id = RecipientId::try_from(ana.as_str()).unwrap();
+    let message = |id: &str, chat: &lunfa_core::ChatId, author: &RecipientId, at: u64| NewMessage {
+        id: MessageId::try_from(id).unwrap(),
+        chat: chat.clone(),
+        author: author.clone(),
+        from_me: false,
+        sent_at_ms: at,
+        received_at_ms: at,
+        body: Some("de Telegram".to_owned()),
+        status: None,
+        attachments: Vec::new(),
+        extras: NewExtras::default(),
+    };
+    let local = lunfa_core::ChatId::try_from("tg-chat:42").unwrap();
+    let mut batch = db.batch().await.unwrap();
+    batch
+        .save_local_chat(&NewChat {
+            id: local.clone(),
+            kind: ChatKind::Direct,
+            title: "Viejo".to_owned(),
+        })
+        .await
+        .unwrap();
+    let telegram = RecipientId::try_from("tg:7").unwrap();
+    batch
+        .save_imported(&message("tg:1:42:1", &local, &telegram, 9000), "b1", &[])
+        .await
+        .unwrap();
+    // Imported into a Signal chat: still a Telegram message.
+    batch
+        .save_imported(&message("tg:1:42:2", &ana, &ana_id, 9100), "b1", &[])
+        .await
+        .unwrap();
+    batch.commit().await.unwrap();
+    let mut view_once = message("v-1", &ana, &ana_id, 9200);
+    view_once.extras.view_once = true;
+    db.save_message(&view_once).await.unwrap();
+
+    let target = tempfile::tempdir().unwrap();
+    let (made, _) = make_one(&db, target.path()).await;
+    let made = made.unwrap();
+    // As the sample alone: 3 chats, 5 messages; the view-once one is skipped, the
+    // Telegram ones are never even read.
+    assert_eq!(
+        (made.chats, made.messages, made.skipped),
+        (3, 5, 3),
+        "{made:?}"
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn an_unfinished_backup_from_a_crash_is_swept_and_a_fresh_one_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = sample_db(&dir).await;
+    let target = tempfile::tempdir().unwrap();
+    let folder = target.path().join(BACKUPS_FOLDER);
+    let old = folder.join(".signal-backup-2026-12-01-10-00-00.0000000000000001.partial");
+    let fresh = folder.join(".signal-backup-2026-12-26-10-00-00.0000000000000002.partial");
+    for dir in [&old, &fresh] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("main"), b"half").unwrap();
+    }
+    let long_ago = std::time::SystemTime::now() - STALE_PARTIAL * 2;
+    std::fs::File::open(&old)
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    let (made, _) = make_one(&db, target.path()).await;
+    made.unwrap();
+    assert!(!old.exists());
+    assert!(fresh.exists(), "another run's may still be writing");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_folder_with_another_accounts_backups_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = sample_db(&dir).await;
+    let target = tempfile::tempdir().unwrap();
+    let ours = owner();
+    // Empty, or holding only our own backups: fine.
+    check_folder(target.path(), &ours.backup_key, &me())
+        .await
+        .unwrap();
+    make_one(&db, target.path()).await.0.unwrap();
+    check_folder(target.path(), &ours.backup_key, &me())
+        .await
+        .unwrap();
+    // Someone else's account, or another key.
+    let err = check_folder(target.path(), &ours.backup_key, &Aci::from_uuid_bytes(ANA))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
+    assert!(check_folder(target.path(), &[1; 32], &me()).await.is_err());
+    db.close().await;
+}

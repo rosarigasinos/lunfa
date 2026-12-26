@@ -172,6 +172,7 @@ impl PresageBackend {
         let backup_key = Zeroizing::new(
             presage::libsignal_service::libsignal_account_keys::BackupKey::derive_from_account_entropy_pool(&pool).0,
         );
+        write::check_folder(folder, &backup_key, &live.me).await?;
         let settings = live.manager.settings();
         let owner = write::Owner {
             me: live.me,
