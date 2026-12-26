@@ -4,7 +4,7 @@
 //! [`TYPING_REFRESH_MS`] per chat, and "stopped" once, only if "started" went out. A
 //! send ends it without a "stopped": receivers end the indicator on a message. In a
 //! group it goes to the members, with the group's identifier (#255), only where we may
-//! write.
+//! write and only in groups of up to [`TYPING_GROUP_MAX_MEMBERS`].
 //!
 //! In: the receive loop keeps who is typing where ([`Typists`]) and pushes
 //! [`Update::Typing`]: `true` once when someone starts, `false` when they stop, send a
@@ -29,11 +29,28 @@ use lunfa_core::{
 use presage::libsignal_service::protocol::ServiceId;
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
 use presage::proto::{TypingMessage, typing_message};
+use presage::store::ContentsStore as _;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::convert::{self, Chat, Target};
 use crate::{PresageBackend, now_ms};
+
+/// The most members a group may have for our typing to go to it. Each indicator is one
+/// send per member, stored for those offline and pushed as urgent (presage and
+/// libsignal-service-rs set neither `online_only` nor `urgent: false`, as Signal's apps
+/// do for typing), so a big group would get a burst every few seconds. Lifted once a
+/// fork patch sends typing online only.
+const TYPING_GROUP_MAX_MEMBERS: usize = 10;
+
+/// Whether the group `key` is small enough for typing ([`TYPING_GROUP_MAX_MEMBERS`]),
+/// counting us. A group the store can't read counts as big.
+async fn small_group(live: &crate::live::Handle, key: GroupMasterKeyBytes) -> bool {
+    match live.store().group(key).await {
+        Ok(Some(group)) => group.members.len() <= TYPING_GROUP_MAX_MEMBERS,
+        _ => false,
+    }
+}
 
 /// Where a typing indicator goes.
 enum To {
@@ -58,6 +75,7 @@ impl PresageBackend {
         // one we may write in (not left, not admins-only for us).
         let (to, group_id) = match convert::parse_chat(chat) {
             Some(Target::Group(id)) => match live.text_chat(chat).await {
+                Ok(Chat::Group(key)) if !small_group(&live, key).await => return Ok(()),
                 Ok(Chat::Group(key)) => (To::Group(key), Some(id.to_vec())),
                 Ok(_) => return Ok(()),
                 Err(err) if err.kind == BackendErrorKind::NotAllowed => return Ok(()),
