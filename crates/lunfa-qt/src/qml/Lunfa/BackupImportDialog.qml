@@ -9,14 +9,24 @@ import QtQuick.Layouts
 Dialog {
     id: dialog
 
-    // From the hub: "" (folder and key), "starting", "importing", "done", "failed".
+    // From the hub: "" (folder and key), "starting", "importing", "copying",
+    // "cancelling", "stopped", "done", "failed".
     property string state_: ""
     property string folder: ""
     property string progress: ""
     property string problem: ""
+    // What copying the photos and files costs, and what the backup lacks (#272).
+    property string media: ""
+    property string missing: ""
+    property bool copy: true
+    // How far the copy is, 0..1; below 0 while there's nothing to measure.
+    property real fraction: -1
     readonly property bool busy: state_ === "starting" || state_ === "importing"
+        || state_ === "copying" || state_ === "cancelling"
 
     signal folderRequested()
+    signal copyChosen(bool copy)
+    signal cancelRequested()
     // function(key) -> whether the import started; the field clears only then.
     property var start: function (key) { return false }
     signal closed_()
@@ -49,6 +59,13 @@ Dialog {
         RowLayout {
             anchors.fill: parent
             spacing: 6
+            Button {
+                text: dialog.state_ === "cancelling" ? qsTr("Stopping…") : qsTr("Stop import")
+                visible: dialog.state_ === "importing" || dialog.state_ === "copying"
+                    || dialog.state_ === "cancelling"
+                enabled: dialog.state_ !== "cancelling"
+                onClicked: dialog.cancelRequested()
+            }
             Item { Layout.fillWidth: true }
             Button {
                 text: dialog.state_ === "done" ? qsTr("Done") : qsTr("Close")
@@ -101,6 +118,38 @@ Dialog {
                 elide: Text.ElideMiddle
             }
         }
+        // The photos and files: what a copy costs, and the choice to leave them.
+        Label {
+            Layout.fillWidth: true
+            visible: dialog.state_ === "" && dialog.media.length > 0
+            wrapMode: Text.Wrap
+            color: Theme.text
+            text: dialog.media
+        }
+        ColumnLayout {
+            Layout.fillWidth: true
+            visible: dialog.state_ === "" && dialog.media.length > 0
+                && !dialog.media.endsWith("…")
+            spacing: 0
+            RadioButton {
+                text: qsTr("Copy them into Lunfa")
+                checked: dialog.copy
+                onClicked: dialog.copyChosen(true)
+            }
+            RadioButton {
+                text: qsTr("Leave them in the backup folder (they stop loading if it moves)")
+                checked: !dialog.copy
+                onClicked: dialog.copyChosen(false)
+            }
+        }
+        Label {
+            Layout.fillWidth: true
+            visible: dialog.state_ === "" && dialog.missing.length > 0
+            wrapMode: Text.Wrap
+            color: Theme.secondary
+            font.pixelSize: Theme.fontSmall
+            text: "⚠ " + dialog.missing
+        }
         RowLayout {
             Layout.fillWidth: true
             visible: dialog.state_ === ""
@@ -140,7 +189,8 @@ Dialog {
         ProgressBar {
             Layout.fillWidth: true
             visible: dialog.busy
-            indeterminate: true
+            indeterminate: dialog.fraction < 0
+            value: Math.max(0, dialog.fraction)
             Accessible.name: qsTr("Importing")
         }
         Label {
@@ -149,7 +199,7 @@ Dialog {
             wrapMode: Text.Wrap
             color: Theme.secondary
             font.pixelSize: Theme.fontSmall
-            text: qsTr("You can close this and keep using Lunfa: the import goes on, and the chats appear when it's done.")
+            text: qsTr("You can close this and keep using Lunfa: the import goes on, and the chats appear when it's done. Stopping keeps what was imported.")
         }
 
         Label {

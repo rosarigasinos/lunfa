@@ -51,8 +51,8 @@ Item {
         // to the newest message from someone else and react to it, and fail unless the
         // menu opened, the reply bar shows and our reaction is drawn (#36).
         "compose": (arg) => composeCheck.start(),
-        // `--screenshot-backup`: import the demo's made-up Signal backup, and fail unless
-        // it finishes (#45).
+        // `--screenshot-backup`: import the demo's made-up Signal backup, photos and files
+        // copied, and fail unless it finishes (#45; the demo takes about 5 s).
         "backup": (arg) => {
             run.grabbed = run.appWindow.contentItem.parent.parent
             run.appWindow.openBackupImport()
@@ -136,7 +136,7 @@ Item {
             if (run.appWindow.hub.backupState === "done") {
                 stop()
                 Qt.callLater(run.takeScreenshot)
-            } else if (++tries > 50) {
+            } else if (++tries > 120) {
                 stop()
                 console.error("the backup import did not finish: " + run.appWindow.hub.backupProblem)
                 Qt.exit(1)

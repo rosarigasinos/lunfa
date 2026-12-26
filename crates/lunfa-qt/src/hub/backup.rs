@@ -1,8 +1,13 @@
 //! The Signal backup import screen (#45, on the core's #254): pick the `SignalBackups`
 //! folder a phone or Signal Desktop made, type the account's recovery key, and watch the
 //! import. The key goes to the core in one command and is not kept here.
+//!
+//! Once a folder is picked, the core counts its photos and files (`inspect_backup`, #272)
+//! so the screen can say what a copy into Lunfa's encrypted database costs on disk, with
+//! the choice to leave them in the folder instead. The copy comes after the messages,
+//! with its own progress, and Cancel stops either part; what was saved stays.
 
-use lunfa_core::backup::{DEMO_BACKUP_PATH, RecoveryKey};
+use lunfa_core::backup::{BackupMedia, DEMO_BACKUP_PATH, RecoveryKey};
 use lunfa_core::{ErrorCode, HistoryImport, HistoryImportFailure};
 
 use super::*;
@@ -15,21 +20,34 @@ const DEMO_FOLDER: &str = "demo:backup";
 pub(super) struct Backup {
     account: Option<AccountId>,
     folder: Option<String>,
+    /// The `inspect_backup` whose answer counts.
+    inspecting: Option<RequestId>,
+    /// Files the copy left in the folder, from its last `copying_media`.
+    left_files: u64,
+}
+
+/// An import is under way: the screen shows it, whatever the folder step held.
+fn running(state: &str) -> bool {
+    matches!(state, "starting" | "importing" | "copying" | "cancelling")
 }
 
 /// Opens the screen on the folder step (or on the import, if one is running).
 pub(super) fn open_backup(hub: &mut UiHub) {
-    if matches!(hub.backup_state.as_str(), "starting" | "importing") {
+    if running(&hub.backup_state) {
         return;
     }
     hub.backup = Backup {
         account: hub.account.clone(),
-        folder: None,
+        ..Backup::default()
     };
     hub.backup_state.clear();
     hub.backup_folder.clear();
     hub.backup_problem.clear();
     hub.backup_progress.clear();
+    hub.backup_media.clear();
+    hub.backup_missing.clear();
+    hub.backup_copy = true;
+    hub.backup_fraction = -1.0;
     hub.backup_changed();
 }
 
@@ -42,9 +60,47 @@ pub(super) fn choose_backup_folder(hub: &mut UiHub, folder: &str) {
     } else {
         return;
     };
+    if running(&hub.backup_state) {
+        return;
+    }
     hub.backup_folder.clone_from(&path);
-    hub.backup.folder = Some(path);
+    hub.backup.folder = Some(path.clone());
     hub.backup_problem.clear();
+    hub.backup_media = String::from("Counting the backup's photos and files…");
+    hub.backup_missing.clear();
+    let request_id = hub.request_id();
+    hub.backup.inspecting = Some(request_id);
+    hub.pending.insert(request_id, Pending::BackupInspect);
+    hub.submit(Command::InspectBackup {
+        request_id,
+        folder: path,
+    });
+    hub.backup_changed();
+}
+
+/// The "copy them into Lunfa" switch.
+pub(super) fn set_backup_copy(hub: &mut UiHub, copy: bool) {
+    if hub.backup_copy != copy && !running(&hub.backup_state) {
+        hub.backup_copy = copy;
+        hub.backup_changed();
+    }
+}
+
+/// Cancel: the core stops the import; what it saved stays.
+pub(super) fn cancel_backup_import(hub: &mut UiHub) {
+    let Some(account) = hub.backup.account.clone() else {
+        return;
+    };
+    if !matches!(hub.backup_state.as_str(), "importing" | "copying") {
+        return;
+    }
+    let request_id = hub.request_id();
+    hub.pending.insert(request_id, Pending::BackupCancel);
+    hub.submit(Command::CancelBackupImport {
+        request_id,
+        account,
+    });
+    hub.backup_state = String::from("cancelling");
     hub.backup_changed();
 }
 
@@ -72,8 +128,14 @@ pub(super) fn start_backup_import(hub: &mut UiHub, key: String) -> bool {
         account,
         folder,
         recovery_key,
-        media: lunfa_core::backup::BackupMedia::Copy,
+        media: if hub.backup_copy {
+            BackupMedia::Copy
+        } else {
+            BackupMedia::InFolder
+        },
     });
+    hub.backup.left_files = 0;
+    hub.backup_fraction = -1.0;
     hub.backup_state = String::from("starting");
     hub.backup_problem.clear();
     hub.backup_changed();
@@ -82,7 +144,7 @@ pub(super) fn start_backup_import(hub: &mut UiHub, key: String) -> bool {
 
 /// Closes the screen. A running import goes on; reopening shows it.
 pub(super) fn close_backup(hub: &mut UiHub) {
-    if matches!(hub.backup_state.as_str(), "done" | "failed") {
+    if matches!(hub.backup_state.as_str(), "done" | "failed" | "stopped") {
         hub.backup_state.clear();
         hub.backup_changed();
     }
@@ -107,10 +169,36 @@ impl UiHub {
         if self.backup.account.as_ref() != Some(&account) {
             return;
         }
+        // Stopped: nothing more counts. Cancelling: only an end that crossed it.
+        let end = matches!(
+            progress,
+            HistoryImport::Done { .. } | HistoryImport::Failed { .. }
+        );
+        if self.backup_state == "stopped" || (self.backup_state == "cancelling" && !end) {
+            return;
+        }
         match progress {
             HistoryImport::Importing { messages } if messages > 0 => {
                 self.backup_state = String::from("importing");
                 self.backup_progress = format!("Importing… {} messages so far", count(messages));
+            }
+            HistoryImport::CopyingMedia {
+                copied_files,
+                left_files,
+                total_files,
+                copied_bytes,
+                total_bytes,
+            } => {
+                self.backup_state = String::from("copying");
+                self.backup.left_files = left_files;
+                self.backup_fraction = share(copied_bytes, total_bytes);
+                self.backup_progress = format!(
+                    "Copying photos and files: {} of {} ({} of {})…",
+                    count(copied_files + left_files),
+                    count(total_files),
+                    size_text(copied_bytes),
+                    size_text(total_bytes)
+                );
             }
             HistoryImport::Done {
                 chats,
@@ -118,7 +206,18 @@ impl UiHub {
                 skipped,
             } => {
                 self.backup_state = String::from("done");
+                self.backup_fraction = -1.0;
                 self.backup_progress = done_text(chats, messages, skipped);
+                if self.backup.left_files > 0 {
+                    self.backup_progress.push_str(&format!(
+                        " {} stay in the backup folder (too big or unreadable): keep the folder to see them.",
+                        plural(self.backup.left_files, "photo or file", "photos and files")
+                    ));
+                } else if !self.backup_copy {
+                    self.backup_progress.push_str(
+                        " Photos and files load from the backup folder: keep it where it is.",
+                    );
+                }
                 // The imported chats aren't pushed one by one: read the list again.
                 if self.account.as_ref() == Some(&account) {
                     self.list_chats(account);
@@ -138,6 +237,72 @@ impl UiHub {
             _ => {}
         }
         self.backup_changed();
+    }
+
+    /// The folder was counted: what a copy costs, and what's missing.
+    pub(super) fn backup_inspected(
+        &mut self,
+        request_id: RequestId,
+        media_files: u64,
+        media_bytes: u64,
+        missing_files: u64,
+    ) {
+        if self.backup.inspecting != Some(request_id) {
+            return;
+        }
+        self.backup.inspecting = None;
+        self.backup_media = if media_files == 0 {
+            String::new()
+        } else {
+            format!(
+                "This copies {} ({}) into Lunfa's encrypted storage, so they stay if the backup folder goes.",
+                plural(media_files, "photo or file", "photos and files"),
+                size_text(media_bytes)
+            )
+        };
+        self.backup_missing = if missing_files == 0 {
+            String::new()
+        } else {
+            format!(
+                "{} the backup lists aren't in its folder: they show as a description, or load from Signal if it still has them.",
+                plural(missing_files, "photo or file", "photos and files")
+            )
+        };
+        self.backup_changed();
+    }
+
+    /// Counting the folder failed: say why there, as an import would.
+    pub(super) fn backup_inspect_failed(
+        &mut self,
+        request_id: Option<RequestId>,
+        code: ErrorCode,
+        message: &str,
+    ) {
+        if request_id.is_none() || self.backup.inspecting != request_id {
+            return;
+        }
+        self.backup.inspecting = None;
+        self.backup_media.clear();
+        self.backup_failed(code, message);
+    }
+
+    /// Cancel was answered.
+    pub(super) fn backup_cancelled(&mut self, account: &AccountId, stopped: bool) {
+        if self.backup.account.as_ref() != Some(account) || self.backup_state != "cancelling" {
+            return;
+        }
+        // Not stopped: it had just ended, and its done or failed is on its way or in.
+        if stopped {
+            self.backup_state = String::from("stopped");
+            self.backup_fraction = -1.0;
+            self.backup_progress = String::from(
+                "Stopped. What was imported stays; import the same backup again to add the rest.",
+            );
+            if self.account.as_ref() == Some(account) {
+                self.list_chats(account.clone());
+            }
+            self.backup_changed();
+        }
     }
 
     /// The ImportBackup command was refused: back to the key step, saying why.
@@ -168,6 +333,16 @@ fn snapshot_time(snapshot: &str) -> Option<String> {
 }
 
 use super::telegram::{plural, thousands as count};
+use crate::attachments::size_text;
+
+/// `part` of `whole`, 0..1, in thousandths so it needs no lossy cast.
+fn share(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        return 0.0;
+    }
+    let permille = u128::from(part.min(whole)) * 1000 / u128::from(whole);
+    f64::from(u32::try_from(permille).unwrap_or(1000)) / 1000.0
+}
 
 fn done_text(chats: u64, messages: u64, skipped: u64) -> String {
     if messages == 0 && chats == 0 {

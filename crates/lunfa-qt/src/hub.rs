@@ -135,6 +135,10 @@ enum Pending {
     TelegramGet,
     /// Starting a Signal backup import (#45).
     BackupImport,
+    /// Counting a backup folder's photos and files before the import.
+    BackupInspect,
+    /// Stopping a backup import.
+    BackupCancel,
     /// Where one staged Telegram chat goes.
     TelegramMatch,
     /// Dropping the staged Telegram import.
@@ -363,8 +367,17 @@ pub(crate) struct UiHub {
     telegram: telegram::Telegram,
     /// The Signal backup import screen (#45).
     backup: backup::Backup,
-    /// "" (pick a folder and type the key), "starting", "importing", "done", "failed".
+    /// "" (pick a folder and type the key), "starting", "importing", "copying",
+    /// "cancelling", "stopped", "done", "failed".
     backup_state: String,
+    /// What a copy of the backup's photos and files takes, once the folder is counted.
+    backup_media: String,
+    /// Files the backup lacks, as a warning.
+    backup_missing: String,
+    /// Copy the photos and files into Lunfa (the default), or leave them in the folder.
+    backup_copy: bool,
+    /// How far the copy is, 0..1; -1 while there's nothing to measure.
+    backup_fraction: f64,
     /// The folder picked, as a path.
     backup_folder: String,
     /// What the import is doing, or its result.
@@ -601,6 +614,10 @@ impl UiHub {
             telegram: telegram::Telegram::default(),
             backup: backup::Backup::default(),
             backup_state: String::new(),
+            backup_media: String::new(),
+            backup_missing: String::new(),
+            backup_copy: true,
+            backup_fraction: -1.0,
             backup_folder: String::new(),
             backup_progress: String::new(),
             backup_problem: String::new(),
@@ -937,6 +954,22 @@ impl UiHub {
     qproperty!(
         "backupProblem",
         Member = backup_problem,
+        Notify = backup_changed
+    );
+    qproperty!(
+        "backupMedia",
+        Member = backup_media,
+        Notify = backup_changed
+    );
+    qproperty!(
+        "backupMissing",
+        Member = backup_missing,
+        Notify = backup_changed
+    );
+    qproperty!("backupCopy", Member = backup_copy, Notify = backup_changed);
+    qproperty!(
+        "backupFraction",
+        Member = backup_fraction,
         Notify = backup_changed
     );
     qproperty!(
@@ -1644,6 +1677,18 @@ impl UiHub {
     #[qslot]
     fn close_backup(&mut self) {
         backup::close_backup(self);
+    }
+
+    /// Copy the backup's photos and files into Lunfa (`true`), or leave them in its folder.
+    #[qslot]
+    fn set_backup_copy(&mut self, copy: bool) {
+        backup::set_backup_copy(self, copy);
+    }
+
+    /// Stops the running backup import; what it saved stays.
+    #[qslot]
+    fn cancel_backup_import(&mut self) {
+        backup::cancel_backup_import(self);
     }
 
     /// Opens the Telegram import screen: the staged import, or a folder to pick.

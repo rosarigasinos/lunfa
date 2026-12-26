@@ -367,6 +367,12 @@ ApplicationWindow {
                 folder: window.hub.backupFolder
                 progress: window.hub.backupProgress
                 problem: window.hub.backupProblem
+                media: window.hub.backupMedia
+                missing: window.hub.backupMissing
+                copy: window.hub.backupCopy
+                fraction: window.hub.backupFraction
+                onCopyChosen: (copy) => window.hub.setBackupCopy(copy)
+                onCancelRequested: window.hub.cancelBackupImport()
                 // The demo has no backup on disk: it takes its own made-up one.
                 onFolderRequested: {
                     if (window.hub.backend.startsWith("demo"))

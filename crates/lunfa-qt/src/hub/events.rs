@@ -143,8 +143,24 @@ impl UiHub {
             Event::BackupImport { account, progress } => {
                 self.backup_progressed(account, progress);
             }
-            // Counting a folder and Cancel (#272): the screen doesn't use them yet.
-            Event::BackupImportCancelled { .. } | Event::BackupInspected { .. } => {}
+            Event::BackupInspected {
+                request_id,
+                media_files,
+                media_bytes,
+                missing_files,
+                ..
+            } => {
+                self.pending.remove(&request_id);
+                self.backup_inspected(request_id, media_files, media_bytes, missing_files);
+            }
+            Event::BackupImportCancelled {
+                request_id,
+                account,
+                stopped,
+            } => {
+                self.pending.remove(&request_id);
+                self.backup_cancelled(&account, stopped);
+            }
             // Message requests (#208): the chat_updated or chat_removed push before each
             // answer redraws the chat.
             // Blocking takes the person off the read-receipt list (#85): ask for it again.
@@ -773,6 +789,10 @@ impl UiHub {
                         message
                     }
                     // The backup screen says why, beside the key.
+                    Some(Pending::BackupInspect) => {
+                        self.backup_inspect_failed(request_id, code, &message);
+                        return;
+                    }
                     Some(Pending::BackupImport) => {
                         self.backup_failed(code, &message);
                         return;
