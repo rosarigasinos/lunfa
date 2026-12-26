@@ -450,7 +450,8 @@ pub enum Command {
     /// [`TYPING_REFRESH_MS`] per chat). Send `typing: false` when the composer empties or
     /// loses focus; sending a message ends it by itself. Nothing goes out when the
     /// account's Signal typing indicators are off, or to a chat the send allow-list doesn't
-    /// name; the answer is [`Event::TypingSent`] either way.
+    /// name, or to a group we can't write in; the answer is [`Event::TypingSent`] either
+    /// way. In a group it goes to every member.
     SetTyping {
         /// Echoed back in the answer.
         request_id: RequestId,

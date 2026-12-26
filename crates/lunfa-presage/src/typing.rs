@@ -2,7 +2,9 @@
 //!
 //! Out: [`lunfa_core::Backend::set_typing`] sends Signal's "started" at most every
 //! [`TYPING_REFRESH_MS`] per chat, and "stopped" once, only if "started" went out. A
-//! send ends it without a "stopped": receivers end the indicator on a message.
+//! send ends it without a "stopped": receivers end the indicator on a message. In a
+//! group it goes to the members, with the group's identifier (#255), only where we may
+//! write.
 //!
 //! In: the receive loop keeps who is typing where ([`Typists`]) and pushes
 //! [`Update::Typing`]: `true` once when someone starts, `false` when they stop, send a
@@ -24,12 +26,20 @@ use std::time::Duration;
 use lunfa_core::{
     AccountId, BackendError, BackendErrorKind, ChatId, TYPING_REFRESH_MS, TYPING_TIMEOUT_MS, Update,
 };
+use presage::libsignal_service::protocol::ServiceId;
+use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
 use presage::proto::{TypingMessage, typing_message};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use crate::convert::Chat;
+use crate::convert::{self, Chat, Target};
 use crate::{PresageBackend, now_ms};
+
+/// Where a typing indicator goes.
+enum To {
+    Person(ServiceId),
+    Group(GroupMasterKeyBytes),
+}
 
 /// When we last told each chat we were typing, so key presses don't each send one.
 pub(crate) type TypingSent = RefCell<HashMap<(AccountId, ChatId), Instant>>;
@@ -44,16 +54,27 @@ impl PresageBackend {
         typing: bool,
     ) -> Result<(), BackendError> {
         let live = self.linked(account).await?;
-        let recipient = match live.recipient(chat) {
-            Ok(recipient) => recipient,
-            // Groups: typing goes with group sending, not built yet.
-            Err(err) if err.kind == BackendErrorKind::Unsupported => return Ok(()),
-            Err(err) => return Err(err),
+        // A group goes to its members, named by its identifier, as Signal sends it; only
+        // one we may write in (not left, not admins-only for us).
+        let (to, group_id) = match convert::parse_chat(chat) {
+            Some(Target::Group(id)) => match live.text_chat(chat).await {
+                Ok(Chat::Group(key)) => (To::Group(key), Some(id.to_vec())),
+                Ok(_) => return Ok(()),
+                Err(err) if err.kind == BackendErrorKind::NotAllowed => return Ok(()),
+                Err(err) => return Err(err),
+            },
+            _ => {
+                let recipient = live.recipient(chat)?;
+                if recipient.chat == Chat::NoteToSelf {
+                    return Ok(());
+                }
+                (To::Person(recipient.to), None)
+            }
         };
         // Only once the phone's settings are known (presage's default is "on"), and only
-        // in chats we have answered: a stranger's message request gets no typing.
-        if recipient.chat == Chat::NoteToSelf
-            || !*live.settings_known.borrow()
+        // in chats we have answered: a stranger's message request (or a group a stranger
+        // added us to, until we write there) gets no typing.
+        if !*live.settings_known.borrow()
             || !live.manager.settings().typing_indicators
             || !self.accepted(account, chat).await
         {
@@ -88,11 +109,26 @@ impl PresageBackend {
         let message = TypingMessage {
             timestamp: Some(sent_at_ms),
             action: Some(action.into()),
-            group_id: None,
+            group_id,
         };
-        let mut sender = live.manager.clone();
-        if let Err(err) = Box::pin(sender.send_message(recipient.to, message, sent_at_ms)).await {
-            tracing::debug!(%account, error = %err, "could not send a typing indicator");
+        let sent = match to {
+            To::Person(person) => {
+                let mut sender = live.manager.clone();
+                Box::pin(sender.send_message(person, message, sent_at_ms))
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| err.to_string())
+            }
+            To::Group(key) => {
+                let mut sender = live.manager.clone();
+                Box::pin(sender.send_message_to_group_members(&key, message, sent_at_ms, None))
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| err.to_string())
+            }
+        };
+        if let Err(error) = sent {
+            tracing::debug!(%account, %error, "could not send a typing indicator");
         }
         Ok(())
     }
