@@ -721,6 +721,29 @@ pub trait Backend {
         )))
     }
 
+    /// A video that plays while it downloads (#238), for
+    /// [`Command::OpenVideo`](crate::Command::OpenVideo): its type and a
+    /// [`VideoFeed`](crate::media_server::VideoFeed) the backend fills, in order, with
+    /// bytes it has already checked. `None` when it can't stream this one (no piece-by-piece
+    /// check, already kept, …): the core then asks [`Backend::load_video`]. The same
+    /// rules as that: never write the decrypted bytes to disk, and refuse what it refuses.
+    /// A piece that fails its check fails the feed: no unchecked byte may reach it. The
+    /// default streams nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::load_video`].
+    async fn stream_video(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<Option<StreamedVideo>, BackendError> {
+        let _ = (account, chat, message, attachment);
+        Ok(None)
+    }
+
     /// A video attachment's whole bytes, for [`Command::OpenVideo`](crate::Command::OpenVideo):
     /// as [`Backend::load_attachment`] with [`AttachmentVariant::Full`], but up to
     /// [`VIDEO_MAX_BYTES`](crate::chat::VIDEO_MAX_BYTES), and only for a `video/*`
@@ -971,4 +994,13 @@ pub trait Backend {
     /// cleanup and the app crashes on quit. The default does nothing: a backend that
     /// keeps nothing open.
     async fn close(&self) {}
+}
+
+/// A video that is still downloading ([`Backend::stream_video`]).
+#[derive(Debug, Clone)]
+pub struct StreamedVideo {
+    /// Its MIME type.
+    pub content_type: String,
+    /// Its checked bytes, as they arrive; its size is known up front.
+    pub feed: std::sync::Arc<crate::media_server::VideoFeed>,
 }

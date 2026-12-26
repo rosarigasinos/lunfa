@@ -277,6 +277,12 @@ ApplicationWindow {
             }
             Binding {
                 target: videoLoader.item
+                property: "arrived"
+                value: window.hub.videoArrived
+                when: videoLoader.status === Loader.Ready
+            }
+            Binding {
+                target: videoLoader.item
                 property: "problem"
                 value: window.hub.videoProblem
                 when: videoLoader.status === Loader.Ready
