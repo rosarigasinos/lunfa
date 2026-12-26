@@ -809,6 +809,7 @@ async fn a_move_that_collides_shifts_by_a_millisecond_and_never_drops() {
         left.messages.iter().map(|m| &m.id).collect::<Vec<_>>(),
         [&second.id]
     );
+    db.close().await;
 }
 
 #[tokio::test]
@@ -850,4 +851,5 @@ async fn imported_messages_of_ours_never_accept_a_message_request() {
     // Still a request: no receipts or typing go to Diego, and the request bar stays.
     assert!(!db.has_sent_in(&diego).await.unwrap());
     assert!(db.chat(&diego).await.unwrap().unwrap().request);
+    db.close().await;
 }
