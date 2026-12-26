@@ -38,6 +38,7 @@ fn import(id: u64) -> Command {
         account: account(),
         folder: DEMO_BACKUP_PATH.to_owned(),
         recovery_key: demo_recovery_key(),
+        media: lunfa_core::backup::BackupMedia::Copy,
     }
 }
 

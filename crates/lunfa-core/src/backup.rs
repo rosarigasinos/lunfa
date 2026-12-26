@@ -95,6 +95,46 @@ impl<'de> serde::Deserialize<'de> for RecoveryKey {
     }
 }
 
+/// What a backup import does with the backup's photos and files
+/// ([`crate::Command::ImportBackup`]'s `media`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupMedia {
+    /// Copy them into the account's encrypted database, so they stay when the backup
+    /// folder is moved or deleted. Costs their size on disk again
+    /// ([`BackupInspected::media_bytes`]).
+    #[default]
+    Copy,
+    /// Leave them in the backup folder and read them from there each time one is
+    /// shown. They stop loading if the folder moves, is deleted or its drive is gone.
+    InFolder,
+}
+
+/// What a backup holds, from [`crate::Command::InspectBackup`]: enough to warn about
+/// the disk space a copy takes before the import starts.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BackupInspected {
+    /// The backup's folder name, as [`BackupFound::snapshot`].
+    pub snapshot: String,
+    /// Photos and files the backup has in its media folder.
+    pub media_files: u64,
+    /// Their size on disk: what [`BackupMedia::Copy`] adds, give or take.
+    pub media_bytes: u64,
+    /// Photos and files the backup lists but its media folder lacks.
+    pub missing_files: u64,
+}
+
+/// The demo's answer to [`crate::Command::InspectBackup`].
+#[must_use]
+pub fn demo_inspected() -> BackupInspected {
+    BackupInspected {
+        snapshot: DEMO_BACKUP_SNAPSHOT.to_owned(),
+        media_files: 120,
+        media_bytes: 380 * 1024 * 1024,
+        missing_files: 0,
+    }
+}
+
 /// A backup an import started from ([`crate::Event::BackupImportStarted`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupFound {

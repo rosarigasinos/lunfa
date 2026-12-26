@@ -848,8 +848,9 @@ pub trait Backend {
         account: &AccountId,
         folder: &std::path::Path,
         key: &crate::backup::RecoveryKey,
+        media: crate::backup::BackupMedia,
     ) -> Result<crate::backup::BackupFound, BackendError> {
-        let _ = (account, folder, key);
+        let _ = (account, folder, key, media);
         Err(BackendError::unsupported(format!(
             "the {} backend cannot import backups yet",
             self.name()
@@ -863,6 +864,24 @@ pub trait Backend {
     /// # Errors
     ///
     /// `not_found` for an unknown account.
+    /// Counts the photos and files of the newest backup in `folder`, and their size
+    /// ([`crate::Command::InspectBackup`]), without opening it.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` when there is no backup in `folder`; others when it can't be read.
+    /// The default is unsupported.
+    async fn inspect_backup(
+        &self,
+        folder: &std::path::Path,
+    ) -> Result<crate::backup::BackupInspected, BackendError> {
+        let _ = folder;
+        Err(BackendError::unsupported(format!(
+            "the {} backend cannot read backups yet",
+            self.name()
+        )))
+    }
+
     async fn cancel_backup_import(&self, account: &AccountId) -> Result<bool, BackendError> {
         let _ = account;
         Ok(false)

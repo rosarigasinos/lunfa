@@ -1559,26 +1559,39 @@ impl Backend for FakeBackend {
 
     /// The demo has one made-up backup, at
     /// [`DEMO_BACKUP_PATH`](crate::backup::DEMO_BACKUP_PATH), that any well-formed key
-    /// opens. Its import adds nothing: the demo's chats are already there.
+    /// opens. Its import adds nothing: the demo's chats are already there. Copying
+    /// its media ([`crate::backup::demo_inspected`]) takes three steps, and leaves one
+    /// file in the folder.
     async fn import_backup(
         &self,
         account: &AccountId,
         folder: &std::path::Path,
         key: &crate::backup::RecoveryKey,
+        media: crate::backup::BackupMedia,
     ) -> Result<crate::backup::BackupFound, BackendError> {
         let _ = key;
         self.check_account(account)?;
         if folder != std::path::Path::new(crate::backup::DEMO_BACKUP_PATH) {
             return Err(BackendError::not_found("no Signal backup in that folder"));
         }
-        let steps = [
-            HistoryImport::Importing { messages: 0 },
-            HistoryImport::Done {
-                chats: 0,
-                messages: 0,
-                skipped: 0,
-            },
-        ];
+        let inspected = crate::backup::demo_inspected();
+        let (files, bytes) = (inspected.media_files, inspected.media_bytes);
+        let copying = |part: u64, left: u64| HistoryImport::CopyingMedia {
+            copied_files: files * part / 3 - left,
+            left_files: left,
+            total_files: files,
+            copied_bytes: bytes * part / 3,
+            total_bytes: bytes,
+        };
+        let mut steps = vec![HistoryImport::Importing { messages: 0 }];
+        if media == crate::backup::BackupMedia::Copy {
+            steps.extend([copying(1, 0), copying(2, 0), copying(3, 1)]);
+        }
+        steps.extend([HistoryImport::Done {
+            chats: 0,
+            messages: 0,
+            skipped: 0,
+        }]);
         if !self.backups.borrow_mut().insert(account.clone()) {
             return Err(BackendError::not_allowed(
                 "a backup import is already running for this account",
@@ -1596,6 +1609,17 @@ impl Backend for FakeBackend {
         Ok(crate::backup::BackupFound {
             snapshot: crate::backup::DEMO_BACKUP_SNAPSHOT.to_owned(),
         })
+    }
+
+    async fn inspect_backup(
+        &self,
+        folder: &std::path::Path,
+    ) -> Result<crate::backup::BackupInspected, BackendError> {
+        if folder == std::path::Path::new(crate::backup::DEMO_BACKUP_PATH) {
+            Ok(crate::backup::demo_inspected())
+        } else {
+            Err(BackendError::not_found("no Signal backup in that folder"))
+        }
     }
 
     async fn cancel_backup_import(&self, account: &AccountId) -> Result<bool, BackendError> {

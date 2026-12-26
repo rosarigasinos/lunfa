@@ -131,6 +131,7 @@ impl UiHub {
             // The backup import screen (#45) is not built yet; lunfa-cli drives it.
             Event::BackupImportStarted { .. }
             | Event::BackupImportCancelled { .. }
+            | Event::BackupInspected { .. }
             | Event::BackupImport { .. } => {}
             // Message requests (#208): the chat_updated or chat_removed push before each
             // answer redraws the chat.

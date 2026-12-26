@@ -531,8 +531,16 @@ impl Backend for PresageBackend {
         account: &AccountId,
         folder: &std::path::Path,
         key: &lunfa_core::backup::RecoveryKey,
+        media: lunfa_core::backup::BackupMedia,
     ) -> Result<lunfa_core::backup::BackupFound, BackendError> {
-        Box::pin(self.start_backup_import(account, folder, key)).await
+        Box::pin(self.start_backup_import(account, folder, key, media)).await
+    }
+
+    async fn inspect_backup(
+        &self,
+        folder: &std::path::Path,
+    ) -> Result<lunfa_core::backup::BackupInspected, BackendError> {
+        backup::inspect(folder).await
     }
 
     async fn cancel_backup_import(&self, account: &AccountId) -> Result<bool, BackendError> {
