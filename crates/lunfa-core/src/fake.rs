@@ -2409,7 +2409,7 @@ impl Backend for FakeBackend {
     }
 
     /// The demo's video plays while it "downloads" (#238): its bytes arrive in
-    /// [`DEMO_STREAM_PIECES`] pieces, [`DEMO_STREAM_STEP`] apart.
+    /// ten pieces, 150 ms apart.
     async fn stream_video(
         &self,
         account: &AccountId,
