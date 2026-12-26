@@ -12,17 +12,17 @@ use super::*;
 mod edits;
 
 const ME: [u8; 16] = [1; 16];
-const ANA: [u8; 16] = [2; 16];
+pub(crate) const ANA: [u8; 16] = [2; 16];
 const NAMELESS: [u8; 16] = [4; 16];
 const GROUP_KEY: [u8; 32] = [7; 32];
 
-fn field(out: &mut Vec<u8>, tag: u32, body: &[u8]) {
+pub(crate) fn field(out: &mut Vec<u8>, tag: u32, body: &[u8]) {
     prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, out);
     prost::encoding::encode_varint(u64::try_from(body.len()).unwrap(), out);
     out.extend_from_slice(body);
 }
 
-fn number(out: &mut Vec<u8>, tag: u32, value: u64) {
+pub(crate) fn number(out: &mut Vec<u8>, tag: u32, value: u64) {
     prost::encoding::encode_key(tag, prost::encoding::WireType::Varint, out);
     prost::encoding::encode_varint(value, out);
 }
@@ -39,14 +39,14 @@ fn frame(out: &mut Vec<u8>, kind: u32, body: &[u8]) {
     delimited(out, &frame);
 }
 
-fn recipient(out: &mut Vec<u8>, id: u64, kind: u32, body: &[u8]) {
+pub(crate) fn recipient(out: &mut Vec<u8>, id: u64, kind: u32, body: &[u8]) {
     let mut r = Vec::new();
     number(&mut r, 1, id);
     field(&mut r, kind, body);
     frame(out, 2, &r);
 }
 
-fn contact(aci: [u8; 16], system_given: &str) -> Vec<u8> {
+pub(crate) fn contact(aci: [u8; 16], system_given: &str) -> Vec<u8> {
     let mut c = Vec::new();
     field(&mut c, 1, &aci);
     number(&mut c, 4, 31_612_345_678); // e164: must never be read
@@ -67,7 +67,7 @@ fn group(title: &str) -> Vec<u8> {
     g
 }
 
-fn chat(out: &mut Vec<u8>, id: u64, recipient: u64) {
+pub(crate) fn chat(out: &mut Vec<u8>, id: u64, recipient: u64) {
     muted_chat(out, id, recipient, None);
 }
 
@@ -81,7 +81,7 @@ fn muted_chat(out: &mut Vec<u8>, id: u64, recipient: u64, mute_until_ms: Option<
     frame(out, 3, &c);
 }
 
-struct Item {
+pub(crate) struct Item {
     chat: u64,
     author: u64,
     sent: u64,
@@ -99,7 +99,7 @@ struct Item {
 }
 
 impl Item {
-    fn incoming(chat: u64, author: u64, sent: u64, body: Vec<u8>) -> Self {
+    pub(crate) fn incoming(chat: u64, author: u64, sent: u64, body: Vec<u8>) -> Self {
         Self {
             chat,
             author,
@@ -123,7 +123,7 @@ impl Item {
         }
     }
 
-    fn write(&self, out: &mut Vec<u8>) {
+    pub(crate) fn write(&self, out: &mut Vec<u8>) {
         frame(out, 4, &self.encode());
     }
 
@@ -165,7 +165,11 @@ impl Item {
 }
 
 /// `StandardMessage` with optional text, attachments and reactions.
-fn standard(text: &str, attachments: &[Vec<u8>], reactions: &[(u64, &str, u64)]) -> Vec<u8> {
+pub(crate) fn standard(
+    text: &str,
+    attachments: &[Vec<u8>],
+    reactions: &[(u64, &str, u64)],
+) -> Vec<u8> {
     let mut m = Vec::new();
     if !text.is_empty() {
         let mut t = Vec::new();
@@ -204,7 +208,7 @@ fn file(content_type: &str, name: &str, size: u32, voice: bool) -> Vec<u8> {
 }
 
 /// BackupInfo, then `frames`, gzipped and padded with zeros like a phone does.
-fn archive(frames: &[u8]) -> Vec<u8> {
+pub(crate) fn archive(frames: &[u8]) -> Vec<u8> {
     let mut plain = Vec::new();
     let mut info = Vec::new();
     number(&mut info, 1, 1);
@@ -217,7 +221,7 @@ fn archive(frames: &[u8]) -> Vec<u8> {
     out
 }
 
-fn sample() -> Vec<u8> {
+pub(crate) fn sample() -> Vec<u8> {
     let mut f = Vec::new();
     recipient(&mut f, 1, 5, &[]); // Self
     recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
@@ -281,13 +285,13 @@ fn sample() -> Vec<u8> {
     archive(&f)
 }
 
-async fn open(dir: &tempfile::TempDir) -> AppDb {
+pub(crate) async fn open(dir: &tempfile::TempDir) -> AppDb {
     AppDb::open(&dir.path().join(APP_DB_FILE), &DbKey::from_bytes([3; 32]))
         .await
         .unwrap()
 }
 
-fn me() -> Aci {
+pub(crate) fn me() -> Aci {
     Aci::from_uuid_bytes(ME)
 }
 
@@ -299,7 +303,7 @@ fn chat_of(chats: &[ChatSummary], title: &str) -> ChatSummary {
 async fn an_archive_becomes_chats_and_messages() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir).await;
-    let report = import(&*sample(), me(), &db).await.unwrap();
+    let report = import(&*sample(), me(), &db, None).await.unwrap();
 
     assert_eq!(report.chats, 3);
     assert_eq!(report.messages_inserted, 7);
@@ -376,7 +380,7 @@ async fn an_archive_becomes_chats_and_messages() {
 async fn groups_attachments_and_nameless_contacts() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir).await;
-    import(&*sample(), me(), &db).await.unwrap();
+    import(&*sample(), me(), &db, None).await.unwrap();
     let chats = db.chats().await.unwrap();
     let asado = chat_of(&chats, "Asado");
     assert_eq!(asado.kind, ChatKind::Group);
@@ -432,14 +436,14 @@ async fn groups_attachments_and_nameless_contacts() {
 async fn importing_twice_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir).await;
-    import(&*sample(), me(), &db).await.unwrap();
+    import(&*sample(), me(), &db, None).await.unwrap();
     let chats = db.chats().await.unwrap();
     let mut pages = Vec::new();
     for c in &chats {
         pages.push(db.messages(&c.id, None, 50).await.unwrap());
     }
 
-    let again = import(&*sample(), me(), &db).await.unwrap();
+    let again = import(&*sample(), me(), &db, None).await.unwrap();
     assert_eq!(again.messages_inserted, 0);
     assert_eq!(again.messages_merged, 7);
     assert_eq!(again.reactions, 0);
@@ -480,7 +484,7 @@ async fn a_message_seen_live_first_merges_with_its_import() {
     .await
     .unwrap();
 
-    let report = import(&*sample(), me(), &db).await.unwrap();
+    let report = import(&*sample(), me(), &db, None).await.unwrap();
     assert_eq!((report.messages_inserted, report.messages_merged), (6, 1));
     let page = db.messages(&ana_chat, None, 10).await.unwrap();
     assert_eq!(page.messages.len(), 4);
@@ -499,7 +503,7 @@ async fn a_broken_frame_stream_is_an_error_and_keeps_what_was_saved() {
     // A frame that claims more bytes than follow.
     prost::encoding::encode_varint(50, &mut f);
     f.extend_from_slice(&[0; 10]);
-    let err = import(&*archive(&f), me(), &db).await.unwrap_err();
+    let err = import(&*archive(&f), me(), &db, None).await.unwrap_err();
     assert!(matches!(err, ImportError::Archive(_)), "{err:?}");
     assert_eq!(db.chats().await.unwrap().len(), 1);
     db.close().await;
@@ -629,7 +633,7 @@ async fn replies_keep_their_quote_and_mentions() {
 
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir).await;
-    let report = import(&*archive(&f), me(), &db).await.unwrap();
+    let report = import(&*archive(&f), me(), &db, None).await.unwrap();
     assert_eq!(report.messages_inserted, 4);
     let chats = db.chats().await.unwrap();
     let asado = chat_of(&chats, "Asado");
@@ -675,7 +679,7 @@ async fn a_history_bigger_than_one_batch_arrives_whole() {
     for sent in 1..=total {
         Item::incoming(10, 2, sent * 10, standard("hola", &[], &[])).write(&mut f);
     }
-    let report = import(&*archive(&f), me(), &db).await.unwrap();
+    let report = import(&*archive(&f), me(), &db, None).await.unwrap();
     assert_eq!(report.messages_inserted, total);
     let chats = db.chats().await.unwrap();
     assert_eq!(chats.len(), 1);
@@ -730,7 +734,9 @@ fn stickers_and_deletes() -> Vec<u8> {
 async fn stickers_and_deleted_messages_are_imported_as_live_ones_are() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir).await;
-    let report = import(&*stickers_and_deletes(), me(), &db).await.unwrap();
+    let report = import(&*stickers_and_deletes(), me(), &db, None)
+        .await
+        .unwrap();
     assert_eq!(report.messages_inserted, 4);
     assert_eq!(report.reactions, 1);
     assert!(report.skipped.is_empty(), "{:?}", report.skipped);
@@ -767,7 +773,9 @@ async fn stickers_and_deleted_messages_are_imported_as_live_ones_are() {
         convert::message_id(3000, &ana_sid).unwrap()
     );
 
-    let again = import(&*stickers_and_deletes(), me(), &db).await.unwrap();
+    let again = import(&*stickers_and_deletes(), me(), &db, None)
+        .await
+        .unwrap();
     assert_eq!((again.messages_inserted, again.messages_merged), (0, 4));
     assert_eq!(db.messages(&ana.id, None, 10).await.unwrap(), page);
     db.close().await;
@@ -783,7 +791,7 @@ async fn a_message_seen_live_then_deleted_in_history_is_deleted() {
     recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
     chat(&mut f, 10, 2);
     Item::incoming(10, 2, 3000, standard("ups", &[], &[])).write(&mut f);
-    import(&*archive(&f), me(), &db).await.unwrap();
+    import(&*archive(&f), me(), &db, None).await.unwrap();
 
     let mut f = Vec::new();
     recipient(&mut f, 1, 5, &[]);
@@ -792,7 +800,7 @@ async fn a_message_seen_live_then_deleted_in_history_is_deleted() {
     let mut gone = Item::incoming(10, 2, 3000, Vec::new());
     gone.kind = 14;
     gone.write(&mut f);
-    import(&*archive(&f), me(), &db).await.unwrap();
+    import(&*archive(&f), me(), &db, None).await.unwrap();
 
     let id = convert::message_id(3000, &ana_sid).unwrap();
     let message = db.message(&id).await.unwrap().unwrap();
@@ -812,7 +820,7 @@ async fn chats_muted_on_the_phone_stay_muted() {
     muted_chat(&mut f, 10, 2, Some(9_000));
     muted_chat(&mut f, 11, 3, Some(lunfa_core::chat::MUTED_FOREVER_MS));
     muted_chat(&mut f, 12, 1, Some(0));
-    import(&*archive(&f), me(), &db).await.unwrap();
+    import(&*archive(&f), me(), &db, None).await.unwrap();
 
     let chats = db.chats().await.unwrap();
     let mutes: Vec<_> = ["Ana", "Asado", "Note to Self"]
@@ -850,7 +858,7 @@ fn attachments_on_the_transit_cdn_keep_where_they_are_and_how_to_check_them() {
         })
     };
     let stored = |a: &proto::MessageAttachment| {
-        attachment(a)
+        attachment(a, None)
             .unwrap()
             .pointer
             .map(|p| StoredPointer::decode(p.as_slice()).unwrap())
@@ -915,7 +923,7 @@ fn a_videos_incremental_mac_is_kept_for_streaming_later() {
         let mut a = Vec::new();
         field(&mut a, 1, &pointer);
         let a = proto::MessageAttachment::decode(a.as_slice()).unwrap();
-        let stored = attachment(&a).unwrap().pointer.unwrap();
+        let stored = attachment(&a, None).unwrap().pointer.unwrap();
         StoredPointer::decode(stored.as_slice())
             .unwrap()
             .pointer

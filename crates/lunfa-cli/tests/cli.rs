@@ -486,6 +486,39 @@ fn receive_stops_after_the_given_seconds() {
 }
 
 #[test]
+fn import_reads_the_recovery_key_from_stdin_and_waits_for_the_end() {
+    let key = "0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000\n";
+    let out = run(
+        &[
+            "--backend",
+            "demo",
+            "import",
+            "--backup",
+            lunfa_core::backup::DEMO_BACKUP_PATH,
+        ],
+        key,
+    );
+    assert_eq!(
+        out,
+        "importing: signal-backup-2026-12-20-10-00-00\nimported: 0 chats, 0 messages (0 left out: disappearing, view-once and the like)\n"
+    );
+    let out = Run::new().output(
+        &[
+            "--backend",
+            "demo",
+            "import",
+            "--backup",
+            lunfa_core::backup::DEMO_BACKUP_PATH,
+        ],
+        "not-a-key\n",
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("64 letters and digits"), "{err}");
+    assert!(!err.contains("not-a-key"), "{err}");
+}
+
+#[test]
 fn video_prints_the_demo_clip_s_loopback_url() {
     let out = run(
         &[

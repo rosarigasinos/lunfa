@@ -131,6 +131,18 @@ impl UiHub {
             } => self.app_lock_reported(request_id, enabled, locked),
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}
+            // The backup import screen (#45) is not built yet; lunfa-cli drives it.
+            Event::BackupImportStarted {
+                request_id,
+                account,
+                snapshot,
+            } => {
+                self.pending.remove(&request_id);
+                self.backup_started(&account, &snapshot);
+            }
+            Event::BackupImport { account, progress } => {
+                self.backup_progressed(account, progress);
+            }
             // Message requests (#208): the chat_updated or chat_removed push before each
             // answer redraws the chat.
             // Blocking takes the person off the read-receipt list (#85): ask for it again.
@@ -748,6 +760,11 @@ impl UiHub {
                     Some(Pending::LockNow) => {
                         self.lock_now_failed();
                         message
+                    }
+                    // The backup screen says why, beside the key.
+                    Some(Pending::BackupImport) => {
+                        self.backup_failed(code, &message);
+                        return;
                     }
                     Some(
                         pending @ (Pending::TelegramStage

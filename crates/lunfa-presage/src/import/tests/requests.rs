@@ -30,7 +30,7 @@ async fn contacts_keep_whether_they_were_accepted_or_blocked() {
         chat(&mut f, chat_id, who);
         Item::incoming(chat_id, who, 1000 + chat_id, standard("hola", &[], &[])).write(&mut f);
     }
-    import(&*archive(&f), me(), &db).await.unwrap();
+    import(&*archive(&f), me(), &db, None).await.unwrap();
 
     let row = |b: [u8; 16]| {
         let id = Chat::Direct(Aci::from_uuid_bytes(b).into()).id().unwrap();

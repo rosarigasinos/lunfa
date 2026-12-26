@@ -689,6 +689,26 @@ pub async fn dispatch<B: Backend>(
             },
             Err(err) => backend_error(request_id, err),
         },
+        Command::ImportBackup {
+            request_id,
+            account,
+            folder,
+            recovery_key,
+        } => {
+            // The core may run in another working directory than whoever sent it.
+            let path = std::path::Path::new(&folder);
+            if !path.is_absolute() {
+                return invalid(request_id, "folder must be an absolute path".to_owned());
+            }
+            match backend.import_backup(&account, path, &recovery_key).await {
+                Ok(found) => Event::BackupImportStarted {
+                    request_id,
+                    account,
+                    snapshot: found.snapshot,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
     }
 }
 
@@ -1107,6 +1127,7 @@ fn pushed(update: Update) -> Event {
         },
         Update::ChatUpdated { account, chat } => Event::ChatUpdated { account, chat },
         Update::HistoryImport { account, progress } => Event::HistoryImport { account, progress },
+        Update::BackupImport { account, progress } => Event::BackupImport { account, progress },
         Update::AccountUpdated { account } => Event::AccountUpdated { account },
         Update::ConnectionState { account, state } => Event::ConnectionState {
             request_id: None,

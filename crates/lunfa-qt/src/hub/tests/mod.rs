@@ -350,6 +350,7 @@ fn from(id: &str, chat: &str, sender: &str, text: &str) -> Message {
 
 mod accounts;
 mod attachments;
+mod backup;
 mod basics;
 mod chats;
 mod compose;
