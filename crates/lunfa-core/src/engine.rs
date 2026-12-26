@@ -742,6 +742,17 @@ pub async fn dispatch<B: Backend>(
                 Err(err) => backend_error(request_id, err),
             }
         }
+        Command::CancelBackupImport {
+            request_id,
+            account,
+        } => match backend.cancel_backup_import(&account).await {
+            Ok(stopped) => Event::BackupImportCancelled {
+                request_id,
+                account,
+                stopped,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
     }
 }
 

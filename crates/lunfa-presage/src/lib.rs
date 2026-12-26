@@ -535,6 +535,10 @@ impl Backend for PresageBackend {
         Box::pin(self.start_backup_import(account, folder, key)).await
     }
 
+    async fn cancel_backup_import(&self, account: &AccountId) -> Result<bool, BackendError> {
+        Box::pin(self.cancel_backup(account)).await
+    }
+
     async fn connection_state(&self, account: &AccountId) -> Result<ConnectionState, BackendError> {
         let live = self.linked(account).await?;
         let state = *live.connection.borrow();

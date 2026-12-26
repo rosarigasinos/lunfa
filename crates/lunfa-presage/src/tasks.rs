@@ -82,6 +82,29 @@ impl PresageBackend {
         Ok(answer)
     }
 
+    /// [`lunfa_core::Backend::cancel_backup_import`]: stops the account's backup import
+    /// task. Its database writes are transactions, so what it saved stays whole.
+    pub(crate) async fn cancel_backup(
+        &self,
+        account: &AccountId,
+    ) -> Result<bool, lunfa_core::BackendError> {
+        if crate::accounts::slot_number(account).is_none() {
+            return Err(lunfa_core::BackendError::not_found(format!(
+                "no account {account}"
+            )));
+        }
+        let running = self.backup_imports.borrow_mut().remove(account);
+        let Some(running) = running else {
+            return Ok(false);
+        };
+        let stopped = !running.is_finished();
+        running.stop().await;
+        if stopped {
+            tracing::info!(%account, "cancelled a backup import");
+        }
+        Ok(stopped)
+    }
+
     /// Pushes the end state of a transfer that ended before it started.
     pub(crate) fn push_history_end(&self, account: AccountId, ended: &HistoryReport) {
         let progress = transfer::end_state(ended, None);
