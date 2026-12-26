@@ -301,18 +301,22 @@ pub(crate) fn group_call_id(era: &str) -> u64 {
     u64::from_le_bytes([a, b, c, d, e, f, g, h])
 }
 
-/// What our phone's call event says about a group call (#32): we declined its ring.
-/// Group calls have no other ending we can see (their end is read from the call server).
+/// What our phone's call event says about a group call (#32): we declined its ring, or
+/// deleted it from the call history, which takes its row out of the chat too (as
+/// Signal-Desktop `ts/util/callDisposition.ts` `saveCallHistory` does). Group calls have
+/// no other ending we can see (their end is read from the call server).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GroupCallDeclined {
+pub(crate) struct GroupCallSynced {
     /// The group's chat.
     pub(crate) chat: ChatId,
     /// The call, as [`group_call_id`] names it.
     pub(crate) call_id: u64,
+    /// Deleted, not declined.
+    pub(crate) deleted: bool,
 }
 
-/// The group call our phone declined, from its call event.
-pub(crate) fn group_call_declined(content: &Content, me: Aci) -> Option<GroupCallDeclined> {
+/// What our phone did with a group call, from its call event.
+pub(crate) fn group_call_synced(content: &Content, me: Aci) -> Option<GroupCallSynced> {
     use sync_message::call_event::{Direction, Event, Type};
     let ContentBody::SynchronizeMessage(sync) = &content.body else {
         return None;
@@ -323,19 +327,22 @@ pub(crate) fn group_call_declined(content: &Content, me: Aci) -> Option<GroupCal
     let Some(sync_message::Content::CallEvent(event)) = &sync.content else {
         return None;
     };
-    if event.r#type() != Type::GroupCall
-        || event.direction() != Direction::Incoming
-        || event.event() != Event::NotAccepted
-    {
+    if event.r#type() != Type::GroupCall {
         return None;
     }
+    let deleted = match (event.direction(), event.event()) {
+        (_, Event::Delete) => true,
+        (Direction::Incoming, Event::NotAccepted) => false,
+        _ => return None,
+    };
     let group = event
         .conversation_id
         .as_deref()
         .filter(|id| id.len() == 32)?;
-    Some(GroupCallDeclined {
+    Some(GroupCallSynced {
         chat: ChatId::try_from(format!("group:{}", hex(group))).ok()?,
         call_id: event.call_id?,
+        deleted,
     })
 }
 
@@ -1553,19 +1560,27 @@ pub(crate) mod tests {
                 }),
             )
         };
-        let declined = group_call_declined(
+        let declined = group_call_synced(
             &event(Type::GroupCall, Direction::Incoming, Event::NotAccepted),
             aci(ME),
         )
         .unwrap();
         assert_eq!(declined.call_id, 77);
         assert_eq!(declined.chat.as_str(), format!("group:{}", "ab".repeat(32)));
+        assert!(!declined.deleted);
+        for direction in [Direction::Incoming, Direction::Outgoing] {
+            let deleted =
+                group_call_synced(&event(Type::GroupCall, direction, Event::Delete), aci(ME))
+                    .unwrap();
+            assert!(deleted.deleted);
+        }
         for other in [
             event(Type::GroupCall, Direction::Incoming, Event::Accepted),
             event(Type::GroupCall, Direction::Outgoing, Event::NotAccepted),
             event(Type::AudioCall, Direction::Incoming, Event::NotAccepted),
+            event(Type::AudioCall, Direction::Incoming, Event::Delete),
         ] {
-            assert!(group_call_declined(&other, aci(ME)).is_none());
+            assert!(group_call_synced(&other, aci(ME)).is_none());
         }
     }
 
