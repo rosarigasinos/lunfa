@@ -727,17 +727,37 @@ pub async fn dispatch<B: Backend>(
             account,
             folder,
             recovery_key,
+            media,
         } => {
             // The core may run in another working directory than whoever sent it.
             let path = std::path::Path::new(&folder);
             if !path.is_absolute() {
                 return invalid(request_id, "folder must be an absolute path".to_owned());
             }
-            match backend.import_backup(&account, path, &recovery_key).await {
+            match backend
+                .import_backup(&account, path, &recovery_key, media)
+                .await
+            {
                 Ok(found) => Event::BackupImportStarted {
                     request_id,
                     account,
                     snapshot: found.snapshot,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
+        Command::InspectBackup { request_id, folder } => {
+            let path = std::path::Path::new(&folder);
+            if !path.is_absolute() {
+                return invalid(request_id, "folder must be an absolute path".to_owned());
+            }
+            match backend.inspect_backup(path).await {
+                Ok(found) => Event::BackupInspected {
+                    request_id,
+                    snapshot: found.snapshot,
+                    media_files: found.media_files,
+                    media_bytes: found.media_bytes,
+                    missing_files: found.missing_files,
                 },
                 Err(err) => backend_error(request_id, err),
             }

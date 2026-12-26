@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 
 mod consent;
 mod history;
+mod kept;
 mod read;
 mod receipts;
 mod schedule;
@@ -39,6 +40,7 @@ mod write;
 
 pub use consent::Consent;
 pub use history::PendingHistory;
+pub use kept::UnkeptAttachment;
 pub use read::{ChatLocalState, PREVIEW_MAX_CHARS, StoredAttachment};
 pub use search::{FoundMessage, SearchFrom};
 pub use telegram::{ChatMove, RemovedImport};

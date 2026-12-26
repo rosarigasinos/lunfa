@@ -83,6 +83,7 @@ impl PresageBackend {
         account: &AccountId,
         folder: &std::path::Path,
         key: &lunfa_core::backup::RecoveryKey,
+        media: lunfa_core::backup::BackupMedia,
     ) -> Result<lunfa_core::backup::BackupFound, lunfa_core::BackendError> {
         if self
             .backup_imports
@@ -100,7 +101,7 @@ impl PresageBackend {
                 "the account's database isn't open yet: try again in a moment",
             ));
         };
-        let found = backup::find(folder, key, &me).await?;
+        let found = backup::find(folder, key, &me, media).await?;
         let answer = found.found.clone();
         tracing::info!(snapshot = %answer.snapshot, "importing a Signal backup");
         let progress = backup::Progress {

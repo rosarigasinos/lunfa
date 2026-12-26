@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use aes::cipher::{BlockCipherEncrypt as _, KeyInit as _};
 use hkdf::Hkdf;
-use lunfa_core::backup::{BackupFound, RecoveryKey};
+use lunfa_core::backup::{BackupFound, BackupInspected, BackupMedia, RecoveryKey};
 use lunfa_core::db::AppDb;
 use lunfa_core::{AccountId, BackendError, HistoryImport, HistoryImportFailure, Update};
 use presage::libsignal_service::libsignal_account_keys::BackupKey;
@@ -79,6 +79,8 @@ pub(crate) struct Found {
     pub(crate) found: BackupFound,
     /// The keys for `main`.
     pub(crate) keys: ArchiveKeys,
+    /// Whether to copy the media into the database after the messages.
+    pub(crate) media: BackupMedia,
 }
 
 impl std::fmt::Debug for Found {
@@ -100,6 +102,7 @@ pub(crate) async fn find(
     folder: &Path,
     key: &RecoveryKey,
     aci: &Aci,
+    media: BackupMedia,
 ) -> Result<Found, BackendError> {
     let snapshot = newest_snapshot(folder).await?;
     let name = snapshot
@@ -112,12 +115,30 @@ pub(crate) async fn find(
     check_metadata(&metadata, &backup_key, aci)?;
     Ok(Found {
         main: snapshot.join("main"),
-        files: snapshot
-            .parent()
-            .map_or_else(|| snapshot.join("files"), |backups| backups.join("files")),
+        files: media_folder(&snapshot),
         found: BackupFound { snapshot: name },
         keys: ArchiveKeys::derive(&backup_key, aci, None),
+        media,
     })
+}
+
+/// The media folder the backups share, next to them.
+fn media_folder(snapshot: &Path) -> PathBuf {
+    snapshot
+        .parent()
+        .map_or_else(|| snapshot.join("files"), |backups| backups.join("files"))
+}
+
+/// Counts the photos and files of the newest backup in `folder` and their size
+/// ([`lunfa_core::Command::InspectBackup`]). Needs no key: the list of media names
+/// isn't encrypted.
+///
+/// # Errors
+///
+/// As [`find`], without the key's.
+pub(crate) async fn inspect(folder: &Path) -> Result<BackupInspected, BackendError> {
+    let snapshot = newest_snapshot(folder).await?;
+    media::inspect(&snapshot, &media_folder(&snapshot)).await
 }
 
 /// Where an import reports: as [`Update::BackupImport`] for the UI.
@@ -139,7 +160,8 @@ impl Progress {
     }
 }
 
-/// Imports `found` into `db`, reporting `importing` and then one end state.
+/// Imports `found` into `db`, reporting `importing`, `copying_media` when it copies the
+/// media, and then one end state.
 /// Setting `stop` ends the decryption pass early (the task itself is aborted).
 pub(crate) async fn run(
     found: Found,
@@ -151,9 +173,18 @@ pub(crate) async fn run(
     progress
         .report(HistoryImport::Importing { messages: 0 })
         .await;
+    let media = found.media;
     let ended = import_main(found, aci, &db, stop).await;
     let end = match ended {
         Ok(report) => {
+            if media == BackupMedia::Copy {
+                let copied = media::copy(&db, &progress).await;
+                tracing::info!(
+                    copied = copied.files,
+                    left = copied.left,
+                    "copied a Signal backup's media"
+                );
+            }
             tracing::info!(
                 chats = report.chats,
                 inserted = report.messages_inserted,
@@ -325,5 +356,6 @@ fn check_metadata(file: &[u8], backup_key: &[u8; 32], aci: &Aci) -> Result<(), B
     }
 }
 
+mod media;
 #[cfg(test)]
 mod tests;
