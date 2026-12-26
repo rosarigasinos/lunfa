@@ -396,6 +396,8 @@ pub(crate) struct UiHub {
     video_open: bool,
     video_source: String,
     video_problem: String,
+    /// How much of the video has arrived, 0..1 (1 unless it streams, #238).
+    video_arrived: f64,
     /// Our messages whose files are uploading (#35): how far, 0..1, by message.
     uploads: uploads::Uploads,
     upload_progress: String,
@@ -614,6 +616,7 @@ impl UiHub {
             video_open: false,
             video_source: String::new(),
             video_problem: String::new(),
+            video_arrived: 1.0,
             uploads: uploads::Uploads::default(),
             upload_progress: String::from("{}"),
             viewer_source: String::new(),
@@ -1078,6 +1081,12 @@ impl UiHub {
     // (hub/video.rs), the problem a sentence to show instead.
     qproperty!("videoOpen", Member = video_open, Notify = video_changed);
     qproperty!("videoSource", Member = video_source, Notify = video_changed);
+    // How much of a streaming video has arrived, 0..1 (#238): the seek bar's lighter fill.
+    qproperty!(
+        "videoArrived",
+        Member = video_arrived,
+        Notify = video_changed
+    );
     qproperty!(
         "videoProblem",
         Member = video_problem,

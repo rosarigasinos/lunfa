@@ -47,10 +47,13 @@ impl UiHub {
                 self.pending.remove(&request_id);
             }
             Event::VideoReady {
-                request_id, url, ..
+                request_id,
+                url,
+                streaming,
+                ..
             } => {
                 self.pending.remove(&request_id);
-                self.video_ready(request_id, url);
+                self.video_ready(request_id, url, streaming);
             }
             Event::VideoClosed { request_id } => {
                 self.pending.remove(&request_id);
@@ -204,7 +207,11 @@ impl UiHub {
                 ..
             } => self.upload_progressed(&account, &message, sent_bytes, total_bytes),
             // A buffered bar is the UI's follow-up to #238.
-            Event::VideoProgress { .. } => {}
+            Event::VideoProgress {
+                url,
+                have_bytes,
+                size_bytes,
+            } => self.video_progressed(&url, have_bytes, size_bytes),
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
