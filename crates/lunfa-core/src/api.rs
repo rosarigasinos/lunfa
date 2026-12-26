@@ -733,6 +733,23 @@ pub enum Command {
         /// Whose import.
         account: AccountId,
     },
+    /// Make a Signal on-device backup of the account's history (#45) in `folder`, one
+    /// that Signal for Android or iOS can restore when it is installed again: a new
+    /// `signal-backup-…` folder in `folder`'s `SignalBackups` folder (made if missing;
+    /// `folder` may be that folder itself). It opens with the account's own recovery
+    /// key. Answers [`Event::BackupCreateStarted`] at once; the backup is then made
+    /// beside everything else and [`Event::BackupCreate`] follows as it goes. Restoring
+    /// it on a phone replaces that phone's history with what Lunfa has. One at a time
+    /// per account: another while one runs answers `not_allowed`.
+    CreateBackup {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose history.
+        account: AccountId,
+        /// Where: a plain local path. The demo takes
+        /// [`DEMO_BACKUP_TARGET`](crate::backup::DEMO_BACKUP_TARGET).
+        folder: String,
+    },
     /// Read a Telegram Desktop export (#81) into the account's staging area and suggest
     /// where each Telegram chat goes. Nothing shows in any chat until it is committed.
     /// Reading pushes [`Event::TelegramStaging`]; staging again replaces the account's
@@ -982,6 +999,7 @@ impl Command {
             | Self::ImportBackup { request_id, .. }
             | Self::CancelBackupImport { request_id, .. }
             | Self::InspectBackup { request_id, .. }
+            | Self::CreateBackup { request_id, .. }
             | Self::StageTelegramImport { request_id, .. }
             | Self::GetTelegramStaged { request_id, .. }
             | Self::SetTelegramMatch { request_id, .. }
@@ -1599,6 +1617,23 @@ pub enum Event {
         /// descriptions, or load from Signal's servers if those still have them.
         missing_files: u64,
     },
+    /// Answer to [`Command::CreateBackup`]: the backup is being made, and
+    /// [`Event::BackupCreate`] follows.
+    BackupCreateStarted {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+    },
+    /// Pushed: how making a backup ([`Command::CreateBackup`]) is going:
+    /// `waiting_for_phone` when the phone's media key isn't known yet, `writing`,
+    /// `checking`, then exactly one of `done` or `failed`.
+    BackupCreate {
+        /// Whose backup.
+        account: AccountId,
+        /// Where it is.
+        progress: crate::backup::BackupCreation,
+    },
     /// Answer to [`Command::CancelBackupImport`].
     BackupImportCancelled {
         /// From the command.
@@ -1760,6 +1795,7 @@ impl Event {
             | Self::BackupImportStarted { request_id, .. }
             | Self::BackupImportCancelled { request_id, .. }
             | Self::BackupInspected { request_id, .. }
+            | Self::BackupCreateStarted { request_id, .. }
             | Self::TelegramStaged { request_id, .. }
             | Self::TelegramMatchSet { request_id, .. }
             | Self::TelegramImportDiscarded { request_id, .. }
@@ -1787,6 +1823,7 @@ impl Event {
             | Self::AccountUpdated { .. }
             | Self::HistoryImport { .. }
             | Self::BackupImport { .. }
+            | Self::BackupCreate { .. }
             | Self::TelegramStaging { .. }
             | Self::TelegramCommitting { .. } => None,
         }
@@ -2214,6 +2251,10 @@ impl CommandKind {
                 "Count a backup folder's photos and files and their size, before importing it.",
                 EventKind::BackupInspected,
             ),
+            Self::CreateBackup => (
+                "Make a Signal on-device backup of an account's history that a phone can restore; progress follows as backup_create.",
+                EventKind::BackupCreateStarted,
+            ),
             Self::StageTelegramImport => (
                 "Read a Telegram Desktop export into staging and suggest a Signal chat for each of its chats.",
                 EventKind::TelegramStaged,
@@ -2515,6 +2556,11 @@ impl CommandKind {
             Self::InspectBackup => Command::InspectBackup {
                 request_id,
                 folder: crate::backup::DEMO_BACKUP_PATH.to_owned(),
+            },
+            Self::CreateBackup => Command::CreateBackup {
+                request_id,
+                account: example_account(),
+                folder: crate::backup::DEMO_BACKUP_TARGET.to_owned(),
             },
             Self::StageTelegramImport => Command::StageTelegramImport {
                 request_id,
