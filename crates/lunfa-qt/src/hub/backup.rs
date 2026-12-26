@@ -24,6 +24,9 @@ pub(super) struct Backup {
     inspecting: Option<RequestId>,
     /// Files the copy left in the folder, from its last `copying_media`.
     left_files: u64,
+    /// The copy so far, from its last `copying_media`: copied and in all.
+    copied_files: u64,
+    total_files: u64,
 }
 
 /// An import is under way: the screen shows it, whatever the folder step held.
@@ -135,6 +138,8 @@ pub(super) fn start_backup_import(hub: &mut UiHub, key: String) -> bool {
         },
     });
     hub.backup.left_files = 0;
+    hub.backup.copied_files = 0;
+    hub.backup.total_files = 0;
     hub.backup_fraction = -1.0;
     hub.backup_state = String::from("starting");
     hub.backup_problem.clear();
@@ -191,6 +196,8 @@ impl UiHub {
             } => {
                 self.backup_state = String::from("copying");
                 self.backup.left_files = left_files;
+                self.backup.copied_files = copied_files;
+                self.backup.total_files = total_files;
                 self.backup_fraction = share(copied_bytes, total_bytes);
                 self.backup_progress = format!(
                     "Copying photos and files: {} of {} ({} of {})…",
@@ -295,9 +302,17 @@ impl UiHub {
         if stopped {
             self.backup_state = String::from("stopped");
             self.backup_fraction = -1.0;
-            self.backup_progress = String::from(
-                "Stopped. What was imported stays; import the same backup again to add the rest.",
-            );
+            self.backup_progress = if self.backup.total_files > 0 {
+                format!(
+                    "Stopped. The messages and {} of {} photos and files were kept; import the same backup again to copy the rest.",
+                    count(self.backup.copied_files),
+                    count(self.backup.total_files)
+                )
+            } else {
+                String::from(
+                    "Stopped. The messages imported so far were kept; import the same backup again to add the rest.",
+                )
+            };
             if self.account.as_ref() == Some(account) {
                 self.list_chats(account.clone());
             }

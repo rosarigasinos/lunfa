@@ -138,6 +138,11 @@ fn stopping_an_import_keeps_what_it_saved_and_can_start_again() {
         "{}",
         rig.hub.backup_progress
     );
+    assert!(
+        rig.hub.backup_progress.contains("were kept"),
+        "says what stays: {}",
+        rig.hub.backup_progress
+    );
     // Nothing late moves it on.
     rig.pump_for(Duration::from_millis(600));
     assert_eq!(rig.hub.backup_state, "stopped");

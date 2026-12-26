@@ -36,6 +36,8 @@ Dialog {
     x: parent ? Math.round((parent.width - width) / 2) : 0
     y: parent ? Math.round(Math.max(24, parent.height * 0.18)) : 0
     modal: true
+    // A click beside it doesn't close it: the result would go unseen (QA, #273).
+    closePolicy: Popup.CloseOnEscape
     width: Math.min(parent ? parent.width - 48 : 560, 560)
     padding: 20
     topPadding: 8
