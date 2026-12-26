@@ -23,6 +23,7 @@ load_messages        -> messages         Load a window of a chat's messages, old
 search               -> search_results   Search messages and chat titles across accounts, offline, newest first.
 send_text            -> message_sent     Send a text message, optionally replying to one; progress follows as message_updated.
 send_files           -> message_sent     Send files as one message with an optional caption; the upload follows as message_updated.
+list_group_members   -> group_members    List a group's members, to pick whom to mention.
 retry_send           -> send_retried     Send our group message again to the members it missed.
 edit_text            -> message_edited   Edit one of our sent text messages (within 24 hours of sending).
 react                -> reacted          React to a message with an emoji, or take our reaction off.
@@ -48,6 +49,8 @@ open_video           -> video_ready      Serve a video attachment to the player 
 close_video          -> video_closed     Stop serving a video opened with open_video.
 open_view_once       -> view_once_opened Open a view-once photo or video, once (base64); then it is gone.
 import_backup        -> backup_import_started Import a Signal on-device backup folder into an account's history; progress follows as backup_import.
+inspect_backup       -> backup_inspected Count a backup folder's photos and files and their size, before importing it.
+cancel_backup_import -> backup_import_cancelled Stop an account's backup import; what it saved stays.
 stage_telegram_import -> telegram_staged  Read a Telegram Desktop export into staging and suggest a Signal chat for each of its chats.
 get_telegram_staged  -> telegram_staged  Show the account's staged Telegram import again.
 set_telegram_match   -> telegram_match_set Choose where one staged Telegram chat goes: a Signal chat, a local chat, or nowhere.

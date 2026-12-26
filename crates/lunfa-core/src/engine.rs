@@ -233,6 +233,7 @@ pub async fn dispatch<B: Backend>(
             chat,
             text,
             quote,
+            mentions,
         } => {
             if let Some(refused) = quote.as_ref().and_then(|q| imported_stays(request_id, q)) {
                 return refused;
@@ -242,9 +243,17 @@ pub async fn dispatch<B: Backend>(
             {
                 return refused;
             }
-            let sent = match &quote {
-                Some(quote) => backend.send_reply(&account, &chat, &text, quote).await,
-                None => backend.send_text(&account, &chat, &text).await,
+            if let Err(why) = crate::chat::check_mentions(&text, &mentions) {
+                return invalid(request_id, why.to_owned());
+            }
+            let sent = match (&quote, mentions.is_empty()) {
+                (_, false) => {
+                    backend
+                        .send_with_mentions(&account, &chat, &text, quote.as_ref(), &mentions)
+                        .await
+                }
+                (Some(quote), true) => backend.send_reply(&account, &chat, &text, quote).await,
+                (None, true) => backend.send_text(&account, &chat, &text).await,
             };
             match sent {
                 Ok(message) => Event::MessageSent {
@@ -332,6 +341,19 @@ pub async fn dispatch<B: Backend>(
                 send_read_files(backend, allow, request_id, account, chat, text, read, quote).await
             }
         }
+        Command::ListGroupMembers {
+            request_id,
+            account,
+            chat,
+        } => match backend.group_members(&account, &chat).await {
+            Ok(members) => Event::GroupMembers {
+                request_id,
+                account,
+                chat,
+                members,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
         Command::RetrySend {
             request_id,
             account,
@@ -357,6 +379,7 @@ pub async fn dispatch<B: Backend>(
             chat,
             message,
             text,
+            mentions,
         } => {
             // An edit would go out over Signal for a Telegram message.
             if let Some(refused) = imported_stays(request_id, &message) {
@@ -367,7 +390,17 @@ pub async fn dispatch<B: Backend>(
             {
                 return refused;
             }
-            match backend.edit_text(&account, &chat, &message, &text).await {
+            if let Err(why) = crate::chat::check_mentions(&text, &mentions) {
+                return invalid(request_id, why.to_owned());
+            }
+            let edited = if mentions.is_empty() {
+                backend.edit_text(&account, &chat, &message, &text).await
+            } else {
+                backend
+                    .edit_with_mentions(&account, &chat, &message, &text, &mentions)
+                    .await
+            };
+            match edited {
                 Ok(message) => Event::MessageEdited {
                     request_id,
                     account,
@@ -694,13 +727,17 @@ pub async fn dispatch<B: Backend>(
             account,
             folder,
             recovery_key,
+            media,
         } => {
             // The core may run in another working directory than whoever sent it.
             let path = std::path::Path::new(&folder);
             if !path.is_absolute() {
                 return invalid(request_id, "folder must be an absolute path".to_owned());
             }
-            match backend.import_backup(&account, path, &recovery_key).await {
+            match backend
+                .import_backup(&account, path, &recovery_key, media)
+                .await
+            {
                 Ok(found) => Event::BackupImportStarted {
                     request_id,
                     account,
@@ -709,6 +746,33 @@ pub async fn dispatch<B: Backend>(
                 Err(err) => backend_error(request_id, err),
             }
         }
+        Command::InspectBackup { request_id, folder } => {
+            let path = std::path::Path::new(&folder);
+            if !path.is_absolute() {
+                return invalid(request_id, "folder must be an absolute path".to_owned());
+            }
+            match backend.inspect_backup(path).await {
+                Ok(found) => Event::BackupInspected {
+                    request_id,
+                    snapshot: found.snapshot,
+                    media_files: found.media_files,
+                    media_bytes: found.media_bytes,
+                    missing_files: found.missing_files,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
+        Command::CancelBackupImport {
+            request_id,
+            account,
+        } => match backend.cancel_backup_import(&account).await {
+            Ok(stopped) => Event::BackupImportCancelled {
+                request_id,
+                account,
+                stopped,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
     }
 }
 

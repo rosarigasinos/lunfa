@@ -86,6 +86,8 @@ enum Pending {
     React,
     /// Sending our group message again to the members it missed (#255).
     Retry,
+    /// The open group's members, for @-mentions (#255).
+    GroupMembers,
     /// A delete, for everyone or only for us.
     Delete {
         for_everyone: bool,
@@ -173,6 +175,7 @@ mod events;
 mod files;
 mod link;
 mod lock;
+mod mentions;
 mod messages;
 mod notifications;
 mod receipts;
@@ -285,6 +288,8 @@ pub(crate) struct UiHub {
     open_at: Option<(ChatId, MessageId)>,
     /// The picked photo or video goes as view-once media (#38).
     picked_once: bool,
+    /// The open group's members for @-mentions, and the ones picked (#255).
+    mentions: mentions::Mentions,
     /// What's picked can go as view-once: one photo or video, in a one-to-one chat.
     picked_once_allowed: bool,
     /// The chat we told we are typing in (#37), if any.
@@ -539,6 +544,7 @@ impl UiHub {
             search_more: false,
             open_at: None,
             picked_once: false,
+            mentions: mentions::Mentions::default(),
             picked_once_allowed: false,
             typing_to: None,
             typists: HashMap::new(),
@@ -1413,6 +1419,19 @@ impl UiHub {
         self.pending
             .insert(request_id, Pending::Ping(Instant::now()));
         self.submit(Command::Ping { request_id });
+    }
+
+    /// The open group's members matching `query` (typed after @), as JSON
+    /// `[{recipient, name}]` for the mention picker (#255).
+    #[qslot]
+    fn mention_matches(&mut self, query: String) -> String {
+        mentions::mention_matches(self, &query)
+    }
+
+    /// The mention picker chose `recipient`: returns the name to type after the @.
+    #[qslot]
+    fn pick_mention(&mut self, recipient: String) -> String {
+        mentions::pick_mention(self, &recipient)
     }
 
     /// Sends our group message again to the members it missed (#255).

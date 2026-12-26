@@ -45,6 +45,7 @@ mod accounts;
 mod archive;
 mod attachments;
 mod backup;
+mod calls;
 mod changes;
 mod convert;
 mod expire;
@@ -168,7 +169,7 @@ pub struct PresageBackend {
     attachment_cache: RefCell<attachments::Cache>,
     /// Backup imports (#45), one per account at most; stopped if the backend goes away
     /// first.
-    backup_imports: RefCell<HashMap<AccountId, Transfer>>,
+    backup_imports: RefCell<HashMap<AccountId, tasks::BackupTask>>,
 }
 
 impl PresageBackend {
@@ -279,7 +280,7 @@ impl Backend for PresageBackend {
         chat: &ChatId,
         text: &str,
     ) -> Result<Message, BackendError> {
-        Box::pin(self.send(account, chat, text)).await
+        Box::pin(self.send(account, chat, text, &[])).await
     }
 
     async fn send_reply(
@@ -289,7 +290,42 @@ impl Backend for PresageBackend {
         text: &str,
         quote: &MessageId,
     ) -> Result<Message, BackendError> {
-        Box::pin(PresageBackend::send_reply(self, account, chat, text, quote)).await
+        Box::pin(PresageBackend::send_reply(
+            self,
+            account,
+            chat,
+            text,
+            quote,
+            &[],
+        ))
+        .await
+    }
+
+    async fn group_members(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<Vec<lunfa_core::GroupMember>, BackendError> {
+        Box::pin(self.list_group_members(account, chat)).await
+    }
+
+    async fn send_with_mentions(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<&MessageId>,
+        mentions: &[lunfa_core::OutgoingMention],
+    ) -> Result<Message, BackendError> {
+        match quote {
+            Some(quote) => {
+                Box::pin(PresageBackend::send_reply(
+                    self, account, chat, text, quote, mentions,
+                ))
+                .await
+            }
+            None => Box::pin(self.send(account, chat, text, mentions)).await,
+        }
     }
 
     async fn send_files(
@@ -362,7 +398,18 @@ impl Backend for PresageBackend {
         message: &MessageId,
         text: &str,
     ) -> Result<Message, BackendError> {
-        Box::pin(self.send_edit(account, chat, message, text)).await
+        Box::pin(self.send_edit(account, chat, message, text, &[])).await
+    }
+
+    async fn edit_with_mentions(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        text: &str,
+        mentions: &[lunfa_core::chat::OutgoingMention],
+    ) -> Result<Message, BackendError> {
+        Box::pin(self.send_edit(account, chat, message, text, mentions)).await
     }
 
     async fn retry_send(
@@ -495,8 +542,20 @@ impl Backend for PresageBackend {
         account: &AccountId,
         folder: &std::path::Path,
         key: &lunfa_core::backup::RecoveryKey,
+        media: lunfa_core::backup::BackupMedia,
     ) -> Result<lunfa_core::backup::BackupFound, BackendError> {
-        Box::pin(self.start_backup_import(account, folder, key)).await
+        Box::pin(self.start_backup_import(account, folder, key, media)).await
+    }
+
+    async fn inspect_backup(
+        &self,
+        folder: &std::path::Path,
+    ) -> Result<lunfa_core::backup::BackupInspected, BackendError> {
+        backup::inspect(folder).await
+    }
+
+    async fn cancel_backup_import(&self, account: &AccountId) -> Result<bool, BackendError> {
+        Box::pin(self.cancel_backup(account)).await
     }
 
     async fn connection_state(&self, account: &AccountId) -> Result<ConnectionState, BackendError> {

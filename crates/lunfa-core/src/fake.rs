@@ -75,6 +75,10 @@ pub const DEMO_EDITABLE_MESSAGE: &str = "chat-ana-0299";
 /// Our message in the demo group that missed one member (#255), for
 /// [`Command::RetrySend`](crate::Command::RetrySend).
 pub const DEMO_RETRY_MESSAGE: &str = "group-asado-0003";
+/// The demo group with a group call still running (#32).
+pub const DEMO_CALL_CHAT: &str = "group-asado";
+/// How long after the live demo starts its running group call ends.
+pub const DEMO_CALL_ENDS_AFTER: Duration = Duration::from_secs(30);
 /// A scheduled send the demo starts with, to Ana, a day ahead.
 pub const DEMO_SCHEDULED: &str = "demo-scheduled-1";
 /// A second one, two days ahead.
@@ -190,6 +194,13 @@ enum Pending {
         text: String,
         sent_at_ms: u64,
     },
+    /// The running group call in a chat ends (#32).
+    CallEnds { chat: ChatId },
+    /// A step of a demo backup import, unless it was cancelled.
+    BackupStep {
+        account: AccountId,
+        progress: HistoryImport,
+    },
     /// An account's connection moves on.
     Connection {
         account: AccountId,
@@ -240,6 +251,8 @@ pub struct FakeBackend {
     sent_files: RefCell<BTreeMap<AttachmentId, AttachmentBytes>>,
     /// How many file sends there were, to fail every [`DEMO_UPLOAD_FAILS_EVERY`]th.
     uploads: Cell<u64>,
+    /// Accounts whose demo backup import is running.
+    backups: RefCell<std::collections::BTreeSet<AccountId>>,
     /// The demo account's starting scheduled sends, in place of the demo's two
     /// ([`FakeBackend::with_scheduled`]).
     scheduled: Option<Vec<ScheduledSend>>,
@@ -336,6 +349,12 @@ impl FakeBackend {
         let account = AccountId::new_unchecked(DEMO_ACCOUNT);
         fake.schedule_next_incoming();
         fake.schedule(DEMO_DROP_EVERY, Pending::Drop { account });
+        fake.schedule(
+            DEMO_CALL_ENDS_AFTER,
+            Pending::CallEnds {
+                chat: ChatId::new_unchecked(DEMO_CALL_CHAT),
+            },
+        );
         fake
     }
 
@@ -653,6 +672,24 @@ impl FakeBackend {
         self.schedule(DEMO_INCOMING_EVERY, pending);
     }
 
+    /// Ends the running group call in `chat`, as the calling server would say (#32).
+    fn end_call(&self, chat: &ChatId) -> Option<Update> {
+        let now = self.now_ms();
+        let mut chats = self.chats.borrow_mut();
+        let c = chats.iter_mut().find(|c| &c.summary.id == chat)?;
+        let m = c
+            .messages
+            .iter_mut()
+            .find(|m| m.extras.kind == MessageKind::Call && m.extras.call_active)?;
+        m.extras.call_active = false;
+        m.extras.call_ended_at_ms = Some(now);
+        m.text = crate::chat::group_call_ended_text(m.sent_at_ms, now);
+        Some(Update::MessageUpdated {
+            account: c.account.clone(),
+            message: m.clone(),
+        })
+    }
+
     /// The attachment as it is now, if the chat, message and attachment exist.
     /// Whether the message is view-once media (#38).
     fn is_view_once(&self, account: &AccountId, chat: &ChatId, message: &MessageId) -> bool {
@@ -727,6 +764,20 @@ impl FakeBackend {
     fn fire(&self, pending: Pending) -> Vec<Update> {
         match pending {
             Pending::Ready(update) => vec![*update],
+            Pending::CallEnds { chat } => self.end_call(&chat).into_iter().collect(),
+            Pending::BackupStep { account, progress } => {
+                let mut running = self.backups.borrow_mut();
+                if !running.contains(&account) {
+                    return Vec::new();
+                }
+                if matches!(
+                    progress,
+                    HistoryImport::Done { .. } | HistoryImport::Failed { .. }
+                ) {
+                    running.remove(&account);
+                }
+                vec![Update::BackupImport { account, progress }]
+            }
             Pending::Imported { chats } => {
                 let updates = chats
                     .iter()
@@ -854,6 +905,74 @@ impl FakeBackend {
 impl FakeBackend {
     /// Sends `text` to `chat`, quoting `quote`: [`Backend::send_text`] and
     /// [`Backend::send_reply`].
+    /// Edits our message to `text` with `mentions` (none for a plain edit), and pushes
+    /// the edited row as it now is.
+    fn edit(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        text: &str,
+        mentions: Vec<Mention>,
+    ) -> Result<Message, BackendError> {
+        self.check_account(account)?;
+        let now = self.now_ms();
+        let mut chats = self.chats.borrow_mut();
+        let c = chats
+            .iter_mut()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        let last = c.messages.len().checked_sub(1);
+        let (index, m) = c
+            .messages
+            .iter_mut()
+            .enumerate()
+            .find(|(_, m)| &m.id == message)
+            .ok_or_else(|| BackendError::not_found(format!("no message {message} in {chat}")))?;
+        if !m.from_me {
+            return Err(BackendError::not_allowed(
+                "only our own messages can be edited",
+            ));
+        }
+        if matches!(
+            m.status,
+            Some(MessageStatus::Sending | MessageStatus::Failed)
+        ) {
+            return Err(BackendError::not_allowed(
+                "a message that wasn't sent can't be edited",
+            ));
+        }
+        if now.saturating_sub(m.sent_at_ms) > EDIT_WINDOW_MS {
+            return Err(BackendError::not_allowed(
+                "Signal allows edits only within 24 hours of sending",
+            ));
+        }
+        text.clone_into(&mut m.text);
+        m.extras.edited_at_ms = Some(now);
+        // An edit replaces the mentions: ones it keeps come again (`edit_with_mentions`).
+        m.extras.mentions = mentions;
+        let edited = m.clone();
+        if Some(index) == last {
+            touch(&mut c.summary, &edited);
+            self.schedule(
+                Duration::ZERO,
+                Pending::Ready(Box::new(Update::ChatUpdated {
+                    account: account.clone(),
+                    chat: c.summary.clone(),
+                })),
+            );
+        }
+        drop(chats);
+        self.schedule(
+            Duration::ZERO,
+            Pending::Ready(Box::new(Update::MessageUpdated {
+                account: account.clone(),
+                message: edited.clone(),
+            })),
+        );
+        Ok(edited)
+    }
+
     fn send(
         &self,
         account: &AccountId,
@@ -1187,7 +1306,10 @@ fn touch(summary: &mut ChatSummary, message: &Message) {
         Some(attachment) if message.text.trim().is_empty() => {
             attachment_preview(attachment).to_owned()
         }
-        _ => preview(&message.text),
+        _ => preview(&crate::chat::with_mention_names(
+            &message.text,
+            &message.extras.mentions,
+        )),
     });
 }
 
@@ -1441,38 +1563,72 @@ impl Backend for FakeBackend {
 
     /// The demo has one made-up backup, at
     /// [`DEMO_BACKUP_PATH`](crate::backup::DEMO_BACKUP_PATH), that any well-formed key
-    /// opens. Its import adds nothing: the demo's chats are already there.
+    /// opens. Its import adds nothing: the demo's chats are already there. Copying
+    /// its media ([`crate::backup::demo_inspected`]) takes three steps, and leaves one
+    /// file in the folder.
     async fn import_backup(
         &self,
         account: &AccountId,
         folder: &std::path::Path,
         key: &crate::backup::RecoveryKey,
+        media: crate::backup::BackupMedia,
     ) -> Result<crate::backup::BackupFound, BackendError> {
         let _ = key;
         self.check_account(account)?;
         if folder != std::path::Path::new(crate::backup::DEMO_BACKUP_PATH) {
             return Err(BackendError::not_found("no Signal backup in that folder"));
         }
-        let steps = [
-            HistoryImport::Importing { messages: 0 },
-            HistoryImport::Done {
-                chats: 0,
-                messages: 0,
-                skipped: 0,
-            },
-        ];
+        let inspected = crate::backup::demo_inspected();
+        let (files, bytes) = (inspected.media_files, inspected.media_bytes);
+        let copying = |part: u64, left: u64| HistoryImport::CopyingMedia {
+            copied_files: files * part / 3 - left,
+            left_files: left,
+            total_files: files,
+            copied_bytes: bytes * part / 3,
+            total_bytes: bytes,
+        };
+        let mut steps = vec![HistoryImport::Importing { messages: 0 }];
+        if media == crate::backup::BackupMedia::Copy {
+            steps.extend([copying(1, 0), copying(2, 0), copying(3, 1)]);
+        }
+        steps.extend([HistoryImport::Done {
+            chats: 0,
+            messages: 0,
+            skipped: 0,
+        }]);
+        if !self.backups.borrow_mut().insert(account.clone()) {
+            return Err(BackendError::not_allowed(
+                "a backup import is already running for this account",
+            ));
+        }
         for (n, progress) in (1_u32..).zip(steps) {
             self.schedule(
                 HISTORY_STEP * n,
-                Pending::Ready(Box::new(Update::BackupImport {
+                Pending::BackupStep {
                     account: account.clone(),
                     progress,
-                })),
+                },
             );
         }
         Ok(crate::backup::BackupFound {
             snapshot: crate::backup::DEMO_BACKUP_SNAPSHOT.to_owned(),
         })
+    }
+
+    async fn inspect_backup(
+        &self,
+        folder: &std::path::Path,
+    ) -> Result<crate::backup::BackupInspected, BackendError> {
+        if folder == std::path::Path::new(crate::backup::DEMO_BACKUP_PATH) {
+            Ok(crate::backup::demo_inspected())
+        } else {
+            Err(BackendError::not_found("no Signal backup in that folder"))
+        }
+    }
+
+    async fn cancel_backup_import(&self, account: &AccountId) -> Result<bool, BackendError> {
+        self.check_account(account)?;
+        Ok(self.backups.borrow_mut().remove(account))
     }
 
     async fn open_view_once(
@@ -1994,60 +2150,112 @@ impl Backend for FakeBackend {
         message: &MessageId,
         text: &str,
     ) -> Result<Message, BackendError> {
+        self.edit(account, chat, message, text, Vec::new())
+    }
+
+    async fn group_members(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<Vec<crate::chat::GroupMember>, BackendError> {
         self.check_account(account)?;
-        let now = self.now_ms();
-        let mut chats = self.chats.borrow_mut();
+        let chats = self.chats.borrow();
         let c = chats
-            .iter_mut()
+            .iter()
             .find(|c| &c.account == account && &c.summary.id == chat)
             .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
-        let last = c.messages.len().checked_sub(1);
-        let (index, m) = c
-            .messages
+        if c.summary.kind != ChatKind::Group {
+            return Err(BackendError::not_allowed("only groups have members"));
+        }
+        Ok(c.people
+            .iter()
+            .map(|name| crate::chat::GroupMember {
+                recipient: demo_person_chat(name),
+                name: (*name).to_owned(),
+            })
+            .collect())
+    }
+
+    async fn send_with_mentions(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<&MessageId>,
+        mentions: &[crate::chat::OutgoingMention],
+    ) -> Result<Message, BackendError> {
+        let people = Backend::group_members(self, account, chat).await?;
+        let mut shown = Vec::with_capacity(mentions.len());
+        for mention in mentions {
+            let person = people
+                .iter()
+                .find(|p| p.recipient == mention.recipient)
+                .ok_or_else(|| {
+                    BackendError::not_allowed(format!("{} isn't in this group", mention.recipient))
+                })?;
+            shown.push(Mention {
+                start: mention.start,
+                length: mention.length,
+                name: person.name.clone(),
+                is_me: false,
+                recipient: Some(mention.recipient.clone()),
+            });
+        }
+        let mut sent = match quote {
+            Some(quote) => Backend::send_reply(self, account, chat, text, quote).await?,
+            None => Backend::send_text(self, account, chat, text).await?,
+        };
+        sent.extras.mentions = shown;
+        let mut chats = self.chats.borrow_mut();
+        if let Some(c) = chats
             .iter_mut()
-            .enumerate()
-            .find(|(_, m)| &m.id == message)
-            .ok_or_else(|| BackendError::not_found(format!("no message {message} in {chat}")))?;
-        if !m.from_me {
-            return Err(BackendError::not_allowed(
-                "only our own messages can be edited",
-            ));
-        }
-        if matches!(
-            m.status,
-            Some(MessageStatus::Sending | MessageStatus::Failed)
-        ) {
-            return Err(BackendError::not_allowed(
-                "a message that wasn't sent can't be edited",
-            ));
-        }
-        if now.saturating_sub(m.sent_at_ms) > EDIT_WINDOW_MS {
-            return Err(BackendError::not_allowed(
-                "Signal allows edits only within 24 hours of sending",
-            ));
-        }
-        text.clone_into(&mut m.text);
-        m.extras.edited_at_ms = Some(now);
-        let edited = m.clone();
-        if Some(index) == last {
-            touch(&mut c.summary, &edited);
+            .find(|c| &c.account == account && &c.summary.id == chat)
+        {
+            if let Some(kept) = c.messages.iter_mut().find(|m| m.id == sent.id) {
+                kept.extras.mentions.clone_from(&sent.extras.mentions);
+            }
+            touch(&mut c.summary, &sent);
+            // The send pushed the row before the mentions were known: push it again,
+            // with their names in the preview.
+            let row = c.summary.clone();
+            drop(chats);
             self.schedule(
                 Duration::ZERO,
                 Pending::Ready(Box::new(Update::ChatUpdated {
                     account: account.clone(),
-                    chat: c.summary.clone(),
+                    chat: row,
                 })),
             );
         }
-        drop(chats);
-        self.schedule(
-            Duration::ZERO,
-            Pending::Ready(Box::new(Update::MessageUpdated {
-                account: account.clone(),
-                message: edited.clone(),
-            })),
-        );
-        Ok(edited)
+        Ok(sent)
+    }
+
+    async fn edit_with_mentions(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        text: &str,
+        mentions: &[crate::chat::OutgoingMention],
+    ) -> Result<Message, BackendError> {
+        let people = Backend::group_members(self, account, chat).await?;
+        let mut shown = Vec::with_capacity(mentions.len());
+        for mention in mentions {
+            let person = people
+                .iter()
+                .find(|p| p.recipient == mention.recipient)
+                .ok_or_else(|| {
+                    BackendError::not_allowed(format!("{} isn't in this group", mention.recipient))
+                })?;
+            shown.push(Mention {
+                start: mention.start,
+                length: mention.length,
+                name: person.name.clone(),
+                is_me: false,
+                recipient: Some(mention.recipient.clone()),
+            });
+        }
+        self.edit(account, chat, message, text, shown)
     }
 
     async fn retry_send(
@@ -2070,6 +2278,17 @@ impl Backend for FakeBackend {
         if m.extras.deleted {
             return Err(BackendError::not_allowed(
                 "a deleted message can't be sent again",
+            ));
+        }
+        if m.extras.edited_at_ms.is_some() {
+            return Err(BackendError::not_allowed(
+                "an edited message can't be sent again",
+            ));
+        }
+        // We keep no copy of view-once media once it's sent (#38).
+        if m.extras.view_once {
+            return Err(BackendError::not_allowed(
+                "view-once media can't be sent again",
             ));
         }
         // The demo's retries always get through.
@@ -2391,10 +2610,32 @@ const LIVE_LINES: &[&str] = &[
 const REACTION_EMOJI: &[&str] = &["❤️", "😂", "👍", "🔥"];
 const REPLY_LINES: &[&str] = &["Dale 👍", "jaja sí", "Ahí te contesto", "Buenísimo", "Ok!"];
 
+/// The demo's one-to-one chat id for a person: `chat-` and their name in plain lower-case
+/// letters ("Martín" is `chat-martin`), whether or not that chat exists.
+fn demo_person_chat(name: &str) -> ChatId {
+    let plain: String = name
+        .chars()
+        .map(|c| match c {
+            'á' | 'Á' => 'a',
+            'é' | 'É' => 'e',
+            'í' | 'Í' => 'i',
+            'ó' | 'Ó' => 'o',
+            'ú' | 'Ú' | 'ü' => 'u',
+            'ñ' | 'Ñ' => 'n',
+            other => other.to_ascii_lowercase(),
+        })
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    ChatId::new_unchecked(&format!("chat-{plain}"))
+}
+
 /// A demo chat's row after its messages changed: its newest message and time.
 fn refresh_row(chat: &mut FakeChat) {
     if let Some(last) = chat.messages.last() {
-        chat.summary.last_message_preview = Some(last.text.clone());
+        chat.summary.last_message_preview = Some(crate::chat::with_mention_names(
+            &last.text,
+            &last.extras.mentions,
+        ));
         chat.summary.last_activity_ms = last.sent_at_ms;
     } else {
         chat.summary.last_message_preview = None;
@@ -2667,6 +2908,8 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
             m.extras.reactions = vec![reaction("🍷", None, ago(199))];
         })
         .event(MessageKind::Call, "Martín started a group call", ago(120))
+        // Still running (#32): the live demo ends it soon after start.
+        .with(|m| m.extras.call_active = true)
         .say(Some("Ana"), "Yo llevo ensalada y postre", ago(30))
         .with(|m| m.extras.edited_at_ms = Some(ago(29)))
         .say(Some("Martín"), "", ago(27))
@@ -2679,6 +2922,7 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
                 length: 1,
                 name: "You".to_owned(),
                 is_me: true,
+                recipient: None,
             }];
         })
         .say(Some("Martín"), "La mía está rota 😬", ago(24))
@@ -3117,6 +3361,38 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.kind, crate::BackendErrorKind::NotFound, "{chat_id}");
         }
+    }
+
+    #[test]
+    fn the_demo_group_call_runs_until_it_ends() {
+        let rt = rt();
+        let fake = FakeBackend::demo_static();
+        let call = |fake: &FakeBackend| {
+            rt.block_on(fake.messages(&account(), &chat(DEMO_CALL_CHAT), None, 50))
+                .unwrap()
+                .messages
+                .into_iter()
+                .find(|m| m.extras.kind == MessageKind::Call)
+                .unwrap()
+        };
+        assert!(call(&fake).extras.call_active);
+        let updates = fake.fire(Pending::CallEnds {
+            chat: chat(DEMO_CALL_CHAT),
+        });
+        let [Update::MessageUpdated { message, .. }] = updates.as_slice() else {
+            panic!("one update: {updates:?}");
+        };
+        assert!(!message.extras.call_active);
+        assert!(message.extras.call_ended_at_ms.is_some());
+        assert!(message.text.starts_with("Group call, "), "{}", message.text);
+        assert_eq!(call(&fake).text, message.text);
+        assert!(
+            fake.fire(Pending::CallEnds {
+                chat: chat(DEMO_CALL_CHAT),
+            })
+            .is_empty(),
+            "it ends once"
+        );
     }
 
     #[test]

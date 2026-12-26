@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 
 mod consent;
 mod history;
+mod kept;
 mod read;
 mod receipts;
 mod schedule;
@@ -39,12 +40,13 @@ mod write;
 
 pub use consent::Consent;
 pub use history::PendingHistory;
+pub use kept::UnkeptAttachment;
 pub use read::{ChatLocalState, PREVIEW_MAX_CHARS, StoredAttachment};
 pub use search::{FoundMessage, SearchFrom};
 pub use telegram::{ChatMove, RemovedImport};
 pub use write::{
-    Batch, Change, Expired, NewAttachment, NewChat, NewExtras, NewMention, NewMessage, NewQuote,
-    PENDING_CHANGE_MAX_AGE_MS, RecipientId, Saved,
+    Batch, Change, Expired, GroupCallState, NewAttachment, NewChat, NewExtras, NewMention,
+    NewMessage, NewQuote, OpenGroupCall, PENDING_CHANGE_MAX_AGE_MS, RecipientId, Saved,
 };
 
 /// The app database's file name inside an account directory.
@@ -350,7 +352,7 @@ mod tests {
     async fn a_new_database_is_created_with_the_schema() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_new(&dir).await;
-        assert_eq!(db.schema_version().await.unwrap(), 20_261_225_180_000);
+        assert_eq!(db.schema_version().await.unwrap(), 20_261_225_200_000);
         sample(&db).await;
         db.close().await;
     }
@@ -372,7 +374,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(applied, 20);
+        assert_eq!(applied, 21);
         db.close().await;
     }
 

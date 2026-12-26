@@ -72,6 +72,7 @@ pub(super) fn start_backup_import(hub: &mut UiHub, key: String) -> bool {
         account,
         folder,
         recovery_key,
+        media: lunfa_core::backup::BackupMedia::Copy,
     });
     hub.backup_state = String::from("starting");
     hub.backup_problem.clear();

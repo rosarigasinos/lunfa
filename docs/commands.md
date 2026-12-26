@@ -27,6 +27,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `search` | `search_results` | Search messages and chat titles across accounts, offline, newest first. |
 | `send_text` | `message_sent` | Send a text message, optionally replying to one; progress follows as message_updated. |
 | `send_files` | `message_sent` | Send files as one message with an optional caption; the upload follows as message_updated. |
+| `list_group_members` | `group_members` | List a group's members, to pick whom to mention. |
 | `retry_send` | `send_retried` | Send our group message again to the members it missed. |
 | `edit_text` | `message_edited` | Edit one of our sent text messages (within 24 hours of sending). |
 | `react` | `reacted` | React to a message with an emoji, or take our reaction off. |
@@ -52,6 +53,8 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `close_video` | `video_closed` | Stop serving a video opened with open_video. |
 | `open_view_once` | `view_once_opened` | Open a view-once photo or video, once (base64); then it is gone. |
 | `import_backup` | `backup_import_started` | Import a Signal on-device backup folder into an account's history; progress follows as backup_import. |
+| `inspect_backup` | `backup_inspected` | Count a backup folder's photos and files and their size, before importing it. |
+| `cancel_backup_import` | `backup_import_cancelled` | Stop an account's backup import; what it saved stays. |
 | `stage_telegram_import` | `telegram_staged` | Read a Telegram Desktop export into staging and suggest a Signal chat for each of its chats. |
 | `get_telegram_staged` | `telegram_staged` | Show the account's staged Telegram import again. |
 | `set_telegram_match` | `telegram_match_set` | Choose where one staged Telegram chat goes: a Signal chat, a local chat, or nowhere. |
@@ -86,6 +89,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"search","request_id":1,"query":"asado","limit":20}
 {"type":"send_text","request_id":1,"account":"demo-1","chat":"chat-ana","text":"hola","quote":"chat-ana-0000"}
 {"type":"send_files","request_id":1,"account":"demo-1","chat":"chat-ana","files":["/home/ana/Pictures/asado.jpg"],"text":"el asado del sábado"}
+{"type":"list_group_members","request_id":1,"account":"demo-1","chat":"group-asado"}
 {"type":"retry_send","request_id":1,"account":"demo-1","chat":"group-asado","message":"group-asado-0003"}
 {"type":"edit_text","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0299","text":"hola de nuevo"}
 {"type":"react","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0000","emoji":"👍"}
@@ -110,7 +114,9 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"open_video","request_id":1,"account":"demo-1","chat":"chat-sofia","message":"chat-sofia-0006","attachment":"sofia-video"}
 {"type":"close_video","request_id":1,"url":"http://127.0.0.1:1/v/0"}
 {"type":"open_view_once","request_id":1,"account":"demo-1","chat":"chat-sofia","message":"chat-sofia-0005"}
-{"type":"import_backup","request_id":1,"account":"demo-1","folder":"/demo/SignalBackups","recovery_key":"0000000000000000000000000000000000000000000000000000000000000000"}
+{"type":"import_backup","request_id":1,"account":"demo-1","folder":"/demo/SignalBackups","recovery_key":"0000000000000000000000000000000000000000000000000000000000000000","media":"copy"}
+{"type":"inspect_backup","request_id":1,"folder":"/demo/SignalBackups"}
+{"type":"cancel_backup_import","request_id":1,"account":"demo-1"}
 {"type":"stage_telegram_import","request_id":1,"account":"demo-1","path":"demo:telegram"}
 {"type":"get_telegram_staged","request_id":1,"account":"demo-1"}
 {"type":"set_telegram_match","request_id":1,"account":"demo-1","batch":"tg-demo","chat":"9002","choice":{"to":"signal","chat":"chat-martin"}}

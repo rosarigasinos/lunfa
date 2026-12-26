@@ -147,7 +147,9 @@ enum Cmd {
     /// backup in a `SignalBackups` folder from Signal for Android, iOS or Desktop. Reads
     /// the account's recovery key (Settings > Chats > Backups on the phone) from stdin,
     /// never from the command line: pipe it in (`keepassxc-cli show -a password … |`), or
-    /// type it at the prompt. Waits until the import is done.
+    /// type it at the prompt. Waits until the import is done. Copies the backup's
+    /// photos and files into the account's encrypted database, which takes their size
+    /// on disk again, unless `--media-in-folder`.
     Import {
         /// The `SignalBackups` folder, or one `signal-backup-…` folder in it.
         #[arg(long, value_name = "FOLDER")]
@@ -155,6 +157,10 @@ enum Cmd {
         /// Into which account; needed only when several are linked.
         #[arg(long, value_parser = parse_account)]
         account: Option<AccountId>,
+        /// Leave photos and files in the backup folder and read them from there: they
+        /// stop loading if it moves or is deleted.
+        #[arg(long)]
+        media_in_folder: bool,
     },
     /// Read commands as JSON lines on stdin and print events as JSON lines on stdout.
     ///
@@ -227,8 +233,24 @@ fn main() -> Result<()> {
         } => video(
             &cli.opts, &mut out, chat, message, attachment, account, seconds,
         ),
-        Cmd::Import { backup, account } => {
-            import_backup(&cli.opts, &mut out, io::stdin().lock(), &backup, account)
+        Cmd::Import {
+            backup,
+            account,
+            media_in_folder,
+        } => {
+            let media = if media_in_folder {
+                lunfa_core::backup::BackupMedia::InFolder
+            } else {
+                lunfa_core::backup::BackupMedia::Copy
+            };
+            import_backup(
+                &cli.opts,
+                &mut out,
+                io::stdin().lock(),
+                &backup,
+                account,
+                media,
+            )
         }
         Cmd::Session => session(&cli.opts, io::stdin().lock(), &mut out),
     }
@@ -651,6 +673,7 @@ fn send(
             chat,
             text,
             quote,
+            mentions: Vec::new(),
         }
     } else {
         // The core wants absolute paths: it may run with another working directory.
@@ -778,6 +801,7 @@ fn import_backup(
     mut input: impl io::BufRead,
     folder: &std::path::Path,
     account: Option<AccountId>,
+    media: lunfa_core::backup::BackupMedia,
 ) -> Result<()> {
     use lunfa_core::backup::RecoveryKey;
     use lunfa_core::{ErrorCode, HistoryImport};
@@ -813,6 +837,7 @@ fn import_backup(
         account: account.clone(),
         folder,
         recovery_key: key,
+        media,
     };
     match client.request(command, |_| Ok(()))? {
         Event::BackupImportStarted { snapshot, .. } => {
@@ -840,6 +865,17 @@ fn import_backup(
         {
             match progress {
                 HistoryImport::Done { .. } | HistoryImport::Failed { .. } => break progress,
+                HistoryImport::CopyingMedia {
+                    copied_files,
+                    left_files,
+                    total_files,
+                    ..
+                } if copied_files.saturating_add(left_files) == total_files => {
+                    writeln!(
+                        out,
+                        "copied: {copied_files} photos and files ({left_files} left in the backup folder)"
+                    )?;
+                }
                 _ => {}
             }
         }

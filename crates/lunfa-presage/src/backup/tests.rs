@@ -67,7 +67,14 @@ fn backups(root: &Path) -> PathBuf {
 async fn run_to_end(found: Found, db: &AppDb) -> Vec<HistoryImport> {
     let (updates, mut rx) = mpsc::channel(16);
     let account = AccountId::try_from("acc-1").unwrap();
-    run(found, me(), db.clone(), Progress { updates, account }).await;
+    run(
+        found,
+        me(),
+        db.clone(),
+        Progress { updates, account },
+        std::sync::Arc::default(),
+    )
+    .await;
     let mut seen = Vec::new();
     while let Ok(update) = rx.try_recv() {
         let Update::BackupImport { progress, .. } = update else {
@@ -91,7 +98,9 @@ async fn the_newest_backup_is_imported_like_link_and_sync_history() {
         root.path().to_path_buf(),
         folder.join(NEWEST),
     ] {
-        let found = find(&from, &recovery_key(KEY), &me()).await.unwrap();
+        let found = find(&from, &recovery_key(KEY), &me(), BackupMedia::InFolder)
+            .await
+            .unwrap();
         assert_eq!(found.found.snapshot, NEWEST, "from {}", from.display());
     }
     // As people type it: in groups, in capitals.
@@ -102,7 +111,9 @@ async fn the_newest_backup_is_imported_like_link_and_sync_history() {
         .map(|c| std::str::from_utf8(c).unwrap())
         .collect::<Vec<_>>()
         .join(" ");
-    let found = find(&folder, &recovery_key(&typed), &me()).await.unwrap();
+    let found = find(&folder, &recovery_key(&typed), &me(), BackupMedia::InFolder)
+        .await
+        .unwrap();
     let seen = run_to_end(found, &db).await;
     let [
         HistoryImport::Importing { messages: 0 },
@@ -119,7 +130,9 @@ async fn the_newest_backup_is_imported_like_link_and_sync_history() {
 
     // Again: merges, never duplicates.
     let before = db.chats().await.unwrap();
-    let found = find(&folder, &recovery_key(KEY), &me()).await.unwrap();
+    let found = find(&folder, &recovery_key(KEY), &me(), BackupMedia::InFolder)
+        .await
+        .unwrap();
     let again = run_to_end(found, &db).await;
     assert!(
         matches!(again.last(), Some(HistoryImport::Done { .. })),
@@ -134,13 +147,20 @@ async fn the_wrong_key_or_account_is_refused_before_reading() {
     let root = tempfile::tempdir().unwrap();
     let folder = backups(root.path());
     let other_key = recovery_key(&KEY.replace('a', "b"));
-    let err = find(&folder, &other_key, &me()).await.unwrap_err();
+    let err = find(&folder, &other_key, &me(), BackupMedia::InFolder)
+        .await
+        .unwrap_err();
     assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
     assert!(!err.message.contains("abcd"));
     let someone_else = Aci::from_uuid_bytes([42; 16]);
-    let err = find(&folder, &recovery_key(KEY), &someone_else)
-        .await
-        .unwrap_err();
+    let err = find(
+        &folder,
+        &recovery_key(KEY),
+        &someone_else,
+        BackupMedia::Copy,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
 }
 
@@ -148,7 +168,9 @@ async fn the_wrong_key_or_account_is_refused_before_reading() {
 async fn a_folder_without_a_backup_is_not_found() {
     let root = tempfile::tempdir().unwrap();
     for folder in [root.path().to_path_buf(), root.path().join("missing")] {
-        let err = find(&folder, &recovery_key(KEY), &me()).await.unwrap_err();
+        let err = find(&folder, &recovery_key(KEY), &me(), BackupMedia::InFolder)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound, "{err}");
     }
 }
@@ -164,7 +186,9 @@ async fn a_tampered_backup_fails_and_saves_nothing() {
     std::fs::write(&main, bytes).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir).await;
-    let found = find(&folder, &recovery_key(KEY), &me()).await.unwrap();
+    let found = find(&folder, &recovery_key(KEY), &me(), BackupMedia::InFolder)
+        .await
+        .unwrap();
     let seen = run_to_end(found, &db).await;
     assert_eq!(
         seen.last(),
@@ -219,15 +243,19 @@ fn backup_with_photo(root: &Path, in_files: bool) -> (PathBuf, Vec<u8>) {
 
     let folder = root.join(BACKUPS_FOLDER);
     write_backup(&folder, NEWEST, &recovery_key(KEY), &me(), archive(&frames));
+    let mut name_hash = sha2::Sha256::new();
+    name_hash.update(&hash);
+    name_hash.update(local_key);
+    let name: String = name_hash
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    // The backup's files list names it: a length-prefixed FilesFrame { mediaName }.
+    let mut list = vec![66, 0x0a, 64];
+    list.extend_from_slice(name.as_bytes());
+    std::fs::write(folder.join(NEWEST).join("files"), list).unwrap();
     if in_files {
-        let mut name_hash = sha2::Sha256::new();
-        name_hash.update(&hash);
-        name_hash.update(local_key);
-        let name: String = name_hash
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
         let dir = folder.join("files").join(name.get(..2).unwrap());
         std::fs::create_dir_all(&dir).unwrap();
         let mut encrypted = photo.clone();
@@ -262,7 +290,9 @@ async fn photos_in_the_backup_load_from_its_media_folder_in_memory() {
     let (folder, photo) = backup_with_photo(root.path(), true);
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir).await;
-    let found = find(&folder, &recovery_key(KEY), &me()).await.unwrap();
+    let found = find(&folder, &recovery_key(KEY), &me(), BackupMedia::InFolder)
+        .await
+        .unwrap();
     run_to_end(found, &db).await;
     let (pointer, size) = imported_photo(&db).await;
     let pointer = pointer.expect("the backup's copy is kept");
@@ -320,10 +350,97 @@ async fn a_photo_the_backup_left_out_stays_a_description() {
     let (folder, _) = backup_with_photo(root.path(), false);
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir).await;
-    let found = find(&folder, &recovery_key(KEY), &me()).await.unwrap();
+    let found = find(&folder, &recovery_key(KEY), &me(), BackupMedia::InFolder)
+        .await
+        .unwrap();
     run_to_end(found, &db).await;
     let (pointer, size) = imported_photo(&db).await;
     assert!(pointer.is_none(), "nothing to load it from");
     assert_eq!(size, 5000);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_backup_is_inspected_without_its_key() {
+    let root = tempfile::tempdir().unwrap();
+    let (folder, _) = backup_with_photo(root.path(), true);
+    let inspected = inspect(&folder).await.unwrap();
+    assert_eq!(inspected.snapshot, NEWEST);
+    assert_eq!(inspected.media_files, 1);
+    assert!(inspected.media_bytes >= 5000, "{}", inspected.media_bytes);
+    assert_eq!(inspected.missing_files, 0);
+
+    let root = tempfile::tempdir().unwrap();
+    let (folder, _) = backup_with_photo(root.path(), false);
+    let inspected = inspect(&folder).await.unwrap();
+    assert_eq!((inspected.media_files, inspected.missing_files), (0, 1));
+
+    let empty = tempfile::tempdir().unwrap();
+    let err = inspect(empty.path()).await.unwrap_err();
+    assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound);
+}
+
+#[tokio::test]
+async fn copied_photos_load_after_the_backup_folder_is_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let (folder, photo) = backup_with_photo(root.path(), true);
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let found = find(&folder, &recovery_key(KEY), &me(), BackupMedia::Copy)
+        .await
+        .unwrap();
+    let states = run_to_end(found, &db).await;
+    assert!(
+        states.contains(&HistoryImport::CopyingMedia {
+            copied_files: 1,
+            left_files: 0,
+            total_files: 1,
+            copied_bytes: 5000,
+            total_bytes: 5000,
+        }),
+        "{states:?}"
+    );
+    assert!(matches!(states.last(), Some(HistoryImport::Done { .. })));
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    let chats = db.chats().await.unwrap();
+    let ana = chats.iter().find(|c| c.title == "Ana").unwrap();
+    let page = db.messages(&ana.id, None, 10).await.unwrap();
+    let message = page.messages.first().unwrap();
+    let attachment = message.attachments.first().unwrap();
+    assert_eq!(attachment.state, lunfa_core::AttachmentState::Ready);
+    let kept = db
+        .attachment_data(&message.id, &attachment.id)
+        .await
+        .unwrap();
+    assert_eq!(kept, Some(photo));
+
+    // Nothing is left to copy: importing again copies nothing more.
+    assert!(
+        db.unkept_attachments(None, 10)
+            .await
+            .unwrap()
+            .iter()
+            .all(|a| a.message != message.id)
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn in_folder_copies_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let (folder, _) = backup_with_photo(root.path(), true);
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir).await;
+    let found = find(&folder, &recovery_key(KEY), &me(), BackupMedia::InFolder)
+        .await
+        .unwrap();
+    let states = run_to_end(found, &db).await;
+    assert!(
+        !states
+            .iter()
+            .any(|s| matches!(s, HistoryImport::CopyingMedia { .. }))
+    );
+    assert_eq!(db.unkept_attachments(None, 10).await.unwrap().len(), 1);
     db.close().await;
 }

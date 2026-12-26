@@ -2685,7 +2685,7 @@ dependencies = [
 [[package]]
 name = "libsignal-service"
 version = "0.1.0"
-source = "git+https://github.com/rosarigasinos/libsignal-service-rs?rev=eb0933e16eca93f44ff725c543725e2b73e1573a#eb0933e16eca93f44ff725c543725e2b73e1573a"
+source = "git+https://github.com/rosarigasinos/libsignal-service-rs?rev=289f5725a8b3da3a2754327bb20a281055e41766#289f5725a8b3da3a2754327bb20a281055e41766"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2855,6 +2855,7 @@ name = "lunfa-presage"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "base64 0.22.1",
  "cbc",
  "flate2",
  "futures",
@@ -3689,7 +3690,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 [[package]]
 name = "presage"
 version = "0.8.0-dev"
-source = "git+https://github.com/rosarigasinos/presage?rev=d30db42489b8a9ee2fe857460b3a1236a470c844#d30db42489b8a9ee2fe857460b3a1236a470c844"
+source = "git+https://github.com/rosarigasinos/presage?rev=cbc3a1e5484abef7ff3b4181f8beb690cd7cf2a8#cbc3a1e5484abef7ff3b4181f8beb690cd7cf2a8"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3716,7 +3717,7 @@ dependencies = [
 [[package]]
 name = "presage-store-sqlite"
 version = "0.8.0-dev"
-source = "git+https://github.com/rosarigasinos/presage?rev=d30db42489b8a9ee2fe857460b3a1236a470c844#d30db42489b8a9ee2fe857460b3a1236a470c844"
+source = "git+https://github.com/rosarigasinos/presage?rev=cbc3a1e5484abef7ff3b4181f8beb690cd7cf2a8#cbc3a1e5484abef7ff3b4181f8beb690cd7cf2a8"
 dependencies = [
  "async-trait",
  "bytes",

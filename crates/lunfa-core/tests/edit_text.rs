@@ -37,6 +37,7 @@ fn edit(chat: &ChatId, message: &MessageId, text: &str) -> Command {
         chat: chat.clone(),
         message: message.clone(),
         text: text.to_owned(),
+        mentions: Vec::new(),
     }
 }
 
@@ -127,6 +128,7 @@ fn editing_the_last_message_updates_the_chat_preview() {
             chat: ChatId::try_from(lunfa_core::DEMO_EXAMPLE_CHAT).unwrap(),
             text: "primera versión".into(),
             quote: None,
+            mentions: Vec::new(),
         },
     );
     let Event::MessageSent { message, .. } = sent else {
