@@ -44,6 +44,7 @@
 mod accounts;
 mod archive;
 mod attachments;
+mod backup;
 mod changes;
 mod convert;
 mod expire;
@@ -68,6 +69,7 @@ mod timeline;
 mod timers;
 mod transfer;
 mod typing;
+mod video_stream;
 mod view_once;
 
 pub use accounts::{ACCOUNT_SLOT, MAX_ACCOUNTS, STORE_FILE};
@@ -164,6 +166,9 @@ pub struct PresageBackend {
     sides: RefCell<HashMap<AccountId, mpsc::Receiver<mirror::Side>>>,
     /// Attachments already fetched this run, decrypted, in memory only.
     attachment_cache: RefCell<attachments::Cache>,
+    /// Backup imports (#45), one per account at most; stopped if the backend goes away
+    /// first.
+    backup_imports: RefCell<HashMap<AccountId, Transfer>>,
 }
 
 impl PresageBackend {
@@ -193,6 +198,7 @@ impl PresageBackend {
             mirrors: RefCell::new(HashMap::new()),
             sides: RefCell::new(HashMap::new()),
             attachment_cache: RefCell::new(attachments::Cache::default()),
+            backup_imports: RefCell::new(HashMap::new()),
         }
     }
 
@@ -470,8 +476,27 @@ impl Backend for PresageBackend {
         Box::pin(self.video_bytes(account, chat, message, attachment)).await
     }
 
+    async fn stream_video(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<Option<lunfa_core::StreamedVideo>, BackendError> {
+        Box::pin(self.video_stream(account, chat, message, attachment)).await
+    }
+
     async fn forget_messages(&self, account: &AccountId, messages: &[(ChatId, MessageId)]) {
         Box::pin(self.forget_expired(account, messages)).await;
+    }
+
+    async fn import_backup(
+        &self,
+        account: &AccountId,
+        folder: &std::path::Path,
+        key: &lunfa_core::backup::RecoveryKey,
+    ) -> Result<lunfa_core::backup::BackupFound, BackendError> {
+        Box::pin(self.start_backup_import(account, folder, key)).await
     }
 
     async fn connection_state(&self, account: &AccountId) -> Result<ConnectionState, BackendError> {
@@ -514,6 +539,7 @@ impl Backend for PresageBackend {
             // message is already gone from it, and upload progress is only shown).
             Update::ConnectionState { .. }
             | Update::HistoryImport { .. }
+            | Update::BackupImport { .. }
             | Update::AccountUpdated { .. }
             | Update::MessageRemoved { .. }
             | Update::ChatRemoved { .. }

@@ -3,6 +3,7 @@ AccountRail 1.0 AccountRail.qml
 AttachmentAlbum 1.0 AttachmentAlbum.qml
 AttachmentRow 1.0 AttachmentRow.qml
 Avatar 1.0 Avatar.qml
+BackupImportDialog 1.0 BackupImportDialog.qml
 Badge 1.0 Badge.qml
 ChatDelegate 1.0 ChatDelegate.qml
 ChatListPane 1.0 ChatListPane.qml

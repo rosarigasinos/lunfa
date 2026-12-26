@@ -51,6 +51,13 @@ pub(crate) struct StoredPointer {
     /// A SHA-256 of the plaintext, when the archive gave that instead of a digest.
     #[prost(bytes = "vec", optional, tag = "2")]
     pub(crate) plaintext_hash: Option<Vec<u8>>,
+    /// From an on-device backup (#45): the encrypted file in the backup's media folder,
+    /// read first while it is there. Never decrypted to disk.
+    #[prost(string, optional, tag = "3")]
+    pub(crate) local_file: Option<String>,
+    /// That file's key (AES-256 then HMAC-SHA256, as an attachment's).
+    #[prost(bytes = "vec", optional, tag = "4")]
+    pub(crate) local_key: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for StoredPointer {
@@ -183,6 +190,103 @@ impl PresageBackend {
             Limit::Video,
         )
         .await
+    }
+
+    /// A video that plays while it downloads ([`lunfa_core::Backend::stream_video`],
+    /// #238): only when its pointer has the sender's incremental MAC, and it isn't in
+    /// memory or the app database already (then the whole of it is quicker). The
+    /// download runs beside the command loop and fills the feed with checked bytes
+    /// ([`crate::video_stream`]).
+    pub(crate) async fn video_stream(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        message: &MessageId,
+        attachment: &AttachmentId,
+    ) -> Result<Option<lunfa_core::StreamedVideo>, BackendError> {
+        if slot_number(account).is_none() {
+            return Err(BackendError::not_found(format!("no account {account}")));
+        }
+        let db = self.app_db_watch(account).borrow().clone();
+        let Some(db) = db else {
+            return Ok(None);
+        };
+        if db.is_view_once(message).await.map_err(read_failed)? {
+            return Err(BackendError::not_allowed(
+                "view-once media opens only with open_view_once",
+            ));
+        }
+        let Some(stored) = db
+            .attachment(chat, message, attachment)
+            .await
+            .map_err(read_failed)?
+        else {
+            return Ok(None);
+        };
+        let summary = &stored.summary;
+        if !summary.content_type.starts_with("video/") || summary.size_bytes > VIDEO_MAX_BYTES {
+            // load_video says why.
+            return Ok(None);
+        }
+        let key = (account.clone(), message.clone(), attachment.clone());
+        if self.attachment_cache.borrow_mut().get(&key).is_some()
+            || db
+                .attachment_data(message, attachment)
+                .await
+                .map_err(read_failed)?
+                .is_some()
+        {
+            return Ok(None);
+        }
+        let Some(stored_pointer) = stored
+            .pointer
+            .as_deref()
+            .and_then(|bytes| StoredPointer::decode(bytes).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(pointer) = stored_pointer.pointer.clone() else {
+            return Ok(None);
+        };
+        let (Some(macs), Some(chunk)) = (pointer.incremental_mac.as_deref(), pointer.chunk_size)
+        else {
+            return Ok(None);
+        };
+        let Ok(key) = <[u8; 64]>::try_from(pointer.key.as_deref().unwrap_or_default()) else {
+            return Ok(None);
+        };
+        let Ok(size) = usize::try_from(summary.size_bytes) else {
+            return Ok(None);
+        };
+        let Ok(opener) = crate::video_stream::Opener::new(
+            &key,
+            size,
+            usize::try_from(chunk).unwrap_or(0),
+            macs,
+            pointer.digest.as_deref(),
+            stored_pointer.plaintext_hash.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+        let servers = self
+            .linked(account)
+            .await?
+            .manager
+            .registration_data()
+            .signal_servers;
+        let push = PushService::new(servers, None, crate::transfer::USER_AGENT);
+        let feed = lunfa_core::media_server::VideoFeed::new(size);
+        tokio::task::spawn_local(stream_into(
+            push,
+            pointer,
+            opener,
+            std::sync::Arc::clone(&feed),
+        ));
+        tracing::info!(%account, %attachment, "streaming a video");
+        Ok(Some(lunfa_core::StreamedVideo {
+            content_type: summary.content_type.clone(),
+            feed,
+        }))
     }
 
     /// [`Self::attachment_bytes`] under `limit`.
@@ -330,12 +434,34 @@ impl PresageBackend {
             .pointer
             .as_deref()
             .and_then(|bytes| StoredPointer::decode(bytes).ok())
-            .filter(|p| p.pointer.is_some());
+            .filter(|p| p.pointer.is_some() || p.local_file.is_some());
         let Some(pointer) = pointer else {
             return Err(BackendError::not_found(format!(
                 "{attachment} can't be downloaded: Signal never gave this device a copy"
             )));
         };
+        // An on-device backup's copy first: no network, and older media than the CDN
+        // keeps. If it is gone (the backup was moved), the CDN copy, if any.
+        let local = match read_local(&pointer, stored.summary.size_bytes, max).await {
+            Some(Ok(bytes)) => Some(Ok(bytes)),
+            Some(Err(err)) if pointer.pointer.is_none() => Some(Err(err)),
+            Some(Err(err)) => {
+                tracing::info!(error = %err, "the backup's copy can't be read: trying the CDN");
+                None
+            }
+            None => None,
+        };
+        if let Some(outcome) = local {
+            let state = match &outcome {
+                Ok(_) => AttachmentState::Ready,
+                Err(_) => AttachmentState::Failed,
+            };
+            if stored.summary.state != state {
+                self.record_state(account, db, message, attachment, state)
+                    .await;
+            }
+            return outcome.map(Rc::from);
+        }
         let servers = self
             .linked(account)
             .await?
@@ -392,6 +518,69 @@ impl PresageBackend {
     }
 }
 
+/// Reads an on-device backup's copy of an attachment, checks it against its plaintext
+/// hash and decrypts it, in memory; `None` when the pointer has no such copy.
+pub(crate) async fn read_local(
+    stored: &StoredPointer,
+    size: u64,
+    max: u64,
+) -> Option<Result<Vec<u8>, BackendError>> {
+    let path = stored.local_file.clone()?;
+    Some(read_local_file(path, stored, size, max).await)
+}
+
+async fn read_local_file(
+    path: String,
+    stored: &StoredPointer,
+    size: u64,
+    max: u64,
+) -> Result<Vec<u8>, BackendError> {
+    use tokio::io::AsyncReadExt as _;
+    let key: [u8; 64] = stored
+        .local_key
+        .as_deref()
+        .and_then(|k| k.try_into().ok())
+        .ok_or_else(|| BackendError::new("the backup's copy has no key"))?;
+    let Some(hash) = stored.plaintext_hash.clone() else {
+        return Err(BackendError::new(
+            "the backup's copy has no hash to check it against",
+        ));
+    };
+    let gone = |_| {
+        BackendError::not_found("the backup's copy of this file is gone (was the backup moved?)")
+    };
+    // As for a download: padding, an IV, a block and a MAC on top, nothing much more.
+    let limit = size.min(max).saturating_add(size / 8).saturating_add(4096);
+    // Checked before opening: opening a FIFO (or a device) would block until a writer
+    // came. A symlink to a regular file is harmless: the key and hash still decide.
+    let meta = tokio::fs::metadata(&path).await.map_err(gone)?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(BackendError::new(
+            "the backup's copy is larger than it should be, or not a file",
+        ));
+    }
+    let file = tokio::fs::File::open(&path).await.map_err(gone)?;
+    let meta = file.metadata().await.map_err(gone)?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(BackendError::new(
+            "the backup's copy is larger than it should be",
+        ));
+    }
+    let mut ciphertext = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut ciphertext)
+        .await
+        .map_err(gone)?;
+    if u64::try_from(ciphertext.len()).map_or(true, |len| len > limit) {
+        return Err(BackendError::new(
+            "the backup's copy is larger than it should be",
+        ));
+    }
+    tokio::task::spawn_blocking(move || open(key, ciphertext, size, None, Some(&hash)))
+        .await
+        .map_err(|_| BackendError::new("decrypting the attachment stopped"))?
+}
+
 /// Which bytes a load may answer.
 #[derive(Debug, Clone, Copy)]
 enum Limit {
@@ -399,6 +588,51 @@ enum Limit {
     Attachment,
     /// A video, up to [`VIDEO_MAX_BYTES`].
     Video,
+}
+
+/// Downloads a video for [`PresageBackend::video_stream`], handing each checked piece
+/// to `feed`; a failed check or download fails it.
+async fn stream_into(
+    mut push: PushService,
+    pointer: AttachmentPointer,
+    mut opener: crate::video_stream::Opener,
+    feed: std::sync::Arc<lunfa_core::media_server::VideoFeed>,
+) {
+    let fail = |why: &dyn std::fmt::Display| {
+        tracing::warn!(reason = %why, "a streamed video stopped");
+        feed.fail();
+    };
+    let mut download = match push.get_attachment(&pointer).await {
+        Ok(download) => download,
+        Err(err) => return fail(&format!("the download did not start: {err}")),
+    };
+    let mut piece = vec![0_u8; 64 * 1024];
+    loop {
+        let n = match download.stream.read(&mut piece).await {
+            Ok(n) => n,
+            Err(err) => return fail(&format!("the download failed: {err}")),
+        };
+        if n == 0 {
+            break;
+        }
+        match opener.update(piece.get(..n).unwrap_or_default()) {
+            Ok(plain) => {
+                if !feed.push(&plain) {
+                    tracing::debug!("a streamed video was closed before it finished");
+                    return;
+                }
+            }
+            Err(err) => return fail(&err),
+        }
+    }
+    match opener.finish() {
+        Ok(rest) => {
+            feed.push(&rest);
+            feed.finish();
+            tracing::info!("a streamed video is in");
+        }
+        Err(err) => fail(&err),
+    }
 }
 
 /// Downloads the encrypted file, checks it against the pointer's digest or plaintext
@@ -652,6 +886,8 @@ mod tests {
                 ..AttachmentPointer::default()
             }),
             plaintext_hash: Some(vec![1; 32]),
+            local_file: Some("/backups/files/ab/abcd".to_owned()),
+            local_key: Some(vec![8; 64]),
         };
         let back = StoredPointer::decode(stored.to_bytes().as_slice()).unwrap();
         assert_eq!(back, stored);

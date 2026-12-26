@@ -51,6 +51,18 @@ Item {
         // to the newest message from someone else and react to it, and fail unless the
         // menu opened, the reply bar shows and our reaction is drawn (#36).
         "compose": (arg) => composeCheck.start(),
+        // `--screenshot-backup`: import the demo's made-up Signal backup, and fail unless
+        // it finishes (#45).
+        "backup": (arg) => {
+            run.grabbed = run.appWindow.contentItem.parent.parent
+            run.appWindow.openBackupImport()
+            run.appWindow.hub.chooseBackupFolder("demo:backup")
+            if (!run.appWindow.hub.startBackupImport("0".repeat(64))) {
+                console.error("the backup import did not start")
+                Qt.exit(1)
+            }
+            backupCheck.start()
+        },
         // `--screenshot-find`: find in the open chat, step to the second hit, and fail
         // unless the bar counts it (#42).
         "find": (arg) => {
@@ -121,6 +133,22 @@ Item {
         }
     }
 
+    Timer {
+        id: backupCheck
+        property int tries: 0
+        interval: 100
+        repeat: true
+        onTriggered: {
+            if (run.appWindow.hub.backupState === "done") {
+                stop()
+                Qt.callLater(run.takeScreenshot)
+            } else if (++tries > 50) {
+                stop()
+                console.error("the backup import did not finish: " + run.appWindow.hub.backupProblem)
+                Qt.exit(1)
+            }
+        }
+    }
     Timer {
         id: findCheck
         property int tries: 0

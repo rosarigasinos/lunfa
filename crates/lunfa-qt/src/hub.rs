@@ -133,6 +133,8 @@ enum Pending {
     TelegramStage,
     /// The staged Telegram import, to show it again.
     TelegramGet,
+    /// Starting a Signal backup import (#45).
+    BackupImport,
     /// Where one staged Telegram chat goes.
     TelegramMatch,
     /// Dropping the staged Telegram import.
@@ -167,6 +169,7 @@ macro_rules! update {
 // and the helpers live in plain `impl UiHub` blocks next to them.
 mod accounts;
 mod attachments;
+mod backup;
 mod chats;
 mod events;
 mod files;
@@ -361,6 +364,16 @@ pub(crate) struct UiHub {
     editing_text: String,
     chat_scheduled: String,
     telegram: telegram::Telegram,
+    /// The Signal backup import screen (#45).
+    backup: backup::Backup,
+    /// "" (pick a folder and type the key), "starting", "importing", "done", "failed".
+    backup_state: String,
+    /// The folder picked, as a path.
+    backup_folder: String,
+    /// What the import is doing, or its result.
+    backup_progress: String,
+    /// Why it can't go on, for the screen.
+    backup_problem: String,
     telegram_state: String,
     telegram_progress: f64,
     telegram_problem: String,
@@ -404,6 +417,8 @@ pub(crate) struct UiHub {
     video_open: bool,
     video_source: String,
     video_problem: String,
+    /// How much of the video has arrived, 0..1 (1 unless it streams, #238).
+    video_arrived: f64,
     /// Our messages whose files are uploading (#35): how far, 0..1, by message.
     uploads: uploads::Uploads,
     upload_progress: String,
@@ -591,6 +606,11 @@ impl UiHub {
             editing_text: String::new(),
             chat_scheduled: String::from("[]"),
             telegram: telegram::Telegram::default(),
+            backup: backup::Backup::default(),
+            backup_state: String::new(),
+            backup_folder: String::new(),
+            backup_progress: String::new(),
+            backup_problem: String::new(),
             telegram_state: String::new(),
             telegram_progress: -1.0,
             telegram_problem: String::new(),
@@ -627,6 +647,7 @@ impl UiHub {
             video_open: false,
             video_source: String::new(),
             video_problem: String::new(),
+            video_arrived: 1.0,
             uploads: uploads::Uploads::default(),
             upload_progress: String::from("{}"),
             viewer_source: String::new(),
@@ -906,6 +927,26 @@ impl UiHub {
         Notify = telegram_changed
     );
     qproperty!(
+        "backupState",
+        Member = backup_state,
+        Notify = backup_changed
+    );
+    qproperty!(
+        "backupFolder",
+        Member = backup_folder,
+        Notify = backup_changed
+    );
+    qproperty!(
+        "backupProgress",
+        Member = backup_progress,
+        Notify = backup_changed
+    );
+    qproperty!(
+        "backupProblem",
+        Member = backup_problem,
+        Notify = backup_changed
+    );
+    qproperty!(
         "telegramChats",
         Member = telegram_chats,
         Notify = telegram_changed
@@ -1102,6 +1143,12 @@ impl UiHub {
     // (hub/video.rs), the problem a sentence to show instead.
     qproperty!("videoOpen", Member = video_open, Notify = video_changed);
     qproperty!("videoSource", Member = video_source, Notify = video_changed);
+    // How much of a streaming video has arrived, 0..1 (#238): the seek bar's lighter fill.
+    qproperty!(
+        "videoArrived",
+        Member = video_arrived,
+        Notify = video_changed
+    );
     qproperty!(
         "videoProblem",
         Member = video_problem,
@@ -1242,6 +1289,8 @@ impl UiHub {
     fn chat_scheduled_changed(&mut self);
     #[qsignal]
     fn telegram_changed(&mut self);
+    #[qsignal]
+    fn backup_changed(&mut self);
     #[qsignal]
     fn telegram_imports_changed(&mut self);
     #[qsignal]
@@ -1578,6 +1627,30 @@ impl UiHub {
     #[qslot]
     fn schedule_options(&mut self) -> String {
         schedule::schedule_options(self)
+    }
+
+    /// Opens the Signal backup import screen (#45).
+    #[qslot]
+    fn open_backup(&mut self) {
+        backup::open_backup(self);
+    }
+
+    /// The backup folder picker chose `folder` (a `file:` URL).
+    #[qslot]
+    fn choose_backup_folder(&mut self, folder: String) {
+        backup::choose_backup_folder(self, &folder);
+    }
+
+    /// Imports the picked backup with recovery key `key`. Returns whether it started.
+    #[qslot]
+    fn start_backup_import(&mut self, key: String) -> bool {
+        backup::start_backup_import(self, key)
+    }
+
+    /// Closes the backup import screen; a running import goes on.
+    #[qslot]
+    fn close_backup(&mut self) {
+        backup::close_backup(self);
     }
 
     /// Opens the Telegram import screen: the staged import, or a folder to pick.

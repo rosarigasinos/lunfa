@@ -31,7 +31,7 @@ async fn an_edited_message_keeps_its_first_time_and_shows_its_newest_text() {
         reply("dale", &[], Some(1000), 2, "a las 20", 0),
     )
     .write(&mut f);
-    let report = import(&*archive(&f), me(), &db).await.unwrap();
+    let report = import(&*archive(&f), me(), &db, None).await.unwrap();
     assert_eq!((report.messages_inserted, report.edited), (2, 1));
 
     let id = convert::message_id(1000, &ana_sid).unwrap();
@@ -66,14 +66,14 @@ async fn a_message_seen_live_before_its_edit_gets_the_edit_from_history() {
     recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
     chat(&mut f, 10, 2);
     Item::incoming(10, 2, 1000, standard("a las 20", &[], &[])).write(&mut f);
-    import(&*archive(&f), me(), &db).await.unwrap();
+    import(&*archive(&f), me(), &db, None).await.unwrap();
 
     let mut f = Vec::new();
     recipient(&mut f, 1, 5, &[]);
     recipient(&mut f, 2, 2, &contact(ANA, "Ana"));
     chat(&mut f, 10, 2);
     edited_by_ana(&mut f);
-    let again = import(&*archive(&f), me(), &db).await.unwrap();
+    let again = import(&*archive(&f), me(), &db, None).await.unwrap();
     assert_eq!((again.messages_merged, again.edited), (1, 1));
 
     let message = db
