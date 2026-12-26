@@ -128,6 +128,9 @@ How imports work:
   - Every backup is checked with libsignal's backup validator before it's kept, so the
     official apps can restore it.
   - Like Signal, leave out disappearing messages with timers of 24 hours or less.
+  - The account's recovery key opens them; the phone's media root key goes in (asked
+    for with a Keys sync). A restore replaces the phone's history: say so first.
+    Details: `research/backup-creation.md`.
 
 **Telegram history (#81)** has its own importer, from Telegram Desktop's JSON export.
 It is staged first (encrypted, in the app database) and lands in no chat until the user
