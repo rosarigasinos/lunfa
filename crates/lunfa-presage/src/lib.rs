@@ -169,7 +169,7 @@ pub struct PresageBackend {
     attachment_cache: RefCell<attachments::Cache>,
     /// Backup imports (#45), one per account at most; stopped if the backend goes away
     /// first.
-    backup_imports: RefCell<HashMap<AccountId, Transfer>>,
+    backup_imports: RefCell<HashMap<AccountId, tasks::BackupTask>>,
 }
 
 impl PresageBackend {
@@ -542,8 +542,20 @@ impl Backend for PresageBackend {
         account: &AccountId,
         folder: &std::path::Path,
         key: &lunfa_core::backup::RecoveryKey,
+        media: lunfa_core::backup::BackupMedia,
     ) -> Result<lunfa_core::backup::BackupFound, BackendError> {
-        Box::pin(self.start_backup_import(account, folder, key)).await
+        Box::pin(self.start_backup_import(account, folder, key, media)).await
+    }
+
+    async fn inspect_backup(
+        &self,
+        folder: &std::path::Path,
+    ) -> Result<lunfa_core::backup::BackupInspected, BackendError> {
+        backup::inspect(folder).await
+    }
+
+    async fn cancel_backup_import(&self, account: &AccountId) -> Result<bool, BackendError> {
+        Box::pin(self.cancel_backup(account)).await
     }
 
     async fn connection_state(&self, account: &AccountId) -> Result<ConnectionState, BackendError> {

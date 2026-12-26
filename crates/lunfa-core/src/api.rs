@@ -707,6 +707,31 @@ pub enum Command {
         /// The account's recovery key: 64 letters and digits, spaces allowed. Never
         /// logged or echoed.
         recovery_key: RecoveryKey,
+        /// What to do with the backup's photos and files: `copy` them into the
+        /// account's encrypted database (the default), or leave them `in_folder`. Ask
+        /// [`Command::InspectBackup`] first to warn about the space a copy takes.
+        #[serde(default)]
+        media: crate::backup::BackupMedia,
+    },
+    /// Look at the newest backup in a `SignalBackups` folder without importing it: how
+    /// many photos and files it has and their size, so the space a copy takes
+    /// ([`Command::ImportBackup`]'s `media`) can be shown first. Quick, and needs no
+    /// key. Answers [`Event::BackupInspected`]; no backup in the folder, `not_found`.
+    InspectBackup {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// As [`Command::ImportBackup`]'s.
+        folder: String,
+    },
+    /// Stop the account's backup import ([`Command::ImportBackup`]). What it saved
+    /// stays, and importing the same backup again fills in the rest. Answers
+    /// [`Event::BackupImportCancelled`]; no further [`Event::BackupImport`] comes for
+    /// that import.
+    CancelBackupImport {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose import.
+        account: AccountId,
     },
     /// Read a Telegram Desktop export (#81) into the account's staging area and suggest
     /// where each Telegram chat goes. Nothing shows in any chat until it is committed.
@@ -955,6 +980,8 @@ impl Command {
             | Self::CloseVideo { request_id, .. }
             | Self::OpenViewOnce { request_id, .. }
             | Self::ImportBackup { request_id, .. }
+            | Self::CancelBackupImport { request_id, .. }
+            | Self::InspectBackup { request_id, .. }
             | Self::StageTelegramImport { request_id, .. }
             | Self::GetTelegramStaged { request_id, .. }
             | Self::SetTelegramMatch { request_id, .. }
@@ -1558,8 +1585,33 @@ pub enum Event {
         /// clock).
         snapshot: String,
     },
+    /// Answer to [`Command::InspectBackup`].
+    BackupInspected {
+        /// From the command.
+        request_id: RequestId,
+        /// Which backup an import would read, as [`Event::BackupImportStarted`]'s.
+        snapshot: String,
+        /// Photos and files the backup has.
+        media_files: u64,
+        /// Their size on disk: about what copying them adds.
+        media_bytes: u64,
+        /// Photos and files the backup lists but its media folder lacks. They show as
+        /// descriptions, or load from Signal's servers if those still have them.
+        missing_files: u64,
+    },
+    /// Answer to [`Command::CancelBackupImport`].
+    BackupImportCancelled {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// Whether an import was running: `false` if it had ended already.
+        stopped: bool,
+    },
     /// Pushed: how a backup import ([`Command::ImportBackup`]) is going. The states are a
-    /// part of [`Event::HistoryImport`]'s: `importing`, then exactly one of `done` or
+    /// part of [`Event::HistoryImport`]'s: `importing`, `copying_media` when it copies
+    /// the backup's photos and files (its last one says how many it couldn't), then
+    /// exactly one of `done` or
     /// `failed` (`archive` when the backup can't be read, `not_saved` when the database
     /// refused it). Messages saved before a failure stay; importing again fills the
     /// rest. On `done`, list the chats again.
@@ -1706,6 +1758,8 @@ impl Event {
             | Self::VideoClosed { request_id, .. }
             | Self::ViewOnceOpened { request_id, .. }
             | Self::BackupImportStarted { request_id, .. }
+            | Self::BackupImportCancelled { request_id, .. }
+            | Self::BackupInspected { request_id, .. }
             | Self::TelegramStaged { request_id, .. }
             | Self::TelegramMatchSet { request_id, .. }
             | Self::TelegramImportDiscarded { request_id, .. }
@@ -1837,6 +1891,23 @@ pub enum HistoryImport {
         /// Messages saved so far.
         messages: u64,
     },
+    /// A backup import ([`Event::BackupImport`]) copying the backup's photos and files
+    /// into the account's database, after its messages. Pushed at most every
+    /// [`MEDIA_PROGRESS_EVERY_MS`]; the last one, with `copied_files + left_files ==
+    /// total_files`, comes just before `done`.
+    CopyingMedia {
+        /// Copied so far.
+        copied_files: u64,
+        /// Left in the backup folder so far: too big to keep in the database, or
+        /// unreadable. They still load from the folder while it is there.
+        left_files: u64,
+        /// All the photos and files to copy.
+        total_files: u64,
+        /// How far through `total_bytes` the copy is.
+        copied_bytes: u64,
+        /// The size of them all, on disk.
+        total_bytes: u64,
+    },
     /// Finished. Some messages are skipped on purpose (disappearing, view-once, SMS);
     /// `skipped` counts them.
     Done {
@@ -1855,6 +1926,9 @@ pub enum HistoryImport {
         reason: HistoryImportFailure,
     },
 }
+
+/// How often [`HistoryImport::CopyingMedia`] is pushed at most, in milliseconds.
+pub const MEDIA_PROGRESS_EVERY_MS: u64 = 250;
 
 /// Why a history import stopped, in [`HistoryImport::Failed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, IntoStaticStr)]
@@ -2131,6 +2205,14 @@ impl CommandKind {
             Self::ImportBackup => (
                 "Import a Signal on-device backup folder into an account's history; progress follows as backup_import.",
                 EventKind::BackupImportStarted,
+            ),
+            Self::CancelBackupImport => (
+                "Stop an account's backup import; what it saved stays.",
+                EventKind::BackupImportCancelled,
+            ),
+            Self::InspectBackup => (
+                "Count a backup folder's photos and files and their size, before importing it.",
+                EventKind::BackupInspected,
             ),
             Self::StageTelegramImport => (
                 "Read a Telegram Desktop export into staging and suggest a Signal chat for each of its chats.",
@@ -2424,6 +2506,15 @@ impl CommandKind {
                 account: example_account(),
                 folder: crate::backup::DEMO_BACKUP_PATH.to_owned(),
                 recovery_key: crate::backup::demo_recovery_key(),
+                media: crate::backup::BackupMedia::Copy,
+            },
+            Self::CancelBackupImport => Command::CancelBackupImport {
+                request_id,
+                account: example_account(),
+            },
+            Self::InspectBackup => Command::InspectBackup {
+                request_id,
+                folder: crate::backup::DEMO_BACKUP_PATH.to_owned(),
             },
             Self::StageTelegramImport => Command::StageTelegramImport {
                 request_id,

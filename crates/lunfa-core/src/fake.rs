@@ -196,6 +196,11 @@ enum Pending {
     },
     /// The running group call in a chat ends (#32).
     CallEnds { chat: ChatId },
+    /// A step of a demo backup import, unless it was cancelled.
+    BackupStep {
+        account: AccountId,
+        progress: HistoryImport,
+    },
     /// An account's connection moves on.
     Connection {
         account: AccountId,
@@ -246,6 +251,8 @@ pub struct FakeBackend {
     sent_files: RefCell<BTreeMap<AttachmentId, AttachmentBytes>>,
     /// How many file sends there were, to fail every [`DEMO_UPLOAD_FAILS_EVERY`]th.
     uploads: Cell<u64>,
+    /// Accounts whose demo backup import is running.
+    backups: RefCell<std::collections::BTreeSet<AccountId>>,
     /// The demo account's starting scheduled sends, in place of the demo's two
     /// ([`FakeBackend::with_scheduled`]).
     scheduled: Option<Vec<ScheduledSend>>,
@@ -758,6 +765,19 @@ impl FakeBackend {
         match pending {
             Pending::Ready(update) => vec![*update],
             Pending::CallEnds { chat } => self.end_call(&chat).into_iter().collect(),
+            Pending::BackupStep { account, progress } => {
+                let mut running = self.backups.borrow_mut();
+                if !running.contains(&account) {
+                    return Vec::new();
+                }
+                if matches!(
+                    progress,
+                    HistoryImport::Done { .. } | HistoryImport::Failed { .. }
+                ) {
+                    running.remove(&account);
+                }
+                vec![Update::BackupImport { account, progress }]
+            }
             Pending::Imported { chats } => {
                 let updates = chats
                     .iter()
@@ -1543,38 +1563,72 @@ impl Backend for FakeBackend {
 
     /// The demo has one made-up backup, at
     /// [`DEMO_BACKUP_PATH`](crate::backup::DEMO_BACKUP_PATH), that any well-formed key
-    /// opens. Its import adds nothing: the demo's chats are already there.
+    /// opens. Its import adds nothing: the demo's chats are already there. Copying
+    /// its media ([`crate::backup::demo_inspected`]) takes three steps, and leaves one
+    /// file in the folder.
     async fn import_backup(
         &self,
         account: &AccountId,
         folder: &std::path::Path,
         key: &crate::backup::RecoveryKey,
+        media: crate::backup::BackupMedia,
     ) -> Result<crate::backup::BackupFound, BackendError> {
         let _ = key;
         self.check_account(account)?;
         if folder != std::path::Path::new(crate::backup::DEMO_BACKUP_PATH) {
             return Err(BackendError::not_found("no Signal backup in that folder"));
         }
-        let steps = [
-            HistoryImport::Importing { messages: 0 },
-            HistoryImport::Done {
-                chats: 0,
-                messages: 0,
-                skipped: 0,
-            },
-        ];
+        let inspected = crate::backup::demo_inspected();
+        let (files, bytes) = (inspected.media_files, inspected.media_bytes);
+        let copying = |part: u64, left: u64| HistoryImport::CopyingMedia {
+            copied_files: files * part / 3 - left,
+            left_files: left,
+            total_files: files,
+            copied_bytes: bytes * part / 3,
+            total_bytes: bytes,
+        };
+        let mut steps = vec![HistoryImport::Importing { messages: 0 }];
+        if media == crate::backup::BackupMedia::Copy {
+            steps.extend([copying(1, 0), copying(2, 0), copying(3, 1)]);
+        }
+        steps.extend([HistoryImport::Done {
+            chats: 0,
+            messages: 0,
+            skipped: 0,
+        }]);
+        if !self.backups.borrow_mut().insert(account.clone()) {
+            return Err(BackendError::not_allowed(
+                "a backup import is already running for this account",
+            ));
+        }
         for (n, progress) in (1_u32..).zip(steps) {
             self.schedule(
                 HISTORY_STEP * n,
-                Pending::Ready(Box::new(Update::BackupImport {
+                Pending::BackupStep {
                     account: account.clone(),
                     progress,
-                })),
+                },
             );
         }
         Ok(crate::backup::BackupFound {
             snapshot: crate::backup::DEMO_BACKUP_SNAPSHOT.to_owned(),
         })
+    }
+
+    async fn inspect_backup(
+        &self,
+        folder: &std::path::Path,
+    ) -> Result<crate::backup::BackupInspected, BackendError> {
+        if folder == std::path::Path::new(crate::backup::DEMO_BACKUP_PATH) {
+            Ok(crate::backup::demo_inspected())
+        } else {
+            Err(BackendError::not_found("no Signal backup in that folder"))
+        }
+    }
+
+    async fn cancel_backup_import(&self, account: &AccountId) -> Result<bool, BackendError> {
+        self.check_account(account)?;
+        Ok(self.backups.borrow_mut().remove(account))
     }
 
     async fn open_view_once(
