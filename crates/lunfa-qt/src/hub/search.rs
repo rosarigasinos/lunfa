@@ -2,6 +2,10 @@
 //! from two letters on, QML also asks here (debounced), and the hits show under the
 //! chats: every account's messages, newest first, a page at a time. A hit opens its chat
 //! at that message, switching account if needed.
+//!
+//! Two filters narrow it further and stay while the words change: messages from one
+//! person (their direct chat, in the shown account only) and a time range. Either
+//! alone is a search too: "everything Ana sent last week".
 
 use lunfa_core::{SearchHit, SearchKind};
 
@@ -22,7 +26,35 @@ pub(super) struct Search {
     next: Option<String>,
     /// The first page is out: "searching…".
     busy: bool,
+    /// Only messages from this person (their direct chat in the shown account), and
+    /// the name the chip shows.
+    sender: Option<(ChatId, String)>,
+    /// Only this time range: an id from [`DATE_RANGES`].
+    dates: Option<&'static str>,
 }
+
+/// The time ranges the date chip offers (SearchResults.qml names them): (id, from days
+/// ago, to days ago).
+const DATE_RANGES: &[(&str, Option<u64>, Option<u64>)] = &[
+    ("week", Some(7), None),
+    ("month", Some(30), None),
+    ("year", Some(365), None),
+    ("older", None, Some(365)),
+];
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// One person the "From…" picker offers.
+#[derive(serde::Serialize)]
+struct PersonJson<'a> {
+    chat: &'a str,
+    title: &'a str,
+    initials: String,
+    tint: i32,
+}
+
+/// The most people the "From…" picker lists at once.
+const PEOPLE_MAX: usize = 8;
 
 /// One hit as QML draws it.
 #[derive(serde::Serialize)]
@@ -53,16 +85,119 @@ pub(super) fn search_messages(hub: &mut UiHub, query: String, kind: String) {
     if query == hub.search.query && kind == hub.search.kind && hub.search.latest.is_some() {
         return;
     }
+    let sender = hub.search.sender.take();
+    let dates = hub.search.dates.take();
+    restart(hub, query, kind, sender, dates);
+}
+
+/// A new search from the first page, with these words and filters.
+fn restart(
+    hub: &mut UiHub,
+    query: String,
+    kind: Option<SearchKind>,
+    sender: Option<(ChatId, String)>,
+    dates: Option<&'static str>,
+) {
     hub.search = Search {
         query,
         kind,
+        sender,
+        dates,
         ..Search::default()
     };
-    if worth_searching(&hub.search.query) || hub.search.kind.is_some() {
+    if hub.search.active() {
         hub.search.busy = true;
         hub.send_search(None);
     }
     hub.sync_search();
+}
+
+/// Same words, new filters.
+fn refilter(hub: &mut UiHub, sender: Option<(ChatId, String)>, dates: Option<&'static str>) {
+    let query = std::mem::take(&mut hub.search.query);
+    let kind = hub.search.kind;
+    restart(hub, query, kind, sender, dates);
+}
+
+/// The "From…" picker chose `chat` (a direct chat in the shown account); "" clears it.
+pub(super) fn set_search_sender(hub: &mut UiHub, chat: &str) {
+    let sender = ChatId::try_from(chat.to_owned()).ok().and_then(|id| {
+        let chat = hub.chats.get(&id).filter(|c| is_person(c))?;
+        let title = chat.title.clone();
+        Some((id, title))
+    });
+    if chat.is_empty() || sender.is_some() {
+        let dates = hub.search.dates;
+        refilter(hub, sender, dates);
+    }
+}
+
+/// The date chip chose a range (an id of [`DATE_RANGES`]); "" clears it.
+pub(super) fn set_search_dates(hub: &mut UiHub, range: &str) {
+    let dates = DATE_RANGES
+        .iter()
+        .find(|(id, ..)| *id == range)
+        .map(|(id, ..)| *id);
+    if range.is_empty() || dates.is_some() {
+        let sender = hub.search.sender.clone();
+        refilter(hub, sender, dates);
+    }
+}
+
+/// The "From" filter off, keeping the rest (another account is shown).
+pub(super) fn drop_search_sender(hub: &mut UiHub) {
+    if hub.search.sender.is_some() {
+        let dates = hub.search.dates;
+        refilter(hub, None, dates);
+    }
+}
+
+/// Both filters off (the search was cleared).
+pub(super) fn clear_search_filters(hub: &mut UiHub) {
+    if hub.search.sender.is_some() || hub.search.dates.is_some() {
+        refilter(hub, None, None);
+    }
+}
+
+/// A one-to-one chat with someone (not a group, Note to Self or an import).
+fn is_person(chat: &lunfa_core::ChatSummary) -> bool {
+    chat.kind == ChatKind::Direct && !chat.local_only
+}
+
+/// The people whose name has `text` in it, for the "From…" picker: the shown account's
+/// one-to-one chats (not Note to Self, groups or imports), most recent first.
+pub(super) fn search_people(hub: &UiHub, text: &str) -> String {
+    let needle = text.trim().to_lowercase();
+    let mut people: Vec<&lunfa_core::ChatSummary> = hub
+        .chats
+        .all_ids()
+        .iter()
+        .filter_map(|id| hub.chats.get(id))
+        .filter(|c| is_person(c))
+        .filter(|c| needle.is_empty() || c.title.to_lowercase().contains(&needle))
+        .collect();
+    people.sort_by_key(|c| std::cmp::Reverse(c.last_activity_ms));
+    let json: Vec<PersonJson<'_>> = people
+        .into_iter()
+        .take(PEOPLE_MAX)
+        .map(|c| PersonJson {
+            chat: c.id.as_str(),
+            title: &c.title,
+            initials: format::initials(&c.title),
+            tint: format::tint(c.id.as_str()),
+        })
+        .collect();
+    serde_json::to_string(&json).unwrap_or_else(|_| String::from("[]"))
+}
+
+impl Search {
+    /// Anything to search for: words, a kind or a filter.
+    fn active(&self) -> bool {
+        worth_searching(&self.query)
+            || self.kind.is_some()
+            || self.sender.is_some()
+            || self.dates.is_some()
+    }
 }
 
 /// The list reached its end: the next page, if there is one.
@@ -105,15 +240,31 @@ impl UiHub {
         let request_id = self.request_id();
         self.search.latest = Some(request_id);
         self.pending.insert(request_id, Pending::Search);
+        let now = self.clock.now_ms();
+        let (from_ms, to_ms) = self
+            .search
+            .dates
+            .and_then(|id| DATE_RANGES.iter().find(|(r, ..)| *r == id))
+            .map_or((None, None), |(_, from, to)| {
+                (
+                    from.map(|d| now.saturating_sub(d * DAY_MS)),
+                    to.map(|d| now.saturating_sub(d * DAY_MS)),
+                )
+            });
+        // A person is a chat of the shown account: search only there then.
+        let (account, sender) = match &self.search.sender {
+            Some((chat, _)) => (self.account.clone(), Some(chat.clone())),
+            None => (None, None),
+        };
         self.submit(Command::Search {
             request_id,
             query: self.search.query.clone(),
-            account: None,
+            account,
             chat: None,
-            sender: None,
+            sender,
             kind: self.search.kind,
-            from_ms: None,
-            to_ms: None,
+            from_ms,
+            to_ms,
             before,
             limit: PAGE,
         });
@@ -183,7 +334,7 @@ impl UiHub {
             })
             .collect();
         let json = serde_json::to_string(&json).unwrap_or_else(|_| String::from("[]"));
-        let active = worth_searching(&self.search.query) || self.search.kind.is_some();
+        let active = self.search.active();
         let state = match (active, self.search.busy, self.search.hits.is_empty()) {
             (false, _, _) => "",
             (true, true, _) => "searching",
@@ -191,10 +342,24 @@ impl UiHub {
             (true, false, false) => "found",
         };
         let more = self.search.next.is_some();
-        if self.search_hits != json || self.search_state != state || self.search_more != more {
+        let sender = self
+            .search
+            .sender
+            .as_ref()
+            .map(|(_, name)| name.clone())
+            .unwrap_or_default();
+        let dates = self.search.dates.unwrap_or_default();
+        if self.search_hits != json
+            || self.search_state != state
+            || self.search_more != more
+            || self.search_sender != sender
+            || self.search_dates != dates
+        {
             self.search_hits = json;
             state.clone_into(&mut self.search_state);
             self.search_more = more;
+            self.search_sender = sender;
+            dates.clone_into(&mut self.search_dates);
             self.search_changed();
         }
     }

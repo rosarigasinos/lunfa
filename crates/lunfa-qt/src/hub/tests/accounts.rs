@@ -260,3 +260,20 @@ fn a_search_hit_in_the_other_account_opens_there_marked_read_and_still_filtered(
     );
     rig.finish();
 }
+
+#[test]
+fn another_account_drops_the_search_s_person_but_keeps_its_dates() {
+    let mut rig = two_accounts();
+    rig.hub.set_search_dates(String::from("year"));
+    rig.hub.set_search_sender(String::from("chat-ana"));
+    assert_eq!(rig.hub.search_sender, "Ana");
+    rig.settle();
+    rig.hub.switch_account(String::from(DEMO_SECOND_ACCOUNT));
+    rig.settle();
+    assert_eq!(
+        rig.hub.search_sender, "",
+        "Ana is a chat of the other account"
+    );
+    assert_eq!(rig.hub.search_dates, "year");
+    rig.finish();
+}

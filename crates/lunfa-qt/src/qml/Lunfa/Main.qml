@@ -134,6 +134,12 @@ ApplicationWindow {
                 onSearchRequested: (text, kind) => window.hub.searchMessages(text, kind)
                 onSearchMoreRequested: window.hub.searchMoreHits()
                 onSearchHitOpened: (index) => window.hub.openSearchHit(index)
+                searchSender: window.hub.searchSender
+                searchDates: window.hub.searchDates
+                searchPeople: (text) => JSON.parse(window.hub.searchPeople(text))
+                onSearchSenderPicked: (chat) => window.hub.setSearchSender(chat)
+                onSearchDatesPicked: (range) => window.hub.setSearchDates(range)
+                onSearchFiltersCleared: window.hub.clearSearchFilters()
                 onSettingsRequested: settingsScreen.open()
                 onTelegramImportRequested: window.openTelegramImport()
                 onBackupImportRequested: window.openBackupImport()

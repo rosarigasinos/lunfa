@@ -71,6 +71,8 @@ impl UiHub {
         self.close_viewer();
         video::close_video(self);
         find::close_find(self);
+        // A "From" person is a chat of the account that was shown.
+        search::drop_search_sender(self);
         self.stop_voice();
         self.account_connection = None;
         self.notifications
