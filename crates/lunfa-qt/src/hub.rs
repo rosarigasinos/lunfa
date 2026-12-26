@@ -295,6 +295,8 @@ pub(crate) struct UiHub {
     search_sender: String,
     /// The date filter's range id, "" when off.
     search_dates: String,
+    /// The account filter's id, "" when off.
+    search_account: String,
     find: find::Find,
     find_state: String,
     find_position: String,
@@ -569,6 +571,7 @@ impl UiHub {
             search_more: false,
             search_sender: String::new(),
             search_dates: String::new(),
+            search_account: String::new(),
             find: find::Find::default(),
             find_state: String::new(),
             find_position: String::new(),
@@ -1062,6 +1065,11 @@ impl UiHub {
     qproperty!(
         "searchDates",
         Member = search_dates,
+        Notify = search_changed
+    );
+    qproperty!(
+        "searchAccount",
+        Member = search_account,
         Notify = search_changed
     );
 
@@ -1884,7 +1892,13 @@ impl UiHub {
         search::set_search_dates(self, &range);
     }
 
-    /// Both search filters off.
+    /// Only messages of account `account` (an id of accountList, "" for every account).
+    #[qslot]
+    fn set_search_account(&mut self, account: String) {
+        search::set_search_account(self, &account);
+    }
+
+    /// Every search filter off.
     #[qslot]
     fn clear_search_filters(&mut self) {
         search::clear_search_filters(self);

@@ -140,6 +140,9 @@ ApplicationWindow {
                 onSearchSenderPicked: (chat) => window.hub.setSearchSender(chat)
                 onSearchDatesPicked: (range) => window.hub.setSearchDates(range)
                 onSearchFiltersCleared: window.hub.clearSearchFilters()
+                searchAccounts: accountRail.parsed
+                searchAccount: window.hub.searchAccount
+                onSearchAccountPicked: (account) => window.hub.setSearchAccount(account)
                 onSettingsRequested: settingsScreen.open()
                 onTelegramImportRequested: window.openTelegramImport()
                 onBackupImportRequested: window.openBackupImport()

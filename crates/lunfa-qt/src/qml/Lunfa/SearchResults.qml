@@ -2,7 +2,8 @@
 // newest first, from every account. Kind chips narrow it; a click opens the message in
 // its chat. The hub searches; this only draws `hits` (hub.rs searchHits).
 // Two more chips filter it: "From…" (one person, picked from a list) and a time range.
-// Either works with no words too: everything Ana sent last week.
+// Either works with no words too: everything Ana sent last week. With two or more
+// accounts a third chip keeps one account's messages.
 import QtQuick
 import QtQuick.Controls.Fusion
 
@@ -24,6 +25,16 @@ Column {
     property var peopleFor: function (text) { return [] }
     signal senderPicked(string chat)
     signal datesPicked(string range)
+    // The linked accounts ([{id, label}], hub accountList) and the one picked ("" all).
+    property var accounts: []
+    property string account: ""
+    signal accountPicked(string account)
+    function accountLabel(id) {
+        for (const entry of results.accounts)
+            if (entry.id === id)
+                return entry.label
+        return ""
+    }
 
     readonly property var dateRanges: [
         { id: "week", label: qsTr("Last 7 days") },
@@ -223,6 +234,28 @@ Column {
                         required property var modelData
                         text: modelData.label
                         onTriggered: results.datesPicked(modelData.id)
+                    }
+                }
+            }
+        }
+
+        Chip {
+            id: accountChip
+            objectName: "searchAccountChip"
+            visible: results.accounts.length > 1
+            label: results.account !== "" ? qsTr("In %1").arg(results.accountLabel(results.account)) + "  ✕" : qsTr("All accounts")
+            on: results.account !== ""
+            Accessible.role: Accessible.Button
+            onPicked: accountChip.on ? results.accountPicked("") : accountMenu.open()
+            Menu {
+                id: accountMenu
+                y: accountChip.height + 4
+                Repeater {
+                    model: results.accounts
+                    delegate: MenuItem {
+                        required property var modelData
+                        text: modelData.label
+                        onTriggered: results.accountPicked(modelData.id)
                     }
                 }
             }

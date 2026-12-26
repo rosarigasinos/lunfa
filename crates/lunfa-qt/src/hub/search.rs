@@ -5,7 +5,8 @@
 //!
 //! Two filters narrow it further and stay while the words change: messages from one
 //! person (their direct chat, in the shown account only) and a time range. Either
-//! alone is a search too: "everything Ana sent last week".
+//! alone is a search too: "everything Ana sent last week". With two or more accounts a
+//! third keeps one account's messages.
 
 use lunfa_core::{SearchHit, SearchKind};
 
@@ -26,11 +27,25 @@ pub(super) struct Search {
     next: Option<String>,
     /// The first page is out: "searching…".
     busy: bool,
+    filters: Filters,
+}
+
+/// What narrows the search besides its words and kind; it stays as the words change.
+#[derive(Debug, Default, Clone)]
+struct Filters {
     /// Only messages from this person (their direct chat in the shown account), and
     /// the name the chip shows.
     sender: Option<(ChatId, String)>,
     /// Only this time range: an id from [`DATE_RANGES`].
     dates: Option<&'static str>,
+    /// Only this account's messages (with two or more).
+    account: Option<AccountId>,
+}
+
+impl Filters {
+    fn any(&self) -> bool {
+        self.sender.is_some() || self.dates.is_some() || self.account.is_some()
+    }
 }
 
 /// The time ranges the date chip offers (SearchResults.qml names them): (id, from days
@@ -85,24 +100,16 @@ pub(super) fn search_messages(hub: &mut UiHub, query: String, kind: String) {
     if query == hub.search.query && kind == hub.search.kind && hub.search.latest.is_some() {
         return;
     }
-    let sender = hub.search.sender.take();
-    let dates = hub.search.dates.take();
-    restart(hub, query, kind, sender, dates);
+    let filters = std::mem::take(&mut hub.search.filters);
+    restart(hub, query, kind, filters);
 }
 
 /// A new search from the first page, with these words and filters.
-fn restart(
-    hub: &mut UiHub,
-    query: String,
-    kind: Option<SearchKind>,
-    sender: Option<(ChatId, String)>,
-    dates: Option<&'static str>,
-) {
+fn restart(hub: &mut UiHub, query: String, kind: Option<SearchKind>, filters: Filters) {
     hub.search = Search {
         query,
         kind,
-        sender,
-        dates,
+        filters,
         ..Search::default()
     };
     if hub.search.active() {
@@ -113,10 +120,10 @@ fn restart(
 }
 
 /// Same words, new filters.
-fn refilter(hub: &mut UiHub, sender: Option<(ChatId, String)>, dates: Option<&'static str>) {
+fn refilter(hub: &mut UiHub, filters: Filters) {
     let query = std::mem::take(&mut hub.search.query);
     let kind = hub.search.kind;
-    restart(hub, query, kind, sender, dates);
+    restart(hub, query, kind, filters);
 }
 
 /// The "From…" picker chose `chat` (a direct chat in the shown account); "" clears it.
@@ -127,8 +134,13 @@ pub(super) fn set_search_sender(hub: &mut UiHub, chat: &str) {
         Some((id, title))
     });
     if chat.is_empty() || sender.is_some() {
-        let dates = hub.search.dates;
-        refilter(hub, sender, dates);
+        let mut filters = hub.search.filters.clone();
+        // A person is in the shown account: another account's chip goes.
+        if sender.is_some() && filters.account.as_ref() != hub.account.as_ref() {
+            filters.account = None;
+        }
+        filters.sender = sender;
+        refilter(hub, filters);
     }
 }
 
@@ -139,23 +151,52 @@ pub(super) fn set_search_dates(hub: &mut UiHub, range: &str) {
         .find(|(id, ..)| *id == range)
         .map(|(id, ..)| *id);
     if range.is_empty() || dates.is_some() {
-        let sender = hub.search.sender.clone();
-        refilter(hub, sender, dates);
+        let mut filters = hub.search.filters.clone();
+        filters.dates = dates;
+        refilter(hub, filters);
+    }
+}
+
+/// The account chip chose `account` (one of the linked accounts); "" clears it.
+pub(super) fn set_search_account(hub: &mut UiHub, account: &str) {
+    let picked = AccountId::try_from(account.to_owned())
+        .ok()
+        .filter(|a| hub.account_ids.contains(a));
+    if account.is_empty() || picked.is_some() {
+        let mut filters = hub.search.filters.clone();
+        // A person is in the shown account: searching another one drops them.
+        if picked.is_some() && picked.as_ref() != hub.account.as_ref() {
+            filters.sender = None;
+        }
+        filters.account = picked;
+        refilter(hub, filters);
     }
 }
 
 /// The "From" filter off, keeping the rest (another account is shown).
 pub(super) fn drop_search_sender(hub: &mut UiHub) {
-    if hub.search.sender.is_some() {
-        let dates = hub.search.dates;
-        refilter(hub, None, dates);
+    if hub.search.filters.sender.is_some() {
+        let mut filters = hub.search.filters.clone();
+        filters.sender = None;
+        refilter(hub, filters);
     }
 }
 
-/// Both filters off (the search was cleared).
+/// The account filter off if that account is gone (unlinked).
+pub(super) fn drop_gone_search_account(hub: &mut UiHub) {
+    if let Some(account) = &hub.search.filters.account
+        && !hub.account_ids.contains(account)
+    {
+        let mut filters = hub.search.filters.clone();
+        filters.account = None;
+        refilter(hub, filters);
+    }
+}
+
+/// Every filter off (the search was cleared).
 pub(super) fn clear_search_filters(hub: &mut UiHub) {
-    if hub.search.sender.is_some() || hub.search.dates.is_some() {
-        refilter(hub, None, None);
+    if hub.search.filters.any() {
+        refilter(hub, Filters::default());
     }
 }
 
@@ -193,10 +234,7 @@ pub(super) fn search_people(hub: &UiHub, text: &str) -> String {
 impl Search {
     /// Anything to search for: words, a kind or a filter.
     fn active(&self) -> bool {
-        worth_searching(&self.query)
-            || self.kind.is_some()
-            || self.sender.is_some()
-            || self.dates.is_some()
+        worth_searching(&self.query) || self.kind.is_some() || self.filters.any()
     }
 }
 
@@ -243,6 +281,7 @@ impl UiHub {
         let now = self.clock.now_ms();
         let (from_ms, to_ms) = self
             .search
+            .filters
             .dates
             .and_then(|id| DATE_RANGES.iter().find(|(r, ..)| *r == id))
             .map_or((None, None), |(_, from, to)| {
@@ -252,9 +291,10 @@ impl UiHub {
                 )
             });
         // A person is a chat of the shown account: search only there then.
-        let (account, sender) = match &self.search.sender {
+        let filters = &self.search.filters;
+        let (account, sender) = match &filters.sender {
             Some((chat, _)) => (self.account.clone(), Some(chat.clone())),
-            None => (None, None),
+            None => (filters.account.clone(), None),
         };
         self.submit(Command::Search {
             request_id,
@@ -342,24 +382,31 @@ impl UiHub {
             (true, false, false) => "found",
         };
         let more = self.search.next.is_some();
-        let sender = self
-            .search
+        let filters = &self.search.filters;
+        let sender = filters
             .sender
             .as_ref()
             .map(|(_, name)| name.clone())
             .unwrap_or_default();
-        let dates = self.search.dates.unwrap_or_default();
+        let dates = filters.dates.unwrap_or_default();
+        let account = filters
+            .account
+            .as_ref()
+            .map(|a| a.as_str().to_owned())
+            .unwrap_or_default();
         if self.search_hits != json
             || self.search_state != state
             || self.search_more != more
             || self.search_sender != sender
             || self.search_dates != dates
+            || self.search_account != account
         {
             self.search_hits = json;
             state.clone_into(&mut self.search_state);
             self.search_more = more;
             self.search_sender = sender;
             dates.clone_into(&mut self.search_dates);
+            self.search_account = account;
             self.search_changed();
         }
     }

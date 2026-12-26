@@ -23,6 +23,7 @@ impl UiHub {
             }
             self.others.retain(|a, _| ids.contains(a));
             self.account_ids = ids;
+            search::drop_gone_search_account(self);
         }
         let keep = self
             .account

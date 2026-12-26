@@ -595,6 +595,13 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("search", DEMO_SMOKE_CHAT, "1500", &["--screenshot-search", "mar"]),
     // Message search from one person in a time range (#42).
     ("search-from", DEMO_SMOKE_CHAT, "1500", &["--screenshot-search-from", "lago"]),
+    // Message search in one of two accounts (#42).
+    (
+        "search-account",
+        DEMO_SMOKE_CHAT,
+        "1500",
+        &["--demo-two-accounts", "--screenshot-search-account", "voy"],
+    ),
     // The settings screen, waiting for new keys.
     ("settings", DEMO_SMOKE_CHAT, "1500", &["--screenshot-settings"]),
     // The keyboard cheat sheet (#41).
