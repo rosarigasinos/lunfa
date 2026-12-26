@@ -498,6 +498,7 @@ fn a_muted_chat_notifies_only_mentions_and_replies_to_us() {
         length: 1,
         name: "Vos".into(),
         is_me: true,
+        recipient: None,
     }];
     let mut other = mention.clone();
     other.id = MessageId::try_from("m-3").unwrap();
@@ -506,10 +507,7 @@ fn a_muted_chat_notifies_only_mentions_and_replies_to_us() {
     rig.arrive(mention);
     assert_eq!(
         rig.take_shown(),
-        [(
-            "Asado del domingo".into(),
-            "Lucía: \u{fffc} traé hielo".into()
-        )]
+        [("Asado del domingo".into(), "Lucía: @Vos traé hielo".into())]
     );
     // So does a reply to one of our messages.
     let mut reply = from("m-4", "group-asado", "Lucía", "dale");
@@ -574,6 +572,7 @@ fn the_muted_chat_switches_change_what_notifies_and_counts_and_are_saved() {
         length: 1,
         name: "Vos".into(),
         is_me: true,
+        recipient: None,
     }];
     rig.arrive(mention);
     assert_eq!(rig.take_shown(), Vec::<(String, String)>::new());

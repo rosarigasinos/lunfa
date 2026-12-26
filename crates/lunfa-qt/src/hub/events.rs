@@ -543,6 +543,15 @@ impl UiHub {
                 }
             }
             // The UI doesn't send edits yet (#41); the pushed MessageUpdated redraws it.
+            Event::GroupMembers {
+                request_id,
+                chat,
+                members,
+                ..
+            } => {
+                self.pending.remove(&request_id);
+                super::mentions::members_listed(self, chat, members);
+            }
             Event::MessageEdited {
                 request_id,
                 account,

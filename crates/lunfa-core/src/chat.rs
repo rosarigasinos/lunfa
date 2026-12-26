@@ -341,6 +341,30 @@ pub struct MessageExtras {
     /// else, our messages sent from the phone too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_delivery: Option<GroupDelivery>,
+    /// A group call's row (#32) while the call is still running, as Signal's calling
+    /// server last said: show it as in progress. Lunfa has no calls, so there is
+    /// nothing to join.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub call_active: bool,
+    /// When a group call ended, if we saw it end (to within about a minute). Its row's
+    /// `text` then says how long it lasted, as "Group call, 12 min".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_ended_at_ms: Option<u64>,
+}
+
+/// A group call's row once it ended (#32): "Group call, 12 min", at least a minute,
+/// and "Group call, 1 h 5 min" from an hour.
+#[must_use]
+pub fn group_call_ended_text(started_at_ms: u64, ended_at_ms: u64) -> String {
+    let minutes = ended_at_ms
+        .saturating_sub(started_at_ms)
+        .div_ceil(60_000)
+        .max(1);
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("Group call, {m} min"),
+        (h, 0) => format!("Group call, {h} h"),
+        (h, m) => format!("Group call, {h} h {m} min"),
+    }
 }
 
 /// How far our message in a group got ([`MessageExtras::group_delivery`]).
@@ -486,6 +510,58 @@ pub struct Mention {
     pub name: String,
     /// True when it mentions us: highlight it, and it may notify in a muted chat.
     pub is_me: bool,
+    /// Who, as the id of their one-to-one chat (#255), the same id
+    /// [`OutgoingMention::recipient`] takes. Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<ChatId>,
+}
+
+/// A member of a group, as `list_group_members` gives them (#255): to pick whom to
+/// mention.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMember {
+    /// The id of their one-to-one chat: what [`OutgoingMention::recipient`] takes.
+    pub recipient: ChatId,
+    /// Their name as the UI shows it.
+    pub name: String,
+}
+
+/// Checks `mentions` against `text`: each range inside it and covering U+FFFC, sorted
+/// and apart (#255).
+///
+/// # Errors
+///
+/// What is wrong, for an `invalid` answer.
+pub fn check_mentions(text: &str, mentions: &[OutgoingMention]) -> Result<(), &'static str> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut end = 0u32;
+    for mention in mentions {
+        if mention.start < end {
+            return Err("mentions must be in order and must not overlap");
+        }
+        let start = usize::try_from(mention.start).unwrap_or(usize::MAX);
+        let stop = start.saturating_add(usize::try_from(mention.length).unwrap_or(usize::MAX));
+        match units.get(start..stop) {
+            Some(range) if !range.is_empty() && range.contains(&0xFFFC) => {}
+            _ => return Err("each mention must cover a U+FFFC inside the text"),
+        }
+        end = mention.start.saturating_add(mention.length);
+    }
+    Ok(())
+}
+
+/// An @mention in a text we send (#255), as [`Command::SendText`](crate::Command::SendText)
+/// takes it. The text holds one U+FFFC (`\u{FFFC}`) where each mention goes, as Signal
+/// sends it; the range covers it, in UTF-16 code units like [`Mention`]'s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutgoingMention {
+    /// Where it starts in the text, in UTF-16 code units.
+    pub start: u32,
+    /// How long it is, in UTF-16 code units (1, for its U+FFFC).
+    pub length: u32,
+    /// Who: the id of their one-to-one chat, as [`Mention::recipient`] and
+    /// `list_group_members` give it.
+    pub recipient: ChatId,
 }
 
 /// Whether an attachment's bytes are on this device yet.
@@ -733,6 +809,7 @@ mod tests {
                     length: 1,
                     name: "Martín".into(),
                     is_me: false,
+                    recipient: None,
                 }],
                 ..MessageExtras::default()
             },
@@ -780,5 +857,63 @@ mod timer_text_tests {
             timer_change_text(Some("Ana"), None),
             "Ana turned off disappearing messages"
         );
+    }
+}
+
+/// `text` with each mention's placeholder (U+FFFC, where Signal puts it) written as
+/// "@Name", for places that show plain text: the chat list, a quote. A placeholder no
+/// mention covers is dropped.
+#[must_use]
+pub fn with_mention_names(text: &str, mentions: &[Mention]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at: u32 = 0;
+    let mut skip_to: u32 = 0;
+    for c in text.chars() {
+        let here = at;
+        let width = u32::try_from(c.len_utf16()).unwrap_or(1);
+        at = at.saturating_add(width);
+        if here < skip_to {
+            continue;
+        }
+        if let Some(m) = mentions.iter().find(|m| m.start == here && m.length > 0) {
+            out.push('@');
+            out.push_str(&m.name);
+            skip_to = here.saturating_add(m.length);
+            continue;
+        }
+        if c != '\u{FFFC}' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod mention_name_tests {
+    use super::*;
+
+    fn m(start: u32, length: u32, name: &str) -> Mention {
+        Mention {
+            start,
+            length,
+            name: name.to_owned(),
+            is_me: false,
+            recipient: None,
+        }
+    }
+
+    #[test]
+    fn placeholders_become_names_counted_in_utf16() {
+        assert_eq!(
+            with_mention_names("Che \u{FFFC} traé hielo", &[m(4, 1, "Beto")]),
+            "Che @Beto traé hielo"
+        );
+        // An emoji is two UTF-16 units: the mention after it starts at 3.
+        assert_eq!(
+            with_mention_names("😬 \u{FFFC}!", &[m(3, 1, "Ana")]),
+            "😬 @Ana!"
+        );
+        assert_eq!(with_mention_names("\u{FFFC} hola", &[]), " hola");
+        assert_eq!(with_mention_names("sin marcas", &[]), "sin marcas");
     }
 }
