@@ -729,9 +729,10 @@ pub async fn dispatch<B: Backend>(
             recovery_key,
             media,
         } => {
-            // The core may run in another working directory than whoever sent it.
+            // The core may run in another working directory than whoever sent it. The
+            // demo's made-up folder has no drive letter, so it isn't absolute on Windows.
             let path = std::path::Path::new(&folder);
-            if !path.is_absolute() {
+            if !path.is_absolute() && folder != crate::backup::DEMO_BACKUP_PATH {
                 return invalid(request_id, "folder must be an absolute path".to_owned());
             }
             match backend
@@ -747,8 +748,9 @@ pub async fn dispatch<B: Backend>(
             }
         }
         Command::InspectBackup { request_id, folder } => {
+            // As ImportBackup's: the demo's folder has no drive letter on Windows.
             let path = std::path::Path::new(&folder);
-            if !path.is_absolute() {
+            if !path.is_absolute() && folder != crate::backup::DEMO_BACKUP_PATH {
                 return invalid(request_id, "folder must be an absolute path".to_owned());
             }
             match backend.inspect_backup(path).await {
