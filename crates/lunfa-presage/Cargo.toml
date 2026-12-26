@@ -23,7 +23,14 @@ hkdf = "0.13.0"
 hmac = "0.13.0"
 # Thumbnails of pictures (src/attachments.rs): decode, scale, encode JPEG. Pure Rust;
 # only the formats Signal clients send pictures in.
+# A new backup's folder is named by the local time, as Signal names them
+# (src/backup/write.rs). The workspace's jiff.
+jiff.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+# libsignal's backup validator: every backup Lunfa writes is read back with it before it
+# is kept (src/backup/write.rs, SPEC.md). The libsignal presage pins; nothing new but the
+# crate itself.
+libsignal-message-backup = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2" }
 lunfa-core.workspace = true
 presage.workspace = true
 presage-store-sqlite.workspace = true

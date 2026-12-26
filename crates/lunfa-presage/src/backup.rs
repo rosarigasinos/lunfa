@@ -340,15 +340,8 @@ fn check_metadata(file: &[u8], backup_key: &[u8; 32], aci: &Aci) -> Result<(), B
     let key = BackupKey(*backup_key);
     let metadata_key = Zeroizing::new(key.derive_local_backup_metadata_key());
     let expected = key.derive_backup_id(aci);
-    // AES-256-CTR over one block: the IV, then a 32-bit counter from 0.
-    let cipher = aes::Aes256::new_from_slice(metadata_key.as_slice()).map_err(|_| refused())?;
-    let mut counter = [0_u8; 16];
-    for (to, from) in counter.iter_mut().zip(iv) {
-        *to = from;
-    }
-    let mut block = aes::Block::from(counter);
-    cipher.encrypt_block(&mut block);
-    let decrypted: Vec<u8> = block.iter().zip(encrypted).map(|(k, c)| k ^ c).collect();
+    let stream = id_keystream(&metadata_key, &iv);
+    let decrypted: Vec<u8> = stream.iter().zip(encrypted).map(|(k, c)| k ^ c).collect();
     if decrypted == expected.0 {
         Ok(())
     } else {
@@ -356,6 +349,21 @@ fn check_metadata(file: &[u8], backup_key: &[u8; 32], aci: &Aci) -> Result<(), B
     }
 }
 
+/// The AES-256-CTR key stream over the one block a backup id takes: the IV, then a
+/// 32-bit counter from 0. Wiped when dropped.
+fn id_keystream(metadata_key: &[u8; 32], iv: &[u8; ID_IV_BYTES]) -> Zeroizing<[u8; 16]> {
+    let cipher = aes::Aes256::new(&(*metadata_key).into());
+    let mut counter = [0_u8; 16];
+    for (to, from) in counter.iter_mut().zip(iv) {
+        *to = *from;
+    }
+    let mut block = aes::Block::from(counter);
+    cipher.encrypt_block(&mut block);
+    Zeroizing::new(block.into())
+}
+
+mod frames;
 mod media;
 #[cfg(test)]
 mod tests;
+pub(crate) mod write;
