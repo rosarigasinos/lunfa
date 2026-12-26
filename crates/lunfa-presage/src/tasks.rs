@@ -83,7 +83,10 @@ impl PresageBackend {
     }
 
     /// [`lunfa_core::Backend::cancel_backup_import`]: stops the account's backup import
-    /// task. Its database writes are transactions, so what it saved stays whole.
+    /// task. It saves in batches, one transaction each: the batch it was filling (up to
+    /// 500 messages) is taken back, every earlier one stays, and importing again fills
+    /// in the rest. A decryption pass already running off the core's thread finishes
+    /// on its own before its result is dropped.
     pub(crate) async fn cancel_backup(
         &self,
         account: &AccountId,
