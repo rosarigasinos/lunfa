@@ -17,7 +17,7 @@
 
 use base64::Engine as _;
 use lunfa_core::db::AppDb;
-use lunfa_core::safety::{self, IdentityRecord, Observed};
+use lunfa_core::safety::{self, HeldPerson, IdentityRecord, Observed};
 use lunfa_core::{
     AccountId, BackendError, ChatId, Message, MessageExtras, MessageKind, SafetyNumber, Update,
 };
@@ -148,26 +148,40 @@ impl Trust<'_> {
         }
     }
 
+    /// Which of `people` have a safety number that holds sends now
+    /// ([`IdentityRecord::sending`]), by name and direct chat.
+    pub(crate) async fn held(&self, people: impl IntoIterator<Item = Aci>) -> Vec<HeldPerson> {
+        let Ok(now) = crate::now_ms() else {
+            return Vec::new();
+        };
+        let mut held = Vec::new();
+        for person in people {
+            if let Some(record) = self.observe(person, now, None).await
+                && record.sending(now).is_err()
+                && let Some(chat) = Chat::Direct(person.into()).id()
+            {
+                let name = crate::history::person_name(self.store, &person.into())
+                    .await
+                    .unwrap_or_else(|| "Unknown".to_owned());
+                held.push(HeldPerson { name, chat });
+            }
+        }
+        held
+    }
+
     /// Refuses a send to `people` while the safety number with any of them is held
-    /// ([`IdentityRecord::sending`]), naming them.
+    /// ([`Trust::held`]), naming them.
     pub(crate) async fn check(
         &self,
         people: impl IntoIterator<Item = Aci>,
     ) -> Result<(), BackendError> {
         let account = self.account;
-        let now = crate::now_ms()?;
-        let mut held = Vec::new();
-        for person in people {
-            if let Some(record) = self.observe(person, now, None).await
-                && record.sending(now).is_err()
-            {
-                held.push(
-                    crate::history::person_name(self.store, &person.into())
-                        .await
-                        .unwrap_or_else(|| "Unknown".to_owned()),
-                );
-            }
-        }
+        let held: Vec<String> = self
+            .held(people)
+            .await
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
         if held.is_empty() {
             return Ok(());
         }
@@ -187,7 +201,7 @@ impl Trust<'_> {
 
 impl Handle {
     /// The checks for this account, once its app database is attached.
-    fn trust<'a>(&'a self, account: &'a AccountId) -> Option<Trust<'a>> {
+    pub(crate) fn trust<'a>(&'a self, account: &'a AccountId) -> Option<Trust<'a>> {
         Some(Trust {
             account,
             store: self.store(),
@@ -352,6 +366,40 @@ impl PresageBackend {
                 "no safety number yet: nothing was sent or received",
             )),
         }
+    }
+}
+
+impl PresageBackend {
+    /// [`lunfa_core::Backend::held_people`].
+    pub(crate) async fn held_people_of(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<Vec<HeldPerson>, BackendError> {
+        let live = self.linked(account).await?;
+        let people: Vec<Aci> = match convert::parse_chat(chat) {
+            Some(Target::Direct(ServiceId::Aci(person))) => vec![person],
+            Some(Target::Direct(_) | Target::NoteToSelf) => Vec::new(),
+            Some(Target::Group(id)) => {
+                let key = crate::send::group_key(live.store(), id)
+                    .await
+                    .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+                match live.store().group(key).await {
+                    Ok(Some(group)) => group.members.iter().map(|m| m.aci).collect(),
+                    Ok(None) => Vec::new(),
+                    Err(err) => {
+                        return Err(BackendError::new(format!(
+                            "could not read the group: {err}"
+                        )));
+                    }
+                }
+            }
+            None => return Err(BackendError::not_found(format!("no chat {chat}"))),
+        };
+        Ok(match live.trust(account) {
+            Some(trust) => trust.held(people).await,
+            None => Vec::new(),
+        })
     }
 }
 

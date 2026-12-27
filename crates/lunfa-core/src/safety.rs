@@ -191,6 +191,16 @@ impl IdentityRecord {
     }
 }
 
+/// Someone whose changed safety number holds sends to a chat
+/// ([`crate::Command::ListHeldPeople`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeldPerson {
+    /// Their name, as the chat shows it.
+    pub name: String,
+    /// Their direct chat: what [`crate::Command::AcceptSafetyNumber`] takes.
+    pub chat: crate::ChatId,
+}
+
 /// The timeline's words for a safety number change, with `name` the contact's name.
 #[must_use]
 pub fn change_text(name: &str) -> String {

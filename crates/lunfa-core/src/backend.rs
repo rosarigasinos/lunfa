@@ -1210,6 +1210,22 @@ pub trait Backend {
         ))
     }
 
+    /// Who in `chat` has a changed safety number that holds sends there now.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendError`] `not_found` for an unknown chat; `unsupported` by default.
+    async fn held_people(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<Vec<crate::safety::HeldPerson>, BackendError> {
+        let _ = (account, chat);
+        Err(BackendError::unsupported(
+            "safety numbers are not built for this backend",
+        ))
+    }
+
     /// The account id the next [`Backend::link_device`] will use, if the backend knows
     /// it ahead. The core then opens that account's app database first and hands over
     /// its store key ([`Backend::attach_store_key`]), so whatever the backend keeps for

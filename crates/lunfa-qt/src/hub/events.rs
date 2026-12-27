@@ -237,8 +237,23 @@ impl UiHub {
                 verified,
                 changed,
             } => {
-                if matches!(self.pending.remove(&request_id), Some(Pending::SafetyNumber)) {
-                    self.safety_number_shown(&account, &chat, &digits, &scannable, verified, changed);
+                if matches!(
+                    self.pending.remove(&request_id),
+                    Some(Pending::SafetyNumber)
+                ) {
+                    self.safety_number_shown(
+                        &account, &chat, &digits, &scannable, verified, changed,
+                    );
+                }
+            }
+            Event::HeldPeople {
+                request_id,
+                account,
+                chat,
+                people,
+            } => {
+                if matches!(self.pending.remove(&request_id), Some(Pending::HeldPeople)) {
+                    self.held_people(request_id, &account, &chat, people);
                 }
             }
             Event::SafetyNumberAccepted { request_id, .. } => {
@@ -834,6 +849,10 @@ impl UiHub {
                     Some(Pending::SafetyNumber) => {
                         self.safety_number_failed(code, &message);
                         return;
+                    }
+                    Some(Pending::HeldPeople) => {
+                        self.held_people_failed();
+                        format!("Couldn't find whose safety number changed: {message}")
                     }
                     Some(Pending::AcceptSafetyNumber) => {
                         self.safety_accept_failed();

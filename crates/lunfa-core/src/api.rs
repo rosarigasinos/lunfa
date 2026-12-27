@@ -586,6 +586,18 @@ pub enum Command {
         /// The person, by their direct chat.
         chat: ChatId,
     },
+    /// Who in a chat has a changed safety number that holds sends there right now: the
+    /// person of a direct chat, or group members. Ask it after a send answers
+    /// `untrusted_identity`, to accept each ([`Command::AcceptSafetyNumber`]) and send
+    /// again. The answer is [`Event::HeldPeople`]; empty when nothing holds.
+    ListHeldPeople {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
+    },
     /// Schedule a text for later (#39). Lunfa sends it itself at `send_at_ms`, while it
     /// runs: Signal's servers can't hold it. The answer is [`Event::Scheduled`]; when it
     /// goes out, [`Event::ScheduledSent`] is pushed with the message. A send that comes due
@@ -1076,6 +1088,7 @@ impl Command {
             | Self::SetReadReceipts { request_id, .. }
             | Self::GetSafetyNumber { request_id, .. }
             | Self::AcceptSafetyNumber { request_id, .. }
+            | Self::ListHeldPeople { request_id, .. }
             | Self::ScheduleSend { request_id, .. }
             | Self::ListScheduled { request_id, .. }
             | Self::EditScheduled { request_id, .. }
@@ -1476,6 +1489,17 @@ pub enum Event {
         account: AccountId,
         /// From the command.
         chat: ChatId,
+    },
+    /// Answer to [`Command::ListHeldPeople`].
+    HeldPeople {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// Whose changed safety number holds sends there, by name and direct chat.
+        people: Vec<crate::safety::HeldPerson>,
     },
     /// Answer to [`Command::SetTyping`].
     TypingSent {
@@ -1945,6 +1969,7 @@ impl Event {
             | Self::ReadReceiptsSet { request_id, .. }
             | Self::SafetyNumber { request_id, .. }
             | Self::SafetyNumberAccepted { request_id, .. }
+            | Self::HeldPeople { request_id, .. }
             | Self::Scheduled { request_id, .. }
             | Self::ScheduledSends { request_id, .. }
             | Self::ScheduleCancelled { request_id, .. }
@@ -2383,6 +2408,10 @@ impl CommandKind {
                 "Accept that a person's safety number changed, so sends to them go again.",
                 EventKind::SafetyNumberAccepted,
             ),
+            Self::ListHeldPeople => (
+                "List who in a chat has a changed safety number that holds sends there.",
+                EventKind::HeldPeople,
+            ),
             Self::SetReadReceipts => (
                 "Put a person on the read-receipt list (they get receipts with Signal's setting off), or take them off.",
                 EventKind::ReadReceiptsSet,
@@ -2683,6 +2712,11 @@ impl CommandKind {
                 chat: example_chat(),
             },
             Self::AcceptSafetyNumber => Command::AcceptSafetyNumber {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+            },
+            Self::ListHeldPeople => Command::ListHeldPeople {
                 request_id,
                 account: example_account(),
                 chat: example_chat(),
