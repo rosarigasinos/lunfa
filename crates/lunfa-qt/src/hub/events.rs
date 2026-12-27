@@ -206,6 +206,7 @@ impl UiHub {
             Event::ChatAccepted { request_id, .. }
             | Event::SafetyNumber { request_id, .. }
             | Event::SafetyNumberAccepted { request_id, .. }
+            | Event::HeldPeople { request_id, .. }
             | Event::ChatUnblocked { request_id, .. }
             | Event::ChatDeleted { request_id, .. } => {
                 self.pending.remove(&request_id);

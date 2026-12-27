@@ -512,6 +512,21 @@ impl FakeBackend {
         }
     }
 
+    /// The live demo where Ana, verified, has a new safety number from the start
+    /// ([`FakeBackend::change_safety_number`]): her chat and the group show the notice,
+    /// and sends there are held until accepted.
+    #[must_use]
+    pub fn demo_changed_safety_number() -> Self {
+        let fake = Self::demo();
+        let ana = ChatId::new_unchecked(DEMO_EXAMPLE_CHAT);
+        if let Err(err) =
+            fake.change_safety_number(&AccountId::new_unchecked(DEMO_ACCOUNT), &ana, true)
+        {
+            tracing::warn!(error = %err, "the demo could not change a safety number");
+        }
+        fake
+    }
+
     /// The live demo with a second account ([`DEMO_SECOND_ACCOUNT`]) that has chats of
     /// its own, for the account switcher. Opt-in: the plain demo keeps one account.
     #[must_use]
@@ -705,17 +720,17 @@ impl FakeBackend {
         Ok(())
     }
 
-    /// Refuses a send to `chat` while the safety number with someone in it is held
-    /// ([`crate::safety::IdentityRecord::sending`]): the person of a direct chat, or a
-    /// group member.
-    fn check_trust(&self, account: &AccountId, chat: &ChatId) -> Result<(), BackendError> {
+    /// Who in `chat` has a held safety number
+    /// ([`crate::safety::IdentityRecord::sending`]): the person of a direct chat, or
+    /// group members.
+    fn held_in(&self, account: &AccountId, chat: &ChatId) -> Vec<crate::safety::HeldPerson> {
         let now = self.now_ms();
         let chats = self.chats.borrow();
         let Some(target) = chats
             .iter()
             .find(|c| &c.account == account && &c.summary.id == chat)
         else {
-            return Ok(());
+            return Vec::new();
         };
         let mut held = Vec::new();
         for ((owner, person), record) in self.identities.borrow().iter() {
@@ -733,9 +748,22 @@ impl FakeBackend {
                 || (target.summary.kind == ChatKind::Group
                     && target.people.contains(&name.as_str()))
             {
-                held.push(name);
+                held.push(crate::safety::HeldPerson {
+                    name,
+                    chat: person.clone(),
+                });
             }
         }
+        held
+    }
+
+    /// Refuses a send to `chat` while someone in it is held ([`FakeBackend::held_in`]).
+    fn check_trust(&self, account: &AccountId, chat: &ChatId) -> Result<(), BackendError> {
+        let held: Vec<String> = self
+            .held_in(account, chat)
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
         if held.is_empty() {
             Ok(())
         } else {
@@ -2189,6 +2217,23 @@ impl Backend for FakeBackend {
             verified: record.verified,
             changed: record.changed_at_ms.is_some(),
         })
+    }
+
+    async fn held_people(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<Vec<crate::safety::HeldPerson>, BackendError> {
+        self.check_account(account)?;
+        if !self
+            .chats
+            .borrow()
+            .iter()
+            .any(|c| &c.account == account && &c.summary.id == chat)
+        {
+            return Err(BackendError::not_found(format!("no chat {chat}")));
+        }
+        Ok(self.held_in(account, chat))
     }
 
     async fn accept_safety_number(

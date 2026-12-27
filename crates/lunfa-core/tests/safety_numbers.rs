@@ -227,3 +227,35 @@ fn groups_and_note_to_self_have_no_safety_number() {
         "{event:?}"
     );
 }
+
+#[test]
+fn held_people_are_listed_by_name_and_direct_chat() {
+    let backend = FakeBackend::demo_static();
+    let list = |chat: &str| {
+        let Event::HeldPeople { people, .. } = run(
+            &backend,
+            json!({"type": "list_held_people", "request_id": 5, "account": DEMO_ACCOUNT, "chat": chat}),
+        ) else {
+            panic!("no list");
+        };
+        people
+    };
+    assert!(list(DEMO_CALL_CHAT).is_empty());
+    backend
+        .change_safety_number(&account(), &ana(), true)
+        .unwrap();
+    let held = list(DEMO_CALL_CHAT);
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].name, "Ana");
+    assert_eq!(held[0].chat, ana());
+    assert_eq!(list(DEMO_EXAMPLE_CHAT), held);
+    assert!(list("chat-sofia").is_empty());
+    accept(&backend);
+    assert!(list(DEMO_CALL_CHAT).is_empty());
+}
+
+#[test]
+fn the_demo_flag_starts_with_anas_number_changed() {
+    let backend = FakeBackend::demo_changed_safety_number();
+    assert!(held(&send(&backend, DEMO_EXAMPLE_CHAT)));
+}

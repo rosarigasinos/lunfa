@@ -561,6 +561,19 @@ pub async fn dispatch<B: Backend>(
             },
             Err(err) => backend_error(request_id, err),
         },
+        Command::ListHeldPeople {
+            request_id,
+            account,
+            chat,
+        } => match backend.held_people(&account, &chat).await {
+            Ok(people) => Event::HeldPeople {
+                request_id,
+                account,
+                chat,
+                people,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
         Command::AcceptChat {
             request_id,
             account,

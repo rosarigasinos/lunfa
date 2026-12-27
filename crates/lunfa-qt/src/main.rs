@@ -186,6 +186,10 @@ struct Args {
     /// for a few people (#85).
     #[arg(long, hide = true)]
     demo_receipts_off: bool,
+    /// With the demo backend: Ana, verified, has a new safety number from the start, so
+    /// her chat shows the notice and sends to her (and the group) are held.
+    #[arg(long, hide = true)]
+    demo_changed_safety_number: bool,
 }
 
 /// The history import states `--preview-history` can show. Made up, like the demo's.
@@ -419,7 +423,13 @@ fn run(args: &Args) -> Result<ExitCode> {
         BackendChoice::Demo if args.demo_receipts_off => {
             Core::spawn(|| FakeBackend::demo().with_read_receipts_off())
         }
+        BackendChoice::Demo if args.demo_changed_safety_number => {
+            Core::spawn(FakeBackend::demo_changed_safety_number)
+        }
         BackendChoice::Demo => Core::spawn(FakeBackend::demo),
+        BackendChoice::Presage if args.demo_changed_safety_number => {
+            anyhow::bail!("--demo-changed-safety-number needs the demo backend (--backend demo)")
+        }
         BackendChoice::Presage if args.demo_receipts_off => {
             anyhow::bail!("--demo-receipts-off needs the demo backend (--backend demo)")
         }

@@ -491,6 +491,14 @@ impl Backend for PresageBackend {
         Box::pin(self.safety_number_of(account, chat)).await
     }
 
+    async fn held_people(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<Vec<lunfa_core::safety::HeldPerson>, BackendError> {
+        Box::pin(self.held_people_of(account, chat)).await
+    }
+
     async fn accept_safety_number(
         &self,
         account: &AccountId,
