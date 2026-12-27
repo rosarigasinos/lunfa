@@ -31,7 +31,7 @@ fn the_first_link_shows_a_code_then_opens_the_new_account() {
     rig.hub.apply_events(vec![url]);
     assert_eq!(rig.hub.link_state, "showing");
     assert!(rig.hub.link_qr.starts_with("data:image/bmp;base64,"));
-    assert_eq!(rig.hub.link_countdown, "5:00");
+    assert_eq!(rig.hub.link_countdown, "1:30", "the code's own time");
 
     rig.settle();
     assert_eq!(rig.hub.link_state, "", "the dialog closes onto the account");
@@ -132,6 +132,100 @@ fn a_device_name_that_is_too_long_is_refused_before_asking() {
         rig.hub.link_problem
     );
     assert!(rig.hub.pending.is_empty());
+    rig.finish();
+}
+
+#[test]
+fn the_real_account_switch_shows_where_it_exists_and_turns_on() {
+    // The demo keeps a switch in memory and reports it off.
+    let mut rig = Rig::demo();
+    assert!(rig.hub.production_link_shown);
+    assert!(!rig.hub.production_link);
+    rig.hub.set_production_link(true);
+    assert!(
+        !rig.hub.production_link,
+        "it follows the core, not the click"
+    );
+    rig.settle();
+    assert!(rig.hub.production_link);
+    rig.hub.set_production_link(false);
+    rig.settle();
+    assert!(!rig.hub.production_link);
+    assert_eq!(rig.hub.last_error, "");
+    rig.finish();
+}
+
+#[test]
+fn no_switch_is_shown_where_the_core_has_none() {
+    let mut rig = Rig::demo();
+    rig.hub.apply_events(vec![Event::Info {
+        request_id: RequestId(999),
+        core_version: "0".into(),
+        api_version: 2,
+        backend: "presage".to_owned(),
+        server: Some(Server::Staging),
+        production_link: None,
+    }]);
+    assert!(!rig.hub.production_link_shown);
+    rig.hub.set_production_link(true);
+    rig.settle();
+    assert!(!rig.hub.production_link, "nothing is asked");
+    rig.finish();
+}
+
+#[test]
+fn a_link_refused_by_the_switch_points_to_settings() {
+    let mut rig = Rig::demo();
+    rig.hub.start_link(String::new(), true);
+    let link = *rig
+        .hub
+        .pending
+        .iter()
+        .find(|(_, p)| matches!(p, Pending::Link))
+        .map(|(id, _)| id)
+        .unwrap();
+    rig.hub.cancel_link();
+    rig.settle();
+    // As production answers a link with the switch off.
+    rig.hub.pending.insert(link, Pending::Link);
+    rig.hub.apply_events(vec![Event::Error {
+        request_id: Some(link),
+        code: ErrorCode::NotAllowed,
+        message: lunfa_core::PRODUCTION_LINK_OFF.to_owned(),
+    }]);
+    assert_eq!(rig.hub.link_state, "failed");
+    assert!(
+        rig.hub
+            .link_problem
+            .contains("Settings › Real Signal account"),
+        "{}",
+        rig.hub.link_problem
+    );
+    rig.finish();
+}
+
+#[test]
+fn a_fresh_code_replaces_the_one_that_ran_out() {
+    let mut rig = rig(FakeBackend::hanging_link, None);
+    rig.hub.refresh();
+    rig.settle();
+    rig.hub.start_link(String::new(), true);
+    let first = next_event(&mut rig);
+    let Event::LinkUrl { for_request, .. } = first else {
+        panic!("{first:?}");
+    };
+    rig.hub.apply_events(vec![first]);
+    let old = rig.hub.link_qr.clone();
+    rig.hub.apply_events(vec![Event::LinkUrl {
+        for_request,
+        url: "sgnl://linkdevice?uuid=fresh&pub_key=BQ%2Bnew".to_owned(),
+        expires_in_secs: 90,
+    }]);
+    assert_eq!(rig.hub.link_state, "showing");
+    assert_ne!(rig.hub.link_qr, old, "the new code shows");
+    assert_eq!(rig.hub.link_countdown, "1:30");
+    rig.hub.cancel_link();
+    rig.settle();
     rig.finish();
 }
 

@@ -59,6 +59,7 @@ fn server_comes_from_info() {
         api_version: 2,
         backend: "presage".into(),
         server: Some(lunfa_core::Server::Staging),
+        production_link: None,
     }]);
     assert_eq!(rig.hub.server, "staging");
     rig.finish();

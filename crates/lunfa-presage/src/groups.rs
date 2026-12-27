@@ -1,6 +1,10 @@
 //! What presage's store doesn't keep about our groups (#255): whether only admins may send.
 //! Read fresh from the group server at startup and after a group changes, kept in the app
 //! database, and kept as it was when the server can't be reached.
+//!
+//! A group's disappearing timer (#38) is copied from presage's stored group into its chat
+//! row at the same times: for a group, presage's store is what sends use, so it is the
+//! truth, whoever changed it.
 
 use lunfa_core::{AccountId, Update};
 use presage::libsignal_service::prelude::ServiceError;
@@ -82,7 +86,8 @@ async fn refresh(
             return;
         }
     }
-    if live.group_blocked(key).await == before {
+    let timer_changed = timer_to_row(live, key).await;
+    if live.group_blocked(key).await == before && !timer_changed {
         return;
     }
     match live.row(&Chat::Group(key)).await {
@@ -101,6 +106,53 @@ async fn refresh(
         Ok(None) => {}
         Err(err) => tracing::warn!(%account, error = %err, "could not read a group's row"),
     }
+}
+
+/// Copies the group's disappearing timer from presage's store into its chat row; `true`
+/// when the row's timer changed. The row's timer version is left as it is: for a group
+/// it orders nothing (the group's revisions do, in presage's store).
+pub(crate) async fn timer_to_row(live: &Handle, key: GroupMasterKeyBytes) -> bool {
+    let Some(db) = live.app_db.borrow().clone() else {
+        return false;
+    };
+    copy_timer(live.store(), &db, key).await
+}
+
+/// [`timer_to_row`] from `store` into `db`.
+async fn copy_timer(
+    store: &presage_store_sqlite::SqliteStore,
+    db: &lunfa_core::db::AppDb,
+    key: GroupMasterKeyBytes,
+) -> bool {
+    let Some(chat) = Chat::Group(key).id() else {
+        return false;
+    };
+    let group = match store.group(key).await {
+        Ok(Some(group)) => group,
+        Ok(None) => return false,
+        Err(error) => {
+            tracing::warn!(%error, "could not read a group's timer");
+            return false;
+        }
+    };
+    let timer = group
+        .disappearing_messages_timer
+        .map(|t| t.duration)
+        .filter(|d| *d > 0);
+    let version = match db.chat_timer(&chat).await {
+        Ok(Some((_, version))) => version,
+        Ok(None) => return false,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not read a group's timer row");
+            return false;
+        }
+    };
+    db.set_chat_timer(&chat, timer, version)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "could not save a group's timer");
+            false
+        })
 }
 
 impl crate::PresageBackend {
@@ -139,5 +191,73 @@ impl crate::PresageBackend {
         }
         members.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(members)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lunfa_core::ChatKind;
+    use lunfa_core::db::{APP_DB_FILE, AppDb, DbKey, NewChat};
+    use presage::libsignal_service::groups_v2::Timer;
+    use presage::model::groups::Group;
+    use presage::store::Store as _;
+
+    use super::*;
+
+    fn group(timer: Option<u32>) -> Group {
+        Group {
+            title: "Asado".to_owned(),
+            avatar: String::new(),
+            disappearing_messages_timer: timer.map(|duration| Timer { duration }),
+            access_control: None,
+            revision: 3,
+            members: Vec::new(),
+            pending_members: Vec::new(),
+            requesting_members: Vec::new(),
+            invite_link_password: Vec::new(),
+            description: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_groups_timer_reaches_its_row_whoever_set_it_and_whatever_the_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::PresageBackend::open_store(&dir.path().join("presage.sqlite"))
+            .await
+            .unwrap();
+        let db = AppDb::open(&dir.path().join(APP_DB_FILE), &DbKey::from_bytes([5; 32]))
+            .await
+            .unwrap();
+        let key = [7; 32];
+        let chat = Chat::Group(key).id().unwrap();
+        db.save_chat(&NewChat {
+            id: chat.clone(),
+            kind: ChatKind::Group,
+            title: "Asado".to_owned(),
+        })
+        .await
+        .unwrap();
+        // Link & Sync gave the row a high version of its own numbering.
+        db.set_chat_timer(&chat, Some(60), 9).await.unwrap();
+
+        // We set an hour; then a member turns it off; then a day from the phone.
+        for (timer, want) in [
+            (Some(3600), Some(3600)),
+            (None, None),
+            (Some(86_400), Some(86_400)),
+        ] {
+            store.save_group(key, group(timer)).await.unwrap();
+            assert!(
+                copy_timer(&store, &db, key).await,
+                "{timer:?} changes the row"
+            );
+            assert_eq!(db.chat_timer(&chat).await.unwrap(), Some((want, 9)));
+        }
+        // The same again changes nothing.
+        assert!(!copy_timer(&store, &db, key).await);
+        // A group presage doesn't know leaves the row alone.
+        assert!(!copy_timer(&store, &db, [8; 32]).await);
+        db.close().await;
+        store.close().await.unwrap();
     }
 }

@@ -98,6 +98,10 @@ struct Args {
     /// unless the bar counts it (`cargo smoke`, #42).
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_find: bool,
+    /// With --screenshot: open the new-chat dialog, filter it to "val", and fail unless
+    /// Valentina (no chat yet) is the one left (`cargo smoke`).
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_new_chat: bool,
     /// With --screenshot: open the composer's emoji picker with one recent emoji, and
     /// fail unless it shows (`cargo smoke`).
     #[arg(long, requires = "screenshot", hide = true)]
@@ -114,6 +118,10 @@ struct Args {
     /// (`cargo smoke`). Changes nothing.
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_settings: bool,
+    /// With --screenshot: open the settings screen at the real-account switch, and fail
+    /// unless it shows (`cargo smoke`). Changes nothing.
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_real_account: bool,
     /// With --screenshot and --open-chat: scroll up, switch chats and back, and fail
     /// unless the chat opens where it was left (`cargo smoke`, #41).
     #[arg(long, requires_all = ["screenshot", "open_chat"], hide = true)]
@@ -327,6 +335,7 @@ fn main() -> ExitCode {
 /// whatever `LUNFA_LOG` says: some log message text below that
 /// ([`lunfa_core::logging`]). Same as `lunfa-cli`'s `init_logging`.
 fn init_logging() {
+    lunfa_core::logging::redact_panics();
     use tracing_subscriber::Layer as _;
     use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;
@@ -340,7 +349,7 @@ fn init_logging() {
         ))
         .with(
             tracing_subscriber::fmt::layer()
-                .with_writer(std::io::stderr)
+                .with_writer(lunfa_core::logging::redacting_stderr)
                 .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
                 .with_filter(filter),
         )
@@ -350,12 +359,14 @@ fn init_logging() {
         .init();
 }
 
-/// The send allow-list from `LUNFA_SEND_ALLOW_LIST` ([`lunfa_core::guard`]). Empty when
-/// the variable is unset, and also when it is invalid, with a warning: the window must
-/// start either way, and an empty list sends nothing.
+/// The send allow-list from `LUNFA_SEND_ALLOW_LIST` ([`lunfa_core::guard`]). With the
+/// variable unset, a release build sends to anyone (Nico, 27/12/2026) and a debug build
+/// to nobody, so test runs can't message real people. An invalid value allows nothing,
+/// with a warning: the window must start either way.
 fn send_allow_list() -> SendAllowList {
     match std::env::var(SEND_ALLOW_LIST_ENV) {
         Ok(text) => allow_list_from(Some(&text)),
+        Err(std::env::VarError::NotPresent) if !cfg!(debug_assertions) => SendAllowList::anyone(),
         Err(std::env::VarError::NotPresent) => allow_list_from(None),
         Err(std::env::VarError::NotUnicode(_)) => {
             tracing::warn!("{SEND_ALLOW_LIST_ENV} is not valid UTF-8; nothing can be sent");
@@ -590,6 +601,7 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
     text(&args.screenshot_search, "search")
         .or_else(|| flag(args.screenshot_scroll_check, "scroll-check"))
         .or_else(|| flag(args.screenshot_settings, "settings"))
+        .or_else(|| flag(args.screenshot_real_account, "real-account"))
         .or_else(|| flag(args.screenshot_edit_jump, "edit-jump"))
         .or_else(|| flag(args.screenshot_compose, "compose"))
         .or_else(|| flag(args.screenshot_shortcuts, "shortcuts"))
@@ -598,6 +610,7 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
         .or_else(|| text(&args.screenshot_video, "video"))
         .or_else(|| flag(args.screenshot_telegram, "telegram"))
         .or_else(|| flag(args.screenshot_find, "find"))
+        .or_else(|| flag(args.screenshot_new_chat, "new-chat"))
         .or_else(|| flag(args.screenshot_emoji, "emoji"))
         .or_else(|| flag(args.screenshot_backup, "backup"))
         .or_else(|| flag(args.screenshot_backup_make, "backup-make"))
@@ -713,11 +726,13 @@ mod tests {
         assert_eq!(mode(&["--screenshot-search", "mar"]), m("search", "mar"));
         assert_eq!(mode(&["--screenshot-scroll-check"]), m("scroll-check", ""));
         assert_eq!(mode(&["--screenshot-settings"]), m("settings", ""));
+        assert_eq!(mode(&["--screenshot-real-account"]), m("real-account", ""));
         assert_eq!(mode(&["--screenshot-edit-jump"]), m("edit-jump", ""));
         assert_eq!(mode(&["--screenshot-compose"]), m("compose", ""));
         assert_eq!(mode(&["--screenshot-shortcuts"]), m("shortcuts", ""));
         assert_eq!(mode(&["--screenshot-telegram"]), m("telegram", ""));
         assert_eq!(mode(&["--screenshot-find"]), m("find", ""));
+        assert_eq!(mode(&["--screenshot-new-chat"]), m("new-chat", ""));
         assert_eq!(mode(&["--screenshot-emoji"]), m("emoji", ""));
         assert_eq!(mode(&["--screenshot-backup"]), m("backup", ""));
         assert_eq!(mode(&["--screenshot-backup-make"]), m("backup-make", ""));
