@@ -275,6 +275,7 @@ fn main() -> Result<()> {
 /// log at `info` and above only, whatever `LUNFA_LOG` says: some log message text below
 /// that ([`lunfa_core::logging`]).
 fn init_logging() {
+    lunfa_core::logging::redact_panics();
     use tracing_subscriber::Layer as _;
     use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;

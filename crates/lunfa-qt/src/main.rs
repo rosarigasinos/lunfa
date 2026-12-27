@@ -310,6 +310,7 @@ fn main() -> ExitCode {
 /// whatever `LUNFA_LOG` says: some log message text below that
 /// ([`lunfa_core::logging`]). Same as `lunfa-cli`'s `init_logging`.
 fn init_logging() {
+    lunfa_core::logging::redact_panics();
     use tracing_subscriber::Layer as _;
     use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;

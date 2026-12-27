@@ -121,8 +121,19 @@ pub fn redact(text: &str) -> Cow<'_, str> {
     while let (Some(&byte), Some(rest)) = (bytes.get(i), bytes.get(i..)) {
         let found = if byte == b'+' {
             phone_len(rest).map(|len| (len, REDACTED_PHONE))
+        } else if byte == b'%'
+            && rest
+                .get(1..3)
+                .is_some_and(|code| code.eq_ignore_ascii_case(b"2B"))
+        {
+            // A URL-encoded `+`.
+            rest.get(2..)
+                .and_then(phone_len)
+                .map(|len| (len + 2, REDACTED_PHONE))
         } else if byte.is_ascii_hexdigit() && !before.is_some_and(is_word) {
-            uuid_len(rest).map(|len| (len, REDACTED_ID))
+            uuid_len(rest)
+                .or_else(|| hex_run_len(rest))
+                .map(|len| (len, REDACTED_ID))
         } else {
             None
         };
@@ -179,6 +190,23 @@ fn uuid_len(bytes: &[u8]) -> Option<usize> {
     }
 }
 
+/// The fewest hex digits in a row that count as an id: an undashed UUID (32), a group
+/// id (64, as in `group:<hex>` chat ids), or a key's hex.
+const HEX_RUN_MIN: usize = 32;
+
+/// The length of the run of at least [`HEX_RUN_MIN`] hex digits `bytes` starts with,
+/// not followed by another letter or digit, if it starts with one.
+fn hex_run_len(bytes: &[u8]) -> Option<usize> {
+    let len = bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_hexdigit())
+        .count();
+    if len < HEX_RUN_MIN || bytes.get(len).is_some_and(|&next| is_word(next)) {
+        return None;
+    }
+    Some(len)
+}
+
 /// The length of the phone number `bytes` starts with (`+`, then digits with single
 /// spaces or dashes between them, at least [`PHONE_DIGITS_MIN`] digits), if it does.
 fn phone_len(bytes: &[u8]) -> Option<usize> {
@@ -200,6 +228,30 @@ fn phone_len(bytes: &[u8]) -> Option<usize> {
         }
     }
     (digits >= PHONE_DIGITS_MIN).then_some(end)
+}
+
+/// Makes a panic's message go through [`redact`] too: the default hook prints it to
+/// stderr as it is, and a panic message can hold whatever value was being handled. Call
+/// once at start, in each binary.
+pub fn redact_panics() {
+    std::panic::set_hook(Box::new(|info| {
+        let place = info
+            .location()
+            .map(|at| format!(" at {}:{}", at.file(), at.line()))
+            .unwrap_or_default();
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_owned())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "(no message)".to_owned());
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("unnamed");
+        let line = format!("thread '{name}' panicked{place}:\n{message}\n");
+        let mut err = std::io::stderr();
+        // Nowhere to report a failed write while panicking.
+        let _unreported = std::io::Write::write_all(&mut err, redact(&line).as_bytes());
+    }));
 }
 
 /// A writer for the binaries' log on stderr that passes each line through [`redact`].
@@ -339,6 +391,8 @@ mod tests {
             "acc-1",
             "x3f9c2c1e-77b0-4c4a-9a51-0d6c2a1b9e44",
             "3f9c2c1e-77b0-4c4a-9a51-0d6c2a1b9e44ff",
+            "deadbeef",
+            "%2B3",
             "",
         ] {
             assert_eq!(redact(kept), kept);
