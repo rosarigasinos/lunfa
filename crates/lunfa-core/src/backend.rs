@@ -332,6 +332,30 @@ pub trait Backend {
         on_url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError>;
 
+    /// Links `account` again after its phone unlinked it (#50), as [`Backend::link_device`]
+    /// does a new one: the URL through `on_url`, then the account once the phone accepted.
+    /// Only the Signal keys and registration are replaced; the account's app database
+    /// stays. Cancelled or timed out, it is dropped and [`Backend::link_abandoned`] is
+    /// called: the account stays unlinked, unless the phone had already linked it. The
+    /// core checks first that the account is unlinked. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// `not_allowed` when the phone is a different Signal account, or linking is refused;
+    /// others when it fails.
+    async fn relink_device(
+        &self,
+        account: &AccountId,
+        device_name: &str,
+        history: bool,
+        on_url: &mut dyn FnMut(String),
+    ) -> Result<AccountSummary, BackendError> {
+        let _ = (account, device_name, history, on_url);
+        Err(BackendError::unsupported(
+            "linking an account again is not built for this backend",
+        ))
+    }
+
     /// A [`Backend::link_device`] was cancelled or timed out and its future dropped:
     /// remove whatever it began (a half-made store), so no account is left behind.
     /// If the phone had already linked the account, it is kept and returned instead,

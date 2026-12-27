@@ -7,13 +7,16 @@ import QtQuick.Controls.Fusion
 Rectangle {
     id: bar
 
-    // "request", "blocked" or "imported" (hub.rs, currentChatGate).
+    // "request", "blocked", "imported", "not_member", "admins_only" or "unlinked"
+    // (hub.rs, currentChatGate).
     property string gate: ""
     property string name: ""
     signal acceptRequested()
     signal blockRequested()
     signal unblockRequested()
     signal deleteRequested()
+    // "unlinked": Link again (#50).
+    signal relinkRequested()
 
     color: Theme.header
     implicitHeight: column.implicitHeight + 24
@@ -38,7 +41,9 @@ Rectangle {
             wrapMode: Text.Wrap
             color: Theme.secondary
             font.pixelSize: Theme.fontBody
-            text: bar.gate === "imported"
+            text: bar.gate === "unlinked"
+                ? qsTr("This computer was unlinked from your phone, so it can't send or get messages. Link it again to carry on; your chats stay here.")
+                : bar.gate === "imported"
                 ? qsTr("Imported from Telegram. This chat is only in Lunfa, on this computer: it can't send messages.")
                 : bar.gate === "not_member"
                 ? qsTr("You're no longer in this group, so you can't send messages to it.")
@@ -53,9 +58,16 @@ Rectangle {
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: 8
             // Only a request or a blocked chat has choices; the other gates are a line.
-            visible: bar.gate === "request" || bar.gate === "blocked"
+            visible: bar.gate === "request" || bar.gate === "blocked" || bar.gate === "unlinked"
 
             Button {
+                visible: bar.gate === "unlinked"
+                text: qsTr("Link again")
+                highlighted: true
+                onClicked: bar.relinkRequested()
+            }
+            Button {
+                visible: bar.gate !== "unlinked"
                 text: qsTr("Delete")
                 onClicked: bar.deleteRequested()
             }

@@ -6,8 +6,8 @@
 //!   buckets and encrypted as an import reads them (`src/archive.rs`), with keys from
 //!   the account's backup key.
 //! - `metadata`: the backup id, encrypted with the metadata key.
-//! - `files`: the media the backup uses in the shared `files/` folder. Empty for now:
-//!   photos and files come later, and their messages keep their text.
+//! - `files`: the photos and files the backup uses, each copied, encrypted, into the
+//!   `files/` folder the account's backups share (`media`).
 //!
 //! Nothing half-made is left: everything is written into a hidden folder, read back with
 //! libsignal's own validator, and only then renamed into place. The frames follow
@@ -28,6 +28,12 @@ use prost::Message as _;
 use rand::RngCore as _;
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
+
+#[cfg(test)]
+use self::media::transit_only as transit_locator;
+pub(crate) use self::media::{FILE_MAX_BYTES, Source};
+
+mod media;
 
 use super::frames::{
     self, AccountData, AccountSettings, AutoDownloadSettings, BackupInfo, Chat, ChatFolder,
@@ -114,6 +120,7 @@ pub(crate) struct Written {
     pub(crate) chats: u64,
     pub(crate) messages: u64,
     pub(crate) skipped: u64,
+    pub(crate) files: u64,
     pub(crate) files_left_out: u64,
 }
 
@@ -165,12 +172,14 @@ impl MakeError {
     }
 }
 
-/// Writes a backup of `db`'s history into `target`'s `SignalBackups` folder, checks it,
-/// and moves it into place. `snapshot` is its folder's name.
+/// Writes a backup of `db`'s history into `target`'s `SignalBackups` folder, with the
+/// photos and files `source` can read, checks it, and moves it into place. `snapshot` is
+/// its folder's name.
 pub(crate) async fn make(
     db: &AppDb,
     owner: &Owner,
     known: &Known,
+    source: &impl Source,
     target: &Path,
     snapshot: &str,
     reporter: &Reporter,
@@ -185,13 +194,15 @@ pub(crate) async fn make(
         )));
     }
     sweep_stale_partials(&folder).await;
+    media::sweep_stale_temps(&folder.join("files"), STALE_PARTIAL).await;
     // A random part, so two runs never share one, whatever the time.
     let partial = folder.join(format!(
         ".{snapshot}.{:016x}{PARTIAL_SUFFIX}",
         rand::rng().next_u64()
     ));
     tokio::fs::create_dir(&partial).await?;
-    let made = write_into(db, owner, known, &partial, reporter).await;
+    let mut copies = media::Copies::new(folder.join("files"), &owner.media_root_key);
+    let made = write_into(db, owner, known, (source, &mut copies), &partial, reporter).await;
     let made = match made {
         Ok(counts) => match tokio::fs::rename(&partial, &done).await {
             Ok(()) => {
@@ -313,11 +324,22 @@ async fn write_into(
     db: &AppDb,
     owner: &Owner,
     known: &Known,
+    media: (&impl Source, &mut media::Copies),
     dir: &Path,
     reporter: &Reporter,
 ) -> Result<Written, MakeError> {
     let mut frames = Frames::new();
-    let counts = build(db, owner, known, &mut frames, reporter).await?;
+    let counts = build(
+        db,
+        owner,
+        known,
+        &mut frames,
+        media.0,
+        &mut *media.1,
+        reporter,
+    )
+    .await?;
+    let list = media.1.list();
     let compressed = frames.finish()?;
     let keys = ArchiveKeys::derive(&owner.backup_key, &owner.me, None);
     let main = dir.join("main");
@@ -342,7 +364,7 @@ async fn write_into(
     write_synced(&main, &main_bytes).await?;
     drop(main_bytes);
     write_synced(&dir.join("metadata"), &metadata).await?;
-    write_synced(&dir.join("files"), &[]).await?;
+    write_synced(&dir.join("files"), &list).await?;
 
     reporter.report(BackupCreation::Checking).await;
     check(main, &keys).await?;
@@ -443,6 +465,8 @@ async fn build(
     owner: &Owner,
     known: &Known,
     out: &mut Frames,
+    source: &impl Source,
+    copies: &mut media::Copies,
     reporter: &Reporter,
 ) -> Result<Written, MakeError> {
     out.info(&BackupInfo {
@@ -522,6 +546,7 @@ async fn build(
         chats: u64::try_from(chat_ids.len()).unwrap_or(u64::MAX),
         messages: 0,
         skipped: 0,
+        files: 0,
         files_left_out: 0,
     };
     let now = now_ms();
@@ -533,19 +558,35 @@ async fn build(
                 total_messages: total,
             })
             .await;
-        for message in db.export_messages(page).await? {
+        for (message, n) in db.export_messages(page).await?.into_iter().zip(0_u64..) {
             let Some(&(chat, other)) = chat_ids.get(message.chat.as_str()) else {
                 counts.skipped += 1;
                 continue;
             };
-            counts.files_left_out += u64::from(message.attachments);
-            match chat_item(&message, chat, other, &ids, now) {
-                Some(item) => {
-                    out.push(frame::Item::ChatItem(item))?;
-                    counts.messages += 1;
+            let Some(mut item) = chat_item(&message, chat, other, &ids, now) else {
+                counts.skipped += 1;
+                continue;
+            };
+            if let Some(chat_item::Item::StandardMessage(standard)) = &mut item.item {
+                for file in &message.files {
+                    let (attachment, copied) = copies.attachment(source, &message, file).await?;
+                    if !copied {
+                        counts.files_left_out += 1;
+                    }
+                    standard.attachments.push(attachment);
                 }
-                None => counts.skipped += 1,
+                if !message.files.is_empty() {
+                    // Reading files can take a while: say how far it got.
+                    reporter
+                        .report(BackupCreation::Writing {
+                            done_messages: done.saturating_add(n),
+                            total_messages: total,
+                        })
+                        .await;
+                }
             }
+            out.push(frame::Item::ChatItem(item))?;
+            counts.messages += 1;
         }
         done = done.saturating_add(u64::try_from(page.len()).unwrap_or(u64::MAX));
         tokio::task::yield_now().await;
@@ -566,6 +607,7 @@ async fn build(
         folder_type: 1,
         id: folder_id,
     }))?;
+    counts.files = copies.len();
     Ok(counts)
 }
 
@@ -720,9 +762,12 @@ fn chat_item(
 }
 
 fn standard_message(message: &ExportMessage, ids: &Ids) -> Option<chat_item::Item> {
-    // Text only for now: a message with nothing but photos is left out.
-    let body = message.body.as_deref().filter(|b| !b.is_empty())?;
-    if body.len() > MAX_BODY_BYTES {
+    // Its photos and files are added by `build`, which reads them.
+    let body = message.body.as_deref().filter(|b| !b.is_empty());
+    if body.is_none() && message.files.is_empty() {
+        return None;
+    }
+    if body.is_some_and(|b| b.len() > MAX_BODY_BYTES) {
         return None;
     }
     let body_ranges = message
@@ -775,10 +820,11 @@ fn standard_message(message: &ExportMessage, ids: &Ids) -> Option<chat_item::Ite
         .collect();
     Some(chat_item::Item::StandardMessage(StandardMessage {
         quote,
-        text: Some(Text {
+        text: body.map(|body| Text {
             body: body.to_owned(),
             body_ranges,
         }),
+        attachments: Vec::new(),
         reactions,
     }))
 }
