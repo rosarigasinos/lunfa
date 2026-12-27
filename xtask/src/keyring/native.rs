@@ -20,7 +20,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use lunfa_core::db::{APP_DB_FILE, DbKey};
+use lunfa_core::db::{APP_DB_FILE, AppDb, DbKey};
 use lunfa_core::diagnose::{Outcome, keyring_checks};
 use lunfa_core::secrets::{
     KEYRING_SCOPE_FILE, OsSecretStore, SecretName, app_db_key, put_app_db_key, remove_app_db_key,
@@ -126,9 +126,11 @@ fn run_step(cli: &Path, step: &Step, data: &Path) -> Result<()> {
     std::fs::create_dir_all(data).context("making the step's data directory")?;
     if !step.account.is_empty() {
         let account = AccountId::try_from(step.account).context("the step's account slot")?;
-        if step.make_key {
-            make_key(&account)?;
-        }
+        let key = if step.make_key {
+            Some(make_key(&account)?)
+        } else {
+            None
+        };
         let server_dir = open_server_dir(data, Server::Staging)?;
         if step.make_key {
             // The folder's keyring scope, as startup keeps it: the one the key was made
@@ -138,8 +140,19 @@ fn run_step(cli: &Path, step: &Step, data: &Path) -> Result<()> {
         }
         let dir = account_dir(&server_dir, &account);
         std::fs::create_dir_all(&dir)?;
-        // Only its presence matters: the diagnose never opens it.
-        std::fs::write(dir.join(APP_DB_FILE), b"")?;
+        match key {
+            // A real database under the key, written out (closing checkpoints its
+            // log): the diagnose tries the key on it.
+            Some(key) => runtime()?.block_on(async {
+                let db = AppDb::open(&dir.join(APP_DB_FILE), &key)
+                    .await
+                    .context("making the step's app database")?;
+                db.close().await;
+                anyhow::Ok(())
+            })?,
+            // Only its presence matters: with no key, the diagnose doesn't open it.
+            None => std::fs::write(dir.join(APP_DB_FILE), b"")?,
+        }
     }
     let started = Instant::now();
     if step.make_key {
@@ -189,12 +202,11 @@ fn scope() -> lunfa_core::secrets::KeyringScope {
 }
 
 /// Makes (or finds) the account's database key exactly as startup does.
-fn make_key(account: &AccountId) -> Result<()> {
+fn make_key(account: &AccountId) -> Result<DbKey> {
     let store = OsSecretStore::new();
     let name = SecretName::app_db(Server::Staging, &scope(), account);
     runtime()?
         .block_on(app_db_key(&store, &name, false))
-        .map(drop)
         .with_context(|| format!("making the key {name}"))
 }
 
