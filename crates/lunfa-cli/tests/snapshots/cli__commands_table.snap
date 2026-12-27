@@ -4,6 +4,7 @@ expression: "run(&[\"commands\"], \"\")"
 ---
 ping                 -> pong             Check that the core is alive and answering.
 get_info             -> info             Ask for the core's version, protocol version and backend.
+set_production_link  -> production_link_set Let a real (production) account link, or stop letting it; release builds only.
 get_startup_state    -> startup_state    Ask where startup is (keyring, database, connection, ...).
 retry_startup        -> startup_state    Run the startup step that failed again; progress follows as startup_state.
 use_passphrase       -> startup_state    Open the databases with a passphrase instead of the keyring; progress follows as startup_state.
@@ -24,6 +25,8 @@ search               -> search_results   Search messages and chat titles across 
 send_text            -> message_sent     Send a text message, optionally replying to one; progress follows as message_updated.
 send_files           -> message_sent     Send files as one message with an optional caption; the upload follows as message_updated.
 list_group_members   -> group_members    List a group's members, to pick whom to mention.
+list_contacts        -> contacts         List the contacts the account can start a chat with, by name.
+open_direct_chat     -> direct_chat_opened Open the one-to-one chat with a contact, making it if needed.
 retry_send           -> send_retried     Send our group message again to the members it missed.
 edit_text            -> message_edited   Edit one of our sent text messages (within 24 hours of sending).
 react                -> reacted          React to a message with an emoji, or take our reaction off.

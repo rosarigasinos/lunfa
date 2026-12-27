@@ -47,6 +47,7 @@ mod attachments;
 mod backup;
 mod calls;
 mod changes;
+mod contacts;
 mod convert;
 mod expire;
 mod groups;
@@ -252,6 +253,14 @@ impl Backend for PresageBackend {
         Box::pin(self.link(device_name, history, on_url)).await
     }
 
+    fn production_link(&self) -> Option<bool> {
+        self.production_link_on()
+    }
+
+    async fn set_production_link(&self, on: bool) -> Result<(), BackendError> {
+        self.set_production_link_on(on)
+    }
+
     async fn relink_device(
         &self,
         account: &AccountId,
@@ -323,6 +332,21 @@ impl Backend for PresageBackend {
         chat: &ChatId,
     ) -> Result<Vec<lunfa_core::GroupMember>, BackendError> {
         Box::pin(self.list_group_members(account, chat)).await
+    }
+
+    async fn contacts(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<lunfa_core::Contact>, BackendError> {
+        Box::pin(self.contact_list(account)).await
+    }
+
+    async fn open_direct_chat(
+        &self,
+        account: &AccountId,
+        recipient: &ChatId,
+    ) -> Result<ChatSummary, BackendError> {
+        Box::pin(self.open_chat(account, recipient)).await
     }
 
     async fn send_with_mentions(
@@ -682,7 +706,7 @@ impl Backend for PresageBackend {
                 )];
             }
         };
-        slots
+        let mut checks: Vec<lunfa_core::diagnose::Check> = slots
             .iter()
             .filter_map(|account| {
                 store_file::check(
@@ -690,7 +714,19 @@ impl Backend for PresageBackend {
                     &self.store_path(account),
                 )
             })
-            .collect()
+            .collect();
+        // Left by a link that stopped without cleaning up (Lunfa quit halfway, or a
+        // failed link's files could not be removed): not an account, and the next link
+        // reuses the slot.
+        for account in &slots {
+            if self.linking_marker(account).exists() || !self.store_path(account).exists() {
+                checks.push(lunfa_core::diagnose::Check::ok(
+                    format!("account {account}"),
+                    "a link that never finished, not an account: the next link reuses it",
+                ));
+            }
+        }
+        checks
     }
 
     fn attach_app_db(&self, account: &AccountId, db: AppDb) {

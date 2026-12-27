@@ -501,7 +501,8 @@ Rectangle {
                 Accessible.name: text
             }
             ToolButton {
-                text: "▲"
+                text: Theme.icon.chevronUp
+                font.family: Theme.iconFont
                 enabled: pane.findOlder
                 Accessible.name: qsTr("Older result")
                 ToolTip.visible: hovered
@@ -510,7 +511,8 @@ Rectangle {
                 onClicked: pane.findStepped(true)
             }
             ToolButton {
-                text: "▼"
+                text: Theme.icon.chevronDown
+                font.family: Theme.iconFont
                 enabled: pane.findNewer
                 Accessible.name: qsTr("Newer result")
                 ToolTip.visible: hovered
@@ -519,7 +521,8 @@ Rectangle {
                 onClicked: pane.findStepped(false)
             }
             ToolButton {
-                text: "✕"
+                text: Theme.icon.close
+                font.family: Theme.iconFont
                 Accessible.name: qsTr("Close find")
                 onClicked: pane.closeFind()
             }
@@ -557,12 +560,12 @@ Rectangle {
             Accessible.name: qsTr("%n scheduled message(s)", "", pane.scheduled.length)
             Accessible.onPressAction: scheduledPanel.open()
 
-            Text {
+            IconText {
                 id: chipLabel
                 anchors.centerIn: parent
-                text: "🕓 " + pane.scheduled.length
+                icon: Theme.icon.clock
+                text: String(pane.scheduled.length)
                 color: pane.scheduledAttention > 0 ? Theme.danger : Theme.text
-                font.pixelSize: Theme.fontSmall
             }
             MouseArea {
                 anchors.fill: parent
@@ -616,7 +619,8 @@ Rectangle {
             id: findButton
             anchors { right: receiptsButton.left; rightMargin: 2; verticalCenter: parent.verticalCenter }
             flat: true
-            text: "🔍"
+            text: Theme.icon.search
+            font.family: Theme.iconFont
             font.pixelSize: Theme.fontTitle
             palette.buttonText: findBar.visible ? Theme.accent : Theme.secondary
             Accessible.name: qsTr("Find in this chat")
@@ -633,7 +637,8 @@ Rectangle {
             visible: pane.receipts !== "" && pane.gate !== "imported"
             width: visible ? implicitContentWidth + 20 : 0
             flat: true
-            text: "✓✓"
+            text: Theme.icon.checkCheck
+            font.family: Theme.iconFont
             font.pixelSize: Theme.fontBody
             palette.buttonText: pane.receipts === "on" ? Theme.accent : Theme.secondary
             font.weight: pane.receipts === "on" ? Font.DemiBold : Font.Normal
@@ -662,10 +667,14 @@ Rectangle {
             visible: pane.kind !== "group" && pane.gate !== "imported"
             width: visible ? implicitWidth : 0
             flat: true
-            text: pane.timer > 0 ? "⏱ " + pane.timerText : "⏱"
-            // Off: a plain glyph, big enough to find.
-            font.pixelSize: pane.timer > 0 ? Theme.fontBody : Theme.fontTitle
-            palette.buttonText: pane.timer > 0 ? Theme.accent : Theme.secondary
+            // Off: the icon alone, big enough to find.
+            contentItem: IconText {
+                icon: Theme.icon.timer
+                text: pane.timer > 0 ? pane.timerText : ""
+                pixelSize: Theme.fontBody
+                iconPixelSize: pane.timer > 0 ? Theme.fontBody : Theme.fontTitle
+                color: pane.timer > 0 ? Theme.accent : Theme.secondary
+            }
             Accessible.name: pane.timer > 0
                 ? qsTr("Disappearing messages: %1").arg(pane.timerText)
                 : qsTr("Disappearing messages: off")
@@ -899,7 +908,8 @@ Rectangle {
 
         Text {
             anchors.centerIn: parent
-            text: "⌄"
+            text: Theme.icon.chevronDown
+            font.family: Theme.iconFont
             color: Theme.secondary
             font.pixelSize: 22
             anchors.verticalCenterOffset: -4
@@ -985,7 +995,8 @@ Rectangle {
 
                 Text {
                     anchors.centerIn: parent
-                    text: errorBar.notice ? "✓" : "!"
+                    text: errorBar.notice ? Theme.icon.check : Theme.icon.alert
+                    font.family: Theme.iconFont
                     color: Theme.dark ? Theme.backdrop : "white"
                     font.pixelSize: Theme.fontSmall
                     font.weight: Font.Bold
@@ -1006,7 +1017,8 @@ Rectangle {
 
             Text {
                 id: closeText
-                text: "✕"
+                text: Theme.icon.close
+                font.family: Theme.iconFont
                 color: Theme.secondary
                 font.pixelSize: Theme.fontBody
             }

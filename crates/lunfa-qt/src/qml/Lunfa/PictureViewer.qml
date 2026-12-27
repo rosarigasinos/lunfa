@@ -106,7 +106,8 @@ Rectangle {
 
     Text {
         anchors { top: parent.top; right: parent.right; margins: 16 }
-        text: "✕"
+        text: Theme.icon.close
+        font.family: Theme.iconFont
         color: "white"
         font.pixelSize: 20
         Accessible.role: Accessible.Button
@@ -134,7 +135,8 @@ Rectangle {
     ToolButton {
         visible: !viewer.once
         anchors { top: parent.top; right: parent.right; topMargin: 8; rightMargin: 48 }
-        text: "⤓"
+        text: Theme.icon.download
+        font.family: Theme.iconFont
         font.pixelSize: 20
         palette.buttonText: "white"
         Accessible.name: qsTr("Save as…")

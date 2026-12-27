@@ -169,8 +169,33 @@ pub enum DbError {
     #[error("no such {0} in the database")]
     NotFound(&'static str),
     /// Opening or querying the database failed.
-    #[error("database error")]
+    #[error("database error: {}", sql_cause(.0))]
     Sql(#[source] sqlx::Error),
+}
+
+/// What went wrong in `err`, for logs and error messages: SQLite's own message and code,
+/// or the kind of failure. Never a stored value or a bound parameter (a decode error's
+/// text can quote one), so it is safe to log.
+fn sql_cause(err: &sqlx::Error) -> String {
+    match err {
+        sqlx::Error::Database(db) => match db.code() {
+            Some(code) => format!("{} (SQLite code {code})", db.message()),
+            None => db.message().to_owned(),
+        },
+        sqlx::Error::PoolTimedOut => {
+            "timed out waiting for the connection (something else holds it)".to_owned()
+        }
+        sqlx::Error::PoolClosed => "the database was closed".to_owned(),
+        sqlx::Error::WorkerCrashed => "the database worker stopped".to_owned(),
+        sqlx::Error::Io(io) => format!("input/output error ({:?})", io.kind()),
+        sqlx::Error::RowNotFound => "no such row".to_owned(),
+        sqlx::Error::ColumnDecode { index, .. } => {
+            format!("a stored value could not be read (column {index})")
+        }
+        sqlx::Error::ColumnNotFound(name) => format!("no column {name}"),
+        sqlx::Error::Protocol(what) => what.clone(),
+        _ => "unexpected failure".to_owned(),
+    }
 }
 
 impl From<sqlx::Error> for DbError {
@@ -378,6 +403,32 @@ mod tests {
             .unwrap();
         assert_eq!(applied, 22);
         db.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_database_error_says_what_went_wrong_without_the_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_new(&dir).await;
+        exec(&db, "CREATE TABLE t (v TEXT UNIQUE)").await.unwrap();
+        exec(&db, "INSERT INTO t VALUES ('secret-value')")
+            .await
+            .unwrap();
+        let err = DbError::from(
+            exec(&db, "INSERT INTO t VALUES ('secret-value')")
+                .await
+                .unwrap_err(),
+        );
+        let text = err.to_string();
+        assert!(text.contains("UNIQUE constraint failed"), "{text}");
+        assert!(!text.contains("secret-value"), "{text}");
+
+        let same = db.clone();
+        db.close().await;
+        let closed = DbError::from(exec(&same, "SELECT 1").await.unwrap_err());
+        assert_eq!(
+            closed.to_string(),
+            "database error: the database was closed"
+        );
     }
 
     #[tokio::test]
