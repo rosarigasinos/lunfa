@@ -93,6 +93,7 @@ Rectangle {
     signal telegramImportRequested()
     signal backupImportRequested()
     signal backupMakeRequested()
+    signal quitRequested()
     signal addAccountRequested()
 
     color: Theme.sidebar
@@ -213,6 +214,11 @@ Rectangle {
                 MenuItem {
                     text: qsTr("Settings")
                     onTriggered: pane.settingsRequested()
+                }
+                MenuSeparator {}
+                MenuItem {
+                    text: qsTr("Quit")
+                    onTriggered: pane.quitRequested()
                 }
             }
         }

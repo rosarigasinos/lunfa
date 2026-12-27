@@ -177,9 +177,11 @@ macro_rules! update {
 // and the helpers live in plain `impl UiHub` blocks next to them.
 mod accounts;
 mod attachments;
+mod background;
 mod backup;
 mod backup_make;
 mod chats;
+mod emoji;
 mod events;
 mod files;
 mod find;
@@ -490,6 +492,10 @@ pub(crate) struct UiHub {
     auto_lock: crate::lock::AutoLock,
     /// Its minutes for QML; 0 is off.
     auto_lock_minutes: i32,
+    /// The emoji picker's recently used emoji, newest first (saved in the settings).
+    recent_emoji: Vec<String>,
+    /// Closing the window keeps Lunfa running (hub/background.rs).
+    keep_running: bool,
     /// Linking an account from the window (#213), and its state for QML.
     link: crate::linking::LinkView,
     link_state: String,
@@ -714,6 +720,8 @@ impl UiHub {
             lock_setting_problem: String::new(),
             auto_lock: crate::lock::AutoLock::default(),
             auto_lock_minutes: 0,
+            recent_emoji: Vec::new(),
+            keep_running: true,
             link: crate::linking::LinkView::default(),
             link_state: String::new(),
             link_qr: String::new(),
@@ -1303,6 +1311,11 @@ impl UiHub {
         Member = auto_lock_minutes,
         Notify = lock_changed
     );
+    qproperty!(
+        "keepRunning",
+        Member = keep_running,
+        Notify = window_changed
+    );
     qproperty!("voiceKey", Member = voice_key, Notify = voice_changed);
     qproperty!("voiceState", Member = voice_state, Notify = voice_changed);
     qproperty!(
@@ -1380,6 +1393,8 @@ impl UiHub {
     fn backup_changed(&mut self);
     #[qsignal]
     fn backup_make_changed(&mut self);
+    #[qsignal]
+    fn window_changed(&mut self);
     #[qsignal]
     fn telegram_imports_changed(&mut self);
     #[qsignal]
@@ -1528,6 +1543,24 @@ impl UiHub {
         self.pending
             .insert(request_id, Pending::Ping(Instant::now()));
         self.submit(Command::Ping { request_id });
+    }
+
+    /// The emoji picker's tabs, recent ones first, as JSON `[{id, icon, title, emoji}]`.
+    #[qslot]
+    fn emoji_sections(&mut self) -> String {
+        emoji::sections(self)
+    }
+
+    /// The emoji whose words start with those of `query`, as a JSON list of strings.
+    #[qslot]
+    fn emoji_matches(&mut self, query: String) -> String {
+        emoji::matches(&query)
+    }
+
+    /// The picker put `emoji` in the composer: it goes first in the recent ones.
+    #[qslot]
+    fn emoji_used(&mut self, emoji: String) {
+        emoji::used(self, &emoji);
     }
 
     /// The open group's members matching `query` (typed after @), as JSON
@@ -2238,6 +2271,12 @@ impl UiHub {
     #[qslot]
     fn clear_lock_problem(&mut self) {
         lock::clear_lock_problem(self);
+    }
+
+    /// Closing the window keeps Lunfa running (`on`), or quits it; saved.
+    #[qslot]
+    fn set_keep_running(&mut self, on: bool) {
+        background::set_keep_running(self, on);
     }
 
     /// Lock after `minutes` without use (one of the choices; 0 is off), and save it.

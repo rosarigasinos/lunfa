@@ -23,12 +23,34 @@ ApplicationWindow {
     required property string colorScheme
     // The platform can show a tray icon (main.rs, tray_available).
     required property bool trayAvailable
+    // Starting Lunfa again shows this window (Linux; main.rs, activation_name).
+    required property bool reopenable
+    // `lunfa --hidden`: start in the background, for autostart.
+    required property bool startHidden
+
+    // Closing the window keeps Lunfa running where the window can come back: from the
+    // tray, or by starting Lunfa again (hub/background.rs).
+    readonly property bool canHide: (trayLoader.active || window.reopenable)
+        && Qt.platform.pluginName !== "offscreen"
+    // Qt 6 closes every window before it quits, and a refused close cancels the quit:
+    // Quit lets this one close.
+    property bool quitting: false
+    onClosing: (close) => {
+        if (!window.quitting && window.hub.keepRunning && window.canHide) {
+            close.accepted = false
+            window.hide()
+        }
+    }
+    function quit() {
+        window.quitting = true
+        Qt.quit()
+    }
 
     width: 1040
     height: 700
     minimumWidth: 640
     minimumHeight: 420
-    visible: true
+    visible: !(window.startHidden && window.canHide)
     title: window.hub.server === "staging" ? "Lunfa (STAGING)" : "Lunfa"
     color: Theme.backdrop
 
@@ -138,6 +160,7 @@ ApplicationWindow {
                 onTelegramImportRequested: window.openTelegramImport()
                 onBackupImportRequested: window.openBackupImport()
                 onBackupMakeRequested: window.openBackupMake()
+                onQuitRequested: window.quit()
                 onAddAccountRequested: linkDialog.begin()
             }
 
@@ -207,6 +230,9 @@ ApplicationWindow {
                 editLast: function () { return window.hub.editLast() }
                 mentionMatches: function (query) { return window.hub.mentionMatches(query) }
                 pickMention: function (recipient) { return window.hub.pickMention(recipient) }
+                emojiSections: function () { return window.hub.emojiSections() }
+                emojiMatches: function (query) { return window.hub.emojiMatches(query) }
+                onEmojiUsed: (emoji) => window.hub.emojiUsed(emoji)
                 onEditCancelled: window.hub.cancelEdit()
                 replyingName: window.hub.replyingName
                 replyingText: window.hub.replyingText
@@ -452,6 +478,8 @@ ApplicationWindow {
             SettingsScreen {
                 id: settingsScreen
                 hub: window.hub
+                canHide: window.canHide
+                trayShown: trayLoader.active
             }
 
             // Linking an account from the window (#213): the welcome screen on first run,
@@ -517,6 +545,10 @@ ApplicationWindow {
     // Shortcuts work only while nothing covers the window (the app lock, #44).
     readonly property bool unlocked: window.hub.lockCover === ""
 
+    Shortcut {
+        sequences: window.keysFor("quit")
+        onActivated: window.quit()
+    }
     Shortcut {
         sequences: window.keysFor("lock")
         enabled: window.unlocked && window.hub.appLockEnabled
@@ -597,7 +629,7 @@ ApplicationWindow {
                     window.hub.closeVideo()
             } else if (viewer.open)
                 window.hub.closeViewer()
-            else if (!conversation.closeMentions() && !conversation.closeError() && !conversation.closeFind() && !conversation.cancelEdit() && !conversation.cancelReply()
+            else if (!conversation.closeEmoji() && !conversation.closeMentions() && !conversation.closeError() && !conversation.closeFind() && !conversation.cancelEdit() && !conversation.cancelReply()
                      && !chatList.clearSearch())
                 window.hub.closeChat()
         }
@@ -731,7 +763,7 @@ ApplicationWindow {
                 Platform.MenuSeparator {}
                 Platform.MenuItem {
                     text: qsTr("Quit")
-                    onTriggered: Qt.quit()
+                    onTriggered: window.quit()
                 }
             }
         }
