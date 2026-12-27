@@ -34,7 +34,16 @@ Item {
         listeningId = ""
         hub.clearShortcutNote()
         lockForm.reset()
+        oldCopiesPassphrase.clear()
         visible = false
+    }
+    // A half-typed passphrase never outlives a lock of the window.
+    Connections {
+        target: settings.hub
+        function onLockChanged() {
+            if (settings.hub.lockCover !== "")
+                oldCopiesPassphrase.clear()
+        }
     }
     function listen(id) {
         hub.clearShortcutNote()
