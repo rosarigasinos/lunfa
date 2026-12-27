@@ -349,6 +349,15 @@ pub(crate) fn opening(body: &str) -> String {
     }
 }
 
+/// Where `query`'s words match in `text`, as [`SearchHit::highlights`] counts them
+/// (`[start, length]` in chars): each word of `text` that starts with a query word,
+/// folded as the index folds them. For marking a hit in a message's whole text, where
+/// the core's highlights only cover the snippet (find in a chat, #42).
+#[must_use]
+pub fn match_spans(text: &str, query: &str) -> Vec<[u32; 2]> {
+    mark_words(text, &words(query))
+}
+
 /// Where the words of `text` that start with a query word are, in chars: the demo's
 /// highlights, as FTS5 marks them.
 pub(crate) fn mark_words(text: &str, query: &[String]) -> Vec<[u32; 2]> {
@@ -391,6 +400,16 @@ pub(crate) fn text_matches(text: &str, query: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn match_spans_marks_whole_words_that_start_with_the_query_folded() {
+        assert_eq!(
+            match_spans("Cabañas Lago Escondido, lagos y LAGOM", "lago"),
+            vec![[8, 4], [24, 5], [32, 5]]
+        );
+        assert_eq!(match_spans("Canción", "cancion"), vec![[0, 7]]);
+        assert!(match_spans("hola", "").is_empty());
+    }
 
     #[test]
     fn typed_words_become_quoted_prefixes_and_phrases() {

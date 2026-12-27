@@ -106,3 +106,26 @@ fn stepping_past_the_first_page_asks_for_the_next() {
     );
     rig.finish();
 }
+
+#[test]
+fn the_shown_hit_marks_the_matching_word_and_no_other_bubble_does() {
+    let mut rig = in_chat();
+    rig.hub.find_in_chat(String::from("lago"));
+    rig.settle();
+    let hit = rig.hub.find.hits[0].message.as_str().to_owned();
+    assert_eq!(rig.hub.find_key, hit);
+    let styled = rig.hub.find_styled(hit.clone());
+    assert!(
+        styled.contains("background-color") && styled.contains(">Lago</span>"),
+        "{styled}"
+    );
+    let other = rig.hub.find.hits[1].message.as_str().to_owned();
+    assert_eq!(rig.hub.find_styled(other.clone()), "", "only the shown hit");
+    rig.hub.find_step(true);
+    rig.settle();
+    assert_eq!(rig.hub.find_key, other, "the mark moves with the step");
+    rig.hub.close_find();
+    assert_eq!(rig.hub.find_key, "");
+    assert_eq!(rig.hub.find_styled(hit), "");
+    rig.finish();
+}

@@ -158,6 +158,8 @@ ApplicationWindow {
                 findPosition: window.hub.findPosition
                 findOlder: window.hub.findOlder
                 findNewer: window.hub.findNewer
+                findKey: window.hub.findKey
+                findStyled: function (key) { return window.hub.findStyled(key) }
                 onFindRequested: (query) => window.hub.findInChat(query)
                 onFindStepped: (older) => window.hub.findStep(older)
                 onFindClosed: window.hub.closeFind()

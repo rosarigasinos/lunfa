@@ -78,6 +78,10 @@ Rectangle {
     property string findPosition: ""
     property bool findOlder: false
     property bool findNewer: false
+    // The shown hit's key, and function(key) -> its text with the match marked (rich
+    // text, escaped in Rust), "" for other messages.
+    property string findKey: ""
+    property var findStyled: function (key) { return "" }
     signal findRequested(string query)
     signal findStepped(bool older)
     signal findClosed()
