@@ -190,7 +190,13 @@ impl PresageBackend {
             .unwrap_or_default()
             .into_iter()
             .filter(|account| {
-                self.linking_marker(account).exists() || !self.store_path(account).exists()
+                // A slot that holds an app database had an account: its key is checked,
+                // store or not (the keyring may have been switched under it).
+                self.linking_marker(account).exists()
+                    || (!self.store_path(account).exists()
+                        && !lunfa_core::storage::account_dir(&self.server_dir, account)
+                            .join(lunfa_core::db::APP_DB_FILE)
+                            .exists())
             })
             .collect()
     }

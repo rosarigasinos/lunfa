@@ -670,6 +670,13 @@ fn diagnose_names_an_unfinished_link_without_checking_its_store() {
     std::fs::write(&path, b"half made").unwrap();
     std::fs::write(path.with_file_name("linking"), b"").unwrap();
     assert_eq!(b.unfinished_links(), vec![half.clone()]);
+    // A slot with an app database but no store had an account (the keyring may have
+    // been switched under it): not an unfinished link, so its key is still checked.
+    let kept = slot(3).unwrap();
+    let dir = lunfa_core::storage::account_dir(&b.server_dir, &kept);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(lunfa_core::db::APP_DB_FILE), b"data").unwrap();
+    assert_eq!(b.unfinished_links(), vec![half.clone()]);
     let lines: Vec<String> = b.diagnose().iter().map(ToString::to_string).collect();
     assert!(
         lines.iter().any(|l| l.contains("account acc-1 store")),
