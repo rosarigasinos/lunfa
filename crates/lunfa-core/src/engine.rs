@@ -532,6 +532,35 @@ pub async fn dispatch<B: Backend>(
             },
             Err(err) => backend_error(request_id, err),
         },
+        Command::GetSafetyNumber {
+            request_id,
+            account,
+            chat,
+        } => match backend.safety_number(&account, &chat).await {
+            Ok(number) => Event::SafetyNumber {
+                request_id,
+                account,
+                chat,
+                digits: number.digits,
+                scannable: number.scannable,
+                verified: number.verified,
+                changed: number.changed,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
+        // Local: allowed while unlinked too.
+        Command::AcceptSafetyNumber {
+            request_id,
+            account,
+            chat,
+        } => match backend.accept_safety_number(&account, &chat).await {
+            Ok(()) => Event::SafetyNumberAccepted {
+                request_id,
+                account,
+                chat,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
         Command::AcceptChat {
             request_id,
             account,
@@ -1228,6 +1257,7 @@ fn backend_error(request_id: RequestId, err: BackendError) -> Event {
         BackendErrorKind::Unsupported => ErrorCode::Unsupported,
         BackendErrorKind::TooLarge => ErrorCode::TooLarge,
         BackendErrorKind::NotAllowed => ErrorCode::NotAllowed,
+        BackendErrorKind::UntrustedIdentity => ErrorCode::UntrustedIdentity,
     };
     Event::Error {
         request_id: Some(request_id),

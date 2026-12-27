@@ -77,7 +77,9 @@ fn kind_name(message: &Message) -> &'static str {
     match message.extras.kind {
         MessageKind::Text => "text",
         MessageKind::Sticker => "sticker",
-        MessageKind::GroupUpdate => "group_update",
+        // Drawn as a centred line like a group change, until the window gives it a look
+        // of its own.
+        MessageKind::GroupUpdate | MessageKind::SafetyNumberChange => "group_update",
         MessageKind::TimerChange => "timer",
         MessageKind::Call => "call",
         MessageKind::StoryReply => "story_reply",
@@ -330,7 +332,10 @@ fn same_author(a: &Message, b: &Message) -> bool {
     let notice = |m: &Message| {
         matches!(
             m.extras.kind,
-            MessageKind::GroupUpdate | MessageKind::TimerChange | MessageKind::Call
+            MessageKind::GroupUpdate
+                | MessageKind::TimerChange
+                | MessageKind::Call
+                | MessageKind::SafetyNumberChange
         )
     };
     !notice(a) && !notice(b) && a.from_me == b.from_me && a.sender_name == b.sender_name
