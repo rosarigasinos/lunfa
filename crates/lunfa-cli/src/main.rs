@@ -123,6 +123,10 @@ enum Cmd {
         /// empty text ("").
         #[arg(long, requires = "files")]
         view_once: bool,
+        /// Send the one .m4a (AAC) or .ogg (Opus) file as a voice note: phones show a
+        /// player, not a file. Give an empty text (""). The file is not deleted.
+        #[arg(long, requires = "files", conflicts_with = "view_once")]
+        voice: bool,
         /// The text.
         text: String,
     },
@@ -230,6 +234,7 @@ fn main() -> Result<()> {
             reply_to,
             files,
             view_once,
+            voice,
             text,
         } => send(
             &cli.opts,
@@ -240,6 +245,7 @@ fn main() -> Result<()> {
             Files {
                 paths: &files,
                 view_once,
+                voice,
             },
             text,
         ),
@@ -665,6 +671,7 @@ fn receive(opts: &Opts, out: &mut impl Write, seconds: Option<u64>) -> Result<()
 struct Files<'a> {
     paths: &'a [std::path::PathBuf],
     view_once: bool,
+    voice: bool,
 }
 
 fn send(
@@ -679,6 +686,7 @@ fn send(
     let Files {
         paths: files,
         view_once,
+        voice,
     } = attach;
     let mut client = Client::start(opts)?;
     client.drain_startup(|_| Ok(()))?;
@@ -713,6 +721,8 @@ fn send(
             text,
             quote,
             view_once,
+            voice,
+            duration_ms: None,
         }
     };
     let answer = client.request(command, |_| Ok(()))?;

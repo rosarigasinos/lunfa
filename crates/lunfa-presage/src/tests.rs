@@ -459,6 +459,7 @@ fn replies_reactions_deletes_and_edits_without_a_linked_account_are_not_found() 
                 file_name: "a.png".into(),
                 content_type: "image/png".into(),
                 data: b"png".to_vec(),
+                voice_note: false,
             }],
             None,
             false,

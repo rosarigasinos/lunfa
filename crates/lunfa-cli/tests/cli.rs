@@ -191,12 +191,14 @@ fn commands_table() {
 fn commands_json_examples_are_accepted_by_session() {
     let list: serde_json::Value = serde_json::from_str(&run(&["commands", "--json"], "")).unwrap();
     // cancel_link's example names a link that already ended (answered `not_found`): the
-    // core's tests/linking.rs covers it.
+    // core's tests/linking.rs covers it. discard_voice_note's example names a recording
+    // in a data folder the demo doesn't use (answered `invalid_command`): the core's
+    // tests/voice_notes.rs covers it.
     let list: Vec<serde_json::Value> = list
         .as_array()
         .unwrap()
         .iter()
-        .filter(|c| c["name"] != "cancel_link")
+        .filter(|c| c["name"] != "cancel_link" && c["name"] != "discard_voice_note")
         .cloned()
         .collect();
     assert!(!list.is_empty());

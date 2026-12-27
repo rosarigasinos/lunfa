@@ -1121,6 +1121,25 @@ fn data_change(
     })
 }
 
+/// The group a message changes, if it does: one carrying a group change, or setting a
+/// group's timer. From anyone in the group, or our own devices' sent copies (#38).
+pub(crate) fn changed_group(content: &Content, me: Aci) -> Option<GroupMasterKeyBytes> {
+    let data = match &content.body {
+        ContentBody::DataMessage(data) => data,
+        ContentBody::SynchronizeMessage(sync) if content.metadata.sender == ServiceId::Aci(me) => {
+            match &sync.content {
+                Some(sync_message::Content::Sent(sent)) => sent.message.as_ref()?,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let group = data.group_v2.as_ref()?;
+    let changes = group.group_change.as_ref().is_some_and(|c| !c.is_empty())
+        || data.flags() & EXPIRATION_TIMER_UPDATE != 0;
+    changes.then(|| master_key(Some(group))).flatten()
+}
+
 fn master_key(group: Option<&GroupContextV2>) -> Option<GroupMasterKeyBytes> {
     group?.master_key.as_deref()?.try_into().ok()
 }
@@ -1240,6 +1259,36 @@ pub(crate) mod tests {
         assert_eq!(text.sent_at_ms, 5);
         assert_eq!(text.chat.id().unwrap().as_str(), format!("aci:{THEM}"));
         assert_eq!(text.id().unwrap().as_str(), format!("5:{THEM}"));
+    }
+
+    #[test]
+    fn group_changes_and_group_timers_name_their_group() {
+        let in_group = |data: &mut DataMessage, change: Option<Vec<u8>>| {
+            data.group_v2 = Some(GroupContextV2 {
+                master_key: Some(vec![7; 32]),
+                revision: Some(2),
+                group_change: change,
+            });
+        };
+        let mut change = data("", 7);
+        in_group(&mut change, Some(vec![1, 2, 3]));
+        let c = content(aci(THEM), ContentBody::DataMessage(change));
+        assert_eq!(changed_group(&c, aci(ME)), Some([7; 32]));
+        let mut timer = data("", 8);
+        timer.flags = Some(EXPIRATION_TIMER_UPDATE);
+        timer.expire_timer = Some(60);
+        in_group(&mut timer, None);
+        let c = content(aci(THEM), ContentBody::DataMessage(timer));
+        assert_eq!(changed_group(&c, aci(ME)), Some([7; 32]));
+        // A plain group message, or a 1:1 timer, changes no group.
+        let mut plain = data("hola", 9);
+        in_group(&mut plain, None);
+        let c = content(aci(THEM), ContentBody::DataMessage(plain));
+        assert_eq!(changed_group(&c, aci(ME)), None);
+        let mut direct = data("", 10);
+        direct.flags = Some(EXPIRATION_TIMER_UPDATE);
+        let c = content(aci(THEM), ContentBody::DataMessage(direct));
+        assert_eq!(changed_group(&c, aci(ME)), None);
     }
 
     #[test]

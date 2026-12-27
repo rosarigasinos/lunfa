@@ -139,6 +139,9 @@ pub struct OutgoingFile {
     pub content_type: String,
     /// The bytes.
     pub data: Vec<u8>,
+    /// A voice note: sent with Signal's voice-message flag, so it shows as a
+    /// player. Only ever one file, alone, with no caption.
+    pub voice_note: bool,
 }
 
 impl std::fmt::Debug for OutgoingFile {
@@ -147,6 +150,7 @@ impl std::fmt::Debug for OutgoingFile {
         f.debug_struct("OutgoingFile")
             .field("content_type", &self.content_type)
             .field("len", &self.data.len())
+            .field("voice_note", &self.voice_note)
             .finish_non_exhaustive()
     }
 }
@@ -1021,8 +1025,8 @@ pub trait Backend {
     ///
     /// # Errors
     ///
-    /// [`BackendError`] `not_found` for an unknown chat; `unsupported` by default, and
-    /// for groups.
+    /// [`BackendError`] `not_found` for an unknown chat; `not_allowed` when a group
+    /// refuses the change; `unsupported` by default.
     async fn set_chat_timer(
         &self,
         account: &AccountId,
@@ -1075,8 +1079,8 @@ pub trait Backend {
     ///
     /// # Errors
     ///
-    /// [`BackendError`] `not_found` for an unknown chat; `unsupported` by default, and
-    /// for groups.
+    /// [`BackendError`] `not_found` for an unknown chat; `not_allowed` when a group
+    /// refuses the change; `unsupported` by default.
     async fn respond_to_chat(
         &self,
         account: &AccountId,

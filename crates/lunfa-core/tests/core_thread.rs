@@ -425,7 +425,12 @@ fn every_registry_command_gets_exactly_its_reply() {
         let mut example = info.kind.example(id);
         // Its example names the link just before it, which ended already: tested in
         // tests/linking.rs.
-        if matches!(example, Command::CancelLink { .. }) {
+        // discard_voice_note's names a recording in a data folder this core doesn't
+        // use: tested in tests/voice_notes.rs.
+        if matches!(
+            example,
+            Command::CancelLink { .. } | Command::DiscardVoiceNote { .. }
+        ) {
             continue;
         }
         if let Command::SendFiles { files, .. } = &mut example {
