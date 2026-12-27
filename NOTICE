@@ -64,3 +64,12 @@ Where code is copied, the original copyright notice is kept in the file.
 - blurhash (https://github.com/woltapp/blurhash, MIT, Copyright (c) 2018 Wolt
   Enterprises), Algorithm.md and C/decode.c: the decoding algorithm, written anew in
   crates/lunfa-qt/src/blurhash.rs.
+
+Icons
+-----
+
+- Lucide (https://lucide.dev), lucide-static 1.96.0: font/lucide.ttf, cut down to
+  the icons the app uses, shipped as crates/lunfa-qt/src/qml/Lunfa/icons/lucide.ttf.
+  ISC License, Copyright (c) 2026 Lucide Icons and Contributors; parts derived from
+  Feather (MIT, Copyright (c) 2013-2023 Cole Bemis). Full text in
+  crates/lunfa-qt/src/qml/Lunfa/icons/LICENSE-lucide.txt.

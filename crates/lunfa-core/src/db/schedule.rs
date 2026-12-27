@@ -100,6 +100,7 @@ impl AppDb {
                 file_name,
                 content_type,
                 data,
+                voice_note: false,
             })
             .collect())
     }
@@ -293,11 +294,13 @@ mod tests {
             file_name: "asado.jpg".into(),
             content_type: "image/jpeg".into(),
             data: vec![1, 2, 3],
+            voice_note: false,
         };
         let notes = OutgoingFile {
             file_name: "lista.txt".into(),
             content_type: "text/plain".into(),
             data: b"carne".to_vec(),
+            voice_note: false,
         };
         let mut send = ScheduledSend {
             id: ScheduleId::try_from("sch-1").unwrap(),

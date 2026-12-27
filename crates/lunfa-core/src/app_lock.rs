@@ -62,6 +62,28 @@ pub(crate) enum LockError {
     /// The change was made for some accounts only.
     #[error("the app lock changed for some accounts only: {0}")]
     Partly(String),
+    /// The lock is on, but old shared keyring entries ([`SecretName::legacy_app_db`])
+    /// still hold these accounts' keys, and removing them wasn't asked for.
+    #[error(
+        "the app lock is on, but the keyring still holds an old copy of the key for {} \
+         under the name every Lunfa data folder shared before 27/12/2026, so the lock is \
+         not complete. Turn it on again with remove_old_key_copies to remove it; any \
+         other copy of this data folder made before then stops opening",
+        .0.iter().map(AccountId::as_str).collect::<Vec<_>>().join(", ")
+    )]
+    OldKeyCopies(Vec<AccountId>),
+    /// The lock is on, but this folder is a copy of one that still exists, and that
+    /// folder's keyring entry holds the same key: it can't be removed from here.
+    #[error(
+        "the app lock is on, but this data folder is a copy of another one that is still \
+         there, and the keyring entry of that folder holds the same key for {}: turn the \
+         app lock on in that folder too, or delete it, to complete the lock",
+        .0.iter().map(AccountId::as_str).collect::<Vec<_>>().join(", ")
+    )]
+    OriginalHoldsKey(Vec<AccountId>),
+    /// The data folder's keyring scope could not be read or made.
+    #[error(transparent)]
+    Storage(#[from] crate::storage::StorageError),
 }
 
 fn left_text(left: &[(AccountId, KeyError)]) -> String {
@@ -69,6 +91,24 @@ fn left_text(left: &[(AccountId, KeyError)]) -> String {
         .map(|(id, err)| format!("{id} ({err})"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// An older keyring entry that holds an account's key ([`Accounts::old_key_copies`]).
+struct OldCopy {
+    account: AccountId,
+    name: SecretName,
+    /// Nobody else can be using it.
+    removable: bool,
+}
+
+fn ids_of(copies: &[OldCopy]) -> Vec<AccountId> {
+    let mut ids: Vec<AccountId> = Vec::new();
+    for copy in copies {
+        if !ids.contains(&copy.account) {
+            ids.push(copy.account.clone());
+        }
+    }
+    ids
 }
 
 /// Where the accounts live and which keyring holds their keys.
@@ -80,6 +120,14 @@ pub(crate) struct Accounts<'a, S> {
 }
 
 impl<S: SecretStore> Accounts<'_, S> {
+    /// The keyring entry of `account` in this data folder. Every keyring write and
+    /// removal here goes through it, so the lock never touches another folder's keys,
+    /// nor an old-style entry ([`SecretName::legacy_app_db`]) another folder may use.
+    fn key_name(&self, account: &AccountId) -> Result<SecretName, LockError> {
+        let scope = crate::secrets::KeyringScope::open(self.server_dir)?;
+        Ok(SecretName::app_db(self.server, &scope, account))
+    }
+
     fn file(&self, account: &AccountId, name: &str) -> PathBuf {
         account_dir(self.server_dir, account).join(name)
     }
@@ -105,7 +153,11 @@ impl<S: SecretStore> Accounts<'_, S> {
     /// Turns the lock on with `passphrase`, or finishes turning it on: accounts that
     /// already have a key file must open with `passphrase`, the others are wrapped, and
     /// every keyring entry is removed. On with nothing left to do, it changes nothing.
-    pub(crate) async fn enable(&self, passphrase: &Passphrase) -> Result<(), LockError> {
+    pub(crate) async fn enable(
+        &self,
+        passphrase: &Passphrase,
+        remove_old_key_copies: bool,
+    ) -> Result<(), LockError> {
         crate::passphrase::check_new(passphrase)?;
         let (wrapped, keyring): (Vec<&AccountId>, Vec<&AccountId>) = self
             .ids
@@ -117,8 +169,7 @@ impl<S: SecretStore> Accounts<'_, S> {
         let mut written = Vec::new();
         let made = async {
             for id in &keyring {
-                let key =
-                    app_db_key(self.store, &SecretName::app_db(self.server, id), true).await?;
+                let key = app_db_key(self.store, &self.key_name(id)?, true).await?;
                 let next = self.file(id, NEXT);
                 written.push(next.clone());
                 self.wrap_aside(&next, &key, passphrase).await?;
@@ -134,17 +185,106 @@ impl<S: SecretStore> Accounts<'_, S> {
         // ones a half-done earlier try left too.
         let mut left = Vec::new();
         for id in &self.ids {
-            if let Err(err) =
-                remove_app_db_key(self.store, &SecretName::app_db(self.server, id)).await
-            {
+            let removed = match self.key_name(id) {
+                Ok(name) => remove_app_db_key(self.store, &name).await,
+                Err(err) => Err(KeyError::Store(crate::secrets::StoreError::Failed(
+                    err.to_string(),
+                ))),
+            };
+            if let Err(err) = removed {
                 left.push((id.clone(), err));
             }
         }
-        if left.is_empty() {
+        if !left.is_empty() {
+            return Err(LockError::LeftInKeyring(left));
+        }
+        // Older entries holding these keys: removed only when asked, because a folder
+        // made beside this one before 27/12/2026 may share the same key. The entry this
+        // folder had before it was moved goes too, but only once the old folder is gone:
+        // while it is there, that entry is its key.
+        let old = self.old_key_copies(passphrase).await?;
+        if old.is_empty() {
+            return Ok(());
+        }
+        if !remove_old_key_copies {
+            return Err(LockError::OldKeyCopies(ids_of(&old)));
+        }
+        let mut kept = Vec::new();
+        for copy in old {
+            if !copy.removable {
+                kept.push(copy);
+                continue;
+            }
+            if let Err(err) = remove_app_db_key(self.store, &copy.name).await {
+                left.push((copy.account.clone(), err));
+            }
+        }
+        if !left.is_empty() {
+            Err(LockError::LeftInKeyring(left))
+        } else if kept.is_empty() {
             Ok(())
         } else {
-            Err(LockError::LeftInKeyring(left))
+            Err(LockError::OriginalHoldsKey(ids_of(&kept)))
         }
+    }
+
+    /// Whether an older keyring entry still holds one of the accounts' keys, so the lock
+    /// is not complete ([`Self::old_key_copies`]). `false` while the lock is off.
+    pub(crate) async fn has_old_key_copies(&self, passphrase: &Passphrase) -> bool {
+        if !self.enabled() {
+            return false;
+        }
+        match self.old_key_copies(passphrase).await {
+            Ok(old) => !old.is_empty(),
+            Err(err) => {
+                tracing::warn!(error = %err, "could not look for old key copies");
+                false
+            }
+        }
+    }
+
+    /// The older keyring entries that hold an account's key, read from its key file
+    /// with `passphrase`: the old shared name, and the name this folder had before it
+    /// was copied or moved. An entry with another key (another folder's) is not
+    /// counted, and never removed.
+    async fn old_key_copies(&self, passphrase: &Passphrase) -> Result<Vec<OldCopy>, LockError> {
+        let scope = crate::secrets::KeyringScope::open(self.server_dir)?;
+        let previous = scope.previous();
+        let previous_gone = scope.previous_is_gone();
+        let mut old = Vec::new();
+        for id in &self.ids {
+            let mut names = vec![(SecretName::legacy_app_db(self.server, id), true)];
+            if let Some(previous) = &previous {
+                names.push((SecretName::app_db(self.server, previous, id), previous_gone));
+            }
+            let mut key = None;
+            for (name, removable) in names {
+                let Some(copy) = crate::secrets::read_app_db_key(self.store, &name)
+                    .await
+                    .ok()
+                    .flatten()
+                else {
+                    continue;
+                };
+                if key.is_none() {
+                    key = Some(
+                        read_wrapped_key(&account_dir(self.server_dir, id), passphrase.clone())
+                            .await?,
+                    );
+                }
+                if key
+                    .as_ref()
+                    .is_some_and(|key| copy.as_bytes() == key.as_bytes())
+                {
+                    old.push(OldCopy {
+                        account: id.clone(),
+                        name,
+                        removable,
+                    });
+                }
+            }
+        }
+        Ok(old)
     }
 
     /// Wraps `key` into `path` and reads it back.
@@ -219,7 +359,7 @@ impl<S: SecretStore> Accounts<'_, S> {
         let keys = self.open_all(passphrase).await?;
         let mut stored = Vec::new();
         for (id, key) in &keys {
-            let name = SecretName::app_db(self.server, id);
+            let name = self.key_name(id)?;
             if let Err(err) = put_app_db_key(self.store, &name, key).await {
                 // Nothing changed: the key files still hold every key.
                 for name in &stored {
