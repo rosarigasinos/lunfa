@@ -275,8 +275,12 @@ impl AppDb {
 /// Fails unless SQLCipher is present and the key decrypts the file, then turns on WAL
 /// (stored in the file, so every later connection uses it).
 /// Whether `key` opens the app database at `path`, which must exist: reads it and
-/// changes nothing (no schema update, journal mode as it is). For `--diagnose`, which
-/// must not touch a database it only looks at.
+/// changes nothing. Opened immutable: SQLite reads the main file only, takes no locks
+/// and makes no `-wal` or `-shm` file, so it never checkpoints the write-ahead log into
+/// the file either (the last connection to close would, when Lunfa isn't running). The
+/// key is checked on the file's first page, which a log never holds alone once the
+/// database was closed once. For `--diagnose`, which must not touch a database it only
+/// looks at.
 ///
 /// # Errors
 ///
@@ -285,7 +289,8 @@ impl AppDb {
 pub async fn key_opens(path: &Path, key: &DbKey) -> Result<bool, DbError> {
     let options = SqliteConnectOptions::new()
         .filename(path)
-        .create_if_missing(false)
+        .read_only(true)
+        .immutable(true)
         .pragma("key", String::clone(&key.pragma_value()))
         .pragma("cipher_log_level", "NONE")
         .disable_statement_logging();
@@ -428,6 +433,43 @@ mod tests {
         let err = AppDb::open(&path, &key(2)).await.unwrap_err();
         assert!(matches!(err, DbError::WrongKey), "{err:?}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn checking_a_key_changes_neither_the_file_nor_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(APP_DB_FILE);
+        let mut wal = path.clone().into_os_string();
+        wal.push("-wal");
+        let wal = std::path::PathBuf::from(wal);
+        // Lengths and hashes, so a failure prints something readable.
+        let digest = |bytes: &[u8]| {
+            use sha2::Digest as _;
+            (bytes.len(), sha2::Sha256::digest(bytes)[..8].to_vec())
+        };
+        let files = || {
+            (
+                digest(&std::fs::read(&path).unwrap()),
+                std::fs::read(&wal).ok().map(|w| digest(&w)),
+            )
+        };
+        // Lunfa running: the log holds frames not yet in the file.
+        let db = open_new(&dir).await;
+        sample(&db).await;
+        assert!(
+            std::fs::metadata(&wal).unwrap().len() > 0,
+            "frames in the log"
+        );
+        let before = files();
+        assert!(key_opens(&path, &key(1)).await.unwrap());
+        assert!(!key_opens(&path, &key(2)).await.unwrap());
+        assert_eq!(files(), before, "Lunfa running");
+        db.close().await;
+        // Lunfa not running: the last close checkpointed; a check doesn't write either.
+        let before = files();
+        assert!(key_opens(&path, &key(1)).await.unwrap());
+        assert!(!key_opens(&path, &key(2)).await.unwrap());
+        assert_eq!(files(), before, "Lunfa not running");
     }
 
     #[tokio::test]

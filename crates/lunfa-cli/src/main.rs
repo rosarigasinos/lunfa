@@ -782,17 +782,18 @@ fn send(
 }
 
 /// On Ctrl-C, asks the core to cancel the link `link` (it answers `cancelled` and
-/// removes what the link made); a second Ctrl-C quits at once. Watches until the
-/// returned guard is dropped, which also lets go of `sender`: the core stops only once
-/// every sender is gone.
+/// removes what the link made); a second Ctrl-C quits at once. Once the returned guard
+/// is dropped (the link is over) it lets go of `sender`, since the core stops only once
+/// every sender is gone, and a Ctrl-C quits at once: tokio's handler stays for the rest
+/// of the process, so the default one never comes back.
 fn cancel_on_ctrl_c(sender: CommandSender, link: RequestId) -> Result<CtrlCWatch> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("can't watch for Ctrl-C")?;
-    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+    let (over_tx, mut over_rx) = tokio::sync::oneshot::channel::<()>();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let thread = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("ctrl-c".to_owned())
         .spawn(move || {
             rt.block_on(async move {
@@ -802,33 +803,35 @@ fn cancel_on_ctrl_c(sender: CommandSender, link: RequestId) -> Result<CtrlCWatch
                 let early = poll_once(first.as_mut()).await;
                 let _ready = ready_tx.send(());
                 let caught = match early {
-                    Some(result) => result,
+                    Some(result) => Some(result),
                     None => tokio::select! {
-                        result = &mut first => result,
-                        _ = &mut done_rx => return,
+                        result = &mut first => Some(result),
+                        _ = &mut over_rx => None,
                     },
                 };
-                if caught.is_err() {
-                    return;
-                }
-                // Nowhere to report a failed write: the cancel goes on anyway.
-                let _unreported = writeln!(
-                    io::stderr(),
-                    "\nCancelling the link… (Ctrl-C again quits at once)"
-                );
-                let cancel = Command::CancelLink {
-                    request_id: RequestId(link.0.saturating_add(1)),
-                    link,
-                };
-                if sender.try_submit(cancel).is_err() {
-                    std::process::exit(130);
+                let mut sender = Some(sender);
+                if let Some(caught) = caught {
+                    if caught.is_err() {
+                        return;
+                    }
+                    // Nowhere to report a failed write: the cancel goes on anyway.
+                    let _unreported = writeln!(
+                        io::stderr(),
+                        "\nCancelling the link… (Ctrl-C again quits at once)"
+                    );
+                    let cancel = Command::CancelLink {
+                        request_id: RequestId(link.0.saturating_add(1)),
+                        link,
+                    };
+                    if sender.take().is_none_or(|s| s.try_submit(cancel).is_err()) {
+                        std::process::exit(130);
+                    }
                 }
                 drop(sender);
-                tokio::select! {
-                    result = tokio::signal::ctrl_c() => if result.is_ok() {
-                        std::process::exit(130);
-                    },
-                    _ = &mut done_rx => {}
+                // From here, any Ctrl-C quits: during the cancel, the history wait, or
+                // whatever the command does after the link.
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    std::process::exit(130);
                 }
             });
         })
@@ -837,24 +840,19 @@ fn cancel_on_ctrl_c(sender: CommandSender, link: RequestId) -> Result<CtrlCWatch
         .recv()
         .map_err(|_| anyhow!("can't watch for Ctrl-C"))?;
     Ok(CtrlCWatch {
-        done: Some(done_tx),
-        thread: Some(thread),
+        over: Some(over_tx),
     })
 }
 
-/// Stops [`cancel_on_ctrl_c`]'s watch when dropped.
+/// Tells [`cancel_on_ctrl_c`]'s watch that the link is over when dropped.
 struct CtrlCWatch {
-    done: Option<tokio::sync::oneshot::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    over: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Drop for CtrlCWatch {
     fn drop(&mut self) {
-        if let Some(done) = self.done.take() {
-            let _gone = done.send(());
-        }
-        if let Some(thread) = self.thread.take() {
-            let _finished = thread.join();
+        if let Some(over) = self.over.take() {
+            let _gone = over.send(());
         }
     }
 }
