@@ -62,17 +62,26 @@ fn picking_the_timer_already_set_sends_nothing() {
 }
 
 #[test]
-fn a_group_says_why_it_can_t_change() {
+fn a_groups_timer_changes_too() {
     let mut rig = Rig::demo();
     rig.hub.open_chat(String::from("group-asado"));
     rig.settle();
     rig.hub.set_chat_timer(WEEK);
     rig.settle();
-    assert_eq!(
-        rig.hub.last_error,
-        "Lunfa can't change disappearing messages in groups yet."
-    );
+    assert_eq!(rig.hub.last_error, "");
+    assert_eq!(rig.hub.current_chat_timer, WEEK);
     rig.finish();
+}
+
+#[test]
+fn only_admins_are_told_why_they_can_t() {
+    assert_eq!(
+        crate::hub::timer::timer_failure_text(
+            lunfa_core::ErrorCode::NotAllowed,
+            "only the group's admins can change its disappearing-message timer"
+        ),
+        "Only the group's admins can change disappearing messages."
+    );
 }
 
 #[test]
