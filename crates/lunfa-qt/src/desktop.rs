@@ -423,3 +423,188 @@ pub(crate) mod dbus {
         }
     }
 }
+
+/// One Lunfa per desktop session (Linux): the first start owns Lunfa's name on the session
+/// bus and answers `org.freedesktop.Application.Activate`; a second start asks it to show
+/// its window and exits. That is how a window closed to the background comes back where
+/// there is no tray (Sway without a bar's tray, GNOME without the AppIndicator extension):
+/// start Lunfa again from the launcher.
+///
+/// Spec: <https://specifications.freedesktop.org/desktop-entry-spec/latest/dbus.html>.
+#[cfg(target_os = "linux")]
+pub(crate) mod activation {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use anyhow::{Context, Result, anyhow};
+    use futures_util::StreamExt;
+    use qtbridge::QThreadHandle;
+    use zbus::fdo::{RequestNameFlags, RequestNameReply};
+    use zbus::message::Type as MessageType;
+    use zbus::{Connection, MatchRule, MessageStream};
+
+    use crate::hub::UiHub;
+
+    const IFACE: &str = "org.freedesktop.Application";
+    /// How long a start waits for the session bus before going on without this.
+    const TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// What the first look at the session bus found.
+    pub(crate) enum Claim {
+        /// This is the first Lunfa: it answers the next ones.
+        Ours(Activation),
+        /// Another Lunfa had the name, and was asked to show its window.
+        Raised,
+    }
+
+    /// The bus name's owner. Activations that come before the window exists are kept
+    /// for it.
+    pub(crate) struct Activation {
+        hub: Arc<Mutex<Slot>>,
+    }
+
+    impl std::fmt::Debug for Activation {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Activation").finish_non_exhaustive()
+        }
+    }
+
+    #[derive(Default)]
+    struct Slot {
+        hub: Option<QThreadHandle<UiHub>>,
+        /// An Activate came before the hub.
+        early: bool,
+    }
+
+    impl Activation {
+        /// Activations from now on raise this hub's window.
+        pub(crate) fn attach(&self, hub: QThreadHandle<UiHub>) {
+            let Ok(mut slot) = self.hub.lock() else {
+                return;
+            };
+            if std::mem::take(&mut slot.early) {
+                hub.invoke_mut(UiHub::raise_window);
+            }
+            slot.hub = Some(hub);
+        }
+    }
+
+    /// `name` with dots as slashes: the object path the spec puts the interface at.
+    fn object_path(name: &str) -> String {
+        format!("/{}", name.replace('.', "/"))
+    }
+
+    /// Owns `name` on the session bus, or asks its owner to show its window. `Err` when
+    /// there's no session bus: then Lunfa starts as it always did.
+    pub(crate) fn claim(name: &'static str) -> Result<Claim> {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<Claim>>();
+        std::thread::Builder::new()
+            .name("lunfa-activation".to_owned())
+            .spawn(move || run(name, ready_tx))
+            .context("could not start the activation thread")?;
+        ready_rx
+            .recv_timeout(TIMEOUT * 3)
+            .map_err(|_| anyhow!("the session bus didn't answer"))?
+    }
+
+    fn run(name: &'static str, ready: std::sync::mpsc::Sender<Result<Claim>>) {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                let _ = ready.send(Err(anyhow!(err).context("no runtime for activation")));
+                return;
+            }
+        };
+        runtime.block_on(async move {
+            let path = object_path(name);
+            let setup = async {
+                let conn = Connection::session().await?;
+                // Listen before owning the name, so no Activate is missed.
+                let rule = MatchRule::builder()
+                    .msg_type(MessageType::MethodCall)
+                    .interface(IFACE)
+                    .path(path.as_str())
+                    .build()?;
+                let calls = MessageStream::for_match_rule(rule, &conn, None).await?;
+                // zbus answers "taken" as an error, not as `Exists`.
+                let owned = match conn
+                    .request_name_with_flags(name, RequestNameFlags::DO_NOT_QUEUE)
+                    .await
+                {
+                    Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => true,
+                    Ok(_) | Err(zbus::Error::NameTaken) => false,
+                    Err(err) => return Err(err.into()),
+                };
+                anyhow::Ok((conn, calls, owned))
+            };
+            let (conn, calls, owned) = match tokio::time::timeout(TIMEOUT, setup).await {
+                Ok(Ok(found)) => found,
+                Ok(Err(err)) => {
+                    let _ = ready.send(Err(err.context("no session bus for activation")));
+                    return;
+                }
+                Err(_) => {
+                    let _ = ready.send(Err(anyhow!("the session bus didn't answer")));
+                    return;
+                }
+            };
+            if !owned {
+                let raised = conn
+                    .call_method(
+                        Some(name),
+                        path.as_str(),
+                        Some(IFACE),
+                        "Activate",
+                        &(std::collections::HashMap::<&str, zbus::Variant<'_>>::new(),),
+                    )
+                    .await;
+                let _ = ready.send(match raised {
+                    Ok(_) => Ok(Claim::Raised),
+                    Err(err) => Err(anyhow!(err).context("another Lunfa didn't answer")),
+                });
+                return;
+            }
+            let hub = Arc::new(Mutex::new(Slot::default()));
+            let _ = ready.send(Ok(Claim::Ours(Activation {
+                hub: Arc::clone(&hub),
+            })));
+            serve(conn, calls, hub).await;
+        });
+    }
+
+    /// Answers every call to the interface; Activate and Open show the window.
+    async fn serve(conn: Connection, mut calls: MessageStream, hub: Arc<Mutex<Slot>>) {
+        while let Some(call) = calls.next().await {
+            let Ok(call) = call else { continue };
+            let header = call.header();
+            let member = header.member().map(|m| m.as_str().to_owned());
+            if let Err(err) = conn.reply(&header, &()).await {
+                tracing::debug!(error = %err, "could not answer an activation");
+            }
+            if matches!(member.as_deref(), Some("Activate" | "Open")) {
+                tracing::info!("another start of Lunfa asked for the window");
+                let Ok(mut slot) = hub.lock() else { return };
+                match &slot.hub {
+                    Some(handle) => handle.invoke_mut(UiHub::raise_window),
+                    None => slot.early = true,
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_object_path_is_the_name_with_slashes() {
+            assert_eq!(
+                object_path("io.github.rosarigasinos.Lunfa"),
+                "/io/github/rosarigasinos/Lunfa"
+            );
+        }
+    }
+}

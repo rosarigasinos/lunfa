@@ -7,9 +7,15 @@ use super::*;
 /// its own words.
 pub(super) fn send_failure_text(code: ErrorCode, message: String) -> String {
     match code {
-        ErrorCode::NotAllowed => {
+        // The core refuses for three reasons: unlinked (#50), a chat closed to sends
+        // (#208), and the testing guard. Only the guard's gets the guard's words.
+        ErrorCode::NotAllowed if message == lunfa_core::UNLINKED => String::from(
+            "Not sent: this computer was unlinked from your phone. Link it again to send.",
+        ),
+        ErrorCode::NotAllowed if message.contains("send allow-list") => {
             format!("Not sent: this chat isn't on the send allow-list ({SEND_ALLOW_LIST_ENV}).")
         }
+        ErrorCode::NotAllowed => format!("Not sent: {message}"),
         _ => message,
     }
 }
@@ -38,7 +44,9 @@ impl UiHub {
                 let server = server.map(|s| s.as_str().to_owned()).unwrap_or_default();
                 update!(self.server = server, server_changed);
             }
-            Event::LinkUrl { for_request, url } => self.link_url(for_request, &url),
+            Event::LinkUrl {
+                for_request, url, ..
+            } => self.link_url(for_request, &url),
             Event::Linked {
                 request_id,
                 account,
@@ -94,10 +102,23 @@ impl UiHub {
                 if let Some(id) = request_id {
                     self.pending.remove(&id);
                 }
+                let unlinked = state == ConnectionState::Unlinked;
+                let changed = if unlinked {
+                    self.unlinked.insert(account.clone())
+                } else {
+                    self.unlinked.remove(&account)
+                };
+                if changed {
+                    self.sync_accounts();
+                }
                 if self.account.as_ref() == Some(&account) {
                     self.account_connection = Some(state);
                     self.notifications.connection_changed(state);
                     self.sync_startup();
+                    if changed {
+                        self.sync_header();
+                        self.sync_scheduled();
+                    }
                 }
             }
             // Show log, on the startup screen.
@@ -124,10 +145,12 @@ impl UiHub {
             }
             // Only the account count shows yet; the account rail (#112) draws names.
             Event::AccountUpdated { account } => self.account_updated(account),
+            // `old_key_copies` is UI's to draw (#307).
             Event::AppLock {
                 request_id,
                 enabled,
                 locked,
+                ..
             } => self.app_lock_reported(request_id, enabled, locked),
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}
@@ -153,11 +176,17 @@ impl UiHub {
                 self.pending.remove(&request_id);
                 self.backup_inspected(request_id, media_files, media_bytes, missing_files);
             }
-            // Making a backup (#45) has no screen yet: `lunfa-cli backup` makes one.
-            Event::BackupCreateStarted { request_id, .. } => {
+            // Making a Signal backup (#284).
+            Event::BackupCreateStarted {
+                request_id,
+                account,
+            } => {
                 self.pending.remove(&request_id);
+                self.backup_make_started(&account);
             }
-            Event::BackupCreate { .. } => {}
+            Event::BackupCreate { account, progress } => {
+                self.backup_make_progressed(&account, progress);
+            }
             Event::BackupImportCancelled {
                 request_id,
                 account,
@@ -250,8 +279,11 @@ impl UiHub {
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
-            // Starting a new chat: the window doesn't ask for these yet.
-            Event::Contacts { request_id, .. } | Event::DirectChatOpened { request_id, .. } => {
+            // Starting a new chat and the production-link switch: the window doesn't
+            // ask for these yet.
+            Event::Contacts { request_id, .. }
+            | Event::DirectChatOpened { request_id, .. }
+            | Event::ProductionLinkSet { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
             // The Telegram import screen (#87).
@@ -815,6 +847,10 @@ impl UiHub {
                     }
                     Some(Pending::BackupImport) => {
                         self.backup_failed(code, &message);
+                        return;
+                    }
+                    Some(Pending::BackupMake) => {
+                        self.backup_make_failed(code, &message);
                         return;
                     }
                     Some(

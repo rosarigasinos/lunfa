@@ -15,7 +15,7 @@ pub(super) fn temp_file(name: &str, len: usize) -> (std::path::PathBuf, String) 
 }
 
 /// `path` as QML's FileDialog gives it: `file:///home/a/b%20c` or `file:///C:/Users/a`.
-fn file_url(path: &std::path::Path) -> String {
+pub(super) fn file_url(path: &std::path::Path) -> String {
     let p = path
         .to_string_lossy()
         .replace('\\', "/")

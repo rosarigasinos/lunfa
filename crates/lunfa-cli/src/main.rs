@@ -86,6 +86,10 @@ enum Cmd {
         /// Nothing is imported yet. Presage backend only.
         #[arg(long)]
         history: bool,
+        /// Link this account again after its phone unlinked it (#50), keeping its
+        /// history, instead of linking a new one.
+        #[arg(long, value_name = "ACCOUNT", value_parser = parse_account)]
+        relink: Option<AccountId>,
     },
     /// List every command the core accepts.
     Commands {
@@ -216,7 +220,8 @@ fn main() -> Result<()> {
             device_name,
             timeout,
             history,
-        } => link(&cli.opts, &mut out, device_name, timeout, history),
+            relink,
+        } => link(&cli.opts, &mut out, (device_name, timeout, history), relink),
         Cmd::Commands { json } => commands(&mut out, json),
         Cmd::Receive { seconds } => receive(&cli.opts, &mut out, seconds),
         Cmd::Send {
@@ -407,9 +412,8 @@ fn info(opts: &Opts, out: &mut impl Write) -> Result<()> {
 fn link(
     opts: &Opts,
     out: &mut impl Write,
-    device_name: String,
-    timeout_secs: u32,
-    history: bool,
+    (device_name, timeout_secs, history): (String, u32, bool),
+    account: Option<AccountId>,
 ) -> Result<()> {
     let (report_tx, report_rx) = std::sync::mpsc::channel();
     let mut client = if history {
@@ -426,15 +430,27 @@ fn link(
         device_name,
         timeout_secs,
         history,
+        account,
     };
+    let mut codes = 0_u32;
     let answer = client.request(command, |event| {
-        if let Event::LinkUrl { url, .. } = event {
+        if let Event::LinkUrl {
+            url,
+            expires_in_secs,
+            ..
+        } = event
+        {
+            codes += 1;
+            if codes > 1 {
+                writeln!(out, "\nThat code ran out. A new one:")?;
+            }
             writeln!(out, "{}", render_qr(url)?)?;
             writeln!(out, "{url}")?;
             writeln!(
                 out,
                 "\nOn the phone: Signal > Settings > Linked devices > Link new device, then \
-                 scan this code. Waiting up to {timeout_secs} s..."
+                 scan this code. It lasts about {expires_in_secs} s; a new one follows until \
+                 {timeout_secs} s have passed (Ctrl-C stops)."
             )?;
             if history {
                 writeln!(
@@ -979,12 +995,17 @@ fn create_backup(
             chats,
             messages,
             skipped,
+            files,
             files_left_out,
         } => {
             writeln!(out, "made: {folder}/{snapshot}")?;
             writeln!(
                 out,
-                "  {chats} chats, {messages} messages ({skipped} left out: photo-only, disappearing, view-once and the like; {files_left_out} photos and files not in it yet)"
+                "  {chats} chats, {messages} messages ({skipped} left out: disappearing, view-once, stickers and the like)"
+            )?;
+            writeln!(
+                out,
+                "  {files} photos and files ({files_left_out} Lunfa couldn't read are only described)"
             )?;
             Ok(())
         }

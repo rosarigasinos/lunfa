@@ -250,6 +250,7 @@ impl UiHub {
             LockChange::Enable(passphrase) => Command::EnableAppLock {
                 request_id,
                 passphrase,
+                remove_old_key_copies: false,
             },
             LockChange::Change { old, new } => Command::ChangeAppLock {
                 request_id,

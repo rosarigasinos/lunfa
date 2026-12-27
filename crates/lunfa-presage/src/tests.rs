@@ -355,6 +355,8 @@ fn a_stopped_link_leaves_no_store_or_marker_behind() {
     *b.linking_now.borrow_mut() = Some(crate::accounts::Linking {
         account: account.clone(),
         linked: false,
+        relink: false,
+        same_account: false,
     });
     assert_eq!(block_on(b.link_abandoned()), None);
     assert!(!path.exists() && !marker.exists());
@@ -373,6 +375,8 @@ fn a_link_stopped_after_the_phone_linked_keeps_the_account() {
     *b.linking_now.borrow_mut() = Some(crate::accounts::Linking {
         account: account.clone(),
         linked: true,
+        relink: false,
+        same_account: false,
     });
     let kept = block_on(b.link_abandoned()).expect("the account is kept");
     assert_eq!(kept.id, account);
@@ -387,8 +391,7 @@ fn production_linking_is_refused_before_touching_the_network_or_disk() {
     let err = block_on(b.link_device("Lunfa", true, &mut |url| urls.push(url))).unwrap_err();
     assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
     assert!(
-        err.message
-            .contains("linking to production is not allowed yet"),
+        err.message.contains("linking a real Signal account is off"),
         "{err}"
     );
     assert!(urls.is_empty());
@@ -404,8 +407,7 @@ fn production_linking_with_history_is_refused_and_reports_nothing() {
     let mut urls = Vec::new();
     let err = block_on(b.link_device("Lunfa", true, &mut |url| urls.push(url))).unwrap_err();
     assert!(
-        err.message
-            .contains("linking to production is not allowed yet"),
+        err.message.contains("linking a real Signal account is off"),
         "{err}"
     );
     assert!(urls.is_empty());
@@ -770,4 +772,121 @@ fn a_contact_without_a_chat_gets_an_accepted_empty_one() {
         b.close().await;
         db.close().await;
     });
+}
+
+#[test]
+fn a_debug_build_has_no_production_switch_and_never_links_production() {
+    let (_root, b) = backend(Server::Production);
+    // Test and agent runs are debug builds: they stay on staging whatever is on disk.
+    std::fs::write(
+        b.server_dir.join(crate::accounts::PRODUCTION_LINK_FILE),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(lunfa_core::Backend::production_link(&b), None);
+    let err = block_on(lunfa_core::Backend::set_production_link(&b, true)).unwrap_err();
+    assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
+    let err = block_on(b.link_device("Lunfa", false, &mut |_| panic!("no code"))).unwrap_err();
+    assert_eq!(err.message, lunfa_core::PRODUCTION_LINK_OFF);
+    let (_root, staging) = backend(Server::Staging);
+    assert_eq!(lunfa_core::Backend::production_link(&staging), None);
+}
+
+#[test]
+fn a_relink_stopped_before_the_phone_linked_removes_only_its_own_store() {
+    let (_root, b) = backend(Server::Staging);
+    let account = slot(1).unwrap();
+    let path = b.store_path(&account);
+    let new = path
+        .parent()
+        .unwrap()
+        .join("relink")
+        .join(crate::accounts::STORE_FILE);
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"the unlinked account").unwrap();
+    std::fs::write(&new, b"half made").unwrap();
+    *b.linking_now.borrow_mut() = Some(crate::accounts::Linking {
+        account: account.clone(),
+        linked: false,
+        relink: true,
+        same_account: false,
+    });
+    assert_eq!(block_on(b.link_abandoned()), None);
+    assert!(!new.exists() && !new.parent().unwrap().exists());
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"the unlinked account",
+        "the account's own store stays as it was"
+    );
+    assert!(b.linking_now.borrow().is_none());
+}
+
+#[test]
+fn relinking_stays_off_production_like_linking() {
+    let (_root, b) = backend(Server::Production);
+    let account = slot(1).unwrap();
+    let err = block_on(b.relink_device(&account, "Lunfa", false, &mut |_| {
+        panic!("no code to scan on production")
+    }))
+    .unwrap_err();
+    assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
+}
+
+#[test]
+fn a_relink_stopped_after_the_phone_said_same_account_finishes_the_swap() {
+    let (_root, b) = backend(Server::Staging);
+    let account = slot(1).unwrap();
+    let path = b.store_path(&account);
+    let new = path
+        .parent()
+        .unwrap()
+        .join("relink")
+        .join(crate::accounts::STORE_FILE);
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"the unlinked account").unwrap();
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    std::fs::write(&wal, b"old wal").unwrap();
+    std::fs::write(&new, b"the new link").unwrap();
+    *b.linking_now.borrow_mut() = Some(crate::accounts::Linking {
+        account: account.clone(),
+        linked: false,
+        relink: true,
+        same_account: true,
+    });
+    let kept = block_on(b.link_abandoned()).expect("the phone linked it: kept");
+    assert_eq!(kept.id, account);
+    assert_eq!(std::fs::read(&path).unwrap(), b"the new link");
+    assert!(
+        !std::path::Path::new(&wal).exists(),
+        "the old store's wal goes with it"
+    );
+    assert!(!new.parent().unwrap().exists());
+    assert!(b.linking_now.borrow().is_none());
+}
+
+#[test]
+fn a_relink_store_left_with_its_wal_is_not_moved() {
+    let (_root, b) = backend(Server::Staging);
+    let account = slot(1).unwrap();
+    let path = b.store_path(&account);
+    let new = path
+        .parent()
+        .unwrap()
+        .join("relink")
+        .join(crate::accounts::STORE_FILE);
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"the unlinked account").unwrap();
+    std::fs::write(&new, b"the new link").unwrap();
+    let mut wal = new.as_os_str().to_owned();
+    wal.push("-wal");
+    std::fs::write(&wal, b"its registration").unwrap();
+    *b.linking_now.borrow_mut() = Some(crate::accounts::Linking {
+        account: account.clone(),
+        linked: false,
+        relink: true,
+        same_account: true,
+    });
+    assert_eq!(block_on(b.link_abandoned()), None);
+    assert_eq!(std::fs::read(&path).unwrap(), b"the unlinked account");
 }
