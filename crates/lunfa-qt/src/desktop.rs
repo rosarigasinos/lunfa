@@ -54,6 +54,7 @@ impl Notifier for TrayNotifier {
 #[cfg(target_os = "linux")]
 pub(crate) mod dbus {
     use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use anyhow::{Context, Result, anyhow};
@@ -73,6 +74,73 @@ pub(crate) mod dbus {
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
     /// The action every server runs when the notification itself is clicked.
     const DEFAULT_ACTION: &str = "default";
+
+    /// Lunfa's icon, the same file the packages install (`packaging/linux/`).
+    const ICON_SVG: &[u8] =
+        include_bytes!("../../../packaging/linux/io.github.rosarigasinos.Lunfa.svg");
+
+    /// The `app_icon` argument of `Notify`. Servers such as mako and dunst draw only this,
+    /// not the `desktop-entry` hint's icon. Where a package or Flatpak installed Lunfa's
+    /// icon, its theme name ([`crate::identity::APP_ID`]); for a build run from the source
+    /// tree, a copy of the icon in the cache directory, as a `file://` URL. "" if neither
+    /// (the server draws no icon, as before).
+    fn app_icon() -> String {
+        let cache = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
+        find_app_icon(&data_dirs(), cache.as_deref())
+    }
+
+    /// `$XDG_DATA_HOME` then `$XDG_DATA_DIRS`, with the spec's defaults.
+    fn data_dirs() -> Vec<PathBuf> {
+        let home = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+        let dirs = std::env::var("XDG_DATA_DIRS")
+            .ok()
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| String::from("/usr/local/share:/usr/share"));
+        home.into_iter()
+            .chain(
+                dirs.split(':')
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute()),
+            )
+            .collect()
+    }
+
+    fn find_app_icon(data_dirs: &[PathBuf], cache: Option<&Path>) -> String {
+        let id = crate::identity::APP_ID;
+        let installed = data_dirs.iter().any(|dir| {
+            let apps = dir.join("icons/hicolor");
+            apps.join(format!("scalable/apps/{id}.svg")).is_file()
+                || apps.join(format!("256x256/apps/{id}.png")).is_file()
+                || apps.join(format!("128x128/apps/{id}.png")).is_file()
+        });
+        if installed {
+            return id.to_owned();
+        }
+        let Some(cache) = cache else {
+            return String::new();
+        };
+        let file = cache.join("lunfa").join(format!("{id}.svg"));
+        // Written once, and again only if the icon changed: it's the public app icon,
+        // nothing of the person's.
+        let fresh = std::fs::read(&file).is_ok_and(|old| old == ICON_SVG);
+        let written = fresh
+            || file
+                .parent()
+                .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+                && std::fs::write(&file, ICON_SVG).is_ok();
+        if written {
+            format!("file://{}", file.display())
+        } else {
+            tracing::debug!("no place for the notification icon");
+            String::new()
+        }
+    }
 
     /// Sends notifications to the desktop's notification service.
     #[derive(Debug)]
@@ -150,6 +218,8 @@ pub(crate) mod dbus {
         conn: Connection,
         signals: MessageStream,
         markup: bool,
+        /// The `app_icon` argument ([`app_icon`]).
+        app_icon: String,
         shown: Shown,
     }
 
@@ -177,6 +247,7 @@ pub(crate) mod dbus {
                 conn,
                 signals,
                 markup: caps.iter().any(|c| c == "body-markup"),
+                app_icon: app_icon(),
                 shown: Shown::default(),
             })
         }
@@ -250,7 +321,7 @@ pub(crate) mod dbus {
             let args = (
                 "Lunfa",
                 replaces,
-                "",
+                self.app_icon.as_str(),
                 toast.title.as_str(),
                 body.as_str(),
                 &actions[..],
@@ -388,6 +459,29 @@ pub(crate) mod dbus {
     mod tests {
         use super::*;
         use lunfa_core::{AccountId, ChatId};
+
+        #[test]
+        fn the_notification_icon_is_the_installed_one_or_a_cached_copy() {
+            let id = crate::identity::APP_ID;
+            let root = tempfile::tempdir().unwrap();
+            let share = root.path().join("share");
+            let cache = root.path().join("cache");
+            // Run from the source tree: a copy in the cache, written once.
+            let url = find_app_icon(std::slice::from_ref(&share), Some(&cache));
+            let copy = cache.join("lunfa").join(format!("{id}.svg"));
+            assert_eq!(url, format!("file://{}", copy.display()));
+            assert_eq!(std::fs::read(&copy).unwrap(), ICON_SVG);
+            assert_eq!(
+                find_app_icon(std::slice::from_ref(&share), Some(&cache)),
+                url
+            );
+            // Installed: the theme's name.
+            let apps = share.join("icons/hicolor/scalable/apps");
+            std::fs::create_dir_all(&apps).unwrap();
+            std::fs::write(apps.join(format!("{id}.svg")), ICON_SVG).unwrap();
+            assert_eq!(find_app_icon(&[share], Some(&cache)), id);
+            assert_eq!(find_app_icon(&[], None), "", "nowhere to look or write");
+        }
 
         fn chat(id: &str) -> Group {
             Group::Chat(
