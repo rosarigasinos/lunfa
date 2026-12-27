@@ -3084,8 +3084,16 @@ impl<S: SecretStore> Startup<S> {
             .iter()
             .any(|path| path.ends_with(crate::passphrase::WRAPPED_KEY_FILE))
         {
-            let name = crate::secrets::SecretName::app_db(plan.server, account);
-            if let Err(err) = plan.store.delete(&name).await {
+            // This folder's own entry only (#306): never an old-style shared one, which
+            // another data folder may use. No scope yet means no key was made here.
+            let scope = crate::secrets::KeyringScope::read(&plan.server_dir)
+                .ok()
+                .flatten();
+            let name =
+                scope.map(|scope| crate::secrets::SecretName::app_db(plan.server, &scope, account));
+            if let Some(name) = name
+                && let Err(err) = plan.store.delete(&name).await
+            {
                 // Harmless: the next link to this slot uses the key again.
                 tracing::warn!(%account, error = %err, "could not remove a failed link's key");
             }

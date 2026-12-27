@@ -219,12 +219,22 @@ fn a_link_that_does_not_finish_leaves_nothing_behind() {
     until_ready(&mut events);
     let account = lunfa_core::AccountId::try_from("fake-1").unwrap();
     let slot = dir.path().join("fake-1");
-    let key = lunfa_core::secrets::SecretName::app_db(lunfa_core::Server::Staging, &account);
+    // The legacy shared name of the same slot, as another data folder would have it.
+    let legacy =
+        lunfa_core::secrets::SecretName::legacy_app_db(lunfa_core::Server::Staging, &account);
+    runtime_set(&store, &legacy);
+    let key = || {
+        lunfa_core::secrets::SecretName::app_db(
+            lunfa_core::Server::Staging,
+            &lunfa_core::secrets::KeyringScope::open(dir.path()).unwrap(),
+            &account,
+        )
+    };
     let key_kept = || {
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(lunfa_core::secrets::SecretStore::get(&store, &key))
+            .block_on(lunfa_core::secrets::SecretStore::get(&store, &key()))
             .unwrap()
             .is_some()
     };
@@ -253,6 +263,8 @@ fn a_link_that_does_not_finish_leaves_nothing_behind() {
         std::fs::read_dir(&slot).map(|d| d.count())
     );
     assert!(!key_kept());
+    // Another data folder's old-style entry for the same slot is never touched.
+    assert_eq!(runtime_get(&store, &legacy), Some(vec![9; 32]));
 
     // A slot holding anything else is not touched.
     sender.submit_blocking(link(3)).unwrap();
@@ -351,4 +363,21 @@ fn a_failed_link_never_removes_an_app_database_that_was_there_before() {
         assert!(db.chat(&chat).await.unwrap().is_some());
         db.close().await;
     });
+}
+
+fn runtime_set(store: &Shared, name: &lunfa_core::secrets::SecretName) {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(lunfa_core::secrets::SecretStore::set(store, name, &[9; 32]))
+        .unwrap();
+}
+
+fn runtime_get(store: &Shared, name: &lunfa_core::secrets::SecretName) -> Option<Vec<u8>> {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(lunfa_core::secrets::SecretStore::get(store, name))
+        .unwrap()
+        .map(|secret| secret.to_vec())
 }
