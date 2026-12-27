@@ -654,3 +654,42 @@ fn a_stale_linking_marker_never_hides_an_account() {
         assert_eq!(b.free_slot().await.unwrap(), slot(2).unwrap());
     });
 }
+
+#[test]
+fn a_relink_stopped_before_the_phone_linked_removes_only_its_own_store() {
+    let (_root, b) = backend(Server::Staging);
+    let account = slot(1).unwrap();
+    let path = b.store_path(&account);
+    let new = path
+        .parent()
+        .unwrap()
+        .join("relink")
+        .join(crate::accounts::STORE_FILE);
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"the unlinked account").unwrap();
+    std::fs::write(&new, b"half made").unwrap();
+    *b.linking_now.borrow_mut() = Some(crate::accounts::Linking {
+        account: account.clone(),
+        linked: false,
+        relink: true,
+    });
+    assert_eq!(block_on(b.link_abandoned()), None);
+    assert!(!new.exists() && !new.parent().unwrap().exists());
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"the unlinked account",
+        "the account's own store stays as it was"
+    );
+    assert!(b.linking_now.borrow().is_none());
+}
+
+#[test]
+fn relinking_stays_off_production_like_linking() {
+    let (_root, b) = backend(Server::Production);
+    let account = slot(1).unwrap();
+    let err = block_on(b.relink_device(&account, "Lunfa", false, &mut |_| {
+        panic!("no code to scan on production")
+    }))
+    .unwrap_err();
+    assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
+}
