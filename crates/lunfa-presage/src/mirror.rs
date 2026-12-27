@@ -60,7 +60,7 @@ pub(crate) enum Side {
     /// A call to us rang or ended.
     Call(CallSignal),
     /// Our phone declined a group call's ring.
-    GroupCallDeclined(convert::GroupCallDeclined),
+    GroupCallSynced(convert::GroupCallSynced),
     /// Another of our devices deleted these messages for us only.
     RemovedForMe(Vec<lunfa_core::MessageId>),
     /// Another of our devices deleted these whole chats for us.
@@ -364,23 +364,7 @@ async fn side(
             Some(row) => push_updated(db, updates, account, &row).await,
             None => Ok(()),
         },
-        Side::GroupCallDeclined(declined) => {
-            let Some(row) = db
-                .group_call_by_id(&declined.chat, declined.call_id)
-                .await
-                .map_err(db_failed)?
-            else {
-                return Ok(());
-            };
-            if db
-                .set_call_text(&row, convert::DECLINED_GROUP_CALL)
-                .await
-                .map_err(db_failed)?
-            {
-                push_updated(db, updates, account, &row).await?;
-            }
-            Ok(())
-        }
+        Side::GroupCallSynced(synced) => group_call_synced(db, updates, account, &synced).await,
         Side::Receipt(status, from, ids) => receipt(db, updates, account, status, &from, ids).await,
         Side::RemovedForMe(ids) => {
             for id in ids {
@@ -488,6 +472,35 @@ async fn remove_chat_for_me(
                 let _ = updates.send(update).await;
             }
         }
+    }
+    Ok(())
+}
+
+/// Applies what our phone did with a group call: a declined ring changes its row's
+/// text, a deletion from the call history removes the row.
+async fn group_call_synced(
+    db: &AppDb,
+    updates: &mpsc::Sender<Update>,
+    account: &AccountId,
+    synced: &convert::GroupCallSynced,
+) -> Result<(), BackendError> {
+    let Some(row) = db
+        .group_call_by_id(&synced.chat, synced.call_id)
+        .await
+        .map_err(db_failed)?
+    else {
+        return Ok(());
+    };
+    // The call stays known by its era, so later updates for it make no new row.
+    if synced.deleted {
+        return remove_for_me(db, updates, account, &row).await;
+    }
+    if db
+        .set_call_text(&row, convert::DECLINED_GROUP_CALL)
+        .await
+        .map_err(db_failed)?
+    {
+        push_updated(db, updates, account, &row).await?;
     }
     Ok(())
 }
@@ -1734,6 +1747,35 @@ mod tests {
         let by_id =
             f.db.group_call_by_id(&chat, convert::group_call_id("era-1"));
         assert_eq!(by_id.await.unwrap(), first.id());
+
+        // Deleted from our phone's call history: the row goes, and a late update for the
+        // same call doesn't bring it back.
+        let (tx, mut rx) = mpsc::channel(8);
+        let account = AccountId::try_from("acc-1").unwrap();
+        let deleted = convert::GroupCallSynced {
+            chat: chat.clone(),
+            call_id: convert::group_call_id("era-1"),
+            deleted: true,
+        };
+        group_call_synced(&f.db, &tx, &account, &deleted)
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Update::MessageRemoved { message, .. }) if Some(message.clone()) == first.id()
+        ));
+        save_text(&f.db, &f.store, &mut names, &update(aci(THEM), "era-1", 80))
+            .await
+            .unwrap();
+        let left: Vec<_> =
+            f.db.messages(&chat, None, 10)
+                .await
+                .unwrap()
+                .messages
+                .into_iter()
+                .map(|m| m.text)
+                .collect();
+        assert_eq!(left, [convert::GROUP_CALL_WE_JOINED.to_owned()]);
         f.close().await;
     }
 
