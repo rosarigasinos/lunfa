@@ -311,7 +311,14 @@ mod tests {
         for account in [&fine, &orphan] {
             let path = account_dir(dir.path(), account);
             std::fs::create_dir_all(&path).unwrap();
-            std::fs::write(path.join(APP_DB_FILE), b"x").unwrap();
+            // A real database: the check opens it with the key.
+            let db = crate::db::AppDb::open(
+                &path.join(APP_DB_FILE),
+                &crate::db::DbKey::from_bytes([7; 32]),
+            )
+            .await
+            .unwrap();
+            db.close().await;
         }
         std::fs::create_dir_all(account_dir(dir.path(), &fresh)).unwrap();
         std::fs::write(dir.path().join("lunfa-server"), b"staging\n").unwrap();

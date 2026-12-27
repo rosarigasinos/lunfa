@@ -171,6 +171,12 @@ pub enum DbError {
     /// Opening or querying the database failed.
     #[error("database error")]
     Sql(#[source] sqlx::Error),
+    /// The file is shorter than one page, so a key can't be checked against it without
+    /// its `-wal` log (which [`key_opens`] never reads).
+    #[error(
+        "the database file is too short to check a key against (its data may still be in its log)"
+    )]
+    TooShortToCheck,
 }
 
 impl From<sqlx::Error> for DbError {
@@ -287,6 +293,15 @@ impl AppDb {
 /// [`DbError::NotEncrypted`] without SQLCipher; [`DbError::Sql`] if the file can't be
 /// opened (missing, unreadable).
 pub async fn key_opens(path: &Path, key: &DbKey) -> Result<bool, DbError> {
+    // immutable=1 reads the file alone: an empty or partial one would "open" with any
+    // key, its data all in the log.
+    if std::fs::metadata(path)
+        .map_err(|err| DbError::Sql(err.into()))?
+        .len()
+        < KEY_CHECK_MIN_BYTES
+    {
+        return Err(DbError::TooShortToCheck);
+    }
     let options = SqliteConnectOptions::new()
         .filename(path)
         .read_only(true)
@@ -303,6 +318,9 @@ pub async fn key_opens(path: &Path, key: &DbKey) -> Result<bool, DbError> {
         Err(err) => Err(err),
     }
 }
+
+/// SQLCipher's page (Lunfa keeps the default): a file with its first page written.
+const KEY_CHECK_MIN_BYTES: u64 = 4096;
 
 /// Fails with [`DbError::NotEncrypted`] without SQLCipher, and with
 /// [`DbError::WrongKey`] if the connection's key doesn't decrypt the file.
@@ -464,6 +482,14 @@ mod tests {
         assert!(key_opens(&path, &key(1)).await.unwrap());
         assert!(!key_opens(&path, &key(2)).await.unwrap());
         assert_eq!(files(), before, "Lunfa running");
+        // A file with all its data still in the log can't be checked: an error, not
+        // "opens".
+        let empty = dir.path().join("empty.sqlite");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(matches!(
+            key_opens(&empty, &key(1)).await,
+            Err(DbError::TooShortToCheck)
+        ));
         db.close().await;
         // Lunfa not running: the last close checkpointed; a check doesn't write either.
         let before = files();
