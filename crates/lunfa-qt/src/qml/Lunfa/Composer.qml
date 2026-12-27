@@ -152,10 +152,12 @@ Rectangle {
 
     // ---- voice notes. The mic shows where the send button would, while there is nothing
     // to send. The hub asks the core for a file (startVoice(extension)) and names it in
-    // `voicePath`; the recorder writes it; the send button sends it (voiceSent) and the
+    // `voiceUrl`; the recorder writes it; the send button sends it (voiceSent) and the
     // bin throws it away (voiceCancelled). The core deletes the file either way.
     property bool voiceAllowed: false
-    property string voicePath: ""
+    property string voiceUrl: ""
+    // A recording whose send failed for now (its length in ms): Send tries it again.
+    property int voiceKeptMs: 0
     property var startVoice: function (extension) {}
     signal voiceSent(int durationMs)
     signal voiceCancelled()
@@ -165,7 +167,7 @@ Rectangle {
         && recorder.extension !== ""
     // From the click until the file is sent or thrown away.
     property bool voiceAsked: false
-    readonly property bool voiceActive: voiceAsked || voicePath !== ""
+    readonly property bool voiceActive: voiceAsked || voiceUrl !== "" || voiceKeptMs > 0
     // Shorter than this, the click was a slip: thrown away, not sent.
     readonly property int voiceMinMs: 700
 
@@ -179,6 +181,8 @@ Rectangle {
     function sendVoice() {
         if (composer.recorder !== null && composer.recorder.recording)
             composer.recorder.stop()
+        else if (composer.voiceKeptMs > 0)
+            composer.voiceSent(composer.voiceKeptMs)
     }
     // Esc or the bin. True if a recording was there to stop.
     function cancelVoice() {
@@ -190,10 +194,10 @@ Rectangle {
         composer.voiceCancelled()
         return true
     }
-    onVoicePathChanged: {
-        if (voicePath !== "" && recorder !== null) {
-            recorder.start(voicePath)
-        } else if (voicePath === "") {
+    onVoiceUrlChanged: {
+        if (voiceUrl !== "" && recorder !== null) {
+            recorder.start(voiceUrl)
+        } else if (voiceUrl === "") {
             // The hub threw it away (another chat, the lock): stop without sending.
             if (recorder !== null && recorder.recording)
                 recorder.cancel()
@@ -469,7 +473,9 @@ Rectangle {
             top: filesBar.bottom; bottom: parent.bottom
         }
         Accessible.role: Accessible.StaticText
-        Accessible.name: qsTr("Recording a voice message, %1").arg(voiceTime.text)
+        Accessible.name: composer.voiceKeptMs > 0
+            ? qsTr("Voice message not sent yet, %1").arg(voiceTime.text)
+            : qsTr("Recording a voice message, %1").arg(voiceTime.text)
 
         Text {
             id: binButton
@@ -496,7 +502,7 @@ Rectangle {
             width: 10
             height: 10
             radius: 5
-            color: Theme.danger
+            color: composer.voiceKeptMs > 0 ? Theme.secondary : Theme.danger
             SequentialAnimation on opacity {
                 running: voiceBar.visible && composer.recorder !== null && composer.recorder.recording
                 loops: Animation.Infinite
@@ -507,7 +513,8 @@ Rectangle {
         Text {
             id: voiceTime
             anchors { left: voiceDot.right; leftMargin: 8; verticalCenter: parent.verticalCenter }
-            readonly property int seconds: composer.recorder !== null ? Math.floor(composer.recorder.durationMs / 1000) : 0
+            readonly property int seconds: Math.floor((composer.voiceKeptMs > 0 ? composer.voiceKeptMs
+                : composer.recorder !== null ? composer.recorder.durationMs : 0) / 1000)
             text: Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0")
             color: Theme.text
             font.pixelSize: Theme.fontBody
@@ -515,7 +522,9 @@ Rectangle {
         }
         Text {
             anchors { left: voiceTime.right; leftMargin: 14; right: parent.right; verticalCenter: parent.verticalCenter }
-            text: qsTr("Recording. Send it, or throw it away with Esc.")
+            text: composer.voiceKeptMs > 0
+                ? qsTr("Not sent yet. Send it again, or throw it away with Esc.")
+                : qsTr("Recording. Send it, or throw it away with Esc.")
             elide: Text.ElideRight
             color: Theme.secondary
             font.pixelSize: Theme.fontSmall

@@ -31,9 +31,9 @@ Item {
     // True while stop() means "send" rather than "throw away".
     property bool keep: false
 
-    function start(path) {
+    function start(url) {
         var format = recorder.mediaFormat
-        if (path.endsWith(".ogg")) {
+        if (url.endsWith(".ogg")) {
             format.fileFormat = MediaFormat.Ogg
             format.audioCodec = MediaFormat.AudioCodec.Opus
         } else {
@@ -41,7 +41,7 @@ Item {
             format.audioCodec = MediaFormat.AudioCodec.AAC
         }
         recorder.mediaFormat = format
-        recorder.outputLocation = "file://" + path
+        recorder.outputLocation = url
         voice.keep = true
         recorder.record()
     }

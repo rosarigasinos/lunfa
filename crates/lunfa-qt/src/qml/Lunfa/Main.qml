@@ -247,7 +247,8 @@ ApplicationWindow {
                 emojiMatches: function (query) { return window.hub.emojiMatches(query) }
                 onEmojiUsed: (emoji) => window.hub.emojiUsed(emoji)
                 voiceAllowed: window.hub.voiceAllowed
-                voicePath: window.hub.voicePath
+                voiceUrl: window.hub.voiceUrl
+                voiceKeptMs: window.hub.voiceKeptMs
                 startVoice: function (extension) { window.hub.startVoiceNote(extension) }
                 onVoiceSent: (durationMs) => window.hub.sendVoiceNote(durationMs)
                 onVoiceCancelled: window.hub.cancelVoiceNote()

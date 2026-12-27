@@ -756,10 +756,26 @@ impl UiHub {
                         format!("Couldn't edit the message: {message}")
                     }
                     Some(Pending::SendFiles) => send_failure_text(code, message),
-                    Some(Pending::SendVoice { path }) => {
-                        self.voice_send_failed(path);
+                    Some(Pending::SendVoice {
+                        account,
+                        chat,
+                        path,
+                        duration_ms,
+                    }) => {
+                        let kept = recording::Kept {
+                            account,
+                            chat,
+                            path,
+                            duration_ms,
+                        };
+                        self.voice_send_failed(code, kept);
+                        let again = if self.voice_kept_ms > 0 {
+                            " Send it again when you're ready."
+                        } else {
+                            ""
+                        };
                         format!(
-                            "The voice message wasn't sent. {}",
+                            "The voice message wasn't sent. {}{again}",
                             send_failure_text(code, message)
                         )
                     }

@@ -84,7 +84,10 @@ enum Pending {
     SendFiles,
     /// A voice note recorded here; its file is thrown away if the send fails.
     SendVoice {
+        account: AccountId,
+        chat: ChatId,
         path: String,
+        duration_ms: i32,
     },
     /// A file to record a voice note into.
     VoiceNotePath,
@@ -532,7 +535,8 @@ pub(crate) struct UiHub {
     voice_state: String,
     /// Recording a voice note from the composer (hub/recording.rs).
     recording: recording::Recording,
-    voice_path: String,
+    voice_url: String,
+    voice_kept_ms: i32,
     voice_allowed: bool,
     /// How far it has played, 0 to 1.
     voice_progress: f64,
@@ -764,7 +768,8 @@ impl UiHub {
             voice_key: String::new(),
             voice_state: String::new(),
             recording: recording::Recording::default(),
-            voice_path: String::new(),
+            voice_url: String::new(),
+            voice_kept_ms: 0,
             // The composer only shows where sending is allowed; the core refuses the
             // rest (locked, unlinked).
             voice_allowed: true,
@@ -1377,7 +1382,13 @@ impl UiHub {
     );
     qproperty!("voiceKey", Member = voice_key, Notify = voice_changed);
     // Recording a voice note: the file QML's recorder writes, "" when not recording.
-    qproperty!("voicePath", Member = voice_path, Notify = recording_changed);
+    qproperty!("voiceUrl", Member = voice_url, Notify = recording_changed);
+    // A recording whose send failed for now, by its length: Send tries it again. 0 = none.
+    qproperty!(
+        "voiceKeptMs",
+        Member = voice_kept_ms,
+        Notify = recording_changed
+    );
     qproperty!(
         "voiceAllowed",
         Member = voice_allowed,
@@ -2311,7 +2322,7 @@ impl UiHub {
 
     /// Plays a voice note of the open chat, or pauses or resumes it if it is the one
     /// The mic was clicked: ask the core for a file to record into, as `extension` (m4a
-    /// or ogg, whichever Qt can encode). `voicePath` names it.
+    /// or ogg, whichever Qt can encode). `voiceUrl` names it.
     #[qslot]
     fn start_voice_note(&mut self, extension: String) {
         recording::start(self, extension);

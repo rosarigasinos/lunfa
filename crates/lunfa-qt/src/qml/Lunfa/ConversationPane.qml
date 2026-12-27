@@ -146,7 +146,8 @@ Rectangle {
     signal emojiUsed(string emoji)
     // Voice notes (hub/voice_note.rs): see Composer.qml.
     property bool voiceAllowed: false
-    property string voicePath: ""
+    property string voiceUrl: ""
+    property int voiceKeptMs: 0
     property var startVoice: function (extension) {}
     signal voiceSent(int durationMs)
     signal voiceCancelled()
@@ -1150,7 +1151,8 @@ Rectangle {
         emojiMatches: pane.emojiMatches
         onEmojiUsed: (emoji) => pane.emojiUsed(emoji)
         voiceAllowed: pane.voiceAllowed
-        voicePath: pane.voicePath
+        voiceUrl: pane.voiceUrl
+        voiceKeptMs: pane.voiceKeptMs
         startVoice: pane.startVoice
         onVoiceSent: (durationMs) => pane.voiceSent(durationMs)
         onVoiceCancelled: pane.voiceCancelled()
