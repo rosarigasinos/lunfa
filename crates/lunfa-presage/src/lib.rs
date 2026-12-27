@@ -680,10 +680,11 @@ impl Backend for PresageBackend {
                 )
             })
             .collect();
-        // Left by a link that stopped without cleaning up (Lunfa quit halfway): not an
-        // account, and the next link reuses the slot.
+        // Left by a link that stopped without cleaning up (Lunfa quit halfway, or a
+        // failed link's files could not be removed): not an account, and the next link
+        // reuses the slot.
         for account in &slots {
-            if self.linking_marker(account).exists() {
+            if self.linking_marker(account).exists() || !self.store_path(account).exists() {
                 checks.push(lunfa_core::diagnose::Check::ok(
                     format!("account {account}"),
                     "a link that never finished, not an account: the next link reuses it",

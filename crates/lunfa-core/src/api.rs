@@ -99,11 +99,21 @@ pub enum Command {
     /// characters. When it is already on, the passphrase must open it, and the command
     /// finishes a try that stopped partway (accounts still in the keyring, keyring copies
     /// left) or else changes nothing.
+    ///
+    /// A key from before 27/12/2026 may also sit in the keyring under its old name,
+    /// shared by every data folder (`staging/acc-1/app-db`). The lock is not complete
+    /// while it is there: the answer is then `old_key_copies`, with the lock on. Sending
+    /// the command again with `remove_old_key_copies` removes each old entry that holds
+    /// this folder's key. Any other copy of this data folder made before then stops
+    /// opening, so the UI asks first.
     EnableAppLock {
         /// Echoed back in the answer.
         request_id: RequestId,
         /// The new passphrase.
         passphrase: Passphrase,
+        /// Also remove the old shared keyring entries that hold this folder's keys.
+        #[serde(default)]
+        remove_old_key_copies: bool,
     },
     /// Locks the window. Only the window: the core keeps running (receiving, and later
     /// scheduled sends), and its databases stay open. Refused (`not_allowed`) when the
@@ -467,8 +477,9 @@ pub enum Command {
     /// [`Event::ChatTimerSet`], after [`Event::ChatUpdated`] and the chat's
     /// [`MessageKind::TimerChange`](crate::MessageKind::TimerChange) notice
     /// ([`Event::MessageAdded`]) are pushed. Our other devices and the other person get
-    /// it as Signal sends it. Message requests and blocked chats answer `not_allowed`;
-    /// groups answer `unsupported` for now.
+    /// it as Signal sends it; in a group it is a group change, which only the group's
+    /// admins may make unless the group lets every member. Message requests, blocked
+    /// chats, groups we're not in and refused group changes answer `not_allowed`.
     SetChatTimer {
         /// Echoed back in the answer.
         request_id: RequestId,
@@ -1084,6 +1095,11 @@ pub enum Event {
         enabled: bool,
         /// Whether the window is locked. Never true while `enabled` is false.
         locked: bool,
+        /// The lock is on but not complete: an older keyring entry still holds a key
+        /// (see [`Command::EnableAppLock`]'s `remove_old_key_copies`). Known once the
+        /// passphrase was given in this run; `false` before.
+        #[serde(default)]
+        old_key_copies: bool,
     },
     /// Answer to [`Command::GetLog`].
     Log {
@@ -2044,6 +2060,9 @@ pub enum ErrorCode {
     WrongPassphrase,
     /// The keyring failed while a key was moved into or out of it.
     Keyring,
+    /// The app lock is on, but the keyring still holds an old copy of a key under the
+    /// name every data folder shared before 27/12/2026: see [`Command::EnableAppLock`].
+    OldKeyCopies,
     /// Another Lunfa is running on the same data: startup waits, and goes on by itself
     /// once that one quits.
     AlreadyRunning,
@@ -2325,6 +2344,7 @@ impl CommandKind {
             Self::EnableAppLock => Command::EnableAppLock {
                 request_id,
                 passphrase: Passphrase::new("correct horse battery".to_owned()),
+                remove_old_key_copies: false,
             },
             Self::ChangeAppLock => Command::ChangeAppLock {
                 request_id,

@@ -43,7 +43,11 @@ pub(super) fn timer_choices() -> String {
 pub(super) fn timer_failure_text(code: ErrorCode, message: &str) -> String {
     match code {
         ErrorCode::Unsupported => {
-            String::from("Lunfa can't change disappearing messages in groups yet.")
+            String::from("Lunfa can't change disappearing messages in this chat yet.")
+        }
+        // Only a group's admins may change its timer (#255).
+        ErrorCode::NotAllowed if message.contains("admins") => {
+            String::from("Only the group's admins can change disappearing messages.")
         }
         ErrorCode::NotAllowed => {
             String::from("Accept the message request before changing disappearing messages.")

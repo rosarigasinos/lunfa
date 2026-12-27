@@ -27,6 +27,9 @@ project context; `research/rust-best-practices.md` and
   number is the long-term answer. Lunfa's is `lunfa-core::guard`: every send through a
   Signal server goes only to chats named with `--allow-send` or `LUNFA_SEND_ALLOW_LIST`,
   empty by default (so nothing is sent until you name one, e.g. `note-to-self`).
+  This holds for debug builds, `lunfa-cli` and every agent or test run. Only the
+  release app, with the variable unset, sends to anyone (Nico, 27/12/2026). Never run a
+  release build against a real account from an agent or a test.
 
 ## Everything is a command, and everything is checkable headless
 

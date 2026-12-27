@@ -120,19 +120,15 @@ pub(crate) async fn run(
                                 typing_changed(&live, &account, &updates, &typists, typing).await;
                                 continue;
                             }
+                            // A group changed: who may send there, or its timer, may have too.
+                            if let Some(key) = convert::changed_group(&content, me) {
+                                crate::groups::refresh_one(&live, &account, &updates, key);
+                            }
                             let delivered = match convert::text(&content, me) {
                                 // Someone else joining a call that has its row already.
                                 Some(text) if !group_calls.first(&live, &text).await => true,
                                 Some(text) => {
                                     texts += 1;
-                                    // A group changed: who may send there may have too.
-                                    if let (
-                                        lunfa_core::MessageKind::GroupUpdate,
-                                        Chat::Group(key),
-                                    ) = (text.kind, &text.chat)
-                                    {
-                                        crate::groups::refresh_one(&live, &account, &updates, *key);
-                                    }
                                     // A message ends its sender's typing.
                                     if let (Some(chat), Some(person)) =
                                         (text.chat.id(), Chat::Direct(text.author).id())

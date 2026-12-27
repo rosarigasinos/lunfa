@@ -881,7 +881,8 @@ mod startup {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let first = SecretName::app_db(Server::Staging, &two_accounts()[0].id);
+        let scope = lunfa_core::secrets::KeyringScope::open(dir.path()).unwrap();
+        let first = SecretName::app_db(Server::Staging, &scope, &two_accounts()[0].id);
         let db_file = dir.path().join("acc-1").join(APP_DB_FILE);
         let before = std::fs::read(&db_file).unwrap();
         // acc-1's key is gone from the keyring; acc-2's is there.
@@ -1500,6 +1501,7 @@ mod startup {
         let short = Command::EnableAppLock {
             request_id: RequestId(3),
             passphrase: pass("short"),
+            remove_old_key_copies: false,
         };
         assert_eq!(
             error_code(&ask(&core, &mut rx, short, &mut pushed)),
@@ -1508,6 +1510,7 @@ mod startup {
         let enable = Command::EnableAppLock {
             request_id: RequestId(4),
             passphrase: pass("correct horse"),
+            remove_old_key_copies: false,
         };
         assert_eq!(
             lock_state(&ask(&core, &mut rx, enable, &mut pushed)),
