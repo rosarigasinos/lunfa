@@ -213,6 +213,14 @@ async fn key_check(
                      opens it again; otherwise link the account again as a new one"
                 ),
             ),
+            // A database made but not closed yet (its pages still in its log): the key
+            // is there, and can't be tried until Lunfa closes the database once.
+            Err(crate::db::DbError::TooShortToCheck) => Check::ok(
+                name,
+                "app database and its key are both there; the key can't be tried yet, as \
+                 the database's data is still in its log (it can be once Lunfa has closed \
+                 it)",
+            ),
             Err(err) => Check::fail(
                 name,
                 format!("could not check the key against the app database: {err}"),
@@ -337,6 +345,34 @@ mod tests {
         // Nothing was made.
         let made = scoped(dir.path(), &fresh);
         assert!(store.get(&made).await.unwrap().is_none());
+    }
+
+    /// A database made but never closed has its pages in its log, and its main file is
+    /// too short to try a key on (keyring matrix row 8 on macOS and Windows, 27/12): the
+    /// key is there, so that is not a failure.
+    #[tokio::test]
+    async fn a_database_still_in_its_log_is_not_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lunfa-server"), b"staging\n").unwrap();
+        let store = MemorySecretStore::new();
+        let account = AccountId::try_from("acc-1").unwrap();
+        let path = account_dir(dir.path(), &account);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join(APP_DB_FILE), b"").unwrap();
+        store
+            .set(&scoped(dir.path(), &account), &[7; 32])
+            .await
+            .unwrap();
+        let checks = keyring_checks(&store, Server::Staging, dir.path()).await;
+        let lines: Vec<String> = checks.iter().map(ToString::to_string).collect();
+        assert!(checks.iter().all(|c| !c.failed()), "{lines:#?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l
+                    .starts_with("ok    account acc-1: app database and its key are both there")),
+            "{lines:#?}"
+        );
     }
 
     #[tokio::test]
