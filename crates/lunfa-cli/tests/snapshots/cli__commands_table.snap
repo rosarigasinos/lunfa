@@ -15,6 +15,7 @@ change_app_lock      -> app_lock         Change the app lock's passphrase.
 disable_app_lock     -> app_lock         Turn the app lock off: keys go back into the keyring.
 get_log              -> log              Read this run's newest log lines (no message text, numbers or keys).
 get_connection_state -> connection_state Ask whether an account is offline, connecting, catching up or connected.
+reconnect            -> reconnect_started Reconnect to Signal now, after a network change, instead of waiting.
 list_accounts        -> accounts         List the Signal accounts Lunfa has linked.
 link_device          -> linked           Link to a Signal account as a secondary device (sends link_url first).
 cancel_link          -> link_cancelled   Stop a running link; it answers cancelled and leaves nothing behind.

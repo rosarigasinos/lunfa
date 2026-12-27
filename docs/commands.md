@@ -19,6 +19,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `disable_app_lock` | `app_lock` | Turn the app lock off: keys go back into the keyring. |
 | `get_log` | `log` | Read this run's newest log lines (no message text, numbers or keys). |
 | `get_connection_state` | `connection_state` | Ask whether an account is offline, connecting, catching up or connected. |
+| `reconnect` | `reconnect_started` | Reconnect to Signal now, after a network change, instead of waiting. |
 | `list_accounts` | `accounts` | List the Signal accounts Lunfa has linked. |
 | `link_device` | `linked` | Link to a Signal account as a secondary device (sends link_url first). |
 | `cancel_link` | `link_cancelled` | Stop a running link; it answers cancelled and leaves nothing behind. |
@@ -82,6 +83,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"disable_app_lock","request_id":1,"passphrase":"battery staple horse"}
 {"type":"get_log","request_id":1,"limit":50}
 {"type":"get_connection_state","request_id":1,"account":"demo-1"}
+{"type":"reconnect","request_id":1}
 {"type":"list_accounts","request_id":1}
 {"type":"link_device","request_id":1,"device_name":"Lunfa","timeout_secs":60,"history":true}
 {"type":"cancel_link","request_id":1,"link":0}
