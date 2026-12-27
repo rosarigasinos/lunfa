@@ -120,6 +120,14 @@ struct Args {
     /// With --screenshot: type this into the chat search first (`cargo smoke`, #41).
     #[arg(long, value_name = "TEXT", requires = "screenshot", hide = true)]
     screenshot_search: Option<String>,
+    /// With --screenshot: search for this from Ana in the last 12 months, and fail unless
+    /// the filters show and find it (`cargo smoke`, #42).
+    #[arg(long, value_name = "TEXT", requires = "screenshot", hide = true)]
+    screenshot_search_from: Option<String>,
+    /// With --screenshot: search for this in the second account only, and fail unless
+    /// the account chip shows and finds it (`cargo smoke`, #42).
+    #[arg(long, value_name = "TEXT", requires = "screenshot", hide = true)]
+    screenshot_search_account: Option<String>,
     /// Open this chat as soon as the chat list arrives (by its id, as `lunfa-cli`
     /// lists it). For screenshots and quick checks.
     #[arg(long, value_name = "CHAT_ID", value_parser = parse_chat_id)]
@@ -532,6 +540,8 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
         .or_else(|| flag(args.screenshot_telegram, "telegram"))
         .or_else(|| flag(args.screenshot_find, "find"))
         .or_else(|| flag(args.screenshot_backup, "backup"))
+        .or_else(|| text(&args.screenshot_search_from, "search-from"))
+        .or_else(|| text(&args.screenshot_search_account, "search-account"))
         .unwrap_or(("", ""))
 }
 
@@ -625,6 +635,14 @@ mod tests {
         assert_eq!(mode(&["--screenshot-telegram"]), m("telegram", ""));
         assert_eq!(mode(&["--screenshot-find"]), m("find", ""));
         assert_eq!(mode(&["--screenshot-backup"]), m("backup", ""));
+        assert_eq!(
+            mode(&["--screenshot-search-from", "lago"]),
+            m("search-from", "lago")
+        );
+        assert_eq!(
+            mode(&["--screenshot-search-account", "voy"]),
+            m("search-account", "voy")
+        );
         assert_eq!(
             mode(&["--demo-fail-sends", "--screenshot-failed-send", "hi"]),
             m("failed-send", "hi")

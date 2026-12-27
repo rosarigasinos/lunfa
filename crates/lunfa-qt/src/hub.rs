@@ -291,6 +291,12 @@ pub(crate) struct UiHub {
     search_hits: String,
     search_state: String,
     search_more: bool,
+    /// The "From" filter's name, "" when off.
+    search_sender: String,
+    /// The date filter's range id, "" when off.
+    search_dates: String,
+    /// The account filter's id, "" when off.
+    search_account: String,
     find: find::Find,
     find_state: String,
     find_position: String,
@@ -565,6 +571,9 @@ impl UiHub {
             search_hits: String::from("[]"),
             search_state: String::new(),
             search_more: false,
+            search_sender: String::new(),
+            search_dates: String::new(),
+            search_account: String::new(),
             find: find::Find::default(),
             find_state: String::new(),
             find_position: String::new(),
@@ -1050,6 +1059,22 @@ impl UiHub {
         Notify = search_changed
     );
     qproperty!("searchMore", Member = search_more, Notify = search_changed);
+    // Its filters: the person's name and the range id ("" when off).
+    qproperty!(
+        "searchSender",
+        Member = search_sender,
+        Notify = search_changed
+    );
+    qproperty!(
+        "searchDates",
+        Member = search_dates,
+        Notify = search_changed
+    );
+    qproperty!(
+        "searchAccount",
+        Member = search_account,
+        Notify = search_changed
+    );
 
     // Find in this chat (#42): the state ("", "searching", "none", "found"), "3 of 12",
     // and whether there's an older and a newer hit to step to.
@@ -1857,6 +1882,37 @@ impl UiHub {
     #[qslot]
     fn open_search_hit(&mut self, index: i32) {
         search::open_search_hit(self, index);
+    }
+
+    /// Only messages from the person of direct chat `chat` ("" for anyone).
+    #[qslot]
+    fn set_search_sender(&mut self, chat: String) {
+        search::set_search_sender(self, &chat);
+    }
+
+    /// Only messages in date range `range` (week, month, year or older; "" for any time).
+    #[qslot]
+    fn set_search_dates(&mut self, range: String) {
+        search::set_search_dates(self, &range);
+    }
+
+    /// Only messages of account `account` (an id of accountList, "" for every account).
+    #[qslot]
+    fn set_search_account(&mut self, account: String) {
+        search::set_search_account(self, &account);
+    }
+
+    /// Every search filter off.
+    #[qslot]
+    fn clear_search_filters(&mut self) {
+        search::clear_search_filters(self);
+    }
+
+    /// The people the "From…" picker lists for `text`, as JSON [{chat, title, initials,
+    /// tint}], at most 8.
+    #[qslot]
+    fn search_people(&self, text: String) -> String {
+        search::search_people(self, &text)
     }
 
     /// Finds `query` in the open chat (debounced in QML) and shows the newest hit (#42).
