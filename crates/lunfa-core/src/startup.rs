@@ -64,6 +64,14 @@ pub enum OpenError {
     /// Shutdown began before the database opened.
     #[error("cancelled: Lunfa is shutting down")]
     Cancelled,
+    /// This data folder is a copy (or was moved), and the original's keyring entry no
+    /// longer opens this database: the original turned the app lock on, or linked the
+    /// account again, after the copy was made.
+    #[error(
+        "this data folder is a copy of another one, and the original has since turned the \
+         app lock on or linked this account again: its key no longer opens this copy"
+    )]
+    CopyKeyGone,
 }
 
 /// Opens `account`'s app database, creating it and its key if this is a new account.
@@ -143,17 +151,22 @@ pub async fn open_app_db(
     let scope = KeyringScope::open(server_dir)?;
     let name = SecretName::app_db(server, &scope, account);
     if exists {
-        // A database from before keyring scopes (#298) has its key under the old name,
-        // shared by every data folder: move it to this folder's own name.
+        // A database whose key is under another name: the folder's name before it was
+        // copied or moved, or the old name shared by every data folder (before #306).
+        // Copy the key to this folder's own name.
         let moved = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(OpenError::Cancelled),
-            moved = move_legacy_key(store, server, account, &name, &path) => moved,
+            moved = move_old_key(store, server, &scope, account, &name, &path) => moved,
         };
-        if let Some(opened) = moved? {
-            on_step(StartupState::OpenDatabase);
-            drop(lock);
-            return Ok(opened);
+        match moved? {
+            Moved::Opened(opened) => {
+                on_step(StartupState::OpenDatabase);
+                drop(lock);
+                return Ok(opened);
+            }
+            Moved::CopyKeyGone => return Err(OpenError::CopyKeyGone),
+            Moved::NotNeeded => {}
         }
     }
     // A new database gets a new key under this folder's own name: an old-style entry
@@ -187,44 +200,67 @@ pub async fn open_app_db(
     Ok((db, key.presage_store_key()))
 }
 
+/// What [`move_old_key`] did.
+enum Moved {
+    /// The key was under another name, opened the database, and was copied.
+    Opened((AppDb, DbKey)),
+    /// The folder is a copy, and no old name's key opens its database any more.
+    CopyKeyGone,
+    /// Nothing to move: the folder's own name holds a key, or no old one opens it.
+    NotNeeded,
+}
+
 /// For a database that exists but has no key under this folder's name `name`: its key
-/// under [`SecretName::legacy_app_db`], if that key opens it. The key is then also
-/// stored under `name` (and read back), so the next start uses it. The old entry is
-/// never removed or changed: another data folder may be using it.
-///
-/// `Ok(None)` when `name` already holds a key, or the old entry is missing or doesn't
-/// open this database: the caller goes on as for any database and reports a missing
-/// key.
-async fn move_legacy_key(
+/// under the folder's previous scope (before it was copied or moved), else under the
+/// old name shared by every data folder ([`SecretName::legacy_app_db`]), whichever
+/// opens the database. That key is then also stored under `name` (and read back), so
+/// the next start uses it. Neither old entry is ever removed or changed: the original
+/// folder, or another data folder, may still be using it.
+async fn move_old_key(
     store: &impl SecretStore,
     server: Server,
+    scope: &KeyringScope,
     account: &AccountId,
     name: &SecretName,
     path: &Path,
-) -> Result<Option<(AppDb, DbKey)>, OpenError> {
+) -> Result<Moved, OpenError> {
     if read_app_db_key(store, name).await?.is_some() {
-        return Ok(None);
+        return Ok(Moved::NotNeeded);
     }
-    let legacy = SecretName::legacy_app_db(server, account);
-    let Some(key) = read_app_db_key(store, &legacy).await? else {
-        return Ok(None);
-    };
-    let db = match AppDb::open(path, &key).await {
-        Ok(db) => db,
-        Err(err) => {
-            // Another folder's key, or a different one: not this database's.
-            tracing::warn!(%account, error = %err, "the old keyring entry doesn't open this database");
-            return Ok(None);
-        }
-    };
-    match put_app_db_key(store, name, &key).await {
-        Ok(()) => tracing::info!(%account, "moved the key to this data folder's own keyring entry"),
-        // Opens all the same; the move is tried again at the next start.
-        Err(err) => {
-            tracing::warn!(%account, error = %err, "could not move the key to this data folder's own entry")
-        }
+    let previous = scope.previous();
+    let mut old = Vec::new();
+    if let Some(previous) = &previous {
+        old.push(SecretName::app_db(server, previous, account));
     }
-    Ok(Some((db, key.presage_store_key())))
+    old.push(SecretName::legacy_app_db(server, account));
+    for old in old {
+        let Some(key) = read_app_db_key(store, &old).await? else {
+            continue;
+        };
+        let db = match AppDb::open(path, &key).await {
+            Ok(db) => db,
+            Err(err) => {
+                // Another folder's key, or the original's newer one: not this database's.
+                tracing::warn!(%account, error = %err, "an older keyring entry doesn't open this database");
+                continue;
+            }
+        };
+        match put_app_db_key(store, name, &key).await {
+            Ok(()) => {
+                tracing::info!(%account, "copied the key to this data folder's own keyring entry")
+            }
+            // Opens all the same; the copy is tried again at the next start.
+            Err(err) => {
+                tracing::warn!(%account, error = %err, "could not copy the key to this data folder's own entry")
+            }
+        }
+        return Ok(Moved::Opened((db, key.presage_store_key())));
+    }
+    Ok(if previous.is_some() {
+        Moved::CopyKeyGone
+    } else {
+        Moved::NotNeeded
+    })
 }
 
 #[cfg(test)]

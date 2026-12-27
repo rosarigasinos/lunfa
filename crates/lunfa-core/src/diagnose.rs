@@ -144,6 +144,17 @@ async fn account_check(
         (_, Err(err)) => Check::fail(name, err.to_string()),
         (true, Ok(true)) => Check::ok(name, "app database and its key are both there"),
         (true, Ok(false)) => {
+            // A copied or moved folder: its key is still under the original's name.
+            if let Some(previous) = scope.as_ref().and_then(KeyringScope::previous)
+                && let Ok(true) =
+                    has_app_db_key(store, &SecretName::app_db(server, &previous, account)).await
+            {
+                return Check::ok(
+                    name,
+                    "app database there, its key under the name this folder had before it \
+                     was copied or moved; the next start copies it to this folder's own entry",
+                );
+            }
             // Before keyring scopes the key had a name shared by every data folder.
             let legacy = SecretName::legacy_app_db(server, account);
             match has_app_db_key(store, &legacy).await {

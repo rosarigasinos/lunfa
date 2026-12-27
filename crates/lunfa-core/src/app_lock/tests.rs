@@ -69,7 +69,7 @@ async fn turning_it_on_moves_every_key_out_of_the_keyring_and_off_puts_them_back
     let lock = accounts(&store, root.path());
     assert!(!lock.enabled());
 
-    lock.enable(&pass("correct horse")).await.unwrap();
+    lock.enable(&pass("correct horse"), false).await.unwrap();
     assert!(lock.enabled());
     for id in ids() {
         assert!(!in_keyring(&store, root.path(), &id).await, "{id}");
@@ -90,9 +90,9 @@ async fn turning_it_on_moves_every_key_out_of_the_keyring_and_off_puts_them_back
         Err(LockError::Passphrase(PassphraseError::WrongPassphrase))
     ));
     // On again: the same passphrase changes nothing, another is refused.
-    lock.enable(&pass("correct horse")).await.unwrap();
+    lock.enable(&pass("correct horse"), false).await.unwrap();
     assert!(matches!(
-        lock.enable(&pass("another one")).await,
+        lock.enable(&pass("another one"), false).await,
         Err(LockError::Passphrase(PassphraseError::WrongPassphrase))
     ));
 
@@ -113,7 +113,7 @@ async fn a_short_passphrase_changes_nothing() {
     two_accounts(&store, root.path()).await;
     let lock = accounts(&store, root.path());
     assert!(matches!(
-        lock.enable(&pass("short")).await,
+        lock.enable(&pass("short"), false).await,
         Err(LockError::Passphrase(PassphraseError::BadPassphrase))
     ));
     assert!(!lock.enabled());
@@ -129,7 +129,7 @@ async fn changing_needs_the_old_passphrase_and_rewraps_every_key() {
     let store = MemorySecretStore::new();
     two_accounts(&store, root.path()).await;
     let lock = accounts(&store, root.path());
-    lock.enable(&pass("correct horse")).await.unwrap();
+    lock.enable(&pass("correct horse"), false).await.unwrap();
 
     assert!(matches!(
         lock.change(&pass("wrong horse"), &pass("battery staple"))
@@ -209,7 +209,8 @@ async fn a_keyring_that_keeps_one_key_is_reported_and_every_account_still_opens(
         server_dir: root.path(),
         ids: three.clone(),
     };
-    let Err(LockError::LeftInKeyring(left)) = lock.enable(&pass("correct horse")).await else {
+    let Err(LockError::LeftInKeyring(left)) = lock.enable(&pass("correct horse"), false).await
+    else {
         panic!("expected the acc-2 copy to be reported");
     };
     let left: Vec<_> = left.iter().map(|(id, _)| id.as_str().to_owned()).collect();
@@ -234,7 +235,7 @@ async fn a_change_that_stopped_partway_is_finished_by_the_same_change() {
     let store = MemorySecretStore::new();
     two_accounts(&store, root.path()).await;
     let lock = accounts(&store, root.path());
-    lock.enable(&pass("correct horse")).await.unwrap();
+    lock.enable(&pass("correct horse"), false).await.unwrap();
     // As if a change had stopped after the first account.
     let first = account_dir(root.path(), &ids()[0]);
     let key = read_wrapped_key(&first, pass("correct horse"))
@@ -263,9 +264,9 @@ async fn turning_it_on_again_removes_a_left_keyring_copy() {
     let lock = accounts(&store, root.path());
     let name = key_name(root.path(), &ids()[1]);
     let copy = store.get(&name).await.unwrap().unwrap();
-    lock.enable(&pass("correct horse")).await.unwrap();
+    lock.enable(&pass("correct horse"), false).await.unwrap();
     store.set(&name, &copy).await.unwrap();
-    lock.enable(&pass("correct horse")).await.unwrap();
+    lock.enable(&pass("correct horse"), false).await.unwrap();
     assert!(!in_keyring(&store, root.path(), &ids()[1]).await);
 }
 
@@ -275,7 +276,7 @@ async fn a_key_file_left_by_an_earlier_try_never_replaces_a_key_file() {
     let store = MemorySecretStore::new();
     two_accounts(&store, root.path()).await;
     let lock = accounts(&store, root.path());
-    lock.enable(&pass("correct horse")).await.unwrap();
+    lock.enable(&pass("correct horse"), false).await.unwrap();
     // As if a change to another passphrase had stopped after wrapping the second
     // account aside, before renaming it.
     let second = account_dir(root.path(), &ids()[1]);
@@ -287,7 +288,7 @@ async fn a_key_file_left_by_an_earlier_try_never_replaces_a_key_file() {
         .unwrap();
 
     // Turning it on again with the passphrase in use changes no key file.
-    lock.enable(&pass("correct horse")).await.unwrap();
+    lock.enable(&pass("correct horse"), false).await.unwrap();
     for id in ids() {
         let (db, _) = open(&store, root.path(), &id, Some(&pass("correct horse")))
             .await
@@ -330,7 +331,7 @@ async fn the_lock_in_one_data_folder_never_touches_another_folders_keys() {
     }
 
     let lock = accounts(&store, test.path());
-    lock.enable(&pass("correct horse")).await.unwrap();
+    lock.enable(&pass("correct horse"), false).await.unwrap();
     for id in ids() {
         assert!(!in_keyring(&store, test.path(), &id).await, "{id}");
     }
@@ -353,4 +354,119 @@ async fn the_lock_in_one_data_folder_never_touches_another_folders_keys() {
         store.get(&legacy).await.unwrap().unwrap().as_slice(),
         [9; 32]
     );
+}
+
+/// Copies a data folder's server directory, as a backup would.
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// An account from before keyring scopes: its database's key only under the old
+/// shared name.
+async fn old_style_account(store: &MemorySecretStore, root: &Path, id: &AccountId) {
+    let dir = account_dir(root, id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = crate::db::DbKey::random().unwrap();
+    let db = crate::db::AppDb::open(&dir.join(APP_DB_FILE), &key)
+        .await
+        .unwrap();
+    db.close().await;
+    let legacy = SecretName::legacy_app_db(Server::Staging, id);
+    store.set(&legacy, key.as_bytes()).await.unwrap();
+}
+
+/// Turning the lock on leaves an old shared copy of a key unless removing it was asked
+/// for, and says so; an old entry with another folder's key is never removed.
+#[tokio::test]
+async fn an_old_shared_copy_of_a_key_goes_only_when_asked() {
+    let root = tempfile::tempdir().unwrap();
+    let store = MemorySecretStore::new();
+    let [moved, other] = [ids()[0].clone(), ids()[1].clone()];
+    old_style_account(&store, root.path(), &moved).await;
+    let (db, _) = open(&store, root.path(), &moved, None).await.unwrap();
+    db.close().await;
+    let (db, _) = open(&store, root.path(), &other, None).await.unwrap();
+    db.close().await;
+    // Another folder's key under acc-2's old name.
+    let foreign = SecretName::legacy_app_db(Server::Staging, &other);
+    store.set(&foreign, &[9; 32]).await.unwrap();
+    let legacy = SecretName::legacy_app_db(Server::Staging, &moved);
+
+    let lock = accounts(&store, root.path());
+    let err = lock
+        .enable(&pass("correct horse"), false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, LockError::OldKeyCopies(ids) if ids == std::slice::from_ref(&moved)),
+        "{err}"
+    );
+    assert!(lock.enabled());
+    assert!(store.get(&legacy).await.unwrap().is_some());
+
+    lock.enable(&pass("correct horse"), true).await.unwrap();
+    assert!(store.get(&legacy).await.unwrap().is_none());
+    assert_eq!(
+        store.get(&foreign).await.unwrap().unwrap().as_slice(),
+        [9; 32]
+    );
+}
+
+/// A copied data folder gets its own keyring entries, copied from the original's when
+/// it first opens; the original's are left alone. A copy whose original has since
+/// turned the lock on says so, rather than "key missing".
+#[tokio::test]
+async fn a_copied_folder_gets_its_own_entries_and_says_when_the_original_moved_on() {
+    let parent = tempfile::tempdir().unwrap();
+    let original = parent.path().join("original");
+    let store = MemorySecretStore::new();
+    two_accounts(&store, &original).await;
+    let id = &ids()[0];
+    let theirs = store.get(&key_name(&original, id)).await.unwrap().unwrap();
+
+    let copy = parent.path().join("copy");
+    copy_dir(&original, &copy);
+    let (db, _) = open(&store, &copy, id, None).await.unwrap();
+    db.close().await;
+    assert_ne!(key_name(&copy, id), key_name(&original, id));
+    assert_eq!(
+        store
+            .get(&key_name(&copy, id))
+            .await
+            .unwrap()
+            .unwrap()
+            .as_slice(),
+        theirs.as_slice()
+    );
+    assert_eq!(
+        store
+            .get(&key_name(&original, id))
+            .await
+            .unwrap()
+            .unwrap()
+            .as_slice(),
+        theirs.as_slice()
+    );
+    // The original still opens, with its own scope.
+    let (db, _) = open(&store, &original, id, None).await.unwrap();
+    db.close().await;
+
+    // A second copy, made before the original turned its lock on, opened after.
+    let late = parent.path().join("late");
+    copy_dir(&original, &late);
+    accounts(&store, &original)
+        .enable(&pass("correct horse"), false)
+        .await
+        .unwrap();
+    let err = open(&store, &late, id, None).await.unwrap_err();
+    assert!(matches!(err, OpenError::CopyKeyGone), "{err:?}");
 }
