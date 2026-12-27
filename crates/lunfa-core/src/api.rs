@@ -167,6 +167,13 @@ pub enum Command {
     /// [`Command::CancelLink`]. The answer is [`Event::Linked`], or `timeout`,
     /// `cancelled`, `not_allowed` (production servers, for now) or `backend`. A link that
     /// did not finish leaves no account behind.
+    ///
+    /// With `account`, it links that account again after its phone unlinked it (#50,
+    /// [`ConnectionState::Unlinked`]): the same events, and [`Event::Linked`] names the same
+    /// account. Only the Signal keys are replaced; its history, read marks, drafts and
+    /// schedules stay. `not_allowed` if the account isn't unlinked, or if the phone that
+    /// scans is a different Signal account (nothing changes then). A cancelled relink
+    /// leaves the account unlinked, as it was.
     LinkDevice {
         /// Echoed back in the answer.
         request_id: RequestId,
@@ -180,6 +187,9 @@ pub enum Command {
         /// history.
         #[serde(default = "default_true")]
         history: bool,
+        /// The unlinked account to link again; `None` links a new account.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<AccountId>,
     },
     /// Stop a running [`Command::LinkDevice`]: it answers `cancelled`, and nothing of it
     /// is kept. The answer is [`Event::LinkCancelled`]; `not_found` if that link is not
@@ -2082,7 +2092,7 @@ impl CommandKind {
                 EventKind::Accounts,
             ),
             Self::LinkDevice => (
-                "Link to a Signal account as a secondary device (sends link_url first).",
+                "Link to a Signal account as a secondary device (sends link_url first); with account, link an unlinked one again.",
                 EventKind::Linked,
             ),
             Self::CancelLink => (
@@ -2308,6 +2318,7 @@ impl CommandKind {
                 device_name: "Lunfa".to_owned(),
                 timeout_secs: 60,
                 history: true,
+                account: None,
             },
             Self::CancelLink => Command::CancelLink {
                 request_id,

@@ -91,3 +91,109 @@ fn an_unlinked_account_says_so_reads_and_refuses_every_send() {
     );
     assert!(!matches!(sent, Event::Error { .. }), "{sent:?}");
 }
+
+fn until_ready(events: &mut tokio::sync::mpsc::Receiver<Event>) {
+    loop {
+        if let Some(Event::StartupState { state, .. }) = events.blocking_recv()
+            && state >= lunfa_core::StartupState::Ready
+        {
+            return;
+        }
+    }
+}
+
+fn relink(request_id: u64, account: &str) -> Command {
+    serde_json::from_value(json!({
+        "type": "link_device",
+        "request_id": request_id,
+        "device_name": "Lunfa",
+        "history": false,
+        "account": account,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn an_unlinked_account_links_again_and_keeps_its_history() {
+    let (core, mut events) = lunfa_core::Core::spawn(FakeBackend::demo_static_unlinked).unwrap();
+    until_ready(&mut events);
+    let sender = core.sender();
+
+    // A linked account isn't linked again.
+    sender.submit_blocking(relink(1, DEMO_ACCOUNT)).unwrap();
+    loop {
+        match events.blocking_recv().unwrap() {
+            Event::Error {
+                request_id: Some(id),
+                code,
+                ..
+            } if id.0 == 1 => {
+                assert_eq!(code, ErrorCode::NotAllowed);
+                break;
+            }
+            Event::LinkUrl { .. } | Event::Linked { .. } => panic!("relinked a linked account"),
+            _ => {}
+        }
+    }
+
+    sender
+        .submit_blocking(relink(2, DEMO_SECOND_ACCOUNT))
+        .unwrap();
+    let mut url = false;
+    let linked = loop {
+        match events.blocking_recv().unwrap() {
+            Event::LinkUrl { .. } => url = true,
+            Event::Linked { account, .. } => break account,
+            Event::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    };
+    assert!(url, "the phone needs a code to scan");
+    assert_eq!(linked.id.as_str(), DEMO_SECOND_ACCOUNT);
+    // The UI hears it's connected again.
+    loop {
+        match events.blocking_recv().unwrap() {
+            Event::ConnectionState {
+                state: ConnectionState::Connected,
+                account,
+                ..
+            } if account.as_str() == DEMO_SECOND_ACCOUNT => break,
+            Event::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+
+    // Its chats are all still there, and it sends.
+    sender
+        .submit_blocking(
+            serde_json::from_value(
+                json!({"type": "list_chats", "request_id": 3, "account": DEMO_SECOND_ACCOUNT}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    loop {
+        match events.blocking_recv().unwrap() {
+            Event::Chats { chats, .. } => {
+                assert!(chats.iter().any(|c| c.id.as_str() == "two-lucas"));
+                break;
+            }
+            Event::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    sender
+        .submit_blocking(
+            serde_json::from_value(json!({"type": "send_text", "request_id": 4, "account": DEMO_SECOND_ACCOUNT, "chat": "two-lucas", "text": "volví"}))
+                .unwrap(),
+        )
+        .unwrap();
+    loop {
+        match events.blocking_recv().unwrap() {
+            Event::Error { message, .. } => panic!("{message}"),
+            event if event.request_id().is_some_and(|id| id.0 == 4) => break,
+            _ => {}
+        }
+    }
+    core.shutdown().unwrap();
+}

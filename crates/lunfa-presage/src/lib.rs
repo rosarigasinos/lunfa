@@ -60,6 +60,7 @@ mod mutes;
 mod phones;
 mod receipts;
 mod receive;
+mod relink;
 mod requests;
 mod send;
 mod send_files;
@@ -244,6 +245,16 @@ impl Backend for PresageBackend {
         on_url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError> {
         Box::pin(self.link(device_name, history, on_url)).await
+    }
+
+    async fn relink_device(
+        &self,
+        account: &AccountId,
+        device_name: &str,
+        history: bool,
+        on_url: &mut dyn FnMut(String),
+    ) -> Result<AccountSummary, BackendError> {
+        Box::pin(self.relink(account, device_name, history, on_url)).await
     }
 
     async fn link_abandoned(&self) -> Option<AccountSummary> {

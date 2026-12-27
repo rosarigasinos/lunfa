@@ -35,6 +35,8 @@ pub(crate) struct Linking {
     pub(crate) account: AccountId,
     /// The phone has linked it: from then on it is an account, kept even if cancelled.
     pub(crate) linked: bool,
+    /// Linking an unlinked account again (#50): a cancel removes only the new store.
+    pub(crate) relink: bool,
 }
 
 impl PresageBackend {
@@ -119,6 +121,7 @@ impl PresageBackend {
         *self.linking_now.borrow_mut() = Some(Linking {
             account: account.clone(),
             linked: false,
+            relink: false,
         });
         let store = match &file.key {
             Some(key) => Self::open_new_store(&file.path, key).await?,
@@ -192,6 +195,10 @@ impl PresageBackend {
     pub(crate) async fn forget_link(&self) -> Option<AccountSummary> {
         let now = self.linking_now.borrow_mut().take()?;
         let account = now.account;
+        if now.relink && !now.linked {
+            self.forget_relink(&account);
+            return None;
+        }
         let file = self.store_file(&account);
         if now.linked || self.registered(&file).await == Some(true) {
             // `live()` may have been dropped part way: receiving for it starts at the

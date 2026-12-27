@@ -16,6 +16,7 @@ fn link(request_id: u64, timeout_secs: u32) -> Command {
         device_name: "Lunfa".into(),
         timeout_secs,
         history: true,
+        account: None,
     }
 }
 
@@ -1145,6 +1146,7 @@ mod startup {
                 device_name: "test".into(),
                 timeout_secs: 5,
                 history: true,
+                account: None,
             })
             .unwrap();
         let account = loop {

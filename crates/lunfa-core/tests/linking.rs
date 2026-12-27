@@ -11,6 +11,7 @@ fn link(request_id: u64) -> Command {
         device_name: "Lunfa".into(),
         timeout_secs: 900,
         history: false,
+        account: None,
     }
 }
 

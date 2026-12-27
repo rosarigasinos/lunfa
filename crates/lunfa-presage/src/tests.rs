@@ -355,6 +355,7 @@ fn a_stopped_link_leaves_no_store_or_marker_behind() {
     *b.linking_now.borrow_mut() = Some(crate::accounts::Linking {
         account: account.clone(),
         linked: false,
+        relink: false,
     });
     assert_eq!(block_on(b.link_abandoned()), None);
     assert!(!path.exists() && !marker.exists());
@@ -373,6 +374,7 @@ fn a_link_stopped_after_the_phone_linked_keeps_the_account() {
     *b.linking_now.borrow_mut() = Some(crate::accounts::Linking {
         account: account.clone(),
         linked: true,
+        relink: false,
     });
     let kept = block_on(b.link_abandoned()).expect("the account is kept");
     assert_eq!(kept.id, account);
