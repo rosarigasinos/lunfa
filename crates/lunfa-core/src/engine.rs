@@ -3108,7 +3108,8 @@ fn only_this_account(err: &OpenError) -> bool {
     match err {
         OpenError::Key(KeyError::Missing(_) | KeyError::NotAKey(_))
         | OpenError::Db(_)
-        | OpenError::Storage(_) => true,
+        | OpenError::Storage(_)
+        | OpenError::CopyKeyGone => true,
         OpenError::Passphrase(err) => !matches!(
             err,
             PassphraseError::WrongPassphrase
@@ -3131,6 +3132,10 @@ fn problem(err: &OpenError) -> String {
         OpenError::Key(KeyError::NotAKey(_)) => "its key in the keyring is damaged",
         OpenError::Db(_) => "its database didn't open with its key",
         OpenError::Storage(_) => "its folder couldn't be read",
+        OpenError::CopyKeyGone => {
+            "this folder is a copy, and the original's key no longer opens it (the original \
+             turned the app lock on or linked again)"
+        }
         OpenError::Passphrase(_) => "its passphrase-protected key file is damaged",
         OpenError::Key(_)
         | OpenError::NeedsPassphrase
@@ -3223,12 +3228,19 @@ impl<S: SecretStore> Startup<S> {
                 };
                 checked.map(|()| self.locked = false)
             }
-            Command::EnableAppLock { passphrase, .. } => {
+            Command::EnableAppLock {
+                passphrase,
+                remove_old_key_copies,
+                ..
+            } => {
                 let enabled = match self.lock_accounts() {
-                    Some(accounts) => accounts.enable(&passphrase).await,
+                    Some(accounts) => accounts.enable(&passphrase, remove_old_key_copies).await,
                     None => self.memory_lock.enable(&passphrase),
                 };
-                if matches!(enabled, Ok(()) | Err(LockError::LeftInKeyring(..))) {
+                if matches!(
+                    enabled,
+                    Ok(()) | Err(LockError::LeftInKeyring(..) | LockError::OldKeyCopies(..))
+                ) {
                     self.passphrase = Some(passphrase);
                 }
                 enabled
@@ -3275,6 +3287,7 @@ impl<S: SecretStore> Startup<S> {
                         ErrorCode::InvalidCommand
                     }
                     LockError::Keyring(_) | LockError::LeftInKeyring(..) => ErrorCode::Keyring,
+                    LockError::OldKeyCopies(_) => ErrorCode::OldKeyCopies,
                     LockError::Passphrase(_) | LockError::Partly(_) | LockError::Storage(_) => {
                         ErrorCode::Backend
                     }

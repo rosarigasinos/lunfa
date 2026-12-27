@@ -62,6 +62,16 @@ pub(crate) enum LockError {
     /// The change was made for some accounts only.
     #[error("the app lock changed for some accounts only: {0}")]
     Partly(String),
+    /// The lock is on, but old shared keyring entries ([`SecretName::legacy_app_db`])
+    /// still hold these accounts' keys, and removing them wasn't asked for.
+    #[error(
+        "the app lock is on, but the keyring still holds an old copy of the key for {} \
+         under the name every Lunfa data folder shared before 27/12/2026, so the lock is \
+         not complete. Turn it on again with remove_old_key_copies to remove it; any \
+         other copy of this data folder made before then stops opening",
+        .0.iter().map(AccountId::as_str).collect::<Vec<_>>().join(", ")
+    )]
+    OldKeyCopies(Vec<AccountId>),
     /// The data folder's keyring scope could not be read or made.
     #[error(transparent)]
     Storage(#[from] crate::storage::StorageError),
@@ -116,7 +126,11 @@ impl<S: SecretStore> Accounts<'_, S> {
     /// Turns the lock on with `passphrase`, or finishes turning it on: accounts that
     /// already have a key file must open with `passphrase`, the others are wrapped, and
     /// every keyring entry is removed. On with nothing left to do, it changes nothing.
-    pub(crate) async fn enable(&self, passphrase: &Passphrase) -> Result<(), LockError> {
+    pub(crate) async fn enable(
+        &self,
+        passphrase: &Passphrase,
+        remove_old_key_copies: bool,
+    ) -> Result<(), LockError> {
         crate::passphrase::check_new(passphrase)?;
         let (wrapped, keyring): (Vec<&AccountId>, Vec<&AccountId>) = self
             .ids
@@ -154,11 +168,52 @@ impl<S: SecretStore> Accounts<'_, S> {
                 left.push((id.clone(), err));
             }
         }
+        if !left.is_empty() {
+            return Err(LockError::LeftInKeyring(left));
+        }
+        // Old shared entries holding these keys: removed only when asked, because a
+        // folder made beside this one before 27/12/2026 may share the same key.
+        let old = self.old_key_copies(passphrase).await?;
+        if old.is_empty() {
+            return Ok(());
+        }
+        if !remove_old_key_copies {
+            return Err(LockError::OldKeyCopies(old));
+        }
+        for id in &old {
+            let legacy = SecretName::legacy_app_db(self.server, id);
+            if let Err(err) = remove_app_db_key(self.store, &legacy).await {
+                left.push((id.clone(), err));
+            }
+        }
         if left.is_empty() {
             Ok(())
         } else {
             Err(LockError::LeftInKeyring(left))
         }
+    }
+
+    /// The accounts whose old shared keyring entry holds their key, read from their key
+    /// files with `passphrase`. An old entry with another key (another folder's) is not
+    /// counted, and never removed.
+    async fn old_key_copies(&self, passphrase: &Passphrase) -> Result<Vec<AccountId>, LockError> {
+        let mut old = Vec::new();
+        for id in &self.ids {
+            let legacy = SecretName::legacy_app_db(self.server, id);
+            let Some(copy) = crate::secrets::read_app_db_key(self.store, &legacy)
+                .await
+                .ok()
+                .flatten()
+            else {
+                continue;
+            };
+            let key =
+                read_wrapped_key(&account_dir(self.server_dir, id), passphrase.clone()).await?;
+            if copy.as_bytes() == key.as_bytes() {
+                old.push(id.clone());
+            }
+        }
+        Ok(old)
     }
 
     /// Wraps `key` into `path` and reads it back.

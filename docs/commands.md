@@ -75,7 +75,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"retry_startup","request_id":1}
 {"type":"use_passphrase","request_id":1,"passphrase":"correct horse battery"}
 {"type":"get_app_lock","request_id":1}
-{"type":"enable_app_lock","request_id":1,"passphrase":"correct horse battery"}
+{"type":"enable_app_lock","request_id":1,"passphrase":"correct horse battery","remove_old_key_copies":false}
 {"type":"lock_app","request_id":1}
 {"type":"unlock_app","request_id":1,"passphrase":"correct horse battery"}
 {"type":"change_app_lock","request_id":1,"old_passphrase":"correct horse battery","new_passphrase":"battery staple horse"}

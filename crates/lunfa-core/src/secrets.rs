@@ -46,7 +46,7 @@ impl SecretName {
     /// stands for. Two data folders that both have an `acc-1` never share an entry.
     #[must_use]
     pub fn app_db(server: Server, scope: &KeyringScope, account: &AccountId) -> Self {
-        Self(format!("{server}/{}/{account}/app-db", scope.0))
+        Self(format!("{server}/{}/{account}/app-db", scope.id))
     }
 
     /// The name keys had before [`KeyringScope`] (until 27/12/2026): the same for every
@@ -137,66 +137,44 @@ pub const KEYRING_SCOPE_FILE: &str = "keyring-scope";
 /// A random id for one data folder's server directory, part of each keyring entry's
 /// name ([`SecretName::app_db`]). Without it, a test folder (`LUNFA_DATA_DIR`) and the
 /// real one shared `staging/acc-1/app-db`, and cleaning up one deleted the other's key
-/// (#298, live staging test). Kept in [`KEYRING_SCOPE_FILE`]: a copy of the whole
-/// folder shares its keys, as it shares its databases.
+/// (#298, live staging test).
+///
+/// Kept in [`KEYRING_SCOPE_FILE`]: the id, the directory's path, and the id it had
+/// before, if any. A folder found at another path (copied, or moved) gets a new id,
+/// so a copy never shares the original's entries; its keys are copied over from the
+/// old id's entries as each database opens ([`KeyringScope::previous`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyringScope(String);
+pub struct KeyringScope {
+    id: String,
+    previous: Option<String>,
+}
 
 impl KeyringScope {
-    /// The scope of `server_dir`, made and written the first time.
+    /// The scope of `server_dir`, made the first time, and made anew when the folder is
+    /// not where the file says (a copy, or a move).
     ///
     /// # Errors
     ///
     /// [`crate::storage::StorageError::Io`] if the file can't be read or written, or
-    /// holds something that is not a scope; [`KeyError::NoRandomness`] is reported as
-    /// I/O too, with the system's error.
+    /// holds something that is not a scope; a damaged file is never replaced.
     pub fn open(server_dir: &std::path::Path) -> Result<Self, crate::storage::StorageError> {
-        let path = server_dir.join(KEYRING_SCOPE_FILE);
-        if let Some(scope) = Self::read(server_dir)? {
-            return Ok(scope);
-        }
-        let io = |source| crate::storage::StorageError::Io {
-            path: path.clone(),
-            source,
-        };
-        let mut bytes = [0_u8; 16];
-        getrandom::fill(&mut bytes).map_err(|err| io(std::io::Error::other(err.to_string())))?;
-        let scope: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        // Written to a temporary file and renamed, so a crash never leaves half an id;
-        // `create_new` so two processes starting at once can't both write one.
-        let partial = server_dir.join(format!("{KEYRING_SCOPE_FILE}.new"));
-        let _stale = std::fs::remove_file(&partial);
+        let here = canonical(server_dir);
+        let found = read_scope_file(server_dir)?;
+        if let Some((scope, path)) = &found
+            && (path.is_none() || here.is_none() || *path == here)
         {
-            use std::io::Write as _;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&partial)
-                .map_err(io)?;
-            file.write_all(format!("{scope}\n").as_bytes())
-                .map_err(io)?;
-            file.sync_all().map_err(io)?;
+            return Ok(scope.clone());
         }
-        // Never replaces a scope another process wrote meanwhile: its keys use it.
-        match std::fs::hard_link(&partial, &path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => {
-                let _gone = std::fs::remove_file(&partial);
-                return Err(io(err));
-            }
-        }
-        let _gone = std::fs::remove_file(&partial);
-        Self::read(server_dir)?.ok_or_else(|| {
-            io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "the keyring scope was not kept",
-            ))
-        })
+        let scope = Self {
+            id: random_id(server_dir)?,
+            previous: found.map(|(scope, _)| scope.id),
+        };
+        write_scope_file(server_dir, &scope, here.as_deref())?;
+        Ok(read_scope_file(server_dir)?.map_or(scope, |(kept, _)| kept))
     }
 
-    /// The scope of `server_dir`, or `None` if it has none yet. Writes nothing (for
-    /// `--diagnose`).
+    /// The scope of `server_dir` as its file says, or `None` if it has none yet. Writes
+    /// nothing (for `--diagnose` and cleanup).
     ///
     /// # Errors
     ///
@@ -204,33 +182,138 @@ impl KeyringScope {
     pub fn read(
         server_dir: &std::path::Path,
     ) -> Result<Option<Self>, crate::storage::StorageError> {
-        let path = server_dir.join(KEYRING_SCOPE_FILE);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(source) => return Err(crate::storage::StorageError::Io { path, source }),
-        };
-        let scope = text.trim();
-        if scope.len() == 32
-            && scope
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            Ok(Some(Self(scope.to_owned())))
-        } else {
-            Err(crate::storage::StorageError::Io {
-                path,
-                source: std::io::Error::new(std::io::ErrorKind::InvalidData, "not a keyring scope"),
-            })
-        }
+        Ok(read_scope_file(server_dir)?.map(|(scope, _)| scope))
+    }
+
+    /// The scope this folder had before it was copied or moved, whose entries still hold
+    /// its keys until they are copied to this scope.
+    #[must_use]
+    pub fn previous(&self) -> Option<Self> {
+        self.previous.clone().map(|id| Self { id, previous: None })
     }
 
     /// A fixed scope, for tests.
     #[doc(hidden)]
     #[must_use]
     pub fn for_tests(id: &str) -> Self {
-        Self(id.to_owned())
+        Self {
+            id: id.to_owned(),
+            previous: None,
+        }
     }
+}
+
+fn canonical(dir: &std::path::Path) -> Option<String> {
+    std::fs::canonicalize(dir)
+        .ok()
+        .and_then(|path| path.to_str().map(str::to_owned))
+}
+
+fn is_scope_id(text: &str) -> bool {
+    text.len() == 32
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn random_id(server_dir: &std::path::Path) -> Result<String, crate::storage::StorageError> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|err| crate::storage::StorageError::Io {
+        path: server_dir.join(KEYRING_SCOPE_FILE),
+        source: std::io::Error::other(err.to_string()),
+    })?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// The scope file's scope and the path it was written for (`None` if it names none).
+fn read_scope_file(
+    server_dir: &std::path::Path,
+) -> Result<Option<(KeyringScope, Option<String>)>, crate::storage::StorageError> {
+    let path = server_dir.join(KEYRING_SCOPE_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(crate::storage::StorageError::Io { path, source }),
+    };
+    let mut lines = text.lines();
+    let id = lines.next().unwrap_or_default().trim();
+    let dir = lines
+        .next()
+        .map(str::to_owned)
+        .filter(|dir| !dir.is_empty());
+    let previous = lines.next().map(str::trim).filter(|id| !id.is_empty());
+    if !is_scope_id(id) || previous.is_some_and(|id| !is_scope_id(id)) {
+        return Err(crate::storage::StorageError::Io {
+            path,
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, "not a keyring scope"),
+        });
+    }
+    let scope = KeyringScope {
+        id: id.to_owned(),
+        previous: previous.map(str::to_owned),
+    };
+    Ok(Some((scope, dir)))
+}
+
+/// Writes the scope file: to a temporary file first, so a crash never leaves half of
+/// one. A new folder's file is put in place without replacing one another process
+/// wrote meanwhile; a copied folder's file replaces the original's (its id stays in
+/// `previous`).
+fn write_scope_file(
+    server_dir: &std::path::Path,
+    scope: &KeyringScope,
+    here: Option<&str>,
+) -> Result<(), crate::storage::StorageError> {
+    use std::io::Write as _;
+    let path = server_dir.join(KEYRING_SCOPE_FILE);
+    let io = |source| crate::storage::StorageError::Io {
+        path: path.clone(),
+        source,
+    };
+    let text = format!(
+        "{}\n{}\n{}\n",
+        scope.id,
+        here.unwrap_or_default(),
+        scope.previous.as_deref().unwrap_or_default()
+    );
+    let partial = server_dir.join(format!("{KEYRING_SCOPE_FILE}.new"));
+    let _stale = std::fs::remove_file(&partial);
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)
+            .map_err(io)?;
+        file.write_all(text.as_bytes()).map_err(io)?;
+        file.sync_all().map_err(io)?;
+    }
+    let placed = if scope.previous.is_some() {
+        std::fs::rename(&partial, &path)
+    } else {
+        match std::fs::hard_link(&partial, &path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            // No hard links here (exFAT, some FUSE mounts): write the file in place,
+            // still never over one that exists.
+            Err(_) => std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .and_then(|mut file| {
+                    file.write_all(text.as_bytes())?;
+                    file.sync_all()
+                })
+                .or_else(|err| {
+                    if err.kind() == std::io::ErrorKind::AlreadyExists {
+                        Ok(())
+                    } else {
+                        Err(err)
+                    }
+                }),
+        }
+    };
+    let _gone = std::fs::remove_file(&partial);
+    placed.map_err(io)
 }
 
 /// Failure to get a database key. Never contains the key.
