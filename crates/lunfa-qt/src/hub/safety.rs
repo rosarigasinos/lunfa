@@ -327,12 +327,30 @@ impl UiHub {
         self.sync_safety();
     }
 
-    /// Held sends that won't go: their rows show failed, as any failed send.
+    /// Held sends that won't go: their rows show failed, as any failed send, and a held
+    /// voice note is kept to send again once the number is checked (hub/recording.rs).
     fn held_sends_dropped(&mut self, held: Held) {
         for (_, pending) in held.sends {
-            if let Pending::Send { local } = pending {
-                let ops = self.timeline.fail(&*self.clock, &local);
-                self.sink.messages(ops);
+            match pending {
+                Pending::Send { local } => {
+                    let ops = self.timeline.fail(&*self.clock, &local);
+                    self.sink.messages(ops);
+                }
+                Pending::SendVoice {
+                    account,
+                    chat,
+                    path,
+                    duration_ms,
+                } => self.voice_send_failed(
+                    ErrorCode::UntrustedIdentity,
+                    super::recording::Kept {
+                        account,
+                        chat,
+                        path,
+                        duration_ms,
+                    },
+                ),
+                _ => {}
             }
         }
     }

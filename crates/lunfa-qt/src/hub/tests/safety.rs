@@ -209,3 +209,45 @@ fn locking_fails_the_held_send_and_closes_the_view() {
 fn safety_drop_all(rig: &mut Rig) {
     crate::hub::safety::drop_all(&mut rig.hub);
 }
+
+/// Records a voice note in the open chat and sends it: the changed number holds it.
+fn held_voice_note(rig: &mut Rig) -> String {
+    rig.hub.start_voice_note(String::from("m4a"));
+    rig.settle();
+    let path = rig.hub.recording.path.clone().unwrap_or_default();
+    let mut bytes = vec![0, 0, 0, 24];
+    bytes.extend_from_slice(b"ftypM4A \0\0\0\0M4A mp42isom");
+    std::fs::write(&path, &bytes).unwrap();
+    rig.hub.send_voice_note(2_400);
+    rig.settle();
+    assert!(rig.hub.safety_held, "the voice note is held");
+    path
+}
+
+#[test]
+fn a_held_voice_note_goes_with_send_anyway() {
+    let mut rig = changed("chat-ana");
+    let path = held_voice_note(&mut rig);
+    rig.hub.send_anyway();
+    rig.settle();
+    assert!(!rig.hub.safety_held);
+    assert_eq!(rig.hub.last_error, "");
+    assert!(
+        !std::path::Path::new(&path).exists(),
+        "the core sent it, and deleted it"
+    );
+    rig.finish();
+}
+
+#[test]
+fn a_cancelled_voice_note_is_kept_to_send_again() {
+    let mut rig = changed("chat-ana");
+    let path = held_voice_note(&mut rig);
+    rig.hub.cancel_held_send();
+    assert!(!rig.hub.safety_held);
+    assert_eq!(rig.hub.voice_kept_ms, 2_400, "kept, not thrown away");
+    assert!(std::path::Path::new(&path).exists());
+    rig.hub.cancel_voice_note();
+    rig.settle();
+    rig.finish();
+}
