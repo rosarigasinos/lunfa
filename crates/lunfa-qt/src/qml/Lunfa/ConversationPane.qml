@@ -144,6 +144,15 @@ Rectangle {
     property var emojiSections: function () { return "[]" }
     property var emojiMatches: function (query) { return "[]" }
     signal emojiUsed(string emoji)
+    // Voice notes (hub/voice_note.rs): see Composer.qml.
+    property bool voiceAllowed: false
+    property string voicePath: ""
+    property var startVoice: function (extension) {}
+    signal voiceSent(int durationMs)
+    signal voiceCancelled()
+    signal voiceFailed(string message)
+    // Esc: stops and throws away a recording. Returns whether there was one.
+    function cancelVoice() { return composer.cancelVoice() }
     function closeEmoji() {
         if (reactPicker.opened) {
             reactPicker.close()
@@ -1140,6 +1149,12 @@ Rectangle {
         emojiSections: pane.emojiSections
         emojiMatches: pane.emojiMatches
         onEmojiUsed: (emoji) => pane.emojiUsed(emoji)
+        voiceAllowed: pane.voiceAllowed
+        voicePath: pane.voicePath
+        startVoice: pane.startVoice
+        onVoiceSent: (durationMs) => pane.voiceSent(durationMs)
+        onVoiceCancelled: pane.voiceCancelled()
+        onVoiceFailed: (message) => pane.voiceFailed(message)
         onEditCancelled: pane.editCancelled()
         replyingName: pane.replyingName
         replyingText: pane.replyingText

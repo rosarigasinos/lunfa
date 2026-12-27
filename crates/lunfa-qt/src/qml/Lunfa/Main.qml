@@ -246,6 +246,12 @@ ApplicationWindow {
                 emojiSections: function () { return window.hub.emojiSections() }
                 emojiMatches: function (query) { return window.hub.emojiMatches(query) }
                 onEmojiUsed: (emoji) => window.hub.emojiUsed(emoji)
+                voiceAllowed: window.hub.voiceAllowed
+                voicePath: window.hub.voicePath
+                startVoice: function (extension) { window.hub.startVoiceNote(extension) }
+                onVoiceSent: (durationMs) => window.hub.sendVoiceNote(durationMs)
+                onVoiceCancelled: window.hub.cancelVoiceNote()
+                onVoiceFailed: (message) => window.hub.voiceNoteFailed(message)
                 onEditCancelled: window.hub.cancelEdit()
                 replyingName: window.hub.replyingName
                 replyingText: window.hub.replyingText
@@ -643,7 +649,7 @@ ApplicationWindow {
                     window.hub.closeVideo()
             } else if (viewer.open)
                 window.hub.closeViewer()
-            else if (!conversation.closeEmoji() && !conversation.closeMentions() && !conversation.closeError() && !conversation.closeFind() && !conversation.cancelEdit() && !conversation.cancelReply()
+            else if (!conversation.cancelVoice() && !conversation.closeEmoji() && !conversation.closeMentions() && !conversation.closeError() && !conversation.closeFind() && !conversation.cancelEdit() && !conversation.cancelReply()
                      && !chatList.clearSearch())
                 window.hub.closeChat()
         }

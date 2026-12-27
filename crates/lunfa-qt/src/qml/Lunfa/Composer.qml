@@ -150,6 +150,74 @@ Rectangle {
     readonly property alias text: field.text
     readonly property bool fieldFocused: field.activeFocus
 
+    // ---- voice notes. The mic shows where the send button would, while there is nothing
+    // to send. The hub asks the core for a file (startVoice(extension)) and names it in
+    // `voicePath`; the recorder writes it; the send button sends it (voiceSent) and the
+    // bin throws it away (voiceCancelled). The core deletes the file either way.
+    property bool voiceAllowed: false
+    property string voicePath: ""
+    property var startVoice: function (extension) {}
+    signal voiceSent(int durationMs)
+    signal voiceCancelled()
+    signal voiceFailed(string message)
+    readonly property var recorder: voiceLoader.item
+    readonly property bool canRecord: voiceAllowed && recorder !== null && recorder.available
+        && recorder.extension !== ""
+    // From the click until the file is sent or thrown away.
+    property bool voiceAsked: false
+    readonly property bool voiceActive: voiceAsked || voicePath !== ""
+    // Shorter than this, the click was a slip: thrown away, not sent.
+    readonly property int voiceMinMs: 700
+
+    function beginVoice() {
+        if (!composer.canRecord || composer.voiceActive)
+            return
+        composer.closeEmoji()
+        composer.voiceAsked = true
+        composer.startVoice(composer.recorder.extension)
+    }
+    function sendVoice() {
+        if (composer.recorder !== null && composer.recorder.recording)
+            composer.recorder.stop()
+    }
+    // Esc or the bin. True if a recording was there to stop.
+    function cancelVoice() {
+        if (!composer.voiceActive)
+            return false
+        if (composer.recorder !== null && composer.recorder.recording)
+            composer.recorder.cancel()
+        composer.voiceAsked = false
+        composer.voiceCancelled()
+        return true
+    }
+    onVoicePathChanged: {
+        if (voicePath !== "" && recorder !== null)
+            recorder.start(voicePath)
+        else if (voicePath === "")
+            voiceAsked = false
+    }
+
+    Loader {
+        id: voiceLoader
+        // Missing QtMultimedia: no recorder, no mic button.
+        source: "VoiceRecorder.qml"
+        asynchronous: true
+    }
+    Connections {
+        target: voiceLoader.item
+        function onFinished(durationMs) {
+            composer.voiceAsked = false
+            if (durationMs < composer.voiceMinMs)
+                composer.voiceCancelled()
+            else
+                composer.voiceSent(durationMs)
+        }
+        function onFailed(message) {
+            composer.voiceAsked = false
+            composer.voiceFailed(message)
+        }
+    }
+
     function submit() {
         if (field.text.trim().length === 0 && (!composer.hasFiles || composer.editing))
             return
@@ -386,6 +454,70 @@ Rectangle {
         }
     }
 
+    // While recording: a red dot, the time so far, and the bin; the send button sends.
+    Rectangle {
+        id: voiceBar
+        visible: composer.voiceActive
+        z: 2
+        color: composer.color
+        anchors {
+            left: parent.left; right: sendButton.left; rightMargin: 8
+            top: filesBar.bottom; bottom: parent.bottom
+        }
+        Accessible.role: Accessible.StaticText
+        Accessible.name: qsTr("Recording a voice message, %1").arg(voiceTime.text)
+
+        Text {
+            id: binButton
+            anchors { left: parent.left; leftMargin: 14; verticalCenter: parent.verticalCenter }
+            text: Theme.icon.trash
+            font.family: Theme.iconFont
+            font.pixelSize: 20
+            color: binMouse.containsMouse ? Theme.danger : Theme.secondary
+            Accessible.role: Accessible.Button
+            Accessible.name: qsTr("Throw the recording away")
+            Accessible.onPressAction: composer.cancelVoice()
+            MouseArea {
+                id: binMouse
+                anchors.fill: parent
+                anchors.margins: -6
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: composer.cancelVoice()
+            }
+        }
+        Rectangle {
+            id: voiceDot
+            anchors { left: binButton.right; leftMargin: 18; verticalCenter: parent.verticalCenter }
+            width: 10
+            height: 10
+            radius: 5
+            color: Theme.danger
+            SequentialAnimation on opacity {
+                running: voiceBar.visible && composer.recorder !== null && composer.recorder.recording
+                loops: Animation.Infinite
+                NumberAnimation { to: 0.25; duration: 600 }
+                NumberAnimation { to: 1; duration: 600 }
+            }
+        }
+        Text {
+            id: voiceTime
+            anchors { left: voiceDot.right; leftMargin: 8; verticalCenter: parent.verticalCenter }
+            readonly property int seconds: composer.recorder !== null ? Math.floor(composer.recorder.durationMs / 1000) : 0
+            text: Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0")
+            color: Theme.text
+            font.pixelSize: Theme.fontBody
+            font.features: { "tnum": 1 }
+        }
+        Text {
+            anchors { left: voiceTime.right; leftMargin: 14; right: parent.right; verticalCenter: parent.verticalCenter }
+            text: qsTr("Recording. Send it, or throw it away with Esc.")
+            elide: Text.ElideRight
+            color: Theme.secondary
+            font.pixelSize: Theme.fontSmall
+        }
+    }
+
     ScrollView {
         id: scroll
         anchors {
@@ -519,13 +651,15 @@ Rectangle {
         height: 36
         radius: 18
         color: Theme.accentFill
-        opacity: field.text.trim().length > 0 || (composer.hasFiles && !composer.editing) ? 1 : 0
+        opacity: field.text.trim().length > 0 || (composer.hasFiles && !composer.editing)
+            || composer.voiceActive ? 1 : 0
         visible: opacity > 0
         Behavior on opacity { NumberAnimation { duration: 120 } }
         // Not a Tab stop: Enter in the field sends.
         Accessible.role: Accessible.Button
-        Accessible.name: composer.editing ? qsTr("Save edit") : qsTr("Send")
-        Accessible.onPressAction: composer.submit()
+        Accessible.name: composer.editing ? qsTr("Save edit")
+            : composer.voiceActive ? qsTr("Send voice message") : qsTr("Send")
+        Accessible.onPressAction: composer.voiceActive ? composer.sendVoice() : composer.submit()
 
         // An arrow, drawn so it needs no icon font.
         Text {
@@ -542,7 +676,10 @@ Rectangle {
             cursorShape: Qt.PointingHandCursor
             acceptedButtons: Qt.LeftButton | Qt.RightButton
             onClicked: (mouse) => {
-                if (mouse.button === Qt.RightButton && !composer.editing)
+                if (composer.voiceActive) {
+                    if (mouse.button === Qt.LeftButton)
+                        composer.sendVoice()
+                } else if (mouse.button === Qt.RightButton && !composer.editing)
                     sendMenu.popup()
                 else
                     composer.submit()
@@ -560,6 +697,35 @@ Rectangle {
                 onTriggered: composer.scheduleRequested(field.text)
             }
         }
+    }
+
+    // The mic, where the send button is while there's nothing to send: click to record.
+    Rectangle {
+        id: micButton
+        anchors.fill: sendButton
+        radius: 18
+        visible: !sendButton.visible && !composer.editing && composer.canRecord
+        color: micMouse.containsMouse ? Theme.hover : "transparent"
+        Accessible.role: Accessible.Button
+        Accessible.name: qsTr("Record a voice message")
+        Accessible.onPressAction: composer.beginVoice()
+        Text {
+            anchors.centerIn: parent
+            text: Theme.icon.mic
+            font.family: Theme.iconFont
+            font.pixelSize: 20
+            color: micMouse.containsMouse ? Theme.accent : Theme.secondary
+        }
+        MouseArea {
+            id: micMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: composer.beginVoice()
+        }
+        ToolTip.visible: micMouse.containsMouse
+        ToolTip.delay: 600
+        ToolTip.text: qsTr("Record a voice message")
     }
 
     // The mention list, above the composer, near the field's left edge.
