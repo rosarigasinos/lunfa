@@ -273,3 +273,82 @@ fn a_link_that_does_not_finish_leaves_nothing_behind() {
     assert!(key_kept());
     core.shutdown().unwrap();
 }
+
+/// An app database that was there before the link (history kept from an earlier link
+/// whose store went) is never removed when the link fails (QA, #298).
+#[test]
+fn a_failed_link_never_removes_an_app_database_that_was_there_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Shared::default();
+    let account = lunfa_core::AccountId::try_from("fake-1").unwrap();
+    let chat = lunfa_core::ChatId::try_from("chat-kept").unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (db, _) = lunfa_core::startup::open_app_db(
+            &store,
+            lunfa_core::Server::Staging,
+            dir.path(),
+            &account,
+            None,
+            &tokio_util::sync::CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        db.save_chat(&lunfa_core::db::NewChat {
+            id: chat.clone(),
+            kind: lunfa_core::ChatKind::Direct,
+            title: "Kept".into(),
+        })
+        .await
+        .unwrap();
+        db.close().await;
+    });
+    let plan = lunfa_core::startup::StartupPlan {
+        server: lunfa_core::Server::Staging,
+        server_dir: dir.path().to_owned(),
+        store: store.clone(),
+    };
+    let (core, mut events) = Core::spawn_with_startup(
+        lunfa_core::SendAllowList::default(),
+        Some(plan),
+        FakeBackend::hanging_link,
+    )
+    .unwrap();
+    until_ready(&mut events);
+    let sender = core.sender();
+    sender.submit_blocking(link(1)).unwrap();
+    assert!(matches!(
+        events.blocking_recv(),
+        Some(Event::LinkUrl { .. })
+    ));
+    sender
+        .submit_blocking(Command::CancelLink {
+            request_id: RequestId(2),
+            link: RequestId(1),
+        })
+        .unwrap();
+    assert_eq!(code(&answer(&mut events)), ErrorCode::Cancelled);
+    assert!(matches!(answer(&mut events), Event::LinkCancelled { .. }));
+    core.shutdown().unwrap();
+
+    // Still there, with its key and what it held.
+    runtime.block_on(async {
+        let (db, _) = lunfa_core::startup::open_app_db(
+            &store,
+            lunfa_core::Server::Staging,
+            dir.path(),
+            &account,
+            None,
+            &tokio_util::sync::CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .expect("the database and its key are kept");
+        assert!(db.chat(&chat).await.unwrap().is_some());
+        db.close().await;
+    });
+}

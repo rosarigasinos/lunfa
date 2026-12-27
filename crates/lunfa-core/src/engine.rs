@@ -2069,7 +2069,9 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 continue;
             }
             event = poll_link(&mut linking), if linking.is_some() => {
-                let tried_first = linking.take().and_then(|link| link.tried_first);
+                let (tried_first, made) = linking
+                    .take()
+                    .map_or((None, None), |link| (link.tried_first, link.made));
                 let linked = match &event {
                     Event::Linked { account, .. } => Some(account.id.clone()),
                     _ => None,
@@ -2078,8 +2080,8 @@ async fn run_commands<B: Backend, S: SecretStore>(
                     break;
                 }
                 // Not again if it was tried before the link and failed: that was said once.
-                match (linked, tried_first) {
-                    (Some(account), tried_first) if tried_first.as_ref() != Some(&account) => {
+                match (linked, made) {
+                    (Some(account), _) if tried_first.as_ref() != Some(&account) => {
                         startup.open_linked(backend, &account, events, cancel).await;
                     }
                     (None, Some(account)) => startup.forget_unlinked(&account).await,
@@ -2287,7 +2289,10 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 Some(running) if running.request_id == link => {
                     // Dropping the future stops the link; then what it began goes.
                     let Linking {
-                        tried_first, run, ..
+                        tried_first,
+                        made,
+                        run,
+                        ..
                     } = running;
                     drop(run);
                     if let Some(account) = backend.link_abandoned().await {
@@ -2308,7 +2313,7 @@ async fn run_commands<B: Backend, S: SecretStore>(
                         not_running(format!("link {link} had already finished"))
                     } else {
                         tracing::info!("the link was cancelled");
-                        if let Some(account) = &tried_first {
+                        if let Some(account) = &made {
                             startup.forget_unlinked(account).await;
                         }
                         let stopped = Event::Error {
@@ -2348,13 +2353,21 @@ async fn run_commands<B: Backend, S: SecretStore>(
             // A new account's database (and so its key) comes before the link, so the
             // backend's own store is encrypted from its first write (#28).
             let mut tried_first = None;
+            let mut made = None;
             if let Some(account) = backend.link_slot().await {
+                // Only an app database this link makes may go if the link fails: one
+                // already there (history kept from an earlier link) never does.
+                let existed = startup.has_app_db(&account);
                 startup.open_linked(backend, &account, events, cancel).await;
+                if !existed && startup.has_app_db(&account) {
+                    made = Some(account.clone());
+                }
                 tried_first = Some(account);
             }
             linking = Some(Linking {
                 request_id,
                 tried_first,
+                made,
                 run: Box::pin(async move {
                     // Progress (the QR code's URL) must not wait on a slow reader, so it
                     // is queued without waiting; the queue holds EVENT_QUEUE events.
@@ -2573,6 +2586,8 @@ struct Linking<'a> {
     request_id: RequestId,
     /// The new account whose database was opened before the link (#28).
     tried_first: Option<AccountId>,
+    /// The new account whose app database this link made, to remove if it fails.
+    made: Option<AccountId>,
     run: std::pin::Pin<Box<dyn std::future::Future<Output = Event> + 'a>>,
 }
 
@@ -3017,11 +3032,22 @@ async fn beside<B: Backend>(
 }
 
 impl<S: SecretStore> Startup<S> {
+    /// Whether `account`'s app database file exists. Always `false` without a plan.
+    fn has_app_db(&self, account: &AccountId) -> bool {
+        self.plan.as_ref().is_some_and(|plan| {
+            crate::storage::account_dir(&plan.server_dir, account)
+                .join(crate::db::APP_DB_FILE)
+                .exists()
+        })
+    }
+
     /// Removes what [`Self::open_linked`] made for a new account before its link, once
     /// that link failed or was cancelled: the app database, its key and the slot's
     /// directory. Without this a failed link left a slot that looked like an account
-    /// (#298). Nothing goes unless the directory holds only what opening the app
-    /// database makes: a slot with a backend store, or anything else, is kept.
+    /// (#298). Only called when this link made that database (`Linking::made`): one
+    /// that was there before, with whatever history it holds, is never removed. And
+    /// nothing goes unless the directory holds only what opening the app database
+    /// makes: a slot with a backend store, or anything else, is kept.
     async fn forget_unlinked(&mut self, account: &AccountId) {
         let Some(plan) = &self.plan else {
             return;
