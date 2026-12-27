@@ -7,9 +7,15 @@ use super::*;
 /// its own words.
 pub(super) fn send_failure_text(code: ErrorCode, message: String) -> String {
     match code {
-        ErrorCode::NotAllowed => {
+        // The core refuses for three reasons: unlinked (#50), a chat closed to sends
+        // (#208), and the testing guard. Only the guard's gets the guard's words.
+        ErrorCode::NotAllowed if message == lunfa_core::UNLINKED => String::from(
+            "Not sent: this computer was unlinked from your phone. Link it again to send.",
+        ),
+        ErrorCode::NotAllowed if message.contains("send allow-list") => {
             format!("Not sent: this chat isn't on the send allow-list ({SEND_ALLOW_LIST_ENV}).")
         }
+        ErrorCode::NotAllowed => format!("Not sent: {message}"),
         _ => message,
     }
 }
@@ -94,10 +100,23 @@ impl UiHub {
                 if let Some(id) = request_id {
                     self.pending.remove(&id);
                 }
+                let unlinked = state == ConnectionState::Unlinked;
+                let changed = if unlinked {
+                    self.unlinked.insert(account.clone())
+                } else {
+                    self.unlinked.remove(&account)
+                };
+                if changed {
+                    self.sync_accounts();
+                }
                 if self.account.as_ref() == Some(&account) {
                     self.account_connection = Some(state);
                     self.notifications.connection_changed(state);
                     self.sync_startup();
+                    if changed {
+                        self.sync_header();
+                        self.sync_scheduled();
+                    }
                 }
             }
             // Show log, on the startup screen.
@@ -155,11 +174,17 @@ impl UiHub {
                 self.pending.remove(&request_id);
                 self.backup_inspected(request_id, media_files, media_bytes, missing_files);
             }
-            // Making a backup (#45) has no screen yet: `lunfa-cli backup` makes one.
-            Event::BackupCreateStarted { request_id, .. } => {
+            // Making a Signal backup (#284).
+            Event::BackupCreateStarted {
+                request_id,
+                account,
+            } => {
                 self.pending.remove(&request_id);
+                self.backup_make_started(&account);
             }
-            Event::BackupCreate { .. } => {}
+            Event::BackupCreate { account, progress } => {
+                self.backup_make_progressed(&account, progress);
+            }
             Event::BackupImportCancelled {
                 request_id,
                 account,
@@ -813,6 +838,10 @@ impl UiHub {
                     }
                     Some(Pending::BackupImport) => {
                         self.backup_failed(code, &message);
+                        return;
+                    }
+                    Some(Pending::BackupMake) => {
+                        self.backup_make_failed(code, &message);
                         return;
                     }
                     Some(

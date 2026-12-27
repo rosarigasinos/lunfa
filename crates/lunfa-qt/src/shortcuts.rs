@@ -89,6 +89,11 @@ pub(crate) const ACTIONS: &[Action] = &[
         label: "Lock Lunfa (when the app lock is on)",
         keys: &["Ctrl+L"],
     },
+    Action {
+        id: "quit",
+        label: "Quit Lunfa (closing the window keeps it running)",
+        keys: &["Ctrl+Q"],
+    },
 ];
 
 /// The longest key text an override may have.

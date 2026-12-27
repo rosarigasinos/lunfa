@@ -4,7 +4,7 @@
 //! Followed from faro's `receive` (`crates/faro-presage/src/backend.rs`, rev 80662a2,
 //! its D63 "Reconnects"): presage's stream ends when the connection does, so the loop
 //! opens a new one after 1 s, doubling to 60 s while it keeps failing. An authorisation
-//! failure means this device was unlinked: the loop stops.
+//! failure means this device was unlinked: the loop pushes `unlinked` and stops (#50).
 //!
 //! The loop reports its connection as [`Update::ConnectionState`] (#63): `connecting`
 //! before each attempt, `catching_up` once connected, `connected` when presage says the
@@ -170,7 +170,7 @@ pub(crate) async fn run(
                     "Signal refused this device: it was unlinked. Link again to receive."
                 );
                 drained.send_replace(false);
-                report.set(ConnectionState::Offline).await;
+                report.set(ConnectionState::Unlinked).await;
                 return;
             }
             Err(error) => {

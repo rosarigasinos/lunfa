@@ -462,12 +462,19 @@ async fn make_backup(
         return;
     };
     owner.media_root_key = key;
-    let end = match write::make(&db, &owner, &known, &folder, &snapshot, &reporter).await {
+    let source = crate::attachments::ForBackup {
+        db: db.clone(),
+        servers: live.manager.registration_data().signal_servers,
+    };
+    let made = write::make(&db, &owner, &known, &source, &folder, &snapshot, &reporter).await;
+    let end = match made {
         Ok(written) => {
             tracing::info!(
                 chats = written.chats,
                 messages = written.messages,
                 skipped = written.skipped,
+                files = written.files,
+                files_left_out = written.files_left_out,
                 "made a Signal backup"
             );
             BackupCreation::Done {
@@ -476,6 +483,7 @@ async fn make_backup(
                 chats: written.chats,
                 messages: written.messages,
                 skipped: written.skipped,
+                files: written.files,
                 files_left_out: written.files_left_out,
             }
         }

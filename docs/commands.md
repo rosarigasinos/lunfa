@@ -20,7 +20,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `get_log` | `log` | Read this run's newest log lines (no message text, numbers or keys). |
 | `get_connection_state` | `connection_state` | Ask whether an account is offline, connecting, catching up or connected. |
 | `list_accounts` | `accounts` | List the Signal accounts Lunfa has linked. |
-| `link_device` | `linked` | Link to a Signal account as a secondary device (sends link_url first). |
+| `link_device` | `linked` | Link to a Signal account as a secondary device (sends link_url first); with account, link an unlinked one again. |
 | `cancel_link` | `link_cancelled` | Stop a running link; it answers cancelled and leaves nothing behind. |
 | `list_chats` | `chats` | List an account's chats, most recent activity first. |
 | `load_messages` | `messages` | Load a window of a chat's messages, oldest first (`before`/`after` scroll, `around` jumps). |

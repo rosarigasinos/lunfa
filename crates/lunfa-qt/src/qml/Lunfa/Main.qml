@@ -23,12 +23,34 @@ ApplicationWindow {
     required property string colorScheme
     // The platform can show a tray icon (main.rs, tray_available).
     required property bool trayAvailable
+    // Starting Lunfa again shows this window (Linux; main.rs, activation_name).
+    required property bool reopenable
+    // `lunfa --hidden`: start in the background, for autostart.
+    required property bool startHidden
+
+    // Closing the window keeps Lunfa running where the window can come back: from the
+    // tray, or by starting Lunfa again (hub/background.rs).
+    readonly property bool canHide: (trayLoader.active || window.reopenable)
+        && Qt.platform.pluginName !== "offscreen"
+    // Qt 6 closes every window before it quits, and a refused close cancels the quit:
+    // Quit lets this one close.
+    property bool quitting: false
+    onClosing: (close) => {
+        if (!window.quitting && window.hub.keepRunning && window.canHide) {
+            close.accepted = false
+            window.hide()
+        }
+    }
+    function quit() {
+        window.quitting = true
+        Qt.quit()
+    }
 
     width: 1040
     height: 700
     minimumWidth: 640
     minimumHeight: 420
-    visible: true
+    visible: !(window.startHidden && window.canHide)
     title: window.hub.server === "staging" ? "Lunfa (STAGING)" : "Lunfa"
     color: Theme.backdrop
 
@@ -102,7 +124,7 @@ ApplicationWindow {
                 accounts: parsed
                 onAccountPicked: (accountId) => window.hub.switchAccount(accountId)
                 onRetryRequested: window.hub.retryStartup()
-                onAddRequested: linkDialog.begin()
+                onAddRequested: window.beginLink(false)
             }
 
             ChatListPane {
@@ -123,6 +145,7 @@ ApplicationWindow {
                 onHistoryDismissed: window.hub.dismissHistory()
                 connectionDetail: window.hub.startupErrors.length > 0 ? window.hub.startupErrors[0] : ""
                 onRetryRequested: window.hub.retryStartup()
+                onRelinkRequested: window.beginLink(true)
                 onChatActivated: (chatId) => window.hub.openChat(chatId)
                 filterText: window.hub.chatFilter
                 onFilterEdited: (text) => window.hub.setChatFilter(text)
@@ -146,7 +169,9 @@ ApplicationWindow {
                 onSettingsRequested: settingsScreen.open()
                 onTelegramImportRequested: window.openTelegramImport()
                 onBackupImportRequested: window.openBackupImport()
-                onAddAccountRequested: linkDialog.begin()
+                onBackupMakeRequested: window.openBackupMake()
+                onQuitRequested: window.quit()
+                onAddAccountRequested: window.beginLink(false)
             }
 
             ConversationPane {
@@ -181,6 +206,7 @@ ApplicationWindow {
                 gate: window.hub.currentChatGate
                 account: window.hub.currentAccount
                 onAcceptRequested: (account, chat) => window.hub.acceptChat(account, chat)
+                onRelinkRequested: window.beginLink(true)
                 onBlockRequested: (account, chat) => window.hub.blockChat(account, chat)
                 onUnblockRequested: (account, chat) => window.hub.unblockChat(account, chat)
                 onDeleteChatRequested: (account, chat) => window.hub.deleteChat(account, chat)
@@ -217,6 +243,9 @@ ApplicationWindow {
                 editLast: function () { return window.hub.editLast() }
                 mentionMatches: function (query) { return window.hub.mentionMatches(query) }
                 pickMention: function (recipient) { return window.hub.pickMention(recipient) }
+                emojiSections: function () { return window.hub.emojiSections() }
+                emojiMatches: function (query) { return window.hub.emojiMatches(query) }
+                onEmojiUsed: (emoji) => window.hub.emojiUsed(emoji)
                 onEditCancelled: window.hub.cancelEdit()
                 replyingName: window.hub.replyingName
                 replyingText: window.hub.replyingText
@@ -403,6 +432,30 @@ ApplicationWindow {
                 onClosed_: window.hub.closeBackup()
             }
 
+            // Make a Signal backup (#284): a folder, the restore warning, the progress.
+            FolderDialog {
+                id: backupMakeFolder
+                title: qsTr("Where the backup goes")
+                onAccepted: window.hub.chooseBackupMakeFolder(backupMakeFolder.selectedFolder.toString())
+            }
+            BackupMakeDialog {
+                id: backupMakeDialog
+                state_: window.hub.backupMakeState
+                folder: window.hub.backupMakeFolder
+                progress: window.hub.backupMakeText
+                problem: window.hub.backupMakeProblem
+                fraction: window.hub.backupMakeFraction
+                // The demo writes nothing to disk: it takes its own made-up folder.
+                onFolderRequested: {
+                    if (window.hub.backend.startsWith("demo"))
+                        window.hub.chooseBackupMakeFolder("demo:backup-target")
+                    else
+                        backupMakeFolder.open()
+                }
+                onStartRequested: window.hub.startBackupMake()
+                onClosed_: window.hub.closeBackupMake()
+            }
+
             // Import from Telegram (#87): the export's folder, then where each chat goes.
             FolderDialog {
                 id: telegramFolder
@@ -438,6 +491,8 @@ ApplicationWindow {
             SettingsScreen {
                 id: settingsScreen
                 hub: window.hub
+                canHide: window.canHide
+                trayShown: trayLoader.active
             }
 
             // Linking an account from the window (#213): the welcome screen on first run,
@@ -446,7 +501,7 @@ ApplicationWindow {
                 anchors.fill: parent
                 visible: window.hub.accounts === "none linked" && !window.hub.startupBlocking
                 staging: window.hub.server === "staging"
-                onLinkRequested: linkDialog.begin()
+                onLinkRequested: window.beginLink(false)
             }
 
             LinkDialog {
@@ -455,6 +510,7 @@ ApplicationWindow {
                 qr: window.hub.linkQr
                 problem: window.hub.linkProblem
                 countdown: window.hub.linkCountdown
+                relinkName: window.hub.relinkName
                 onStartRequested: (deviceName, history) => window.hub.startLink(deviceName, history)
                 onCancelRequested: window.hub.cancelLink()
                 onTicked: window.hub.linkTick()
@@ -503,6 +559,10 @@ ApplicationWindow {
     // Shortcuts work only while nothing covers the window (the app lock, #44).
     readonly property bool unlocked: window.hub.lockCover === ""
 
+    Shortcut {
+        sequences: window.keysFor("quit")
+        onActivated: window.quit()
+    }
     Shortcut {
         sequences: window.keysFor("lock")
         enabled: window.unlocked && window.hub.appLockEnabled
@@ -583,7 +643,7 @@ ApplicationWindow {
                     window.hub.closeVideo()
             } else if (viewer.open)
                 window.hub.closeViewer()
-            else if (!conversation.closeMentions() && !conversation.closeError() && !conversation.closeFind() && !conversation.cancelEdit() && !conversation.cancelReply()
+            else if (!conversation.closeEmoji() && !conversation.closeMentions() && !conversation.closeError() && !conversation.closeFind() && !conversation.cancelEdit() && !conversation.cancelReply()
                      && !chatList.clearSearch())
                 window.hub.closeChat()
         }
@@ -717,7 +777,7 @@ ApplicationWindow {
                 Platform.MenuSeparator {}
                 Platform.MenuItem {
                     text: qsTr("Quit")
-                    onTriggered: Qt.quit()
+                    onTriggered: window.quit()
                 }
             }
         }
@@ -760,9 +820,22 @@ ApplicationWindow {
 
     // Screenshot runs (`cargo smoke`): the mode's steps, then the picture.
     // Import a Signal backup (#45).
+    // Opens the link dialog: for a new account, or (`again`) for the shown one the
+    // phone unlinked (#50).
+    function beginLink(again) {
+        if (window.hub.prepareLink(again))
+            linkDialog.begin()
+    }
+
     function openBackupImport() {
         window.hub.openBackup()
         backupDialog.open()
+    }
+
+    // Make a Signal backup (#284).
+    function openBackupMake() {
+        window.hub.openBackupMake()
+        backupMakeDialog.open()
     }
 
     // Import from Telegram (#87): the staged import, or the folder step.

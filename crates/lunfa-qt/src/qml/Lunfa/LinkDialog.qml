@@ -16,6 +16,9 @@ Popup {
     property string qr: ""
     property string problem: ""
     property string countdown: ""
+    // Linking an unlinked account again (#50): its name; "" for a new account.
+    property string relinkName: ""
+    readonly property bool again: relinkName.length > 0
 
     signal startRequested(string deviceName, bool history)
     signal cancelRequested()
@@ -35,7 +38,8 @@ Popup {
 
     function begin() {
         nameField.text = qsTr("Lunfa")
-        historySwitch.checked = true
+        // Linking again keeps the chats here: the phone's history is only for a new one.
+        historySwitch.checked = !dialog.again
         dialog.open()
     }
 
@@ -71,7 +75,8 @@ Popup {
 
         Text {
             Layout.fillWidth: true
-            text: dialog.phase === "showing" ? qsTr("Scan this code with your phone") : qsTr("Link your phone")
+            text: dialog.phase === "showing" ? qsTr("Scan this code with your phone")
+                : dialog.again ? qsTr("Link %1 again").arg(dialog.relinkName) : qsTr("Link your phone")
             color: Theme.text
             font.pixelSize: 20
             font.weight: Font.DemiBold
@@ -84,7 +89,9 @@ Popup {
         Text {
             Layout.fillWidth: true
             visible: dialog.phase === ""
-            text: qsTr("Lunfa becomes a linked device of your Signal account, like Signal Desktop. Your phone stays the main device.")
+            text: dialog.again
+                ? qsTr("Scan the code with the same phone as before. The chats already here stay; new messages arrive and you can send again.")
+                : qsTr("Lunfa becomes a linked device of your Signal account, like Signal Desktop. Your phone stays the main device.")
             color: Theme.secondary
             font.pixelSize: Theme.fontBody
             wrapMode: Text.Wrap
@@ -128,6 +135,7 @@ Popup {
             visible: dialog.phase === ""
             text: historySwitch.checked
                 ? qsTr("Your phone asks whether to transfer your message history. It can take a few minutes. Disappearing and view-once messages stay behind.")
+                : dialog.again ? qsTr("The chats here stay. Messages sent while unlinked may be missing.")
                 : qsTr("Only new messages arrive here.")
             color: Theme.secondary
             font.pixelSize: Theme.fontSmall
