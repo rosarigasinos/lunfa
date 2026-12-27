@@ -368,6 +368,7 @@ impl UiHub {
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
+        let unlinked = self.shown_unlinked();
         let rows: Vec<Row<'_>> = list
             .iter()
             .map(|s| Row {
@@ -380,6 +381,10 @@ impl UiHub {
                     ScheduleState::Failed { .. } => "failed",
                 },
                 problem: match &s.state {
+                    // The core refuses its send while unlinked (#50): say so before.
+                    ScheduleState::Waiting if unlinked => {
+                        String::from("Paused until you link this computer again")
+                    }
                     ScheduleState::Waiting => String::new(),
                     ScheduleState::Missed => String::from("Missed: Lunfa was closed at its time"),
                     ScheduleState::Failed { error } => format!("Not sent: {error}"),

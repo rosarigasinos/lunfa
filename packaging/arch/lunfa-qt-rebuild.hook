@@ -1,0 +1,12 @@
+# Lunfa is built against Qt's private headers (Qt Bridges), so a Qt update needs a
+# rebuild: until then Lunfa may refuse to start or crash. This hook only reminds you.
+[Trigger]
+Operation = Upgrade
+Type = Package
+Target = qt6-base
+Target = qt6-declarative
+
+[Action]
+Description = Lunfa was built against the old Qt: rebuild it (packaging/arch/README.md)
+When = PostTransaction
+Exec = /usr/bin/printf '%s\n' "==> Qt was updated: rebuild Lunfa with 'cd ~/code/lunfa/packaging/arch && makepkg -sif'"

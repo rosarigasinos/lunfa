@@ -518,6 +518,53 @@ impl PresageBackend {
     }
 }
 
+/// Where a backup made from Lunfa reads its photos and files (#45): kept in the
+/// database, an imported backup's copy, or Signal's servers, one at a time. Nothing is
+/// recorded in the attachment's row: the backup only reads.
+pub(crate) struct ForBackup {
+    pub(crate) db: lunfa_core::db::AppDb,
+    pub(crate) servers: presage::libsignal_service::configuration::SignalServers,
+}
+
+impl crate::backup::write::Source for ForBackup {
+    async fn bytes(
+        &self,
+        message: &lunfa_core::db::ExportMessage,
+        file: &StoredAttachment,
+    ) -> Option<Vec<u8>> {
+        use crate::backup::write::FILE_MAX_BYTES;
+        let attachment = &file.summary.id;
+        match self.db.attachment_data(&message.id, attachment).await {
+            Ok(Some(bytes)) => return Some(bytes),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "could not read a kept file for a backup");
+                return None;
+            }
+        }
+        let stored = file
+            .pointer
+            .as_deref()
+            .and_then(|bytes| StoredPointer::decode(bytes).ok())?;
+        let size = file.summary.size_bytes;
+        if let Some(read) = read_local(&stored, size, FILE_MAX_BYTES).await {
+            match read {
+                Ok(bytes) => return Some(bytes),
+                Err(err) => tracing::info!(error = %err, "a backup's copy can't be read"),
+            }
+        }
+        stored.pointer.as_ref()?;
+        let push = PushService::new(self.servers, None, crate::transfer::USER_AGENT);
+        match download(push, &stored, FILE_MAX_BYTES).await {
+            Ok(bytes) => Some(bytes),
+            Err(err) => {
+                tracing::info!(error = %err, "a file for the backup can't be downloaded");
+                None
+            }
+        }
+    }
+}
+
 /// Reads an on-device backup's copy of an attachment, checks it against its plaintext
 /// hash and decrypts it, in memory; `None` when the pointer has no such copy.
 pub(crate) async fn read_local(

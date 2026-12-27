@@ -3994,7 +3994,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 [[package]]
 name = "presage"
 version = "0.8.0-dev"
-source = "git+https://github.com/rosarigasinos/presage?rev=cbc3a1e5484abef7ff3b4181f8beb690cd7cf2a8#cbc3a1e5484abef7ff3b4181f8beb690cd7cf2a8"
+source = "git+https://github.com/rosarigasinos/presage?rev=b54ab73de1d4daed8ea1fc52240caa248b76b53e#b54ab73de1d4daed8ea1fc52240caa248b76b53e"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4021,7 +4021,7 @@ dependencies = [
 [[package]]
 name = "presage-store-sqlite"
 version = "0.8.0-dev"
-source = "git+https://github.com/rosarigasinos/presage?rev=cbc3a1e5484abef7ff3b4181f8beb690cd7cf2a8#cbc3a1e5484abef7ff3b4181f8beb690cd7cf2a8"
+source = "git+https://github.com/rosarigasinos/presage?rev=b54ab73de1d4daed8ea1fc52240caa248b76b53e#b54ab73de1d4daed8ea1fc52240caa248b76b53e"
 dependencies = [
  "async-trait",
  "bytes",

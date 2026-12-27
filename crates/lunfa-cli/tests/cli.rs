@@ -406,12 +406,17 @@ fn logs_never_contain_message_text() {
 }
 
 #[test]
-fn send_on_demo_prints_the_new_message_id() {
+fn send_on_demo_prints_when_the_message_was_sent() {
     let out = run(
         &["--backend", "demo", "send", "--chat", "chat-ana", "hola"],
         "",
     );
-    assert!(out.starts_with("sent: "), "{out}");
+    // Only the time: the message id names the recipient.
+    let time = out
+        .trim_end()
+        .strip_prefix("sent: ")
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(time.parse::<u64>().is_ok(), "{out}");
 }
 
 #[test]

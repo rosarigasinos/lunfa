@@ -130,6 +130,7 @@ pub async fn dispatch<B: Backend>(
             request_id: Some(request_id),
             enabled: false,
             locked: false,
+            old_key_copies: false,
         },
         // A running core keeps staged Telegram imports (with the accounts' databases or
         // in memory); alone, dispatch has neither.
@@ -361,6 +362,38 @@ pub async fn dispatch<B: Backend>(
             },
             Err(err) => backend_error(request_id, err),
         },
+        Command::ListContacts {
+            request_id,
+            account,
+            query,
+        } => match backend.contacts(&account).await {
+            Ok(mut contacts) => {
+                if let Some(query) = query.map(|q| q.trim().to_lowercase())
+                    && !query.is_empty()
+                {
+                    contacts.retain(|c| c.name.to_lowercase().contains(&query));
+                }
+                contacts.sort_by_cached_key(|c| (c.name.to_lowercase(), c.recipient.clone()));
+                Event::Contacts {
+                    request_id,
+                    account,
+                    contacts,
+                }
+            }
+            Err(err) => backend_error(request_id, err),
+        },
+        Command::OpenDirectChat {
+            request_id,
+            account,
+            recipient,
+        } => match backend.open_direct_chat(&account, &recipient).await {
+            Ok(chat) => Event::DirectChatOpened {
+                request_id,
+                account,
+                chat,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
         Command::RetrySend {
             request_id,
             account,
@@ -530,6 +563,7 @@ pub async fn dispatch<B: Backend>(
             chat,
             on,
         } => match backend.set_read_receipts(&account, &chat, on).await {
+            // Lunfa's own list (#85), kept locally: allowed while unlinked too (#50).
             Ok(()) => Event::ReadReceiptsSet {
                 request_id,
                 account,
@@ -578,6 +612,9 @@ pub async fn dispatch<B: Backend>(
             let allowed = backend.server().is_none() || allow.allows(&chat);
             let sent = if !allowed {
                 tracing::debug!(%account, %chat, "typing not sent: not on the send allow-list");
+                Ok(())
+            } else if is_unlinked(backend, &account).await {
+                tracing::debug!(%account, %chat, "typing not sent: unlinked");
                 Ok(())
             } else if let Some(why) = backend.closed_to_sends(&account, &chat).await {
                 // A message request or a blocked chat (#208).
@@ -652,12 +689,14 @@ pub async fn dispatch<B: Backend>(
             device_name,
             timeout_secs,
             history,
+            account,
         } => {
             let link = LinkRequest {
                 request_id,
                 device_name: &device_name,
                 timeout_secs,
                 history,
+                account,
             };
             link_device(backend, link, progress).await
         }
@@ -809,6 +848,8 @@ struct LinkRequest<'a> {
     device_name: &'a str,
     timeout_secs: u32,
     history: bool,
+    /// An unlinked account to link again (#50).
+    account: Option<AccountId>,
 }
 
 async fn link_device<B: Backend>(
@@ -821,6 +862,7 @@ async fn link_device<B: Backend>(
         device_name,
         timeout_secs,
         history,
+        account,
     } = link;
     let name_chars = device_name.chars().count();
     if device_name.trim().is_empty()
@@ -842,14 +884,41 @@ async fn link_device<B: Backend>(
         progress(Event::LinkUrl {
             for_request: request_id,
             url,
+            expires_in_secs: crate::api::LINK_CODE_SECS,
         });
     };
+    if let Some(account) = &account {
+        match backend.connection_state(account).await {
+            Ok(crate::api::ConnectionState::Unlinked) => {}
+            Ok(_) => {
+                return Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::NotAllowed,
+                    message: format!(
+                        "{account} is still linked: only an unlinked account is linked again"
+                    ),
+                };
+            }
+            Err(err) => return backend_error(request_id, err),
+        }
+    }
     let limit = Duration::from_secs(u64::from(timeout_secs));
-    let linked = tokio::time::timeout(
-        limit,
-        backend.link_device(device_name, history, &mut on_url),
-    )
-    .await;
+    let linked = match &account {
+        Some(account) => {
+            tokio::time::timeout(
+                limit,
+                backend.relink_device(account, device_name, history, &mut on_url),
+            )
+            .await
+        }
+        None => {
+            tokio::time::timeout(
+                limit,
+                backend.link_device(device_name, history, &mut on_url),
+            )
+            .await
+        }
+    };
     match linked {
         Ok(Ok(account)) => Event::Linked {
             request_id,
@@ -958,6 +1027,11 @@ async fn respond<B: Backend>(
     chat: ChatId,
     response: ChatResponse,
 ) -> Event {
+    // Accepting, blocking or deleting tells the phone and the sender: refused before the
+    // local consent changes, so the two can't drift apart (#50).
+    if let Some(refused) = refuse_unlinked(backend, request_id, &account).await {
+        return refused;
+    }
     if let Err(err) = backend.respond_to_chat(&account, &chat, response).await {
         return backend_error(request_id, err);
     }
@@ -1015,6 +1089,30 @@ pub(crate) fn imported_stays(request_id: RequestId, message: &MessageId) -> Opti
     })
 }
 
+/// Why a send from an unlinked account (#50) is refused.
+pub const UNLINKED: &str = "this device was unlinked from the phone: link it again to send";
+
+/// Whether the phone unlinked `account` (#50): it can't send anything then.
+async fn is_unlinked<B: Backend>(backend: &B, account: &AccountId) -> bool {
+    matches!(
+        backend.connection_state(account).await,
+        Ok(crate::api::ConnectionState::Unlinked)
+    )
+}
+
+/// Refuses anything an unlinked account (#50) would have to send, before any local write.
+async fn refuse_unlinked<B: Backend>(
+    backend: &B,
+    request_id: RequestId,
+    account: &AccountId,
+) -> Option<Event> {
+    is_unlinked(backend, account).await.then(|| Event::Error {
+        request_id: Some(request_id),
+        code: ErrorCode::NotAllowed,
+        message: UNLINKED.to_owned(),
+    })
+}
+
 /// Refuses an outgoing change to a chat the send allow-list (the testing guard) doesn't
 /// name. Only real servers are guarded: the fake sends nothing anywhere.
 pub(crate) async fn check_allowed<B: Backend>(
@@ -1024,6 +1122,10 @@ pub(crate) async fn check_allowed<B: Backend>(
     account: &AccountId,
     chat: &ChatId,
 ) -> Option<Event> {
+    // An unlinked device can't send at all (#50), scheduled sends included.
+    if let Some(refused) = refuse_unlinked(backend, request_id, account).await {
+        return Some(refused);
+    }
     // A message request or a blocked chat takes nothing from us (#208).
     if let Some(why) = backend.closed_to_sends(account, chat).await {
         return Some(Event::Error {
@@ -1562,6 +1664,9 @@ struct Startup<S> {
     databases: Vec<(AccountId, AppDb)>,
     /// Whether the window is locked ([`Command::LockApp`]).
     locked: bool,
+    /// Whether an older keyring entry still holds a key while the lock is on, as last
+    /// found with the passphrase ([`Event::AppLock`]'s `old_key_copies`).
+    old_key_copies: bool,
     /// The app lock without a plan (the demo and fake backends).
     memory_lock: MemoryLock,
     /// Startup stopped at the keyring step because the keyring is locked: the core
@@ -1795,6 +1900,7 @@ impl<S: SecretStore> Startup<S> {
             progress: Progress::new(),
             databases: Vec::new(),
             locked: false,
+            old_key_copies: false,
             memory_lock: MemoryLock::default(),
             keyring_locked: false,
             schedules: Scheduler::default(),
@@ -2075,7 +2181,9 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 continue;
             }
             event = poll_link(&mut linking), if linking.is_some() => {
-                let tried_first = linking.take().and_then(|link| link.tried_first);
+                let (tried_first, made) = linking
+                    .take()
+                    .map_or((None, None), |link| (link.tried_first, link.made));
                 let linked = match &event {
                     Event::Linked { account, .. } => Some(account.id.clone()),
                     _ => None,
@@ -2084,10 +2192,12 @@ async fn run_commands<B: Backend, S: SecretStore>(
                     break;
                 }
                 // Not again if it was tried before the link and failed: that was said once.
-                if let Some(account) = linked
-                    && tried_first.as_ref() != Some(&account)
-                {
-                    startup.open_linked(backend, &account, events, cancel).await;
+                match (linked, made) {
+                    (Some(account), _) if tried_first.as_ref() != Some(&account) => {
+                        startup.open_linked(backend, &account, events, cancel).await;
+                    }
+                    (None, Some(account)) => startup.forget_unlinked(&account).await,
+                    _ => {}
                 }
                 continue;
             }
@@ -2291,7 +2401,10 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 Some(running) if running.request_id == link => {
                     // Dropping the future stops the link; then what it began goes.
                     let Linking {
-                        tried_first, run, ..
+                        tried_first,
+                        made,
+                        run,
+                        ..
                     } = running;
                     drop(run);
                     if let Some(account) = backend.link_abandoned().await {
@@ -2312,6 +2425,9 @@ async fn run_commands<B: Backend, S: SecretStore>(
                         not_running(format!("link {link} had already finished"))
                     } else {
                         tracing::info!("the link was cancelled");
+                        if let Some(account) = &made {
+                            startup.forget_unlinked(account).await;
+                        }
                         let stopped = Event::Error {
                             request_id: Some(link),
                             code: ErrorCode::Cancelled,
@@ -2333,8 +2449,14 @@ async fn run_commands<B: Backend, S: SecretStore>(
             }
             continue;
         }
-        if let Command::LinkDevice { request_id, .. } = &command {
+        if let Command::LinkDevice {
+            request_id,
+            account: relinked,
+            ..
+        } = &command
+        {
             let request_id = *request_id;
+            let relink = relinked.is_some();
             if linking.is_some() {
                 let busy = Event::Error {
                     request_id: Some(request_id),
@@ -2348,14 +2470,24 @@ async fn run_commands<B: Backend, S: SecretStore>(
             }
             // A new account's database (and so its key) comes before the link, so the
             // backend's own store is encrypted from its first write (#28).
-            let mut tried_first = None;
-            if let Some(account) = backend.link_slot().await {
+            // A relink keeps its account's database, already open: marked as tried, so
+            // it isn't opened a second time once linked.
+            let mut tried_first = relinked.clone();
+            let mut made = None;
+            if !relink && let Some(account) = backend.link_slot().await {
+                // Only an app database this link makes may go if the link fails: one
+                // already there (history kept from an earlier link) never does.
+                let existed = startup.has_app_db(&account);
                 startup.open_linked(backend, &account, events, cancel).await;
+                if !existed && startup.has_app_db(&account) {
+                    made = Some(account.clone());
+                }
                 tried_first = Some(account);
             }
             linking = Some(Linking {
                 request_id,
                 tried_first,
+                made,
                 run: Box::pin(async move {
                     // Progress (the QR code's URL) must not wait on a slow reader, so it
                     // is queued without waiting; the queue holds EVENT_QUEUE events.
@@ -2390,6 +2522,11 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 if retried {
                     // Not raced against `cancel`: it watches it itself (see above).
                     startup.open_databases(backend, events, cancel).await;
+                    if startup.look_for_old_key_copies().await
+                        && !send(events, cancel, startup.lock_state(None)).await
+                    {
+                        break;
+                    }
                 }
                 continue;
             }
@@ -2574,6 +2711,8 @@ struct Linking<'a> {
     request_id: RequestId,
     /// The new account whose database was opened before the link (#28).
     tried_first: Option<AccountId>,
+    /// The new account whose app database this link made, to remove if it fails.
+    made: Option<AccountId>,
     run: std::pin::Pin<Box<dyn std::future::Future<Output = Event> + 'a>>,
 }
 
@@ -2594,6 +2733,20 @@ async fn poll_import(importing: &mut Option<Importing<'_>>) -> Event {
         Some(import) => import.run.as_mut().await,
         None => std::future::pending().await,
     }
+}
+
+/// The files opening a new account's app database makes in its slot, and nothing else:
+/// what [`Startup::forget_unlinked`] may remove.
+fn unlinked_files() -> [String; 6] {
+    let db = crate::db::APP_DB_FILE;
+    [
+        db.to_owned(),
+        format!("{db}-wal"),
+        format!("{db}-shm"),
+        format!("{db}-journal"),
+        crate::storage::ACCOUNT_LOCK.to_owned(),
+        crate::passphrase::WRAPPED_KEY_FILE.to_owned(),
+    ]
 }
 
 /// The running link's answer; pending while there is none.
@@ -3004,6 +3157,87 @@ async fn beside<B: Backend>(
 }
 
 impl<S: SecretStore> Startup<S> {
+    /// Whether `account`'s app database file exists. Always `false` without a plan.
+    fn has_app_db(&self, account: &AccountId) -> bool {
+        self.plan.as_ref().is_some_and(|plan| {
+            crate::storage::account_dir(&plan.server_dir, account)
+                .join(crate::db::APP_DB_FILE)
+                .exists()
+        })
+    }
+
+    /// Removes what [`Self::open_linked`] made for a new account before its link, once
+    /// that link failed or was cancelled: the app database, its key and the slot's
+    /// directory. Without this a failed link left a slot that looked like an account
+    /// (#298). Only called when this link made that database (`Linking::made`): one
+    /// that was there before, with whatever history it holds, is never removed. And
+    /// nothing goes unless the directory holds only what opening the app database
+    /// makes: a slot with a backend store, or anything else, is kept.
+    async fn forget_unlinked(&mut self, account: &AccountId) {
+        let Some(plan) = &self.plan else {
+            return;
+        };
+        let dir = crate::storage::account_dir(&plan.server_dir, account);
+        let ours = unlinked_files();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => {
+                tracing::warn!(%account, error = %err, "could not read a failed link's slot: kept");
+                return;
+            }
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                tracing::warn!(%account, "could not read a failed link's slot: kept");
+                return;
+            };
+            let name = entry.file_name();
+            if !ours.iter().any(|ours| name == std::ffi::OsStr::new(ours)) {
+                tracing::info!(%account, "a failed link's slot holds more than its app database: kept");
+                return;
+            }
+            found.push(entry.path());
+        }
+        if let Some(at) = self.databases.iter().position(|(open, _)| open == account) {
+            let (_, db) = self.databases.remove(at);
+            db.close().await;
+        }
+        // A key wrapped by the passphrase lives in the directory and goes with it.
+        if !found
+            .iter()
+            .any(|path| path.ends_with(crate::passphrase::WRAPPED_KEY_FILE))
+        {
+            // This folder's own entry only (#306): never an old-style shared one, which
+            // another data folder may use. No scope yet means no key was made here.
+            let scope = crate::secrets::KeyringScope::read(&plan.server_dir)
+                .ok()
+                .flatten();
+            let name =
+                scope.map(|scope| crate::secrets::SecretName::app_db(plan.server, &scope, account));
+            if let Some(name) = name
+                && let Err(err) = plan.store.delete(&name).await
+            {
+                // Harmless: the next link to this slot uses the key again.
+                tracing::warn!(%account, error = %err, "could not remove a failed link's key");
+            }
+        }
+        for path in &found {
+            if let Err(err) = std::fs::remove_file(path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%account, error = %err, "could not remove a failed link's file");
+            }
+        }
+        match std::fs::remove_dir(&dir) {
+            Ok(()) => tracing::info!(%account, "removed the app database a failed link made"),
+            Err(err) => {
+                tracing::warn!(%account, error = %err, "could not remove a failed link's slot")
+            }
+        }
+    }
+
     /// Opens a new account's app database and hands it and its store key to the backend:
     /// before the link when the backend names the slot ([`Backend::link_slot`]), so its
     /// store is encrypted from the start, and again right after (a no-op then), so
@@ -3115,7 +3349,8 @@ fn only_this_account(err: &OpenError) -> bool {
     match err {
         OpenError::Key(KeyError::Missing(_) | KeyError::NotAKey(_))
         | OpenError::Db(_)
-        | OpenError::Storage(_) => true,
+        | OpenError::Storage(_)
+        | OpenError::CopyKeyGone => true,
         OpenError::Passphrase(err) => !matches!(
             err,
             PassphraseError::WrongPassphrase
@@ -3138,6 +3373,10 @@ fn problem(err: &OpenError) -> String {
         OpenError::Key(KeyError::NotAKey(_)) => "its key in the keyring is damaged",
         OpenError::Db(_) => "its database didn't open with its key",
         OpenError::Storage(_) => "its folder couldn't be read",
+        OpenError::CopyKeyGone => {
+            "this folder is a copy, and the original's key no longer opens it (the original \
+             turned the app lock on or linked again)"
+        }
         OpenError::Passphrase(_) => "its passphrase-protected key file is damaged",
         OpenError::Key(_)
         | OpenError::NeedsPassphrase
@@ -3183,12 +3422,25 @@ impl<S: SecretStore> Startup<S> {
         self.lock_enabled() && self.locked
     }
 
+    /// Looks, with the passphrase startup was given, for older keyring entries that
+    /// still hold a key while the lock is on. Returns whether that changed.
+    async fn look_for_old_key_copies(&mut self) -> bool {
+        let found = match (self.lock_accounts(), &self.passphrase) {
+            (Some(accounts), Some(passphrase)) => accounts.has_old_key_copies(passphrase).await,
+            _ => false,
+        };
+        let changed = found != self.old_key_copies;
+        self.old_key_copies = found;
+        changed
+    }
+
     fn lock_state(&self, request_id: Option<RequestId>) -> Event {
         let enabled = self.lock_enabled();
         Event::AppLock {
             request_id,
             enabled,
             locked: enabled && self.locked,
+            old_key_copies: enabled && self.old_key_copies,
         }
     }
 
@@ -3230,12 +3482,26 @@ impl<S: SecretStore> Startup<S> {
                 };
                 checked.map(|()| self.locked = false)
             }
-            Command::EnableAppLock { passphrase, .. } => {
+            Command::EnableAppLock {
+                passphrase,
+                remove_old_key_copies,
+                ..
+            } => {
                 let enabled = match self.lock_accounts() {
-                    Some(accounts) => accounts.enable(&passphrase).await,
+                    Some(accounts) => accounts.enable(&passphrase, remove_old_key_copies).await,
                     None => self.memory_lock.enable(&passphrase),
                 };
-                if matches!(enabled, Ok(()) | Err(LockError::LeftInKeyring(..))) {
+                self.old_key_copies = matches!(
+                    enabled,
+                    Err(LockError::OldKeyCopies(..) | LockError::OriginalHoldsKey(..))
+                );
+                if matches!(
+                    enabled,
+                    Ok(())
+                        | Err(LockError::LeftInKeyring(..)
+                            | LockError::OldKeyCopies(..)
+                            | LockError::OriginalHoldsKey(..))
+                ) {
                     self.passphrase = Some(passphrase);
                 }
                 enabled
@@ -3282,7 +3548,11 @@ impl<S: SecretStore> Startup<S> {
                         ErrorCode::InvalidCommand
                     }
                     LockError::Keyring(_) | LockError::LeftInKeyring(..) => ErrorCode::Keyring,
-                    LockError::Passphrase(_) | LockError::Partly(_) => ErrorCode::Backend,
+                    LockError::OldKeyCopies(_) => ErrorCode::OldKeyCopies,
+                    LockError::OriginalHoldsKey(_) => ErrorCode::Keyring,
+                    LockError::Passphrase(_) | LockError::Partly(_) | LockError::Storage(_) => {
+                        ErrorCode::Backend
+                    }
                 };
                 error(code, err.to_string())
             }

@@ -4,7 +4,7 @@
 //! Followed from faro's `receive` (`crates/faro-presage/src/backend.rs`, rev 80662a2,
 //! its D63 "Reconnects"): presage's stream ends when the connection does, so the loop
 //! opens a new one after 1 s, doubling to 60 s while it keeps failing. An authorisation
-//! failure means this device was unlinked: the loop stops.
+//! failure means this device was unlinked: the loop pushes `unlinked` and stops (#50).
 //!
 //! The loop reports its connection as [`Update::ConnectionState`] (#63): `connecting`
 //! before each attempt, `catching_up` once connected, `connected` when presage says the
@@ -120,19 +120,15 @@ pub(crate) async fn run(
                                 typing_changed(&live, &account, &updates, &typists, typing).await;
                                 continue;
                             }
+                            // A group changed: who may send there, or its timer, may have too.
+                            if let Some(key) = convert::changed_group(&content, me) {
+                                crate::groups::refresh_one(&live, &account, &updates, key);
+                            }
                             let delivered = match convert::text(&content, me) {
                                 // Someone else joining a call that has its row already.
                                 Some(text) if !group_calls.first(&live, &text).await => true,
                                 Some(text) => {
                                     texts += 1;
-                                    // A group changed: who may send there may have too.
-                                    if let (
-                                        lunfa_core::MessageKind::GroupUpdate,
-                                        Chat::Group(key),
-                                    ) = (text.kind, &text.chat)
-                                    {
-                                        crate::groups::refresh_one(&live, &account, &updates, *key);
-                                    }
                                     // A message ends its sender's typing.
                                     if let (Some(chat), Some(person)) =
                                         (text.chat.id(), Chat::Direct(text.author).id())
@@ -174,7 +170,7 @@ pub(crate) async fn run(
                     "Signal refused this device: it was unlinked. Link again to receive."
                 );
                 drained.send_replace(false);
-                report.set(ConnectionState::Offline).await;
+                report.set(ConnectionState::Unlinked).await;
                 return;
             }
             Err(error) => {

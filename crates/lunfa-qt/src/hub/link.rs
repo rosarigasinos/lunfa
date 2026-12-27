@@ -17,6 +17,31 @@ pub(super) fn set_production_link(hub: &mut UiHub, on: bool) {
     hub.submit(Command::SetProductionLink { request_id, on });
 }
 
+pub(super) fn prepare_link(hub: &mut UiHub, again: bool) -> bool {
+    if hub.link.phase() != Phase::Idle {
+        // A link runs: the dialog shows it, whichever it is.
+        return true;
+    }
+    let account = hub
+        .account
+        .clone()
+        .filter(|a| again && hub.unlinked.contains(a));
+    let ok = account.is_some() || !again;
+    let name = account
+        .as_ref()
+        .map(|a| {
+            hub.account_label(a)
+                .unwrap_or_else(|| String::from("your account"))
+        })
+        .unwrap_or_default();
+    hub.relink = account;
+    if hub.relink_name != name {
+        hub.relink_name = name;
+        hub.link_changed();
+    }
+    ok
+}
+
 pub(super) fn start_link(hub: &mut UiHub, device_name: String, history: bool) {
     let name = device_name.trim();
     let name = if name.is_empty() {
@@ -43,6 +68,7 @@ pub(super) fn start_link(hub: &mut UiHub, device_name: String, history: bool) {
         device_name: name.to_owned(),
         timeout_secs: LINK_TIMEOUT_DEFAULT_SECS,
         history,
+        account: hub.relink.clone(),
     });
     hub.sync_link();
 }
@@ -96,8 +122,11 @@ impl UiHub {
     }
 
     /// The core sent the QR code's URL for our link.
-    pub(super) fn link_url(&mut self, for_request: RequestId, url: &str) {
-        if matches!(self.pending.get(&for_request), Some(Pending::Link)) && self.link.show(url) {
+    pub(super) fn link_url(&mut self, for_request: RequestId, url: &str, code_secs: u32) {
+        let now = self.clock.now_ms();
+        if matches!(self.pending.get(&for_request), Some(Pending::Link))
+            && self.link.show(url, now, code_secs)
+        {
             self.sync_link();
         }
     }
@@ -121,6 +150,8 @@ impl UiHub {
         update!(self.accounts = ids.len().to_string(), accounts_changed);
         self.accounts_listed(ids);
         if ours || self.account.is_none() {
+            self.relink = None;
+            self.relink_name.clear();
             self.link.reset();
             self.sync_link();
             self.use_account(Some(account.id));

@@ -110,11 +110,21 @@ pub enum Command {
     /// characters. When it is already on, the passphrase must open it, and the command
     /// finishes a try that stopped partway (accounts still in the keyring, keyring copies
     /// left) or else changes nothing.
+    ///
+    /// A key from before 27/12/2026 may also sit in the keyring under its old name,
+    /// shared by every data folder (`staging/acc-1/app-db`). The lock is not complete
+    /// while it is there: the answer is then `old_key_copies`, with the lock on. Sending
+    /// the command again with `remove_old_key_copies` removes each old entry that holds
+    /// this folder's key. Any other copy of this data folder made before then stops
+    /// opening, so the UI asks first.
     EnableAppLock {
         /// Echoed back in the answer.
         request_id: RequestId,
         /// The new passphrase.
         passphrase: Passphrase,
+        /// Also remove the old shared keyring entries that hold this folder's keys.
+        #[serde(default)]
+        remove_old_key_copies: bool,
     },
     /// Locks the window. Only the window: the core keeps running (receiving, and later
     /// scheduled sends), and its databases stay open. Refused (`not_allowed`) when the
@@ -178,6 +188,13 @@ pub enum Command {
     /// [`Command::CancelLink`]. The answer is [`Event::Linked`], or `timeout`,
     /// `cancelled`, `not_allowed` (production servers, for now) or `backend`. A link that
     /// did not finish leaves no account behind.
+    ///
+    /// With `account`, it links that account again after its phone unlinked it (#50,
+    /// [`ConnectionState::Unlinked`]): the same events, and [`Event::Linked`] names the same
+    /// account. Only the Signal keys are replaced; its history, read marks, drafts and
+    /// schedules stay. `not_allowed` if the account isn't unlinked, or if the phone that
+    /// scans is a different Signal account (nothing changes then). A cancelled relink
+    /// leaves the account unlinked, as it was.
     LinkDevice {
         /// Echoed back in the answer.
         request_id: RequestId,
@@ -191,6 +208,9 @@ pub enum Command {
         /// history.
         #[serde(default = "default_true")]
         history: bool,
+        /// The unlinked account to link again; `None` links a new account.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<AccountId>,
     },
     /// Stop a running [`Command::LinkDevice`]: it answers `cancelled`, and nothing of it
     /// is kept. The answer is [`Event::LinkCancelled`]; `not_found` if that link is not
@@ -336,6 +356,31 @@ pub enum Command {
         /// Which group.
         chat: ChatId,
     },
+    /// The people the account can start a chat with: the phone's contacts, by name,
+    /// sorted. Message requests and blocked people are left out. The answer is
+    /// [`Event::Contacts`]. Needs no network.
+    ListContacts {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose contacts.
+        account: AccountId,
+        /// Only names containing this, ignoring case. Absent or empty lists everyone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+    },
+    /// Opens the one-to-one chat with a contact, making it if it doesn't exist yet. The
+    /// answer is [`Event::DirectChatOpened`] with its row; a new row is also pushed as
+    /// [`Event::ChatUpdated`]. A new chat is accepted, since we write first; one that
+    /// exists is opened as it is (a message request stays one until its Accept). Nothing
+    /// is sent until the first message.
+    OpenDirectChat {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Who: a [`Contact::recipient`](crate::Contact::recipient).
+        recipient: ChatId,
+    },
     /// Send our group message again to the members it missed (#255), as
     /// [`MessageExtras::group_delivery`](crate::MessageExtras::group_delivery) lists them.
     /// The answer is [`Event::SendRetried`] with the message as it is now; it is also
@@ -478,8 +523,9 @@ pub enum Command {
     /// [`Event::ChatTimerSet`], after [`Event::ChatUpdated`] and the chat's
     /// [`MessageKind::TimerChange`](crate::MessageKind::TimerChange) notice
     /// ([`Event::MessageAdded`]) are pushed. Our other devices and the other person get
-    /// it as Signal sends it. Message requests and blocked chats answer `not_allowed`;
-    /// groups answer `unsupported` for now.
+    /// it as Signal sends it; in a group it is a group change, which only the group's
+    /// admins may make unless the group lets every member. Message requests, blocked
+    /// chats, groups we're not in and refused group changes answer `not_allowed`.
     SetChatTimer {
         /// Echoed back in the answer.
         request_id: RequestId,
@@ -942,8 +988,12 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// The default for [`Command::LinkDevice`]'s `timeout_secs`.
-pub const LINK_TIMEOUT_DEFAULT_SECS: u32 = 300;
+/// The default for [`Command::LinkDevice`]'s `timeout_secs`: the longest, since a new
+/// code comes whenever one runs out, until the person cancels.
+pub const LINK_TIMEOUT_DEFAULT_SECS: u32 = LINK_TIMEOUT_MAX_SECS;
+/// About how long one linking code lasts before Signal's server drops it (about 90 s
+/// on staging, 27/12/2026); a new [`Event::LinkUrl`] replaces it then.
+pub const LINK_CODE_SECS: u32 = 90;
 /// The longest a link may wait.
 pub const LINK_TIMEOUT_MAX_SECS: u32 = 900;
 /// The longest device name accepted by [`Command::LinkDevice`], in characters.
@@ -985,6 +1035,8 @@ impl Command {
             | Self::SendText { request_id, .. }
             | Self::SendFiles { request_id, .. }
             | Self::ListGroupMembers { request_id, .. }
+            | Self::ListContacts { request_id, .. }
+            | Self::OpenDirectChat { request_id, .. }
             | Self::RetrySend { request_id, .. }
             | Self::EditText { request_id, .. }
             | Self::React { request_id, .. }
@@ -1103,6 +1155,11 @@ pub enum Event {
         enabled: bool,
         /// Whether the window is locked. Never true while `enabled` is false.
         locked: bool,
+        /// The lock is on but not complete: an older keyring entry still holds a key
+        /// (see [`Command::EnableAppLock`]'s `remove_old_key_copies`). Known once the
+        /// passphrase was given in this run; `false` before.
+        #[serde(default)]
+        old_key_copies: bool,
     },
     /// Answer to [`Command::GetLog`].
     Log {
@@ -1152,12 +1209,16 @@ pub enum Event {
         accounts: Vec<AccountSummary>,
     },
     /// Progress of [`Command::LinkDevice`]: show this URL as a QR code for the phone to
-    /// scan. Not the answer; the answer comes later.
+    /// scan. Not the answer; the answer comes later. A code lasts about
+    /// `expires_in_secs`; when Signal drops it, a new `link_url` replaces it, until the
+    /// link finishes, times out or is cancelled.
     LinkUrl {
         /// The [`Command::LinkDevice`] this belongs to.
         for_request: RequestId,
         /// A `sgnl://linkdevice` URL. It holds a one-time public key, no secret.
         url: String,
+        /// About how long this code lasts ([`LINK_CODE_SECS`]): for a countdown.
+        expires_in_secs: u32,
     },
     /// Answer to [`Command::CancelLink`]: the link stopped, and answered `cancelled`.
     LinkCancelled {
@@ -1229,6 +1290,24 @@ pub enum Event {
         chat: ChatId,
         /// Everyone in the group but us.
         members: Vec<crate::chat::GroupMember>,
+    },
+    /// Answer to [`Command::ListContacts`].
+    Contacts {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// By name.
+        contacts: Vec<crate::chat::Contact>,
+    },
+    /// Answer to [`Command::OpenDirectChat`]: the chat's row, to select it.
+    DirectChatOpened {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// The chat.
+        chat: ChatSummary,
     },
     /// Answer to [`Command::RetrySend`]: the message with its delivery as it is now.
     SendRetried {
@@ -1796,6 +1875,8 @@ impl Event {
             | Self::SearchResults { request_id, .. }
             | Self::MessageSent { request_id, .. }
             | Self::GroupMembers { request_id, .. }
+            | Self::Contacts { request_id, .. }
+            | Self::DirectChatOpened { request_id, .. }
             | Self::SendRetried { request_id, .. }
             | Self::MessageEdited { request_id, .. }
             | Self::Reacted { request_id, .. }
@@ -1914,8 +1995,7 @@ pub struct StartupFailure {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum ConnectionState {
-    /// Not connected, and not trying right now (the network dropped and a retry waits,
-    /// or Signal refused this device).
+    /// Not connected, and not trying right now: the network dropped and a retry waits.
     Offline,
     /// Opening a connection.
     Connecting,
@@ -1923,6 +2003,11 @@ pub enum ConnectionState {
     CatchingUp,
     /// Connected and caught up: new messages are live.
     Connected,
+    /// Signal refused this device: it was unlinked, from the phone or by Signal (#50).
+    /// Nothing arrives and every send answers `not_allowed` until the account is linked
+    /// again ([`Command::LinkDevice`] with its `account`); its history stays readable.
+    /// Lunfa doesn't retry, and pushes this again at each start until then.
+    Unlinked,
 }
 
 impl ConnectionState {
@@ -2060,6 +2145,9 @@ pub enum ErrorCode {
     WrongPassphrase,
     /// The keyring failed while a key was moved into or out of it.
     Keyring,
+    /// The app lock is on, but the keyring still holds an old copy of a key under the
+    /// name every data folder shared before 27/12/2026: see [`Command::EnableAppLock`].
+    OldKeyCopies,
     /// Another Lunfa is running on the same data: startup waits, and goes on by itself
     /// once that one quits.
     AlreadyRunning,
@@ -2144,7 +2232,7 @@ impl CommandKind {
                 EventKind::Accounts,
             ),
             Self::LinkDevice => (
-                "Link to a Signal account as a secondary device (sends link_url first).",
+                "Link to a Signal account as a secondary device (sends link_url first); with account, link an unlinked one again.",
                 EventKind::Linked,
             ),
             Self::CancelLink => (
@@ -2174,6 +2262,14 @@ impl CommandKind {
             Self::ListGroupMembers => (
                 "List a group's members, to pick whom to mention.",
                 EventKind::GroupMembers,
+            ),
+            Self::ListContacts => (
+                "List the contacts the account can start a chat with, by name.",
+                EventKind::Contacts,
+            ),
+            Self::OpenDirectChat => (
+                "Open the one-to-one chat with a contact, making it if needed.",
+                EventKind::DirectChatOpened,
             ),
             Self::RetrySend => (
                 "Send our group message again to the members it missed.",
@@ -2349,6 +2445,7 @@ impl CommandKind {
             Self::EnableAppLock => Command::EnableAppLock {
                 request_id,
                 passphrase: Passphrase::new("correct horse battery".to_owned()),
+                remove_old_key_copies: false,
             },
             Self::ChangeAppLock => Command::ChangeAppLock {
                 request_id,
@@ -2378,6 +2475,7 @@ impl CommandKind {
                 device_name: "Lunfa".to_owned(),
                 timeout_secs: 60,
                 history: true,
+                account: None,
             },
             Self::CancelLink => Command::CancelLink {
                 request_id,
@@ -2429,6 +2527,16 @@ impl CommandKind {
                 request_id,
                 account: example_account(),
                 chat: ChatId::new_unchecked("group-asado"),
+            },
+            Self::ListContacts => Command::ListContacts {
+                request_id,
+                account: example_account(),
+                query: Some("ana".to_owned()),
+            },
+            Self::OpenDirectChat => Command::OpenDirectChat {
+                request_id,
+                account: example_account(),
+                recipient: ChatId::new_unchecked("chat-ana"),
             },
             Self::RetrySend => Command::RetrySend {
                 request_id,
@@ -2726,6 +2834,7 @@ mod tests {
         let ev = Event::LinkUrl {
             for_request: RequestId(4),
             url: "sgnl://linkdevice".into(),
+            expires_in_secs: LINK_CODE_SECS,
         };
         assert_eq!(ev.request_id(), None, "progress is not the answer");
     }
