@@ -174,7 +174,14 @@ pub(crate) async fn run(
                 return;
             }
             Err(error) => {
-                tracing::warn!(%account, %error, retry_in_s = backoff.as_secs(), "connecting to Signal failed");
+                // presage's websocket error doesn't chain to what it wraps: start there.
+                let cause = match &error {
+                    presage::Error::ServiceError(ServiceError::WsError(ws)) => {
+                        root_cause(ws.as_ref())
+                    }
+                    other => root_cause(other),
+                };
+                tracing::warn!(%account, %error, %cause, retry_in_s = backoff.as_secs(), "connecting to Signal failed");
             }
         }
         drained.send_replace(false);
@@ -264,6 +271,27 @@ fn hand_over(live: &Handle, item: mirror::Side) {
             );
         }
     }
+}
+
+/// Why a connection failed, from the bottom of `error`'s chain: "Connection refused",
+/// a DNS failure, a timeout. presage's own text often stops at "reqwest error". A
+/// cause that names a URL, a password, a login or an authorization header is skipped,
+/// since a URL can carry the login.
+pub(crate) fn root_cause(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut cause = None;
+    let mut next = error.source();
+    while let Some(err) = next {
+        let text = err.to_string();
+        let lower = text.to_ascii_lowercase();
+        let secret = ["://", "password", "login=", "authorization"]
+            .iter()
+            .any(|word| lower.contains(word));
+        if !secret && !text.is_empty() {
+            cause = Some(text);
+        }
+        next = err.source();
+    }
+    cause.unwrap_or_else(|| "not given".to_owned())
 }
 
 pub(crate) fn next_backoff(current: Duration) -> Duration {
@@ -533,6 +561,30 @@ async fn push_text(
 
 #[cfg(test)]
 mod tests {
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct Wrapped(
+        String,
+        #[source] Option<Box<dyn std::error::Error + 'static>>,
+    );
+
+    #[test]
+    fn the_root_cause_is_named_and_urls_are_left_out() {
+        let refused =
+            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "Connection refused");
+        let url = Wrapped(
+            "error sending request for url (https://example.invalid/?login=x)".into(),
+            Some(Box::new(refused)),
+        );
+        let top = Wrapped("Websocket error: reqwest error".into(), Some(Box::new(url)));
+        assert_eq!(super::root_cause(&top), "Connection refused");
+        let header = Wrapped("bad header Authorization: Basic eA==".into(), None);
+        let hidden = Wrapped("reqwest error".into(), Some(Box::new(header)));
+        assert_eq!(super::root_cause(&hidden), "not given");
+        let bare = Wrapped("Websocket error: reqwest error".into(), None);
+        assert_eq!(super::root_cause(&bare), "not given");
+    }
+
     use super::*;
 
     use presage::proto::{DataMessage, GroupContextV2, SyncMessage, sync_message};
