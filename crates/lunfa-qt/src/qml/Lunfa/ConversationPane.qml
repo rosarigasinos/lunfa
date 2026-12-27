@@ -120,6 +120,8 @@ Rectangle {
     // chat as they were when the person chose, whatever shows by then.
     property string account: ""
     signal acceptRequested(string account, string chat)
+    // The phone unlinked this account: link it again (#50).
+    signal relinkRequested()
     signal blockRequested(string account, string chat)
     signal unblockRequested(string account, string chat)
     signal deleteChatRequested(string account, string chat)
@@ -138,6 +140,25 @@ Rectangle {
     property var pickMention: function (recipient) { return "" }
     // Esc: closes the mention list if it shows. Returns whether it did.
     function closeMentions() { return composer.closeMentions() }
+    // The composer's emoji picker (hub/emoji.rs).
+    property var emojiSections: function () { return "[]" }
+    property var emojiMatches: function (query) { return "[]" }
+    signal emojiUsed(string emoji)
+    function closeEmoji() {
+        if (reactPicker.opened) {
+            reactPicker.close()
+            return true
+        }
+        return composer.closeEmoji()
+    }
+    // React to message `key` with any emoji: the picker, in the middle of the pane.
+    function openReactPicker(key) {
+        reactPicker.key = key
+        reactPicker.open()
+    }
+    readonly property bool reactPickerOpen: reactPicker.opened
+    function openEmoji() { if (!composer.emojiOpen) composer.toggleEmoji() }
+    readonly property bool emojiOpen: composer.emojiOpen
     signal editCancelled()
     // Esc: stops editing if it is. Returns whether it was.
     function cancelEdit() {
@@ -1015,6 +1036,7 @@ Rectangle {
         onBlockRequested: chatActionDialog.ask("block")
         onUnblockRequested: chatActionDialog.ask("unblock")
         onDeleteRequested: chatActionDialog.ask("delete")
+        onRelinkRequested: pane.relinkRequested()
     }
 
     // Block, Unblock and Delete ask first: each reaches our other devices, and Delete
@@ -1081,6 +1103,8 @@ Rectangle {
     Composer {
         id: composer
         visible: pane.open && pane.gate === ""
+        // A hidden field must not keep the focus or take Enter (a gate's bar stands in).
+        enabled: visible
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
         height: visible ? implicitHeight : 0
         onDraftEdited: (text, cursor) => pane.draftEdited(text, cursor)
@@ -1103,6 +1127,9 @@ Rectangle {
         mentionsAllowed: pane.kind === "group"
         mentionMatches: pane.mentionMatches
         pickMention: pane.pickMention
+        emojiSections: pane.emojiSections
+        emojiMatches: pane.emojiMatches
+        onEmojiUsed: (emoji) => pane.emojiUsed(emoji)
         onEditCancelled: pane.editCancelled()
         replyingName: pane.replyingName
         replyingText: pane.replyingText
@@ -1155,9 +1182,26 @@ Rectangle {
         }
     }
 
+    // Reacting with an emoji that isn't among the menu's six: one pick, then it closes.
+    EmojiPicker {
+        id: reactPicker
+        property string key: ""
+        x: Math.round((pane.width - width) / 2)
+        y: Math.round((pane.height - height) / 2)
+        loadSections: pane.emojiSections
+        findEmoji: pane.emojiMatches
+        onPicked: (emoji) => {
+            pane.react(reactPicker.key, emoji)
+            pane.emojiUsed(emoji)
+            reactPicker.close()
+        }
+        onClosed: composer.focusField()
+    }
+
     MessageMenu {
         id: messageMenu
         onReactRequested: (key, emoji) => pane.react(key, emoji)
+        onMoreReactionsRequested: (key) => pane.openReactPicker(key)
         onReplyRequested: (key) => pane.reply(key)
         onCopyRequested: (key) => {
             const text = pane.messageText(key)

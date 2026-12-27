@@ -89,6 +89,13 @@ pub(super) fn open_first_match(hub: &mut UiHub) -> bool {
 }
 
 impl UiHub {
+    /// Whether Signal unlinked the shown account (#50).
+    pub(super) fn shown_unlinked(&self) -> bool {
+        self.account
+            .as_ref()
+            .is_some_and(|a| self.unlinked.contains(a))
+    }
+
     /// Copies the open chat's list row into the header properties.
     pub(super) fn sync_header(&mut self) {
         let (id, title, kind, initials, tint) = match self.timeline.chat() {
@@ -127,7 +134,13 @@ impl UiHub {
         } else {
             format::timer_words(timer_s)
         };
-        let gate = requests::gate(summary).to_owned();
+        let gate = match requests::gate(summary) {
+            // Imported chats never send; the others can't while unlinked (#50).
+            gate @ "imported" => gate,
+            _ if summary.is_some() && self.shown_unlinked() => "unlinked",
+            gate => gate,
+        }
+        .to_owned();
         let changed = self.current_chat_id != id
             || self.current_chat_title != title
             || self.current_chat_kind != kind

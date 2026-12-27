@@ -16,6 +16,7 @@ fn link(request_id: u64, timeout_secs: u32) -> Command {
         device_name: "Lunfa".into(),
         timeout_secs,
         history: true,
+        account: None,
     }
 }
 
@@ -29,7 +30,8 @@ fn link_sends_the_url_first_then_the_answer_and_the_account_is_listed() {
         events.blocking_recv(),
         Some(Event::LinkUrl {
             for_request: RequestId(1),
-            url: FAKE_LINK_URL.into()
+            url: FAKE_LINK_URL.into(),
+            expires_in_secs: lunfa_core::LINK_CODE_SECS,
         })
     );
     let Some(Event::Linked {
@@ -1146,6 +1148,7 @@ mod startup {
                 device_name: "test".into(),
                 timeout_secs: 5,
                 history: true,
+                account: None,
             })
             .unwrap();
         let account = loop {

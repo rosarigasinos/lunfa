@@ -328,3 +328,23 @@ fn a_leftover_copy_found_at_startup_is_offered_for_removal() {
     assert!(!rig.hub.lock_old_copies, "gone once the core says so");
     rig.finish();
 }
+
+#[test]
+fn keeping_running_is_on_by_default_and_the_switch_saves() {
+    use crate::settings::Change;
+    let mut rig = Rig::demo();
+    let saved = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = std::rc::Rc::clone(&saved);
+    rig.hub.on_settings_changed(Box::new(move |change| {
+        if let Change::KeepRunning(on) = change {
+            log.borrow_mut().push(on);
+        }
+    }));
+    assert!(rig.hub.keep_running, "Telegram Desktop's default");
+    rig.hub.set_keep_running(false);
+    assert!(!rig.hub.keep_running);
+    rig.hub.set_keep_running(false);
+    rig.hub.set_keep_running(true);
+    assert_eq!(*saved.borrow(), [false, true], "saved once per change");
+    rig.finish();
+}

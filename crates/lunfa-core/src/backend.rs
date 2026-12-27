@@ -293,6 +293,11 @@ pub struct ReadReceipts {
     pub people: Vec<ChatId>,
 }
 
+/// Why linking a production account was refused while its switch is off
+/// ([`Command::SetProductionLink`](crate::Command::SetProductionLink)): the UI can match
+/// it to point at the switch.
+pub const PRODUCTION_LINK_OFF: &str = "linking a real Signal account is off: turn it on in Settings, after the staging test has passed";
+
 /// Everything the core needs from a Signal implementation.
 ///
 /// Implementations may be `!Send`: presage's store is. The core owns its backend on one
@@ -307,6 +312,26 @@ pub trait Backend {
 
     /// The Signal servers this backend talks to, or `None` if it talks to none.
     fn server(&self) -> Option<Server>;
+
+    /// Whether a production account may link ([`Command::SetProductionLink`]); `None`
+    /// where there is no such switch. The default has none.
+    ///
+    /// [`Command::SetProductionLink`]: crate::Command::SetProductionLink
+    fn production_link(&self) -> Option<bool> {
+        None
+    }
+
+    /// Turns the production-link switch on or off, kept across runs.
+    ///
+    /// # Errors
+    ///
+    /// `not_allowed` where there is no switch (the default).
+    async fn set_production_link(&self, on: bool) -> Result<(), BackendError> {
+        let _ = on;
+        Err(BackendError::not_allowed(
+            "only release builds on Signal's production servers link real accounts",
+        ))
+    }
 
     /// Every linked account, in a stable order.
     ///
@@ -331,6 +356,30 @@ pub trait Backend {
         history: bool,
         on_url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError>;
+
+    /// Links `account` again after its phone unlinked it (#50), as [`Backend::link_device`]
+    /// does a new one: the URL through `on_url`, then the account once the phone accepted.
+    /// Only the Signal keys and registration are replaced; the account's app database
+    /// stays. Cancelled or timed out, it is dropped and [`Backend::link_abandoned`] is
+    /// called: the account stays unlinked, unless the phone had already linked it. The
+    /// core checks first that the account is unlinked. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// `not_allowed` when the phone is a different Signal account, or linking is refused;
+    /// others when it fails.
+    async fn relink_device(
+        &self,
+        account: &AccountId,
+        device_name: &str,
+        history: bool,
+        on_url: &mut dyn FnMut(String),
+    ) -> Result<AccountSummary, BackendError> {
+        let _ = (account, device_name, history, on_url);
+        Err(BackendError::unsupported(
+            "linking an account again is not built for this backend",
+        ))
+    }
 
     /// A [`Backend::link_device`] was cancelled or timed out and its future dropped:
     /// remove whatever it began (a half-made store), so no account is left behind.
@@ -613,6 +662,43 @@ pub trait Backend {
         let _ = (account, chat);
         Err(BackendError::unsupported(
             "this backend can't list group members yet",
+        ))
+    }
+
+    /// The account's contacts, by name, for starting a chat ([`Command::ListContacts`](crate::Command::ListContacts)
+    /// without its filter, which the core applies). No phone numbers, no network. The
+    /// default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account; others on failure.
+    async fn contacts(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<crate::chat::Contact>, BackendError> {
+        let _ = account;
+        Err(BackendError::unsupported(
+            "this backend can't list contacts yet",
+        ))
+    }
+
+    /// Opens the one-to-one chat with `recipient` ([`Command::OpenDirectChat`](crate::Command::OpenDirectChat)): its row,
+    /// made (accepted, with nothing in it) if missing, an existing one left as it is
+    /// (a message request too), then pushed as
+    /// [`Update::ChatUpdated`]. Sends nothing. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account or someone who isn't a
+    /// contact; [`BackendErrorKind::NotAllowed`] for a chat that isn't a one-to-one one.
+    async fn open_direct_chat(
+        &self,
+        account: &AccountId,
+        recipient: &ChatId,
+    ) -> Result<ChatSummary, BackendError> {
+        let _ = (account, recipient);
+        Err(BackendError::unsupported(
+            "this backend can't start chats yet",
         ))
     }
 
@@ -1068,8 +1154,8 @@ pub trait Backend {
     /// The account id the next [`Backend::link_device`] will use, if the backend knows
     /// it ahead. The core then opens that account's app database first and hands over
     /// its store key ([`Backend::attach_store_key`]), so whatever the backend keeps for
-    /// the account is encrypted from the moment of linking. A failed link leaves that
-    /// database empty, for the next link to reuse. The default is `None`: the database
+    /// the account is encrypted from the moment of linking. A link that fails or is
+    /// cancelled has that database, its key and the slot's directory removed again. The default is `None`: the database
     /// is opened after the link only.
     async fn link_slot(&self) -> Option<AccountId> {
         None

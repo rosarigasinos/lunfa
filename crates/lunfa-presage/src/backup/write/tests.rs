@@ -62,26 +62,70 @@ async fn sample_db(dir: &tempfile::TempDir) -> AppDb {
     db
 }
 
+/// A source that has the photos' bytes (`image/*`), and no other file's.
+struct Photos;
+
+impl Source for Photos {
+    async fn bytes(
+        &self,
+        _message: &ExportMessage,
+        file: &lunfa_core::db::StoredAttachment,
+    ) -> Option<Vec<u8>> {
+        let size = usize::try_from(file.summary.size_bytes).unwrap();
+        file.summary
+            .content_type
+            .starts_with("image/")
+            .then(|| photo(size))
+    }
+}
+
+/// A photo's bytes, as [`Photos`] gives them.
+fn photo(size: usize) -> Vec<u8> {
+    (0..size).map(|n| u8::try_from(n % 251).unwrap()).collect()
+}
+
 async fn make_one(db: &AppDb, target: &Path) -> (Result<Written, MakeError>, Vec<BackupCreation>) {
+    make_named(db, target, "signal-backup-2026-12-26-10-00-00").await
+}
+
+async fn make_named(
+    db: &AppDb,
+    target: &Path,
+    snapshot: &str,
+) -> (Result<Written, MakeError>, Vec<BackupCreation>) {
     let (updates, mut rx) = mpsc::channel(64);
     let reporter = Reporter {
         updates,
         account: AccountId::try_from("acc-1").unwrap(),
     };
-    let made = make(
-        db,
-        &owner(),
-        &known(),
-        target,
-        "signal-backup-2026-12-26-10-00-00",
-        &reporter,
-    )
-    .await;
+    let made = make(db, &owner(), &known(), &Photos, target, snapshot, &reporter).await;
     let mut seen = Vec::new();
     while let Ok(Update::BackupCreate { progress, .. }) = rx.try_recv() {
         seen.push(progress);
     }
     (made, seen)
+}
+
+/// Every attachment, with its chat's title.
+async fn stored_files(db: &AppDb) -> Vec<(String, lunfa_core::db::StoredAttachment)> {
+    let mut found = Vec::new();
+    for chat in db.chats().await.unwrap() {
+        let page = db
+            .messages(&chat.id, None::<&MessageId>, 100)
+            .await
+            .unwrap();
+        for m in page.messages {
+            for a in &m.attachments {
+                let stored = db
+                    .attachment(&chat.id, &m.id, &a.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                found.push((chat.title.clone(), stored));
+            }
+        }
+    }
+    found
 }
 
 /// Every chat's messages, as (chat title, from me, sent, text).
@@ -120,10 +164,15 @@ async fn a_backup_passes_libsignals_check_and_reads_back_the_same() {
         })
     ));
     assert_eq!(seen.last(), Some(&BackupCreation::Checking));
-    // The sample's 3 chats (Ana, Asado, Note to Self) and its texts; the two messages
-    // with only files are left out, and their 3 files counted.
-    assert_eq!((made.chats, made.messages), (3, 5), "{made:?}");
-    assert_eq!((made.skipped, made.files_left_out), (2, 3), "{made:?}");
+    // The sample's 3 chats (Ana, Asado, Note to Self) and all 7 messages, the two with
+    // only files too: of their 3 files, the photo is copied, the other two only
+    // described.
+    assert_eq!(
+        (made.chats, made.messages, made.skipped),
+        (3, 7, 0),
+        "{made:?}"
+    );
+    assert_eq!((made.files, made.files_left_out), (1, 2), "{made:?}");
     let snapshot = folder.join(&made.snapshot);
     for file in ["main", "metadata", "files"] {
         assert!(snapshot.join(file).is_file(), "{file}");
@@ -167,6 +216,32 @@ async fn a_backup_passes_libsignals_check_and_reads_back_the_same() {
         end = Some(progress);
     }
     assert!(matches!(end, Some(HistoryImport::Done { .. })), "{end:?}");
+    // The photo reads back from the backup's copy, byte for byte.
+    let imported = stored_files(&other).await;
+    let photos: Vec<_> = imported
+        .iter()
+        .filter(|(_, a)| a.summary.content_type == "image/jpeg")
+        .collect();
+    assert_eq!(photos.len(), 1, "{imported:?}");
+    let stored = crate::attachments::StoredPointer::decode(
+        photos[0]
+            .1
+            .pointer
+            .as_deref()
+            .expect("a pointer to the copy"),
+    )
+    .unwrap();
+    let bytes = crate::attachments::read_local(&stored, 5000, FILE_MAX_BYTES)
+        .await
+        .expect("a copy in the backup")
+        .unwrap();
+    assert_eq!(bytes, photo(5000));
+    // The two Lunfa couldn't read come back as files Signal has no copy of.
+    let others: Vec<_> = imported
+        .iter()
+        .filter(|(_, a)| a.summary.content_type != "image/jpeg")
+        .collect();
+    assert_eq!(others.len(), 2, "{imported:?}");
     let texts = |rows: Vec<(String, bool, u64, String)>| {
         rows.into_iter()
             .filter(|(_, _, _, text)| !text.is_empty())
@@ -284,7 +359,8 @@ async fn replies_mentions_deletes_and_timers_pass_the_check() {
     let target = tempfile::tempdir().unwrap();
     let (made, _) = make_one(&db, target.path()).await;
     let made = made.unwrap();
-    assert_eq!((made.messages, made.skipped), (8, 3), "{made:?}");
+    // The sample's two messages with only files are in it now.
+    assert_eq!((made.messages, made.skipped), (10, 1), "{made:?}");
     db.close().await;
 }
 
@@ -306,6 +382,7 @@ async fn a_backup_the_check_refuses_leaves_nothing() {
         &db,
         &owner(),
         &known,
+        &Photos,
         target.path(),
         "signal-backup-2026-12-26-10-00-00",
         &reporter,
@@ -370,11 +447,11 @@ async fn telegram_imports_local_chats_and_view_once_stay_out() {
     let target = tempfile::tempdir().unwrap();
     let (made, _) = make_one(&db, target.path()).await;
     let made = made.unwrap();
-    // As the sample alone: 3 chats, 5 messages; the view-once one is skipped, the
+    // As the sample alone: 3 chats, 7 messages; the view-once one is skipped, the
     // Telegram ones are never even read.
     assert_eq!(
         (made.chats, made.messages, made.skipped),
-        (3, 5, 3),
+        (3, 7, 1),
         "{made:?}"
     );
     db.close().await;
@@ -424,5 +501,158 @@ async fn a_folder_with_another_accounts_backups_is_refused() {
         .unwrap_err();
     assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
     assert!(check_folder(target.path(), &[1; 32], &me()).await.is_err());
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_later_backup_reuses_the_copies_an_earlier_one_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = sample_db(&dir).await;
+    let target = tempfile::tempdir().unwrap();
+    let files = target.path().join(BACKUPS_FOLDER).join("files");
+    let copies = || {
+        let mut found = Vec::new();
+        for sub in std::fs::read_dir(&files).unwrap() {
+            for copy in std::fs::read_dir(sub.unwrap().path()).unwrap() {
+                let copy = copy.unwrap();
+                let at = copy.metadata().unwrap().modified().unwrap();
+                found.push((copy.file_name().into_string().unwrap(), at));
+            }
+        }
+        found
+    };
+    let first = make_named(&db, target.path(), "signal-backup-2026-12-26-10-00-00").await;
+    first.0.unwrap();
+    let before = copies();
+    assert_eq!(before.len(), 1, "{before:?}");
+    // Each backup's `files` list names it.
+    let list = std::fs::read(
+        target
+            .path()
+            .join(BACKUPS_FOLDER)
+            .join("signal-backup-2026-12-26-10-00-00")
+            .join("files"),
+    )
+    .unwrap();
+    assert!(
+        String::from_utf8_lossy(&list).contains(&before[0].0),
+        "the files list names the copy"
+    );
+
+    let second = make_named(&db, target.path(), "signal-backup-2026-12-27-10-00-00").await;
+    assert_eq!(second.0.unwrap().files, 1);
+    assert_eq!(copies(), before, "the same copy, not written again");
+
+    // One cut short (a power cut while it was written) is written again.
+    let path = files.join(before[0].0.get(..2).unwrap()).join(&before[0].0);
+    let good = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"cut").unwrap();
+    make_named(&db, target.path(), "signal-backup-2026-12-28-10-00-00")
+        .await
+        .0
+        .unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() > 5000);
+
+    // So is one damaged but of the right size: its MAC no longer checks.
+    let mut damaged = good.clone();
+    damaged[100] ^= 1;
+    std::fs::write(&path, &damaged).unwrap();
+    make_named(&db, target.path(), "signal-backup-2026-12-29-10-00-00")
+        .await
+        .0
+        .unwrap();
+    let rewritten = std::fs::read(&path).unwrap();
+    assert_eq!(rewritten.len(), good.len());
+    assert_ne!(rewritten, damaged, "the damaged copy is written again");
+
+    // A crash's half-written copy is swept once it is old; a young one stays.
+    let sub = path.parent().unwrap();
+    let old = sub.join(".abc.0000000000000001.tmp");
+    let young = sub.join(".abc.0000000000000002.tmp");
+    for temp in [&old, &young] {
+        std::fs::write(temp, b"half").unwrap();
+    }
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - STALE_PARTIAL * 2)
+        .unwrap();
+    make_named(&db, target.path(), "signal-backup-2026-12-30-10-00-00")
+        .await
+        .0
+        .unwrap();
+    assert!(!old.exists());
+    assert!(young.exists(), "another run's may still be writing");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_file_lunfa_cant_read_keeps_signals_transit_copy() {
+    use lunfa_core::db::{NewAttachment, NewExtras, NewMessage, RecipientId};
+    use presage::libsignal_service::prelude::AttachmentIdentifier;
+    use presage::proto::AttachmentPointer;
+    let dir = tempfile::tempdir().unwrap();
+    let db = sample_db(&dir).await;
+    let ana = crate::convert::Chat::Direct(Aci::from_uuid_bytes(ANA).into())
+        .id()
+        .unwrap();
+    let ana_id = RecipientId::try_from(ana.as_str()).unwrap();
+    let on_cdn = crate::attachments::StoredPointer {
+        pointer: Some(AttachmentPointer {
+            attachment_identifier: Some(AttachmentIdentifier::CdnKey("abc123".to_owned())),
+            cdn_number: Some(3),
+            key: Some(vec![4; 64]),
+            digest: Some(vec![5; 32]),
+            size: Some(1200),
+            ..AttachmentPointer::default()
+        }),
+        ..Default::default()
+    };
+    let file = |voice_note: bool, pointer: Option<Vec<u8>>| NewAttachment {
+        content_type: "audio/aac".to_owned(),
+        size_bytes: 1200,
+        width: None,
+        height: None,
+        blurhash: None,
+        file_name: None,
+        voice_note,
+        state: lunfa_core::AttachmentState::NotDownloaded,
+        pointer,
+    };
+    db.save_message(&NewMessage {
+        id: MessageId::try_from("t-voice").unwrap(),
+        chat: ana,
+        author: ana_id,
+        from_me: false,
+        sent_at_ms: 9500,
+        received_at_ms: 9505,
+        body: None,
+        status: None,
+        attachments: vec![
+            file(true, Some(on_cdn.encode_to_vec())),
+            file(false, Some(vec![0xff; 3])),
+        ],
+        extras: NewExtras::default(),
+    })
+    .await
+    .unwrap();
+
+    let target = tempfile::tempdir().unwrap();
+    // libsignal's check passes: a transit copy with its digest, and a file with nothing.
+    let made = make_one(&db, target.path()).await.0.unwrap();
+    assert_eq!((made.messages, made.skipped), (8, 0), "{made:?}");
+    assert_eq!((made.files, made.files_left_out), (1, 4), "{made:?}");
+
+    let made = transit_locator(Some(&on_cdn));
+    assert_eq!(made.transit_cdn_key.as_deref(), Some("abc123"));
+    assert_eq!(made.transit_cdn_number, Some(3));
+    assert_eq!(made.size, 1200);
+    assert!(made.local_key.is_none());
+    assert!(matches!(
+        made.integrity_check,
+        Some(frames::locator_info::IntegrityCheck::EncryptedDigest(_))
+    ));
+    assert_eq!(transit_locator(None), frames::LocatorInfo::default());
     db.close().await;
 }

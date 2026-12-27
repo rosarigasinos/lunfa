@@ -20,6 +20,9 @@ Item {
     id: settings
 
     required property var hub
+    // Whether closing can hide the window, and whether a tray icon shows (Main.qml).
+    property bool canHide: false
+    property bool trayShown: false
 
     // The action waiting for its new keys, or "".
     property string listeningId: ""
@@ -225,6 +228,24 @@ Item {
                     text: qsTr("Include muted chats")
                     checked: settings.hub.mutedInBadge
                     onToggled: (on) => settings.hub.setMutedPref("badge", on)
+                }
+
+                // ---------------------------------------------------- window
+                // Closing the window (hub/background.rs): Telegram Desktop keeps running.
+                SectionTitle { text: qsTr("Window"); topPadding: 18 }
+                SwitchRow {
+                    text: qsTr("Keep running when the window is closed")
+                    checked: settings.hub.keepRunning
+                    onToggled: (on) => settings.hub.setKeepRunning(on)
+                }
+                Hint {
+                    text: !settings.canHide
+                        ? qsTr("There's no tray here and no other way to bring the window back, so closing it quits Lunfa.")
+                        : settings.hub.keepRunning
+                        ? (settings.trayShown
+                           ? qsTr("Lunfa stays in the tray and keeps notifying. Quit from the tray, from ⋮ › Quit or with Ctrl+Q.")
+                           : qsTr("Lunfa keeps running and notifying. Start it again to bring the window back; quit from ⋮ › Quit or with Ctrl+Q."))
+                        : qsTr("Closing the window quits Lunfa: no notifications until you start it again.")
                 }
 
                 // ---------------------------------------------------- read receipts
