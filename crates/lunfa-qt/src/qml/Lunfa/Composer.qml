@@ -128,7 +128,8 @@ Rectangle {
         field.cursorPosition = at + name.length + 2
     }
 
-    function focusField() { field.forceActiveFocus() }
+    // Not while a gate's bar stands in (the parent hides and disables the composer).
+    function focusField() { if (composer.visible && composer.enabled) field.forceActiveFocus() }
     readonly property alias text: field.text
     readonly property bool fieldFocused: field.activeFocus
 

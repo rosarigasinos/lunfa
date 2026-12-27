@@ -1077,6 +1077,8 @@ Rectangle {
     Composer {
         id: composer
         visible: pane.open && pane.gate === ""
+        // A hidden field must not keep the focus or take Enter (a gate's bar stands in).
+        enabled: visible
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
         height: visible ? implicitHeight : 0
         onDraftEdited: (text, cursor) => pane.draftEdited(text, cursor)
