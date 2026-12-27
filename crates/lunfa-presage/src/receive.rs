@@ -275,13 +275,18 @@ fn hand_over(live: &Handle, item: mirror::Side) {
 
 /// Why a connection failed, from the bottom of `error`'s chain: "Connection refused",
 /// a DNS failure, a timeout. presage's own text often stops at "reqwest error". A
-/// cause that names a URL is skipped, since a URL can carry the login.
+/// cause that names a URL, a password, a login or an authorization header is skipped,
+/// since a URL can carry the login.
 pub(crate) fn root_cause(error: &(dyn std::error::Error + 'static)) -> String {
     let mut cause = None;
     let mut next = error.source();
     while let Some(err) = next {
         let text = err.to_string();
-        if !text.contains("://") && !text.is_empty() {
+        let lower = text.to_ascii_lowercase();
+        let secret = ["://", "password", "login=", "authorization"]
+            .iter()
+            .any(|word| lower.contains(word));
+        if !secret && !text.is_empty() {
             cause = Some(text);
         }
         next = err.source();
@@ -573,6 +578,9 @@ mod tests {
         );
         let top = Wrapped("Websocket error: reqwest error".into(), Some(Box::new(url)));
         assert_eq!(super::root_cause(&top), "Connection refused");
+        let header = Wrapped("bad header Authorization: Basic eA==".into(), None);
+        let hidden = Wrapped("reqwest error".into(), Some(Box::new(header)));
+        assert_eq!(super::root_cause(&hidden), "not given");
         let bare = Wrapped("Websocket error: reqwest error".into(), None);
         assert_eq!(super::root_cause(&bare), "not given");
     }
