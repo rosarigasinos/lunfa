@@ -342,8 +342,9 @@ pub enum Command {
     /// A fresh, empty file for the recorder to write a voice note into, then send
     /// with [`Command::SendFiles`] `voice`, or throw away with
     /// [`Command::DiscardVoiceNote`]. The answer is [`Event::VoiceNotePath`]. The file is
-    /// in the core's own folder for recordings (owner-only), which is emptied each time
-    /// the core starts, so a recording left behind by a crash goes too. While the app is
+    /// in the core's own folder for recordings (owner-only; in `$XDG_RUNTIME_DIR` when
+    /// set, so in memory), which is emptied each time the core starts, so a recording
+    /// left behind by a crash goes too. While the app is
     /// locked this answers `not_allowed`; an extension other than `m4a` or `ogg`
     /// `invalid_command`.
     VoiceNotePath {

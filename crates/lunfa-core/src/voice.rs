@@ -4,9 +4,15 @@
 //! The window records with Qt's `MediaRecorder`, which writes to a file, so a recording
 //! touches the disk while it is made. To keep that small and in one place, the core
 //! hands out each file ([`Command::VoiceNotePath`](crate::Command::VoiceNotePath)) in
-//! one owner-only folder, `<server dir>/tmp/voice/`, deletes it once the voice note is
-//! sent, and empties the folder each time it starts. Only names it made itself
+//! one owner-only folder ([`voice_dir`]), deletes it once the voice note is sent, and
+//! empties the folder each time it starts. Only names it made itself
 //! (`voice-<32 hex>.m4a` or `.ogg`) are ever deleted there.
+//!
+//! On Linux the folder is in `$XDG_RUNTIME_DIR` when there is one: memory (tmpfs),
+//! owner-only, emptied at logout and never in a backup, so even a recording left by a
+//! crash doesn't outlive the session. Elsewhere it is `<server dir>/tmp/voice/`. On
+//! Windows that folder takes the rights of the data folder (private to the user in
+//! `%APPDATA%`); nothing here narrows them.
 
 use std::path::{Path, PathBuf};
 
@@ -18,10 +24,32 @@ pub const VOICE_NOTE_MAX_MS: u64 = 60 * 60 * 1000;
 /// and Opus in Ogg.
 pub const VOICE_NOTE_EXTENSIONS: [&str; 2] = ["m4a", "ogg"];
 
-/// Where recordings go, under a server's data folder.
+/// Where a server data folder's recordings go: `$XDG_RUNTIME_DIR/lunfa/voice/<id>` when
+/// that is set (Unix), else `<server dir>/tmp/voice`.
 #[must_use]
 pub fn voice_dir(server_dir: &Path) -> PathBuf {
-    server_dir.join("tmp").join("voice")
+    let runtime = if cfg!(unix) {
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+    } else {
+        None
+    };
+    voice_dir_in(server_dir, runtime.as_deref())
+}
+
+/// [`voice_dir`] with the runtime folder given. Each data folder gets its own folder in
+/// it (`<id>`: from its full path), because each core empties its own at start: a test
+/// data folder must never sweep the real one's recordings.
+fn voice_dir_in(server_dir: &Path, runtime: Option<&Path>) -> PathBuf {
+    match runtime.filter(|dir| dir.is_absolute() && dir.is_dir()) {
+        Some(runtime) => {
+            use sha2::Digest as _;
+            let full = std::fs::canonicalize(server_dir).unwrap_or_else(|_| server_dir.into());
+            let digest = sha2::Sha256::digest(full.as_os_str().as_encoded_bytes());
+            let id: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+            runtime.join("lunfa").join("voice").join(id)
+        }
+        None => server_dir.join("tmp").join("voice"),
+    }
 }
 
 /// The folder for recordings, made on first use.
@@ -286,6 +314,27 @@ mod tests {
         std::fs::write(&keep, b"x").expect("write");
         assert_eq!(notes.sweep(), 2);
         assert!(!a.exists() && !b.exists() && keep.exists());
+    }
+
+    #[test]
+    fn recordings_go_to_the_runtime_folder_one_per_data_folder() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let runtime = tempfile::tempdir().expect("temp dir");
+        let (a, b) = (root.path().join("staging"), root.path().join("other"));
+        std::fs::create_dir_all(&a).expect("dir");
+        let in_a = voice_dir_in(&a, Some(runtime.path()));
+        assert!(in_a.starts_with(runtime.path().join("lunfa").join("voice")));
+        assert_eq!(
+            in_a,
+            voice_dir_in(&a, Some(runtime.path())),
+            "the same each start"
+        );
+        assert_ne!(in_a, voice_dir_in(&b, Some(runtime.path())));
+        // None, relative or missing: the data folder's own.
+        let own = a.join("tmp").join("voice");
+        assert_eq!(voice_dir_in(&a, None), own);
+        assert_eq!(voice_dir_in(&a, Some(Path::new("run/user"))), own);
+        assert_eq!(voice_dir_in(&a, Some(&root.path().join("gone"))), own);
     }
 
     #[test]
