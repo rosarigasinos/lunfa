@@ -31,7 +31,7 @@ rebuild every Qt update needs.
 
 Needs Rust (rustup; the toolchain is pinned in `rust-toolchain.toml`) and Qt 6.10+ with
 Qt Quick (Arch: `qt6-base qt6-declarative qt6-multimedia qt6-multimedia-ffmpeg qt6-svg
-qt6-wayland`). For `cargo xtask test` and `cargo ci`:
+qt6-wayland`), plus a colour emoji font for emoji (Arch: `noto-fonts-emoji`). For `cargo xtask test` and `cargo ci`:
 `cargo-nextest` and `cargo-deny`.
 
 The tasks are cargo aliases and `cargo xtask` commands; `cargo xtask` lists them all.

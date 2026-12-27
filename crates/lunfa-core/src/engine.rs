@@ -100,7 +100,14 @@ pub async fn dispatch<B: Backend>(
             api_version: API_VERSION,
             backend: backend.name().to_owned(),
             server: backend.server(),
+            production_link: backend.production_link(),
         },
+        Command::SetProductionLink { request_id, on } => {
+            match backend.set_production_link(on).await {
+                Ok(()) => Event::ProductionLinkSet { request_id, on },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
         // A running core answers these itself, from the startup it runs (keyring and
         // database included). Alone, dispatch can only say where the backend is.
         Command::GetStartupState { request_id }
@@ -124,6 +131,7 @@ pub async fn dispatch<B: Backend>(
             request_id: Some(request_id),
             enabled: false,
             locked: false,
+            old_key_copies: false,
         },
         // A running core keeps staged Telegram imports (with the accounts' databases or
         // in memory); alone, dispatch has neither.
@@ -160,6 +168,13 @@ pub async fn dispatch<B: Backend>(
                 lines: crate::logging::recent_lines(usize::try_from(limit).unwrap_or(usize::MAX)),
             }
         }
+        Command::Reconnect {
+            request_id,
+            account,
+        } => match backend.reconnect(account.as_ref()).await {
+            Ok(()) => Event::ReconnectStarted { request_id },
+            Err(err) => backend_error(request_id, err),
+        },
         Command::GetConnectionState {
             request_id,
             account,
@@ -354,6 +369,24 @@ pub async fn dispatch<B: Backend>(
                 send_read_files(backend, allow, request_id, account, chat, text, read, quote).await
             }
         }
+        Command::ForwardMessage {
+            request_id,
+            account,
+            chat,
+            message,
+            to,
+            comment,
+        } => {
+            let ask = crate::forward::Forward {
+                request_id,
+                account,
+                chat,
+                message,
+                to,
+                comment,
+            };
+            crate::forward::forward(backend, allow, ask, progress).await
+        }
         Command::ListGroupMembers {
             request_id,
             account,
@@ -364,6 +397,38 @@ pub async fn dispatch<B: Backend>(
                 account,
                 chat,
                 members,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
+        Command::ListContacts {
+            request_id,
+            account,
+            query,
+        } => match backend.contacts(&account).await {
+            Ok(mut contacts) => {
+                if let Some(query) = query.map(|q| q.trim().to_lowercase())
+                    && !query.is_empty()
+                {
+                    contacts.retain(|c| c.name.to_lowercase().contains(&query));
+                }
+                contacts.sort_by_cached_key(|c| (c.name.to_lowercase(), c.recipient.clone()));
+                Event::Contacts {
+                    request_id,
+                    account,
+                    contacts,
+                }
+            }
+            Err(err) => backend_error(request_id, err),
+        },
+        Command::OpenDirectChat {
+            request_id,
+            account,
+            recipient,
+        } => match backend.open_direct_chat(&account, &recipient).await {
+            Ok(chat) => Event::DirectChatOpened {
+                request_id,
+                account,
+                chat,
             },
             Err(err) => backend_error(request_id, err),
         },
@@ -542,6 +607,48 @@ pub async fn dispatch<B: Backend>(
                 account,
                 chat,
                 on,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
+        Command::GetSafetyNumber {
+            request_id,
+            account,
+            chat,
+        } => match backend.safety_number(&account, &chat).await {
+            Ok(number) => Event::SafetyNumber {
+                request_id,
+                account,
+                chat,
+                digits: number.digits,
+                scannable: number.scannable,
+                verified: number.verified,
+                changed: number.changed,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
+        // Local: allowed while unlinked too.
+        Command::AcceptSafetyNumber {
+            request_id,
+            account,
+            chat,
+        } => match backend.accept_safety_number(&account, &chat).await {
+            Ok(()) => Event::SafetyNumberAccepted {
+                request_id,
+                account,
+                chat,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
+        Command::ListHeldPeople {
+            request_id,
+            account,
+            chat,
+        } => match backend.held_people(&account, &chat).await {
+            Ok(people) => Event::HeldPeople {
+                request_id,
+                account,
+                chat,
+                people,
             },
             Err(err) => backend_error(request_id, err),
         },
@@ -864,6 +971,7 @@ async fn link_device<B: Backend>(
         progress(Event::LinkUrl {
             for_request: request_id,
             url,
+            expires_in_secs: crate::api::LINK_CODE_SECS,
         });
     };
     if let Some(account) = &account {
@@ -1308,13 +1416,14 @@ fn is_view_once_media(files: &[String], text: &str) -> bool {
     text.is_empty() && (kind.starts_with("image/") || kind.starts_with("video/"))
 }
 
-fn backend_error(request_id: RequestId, err: BackendError) -> Event {
+pub(crate) fn backend_error(request_id: RequestId, err: BackendError) -> Event {
     let code = match err.kind {
         BackendErrorKind::Failed => ErrorCode::Backend,
         BackendErrorKind::NotFound => ErrorCode::NotFound,
         BackendErrorKind::Unsupported => ErrorCode::Unsupported,
         BackendErrorKind::TooLarge => ErrorCode::TooLarge,
         BackendErrorKind::NotAllowed => ErrorCode::NotAllowed,
+        BackendErrorKind::UntrustedIdentity => ErrorCode::UntrustedIdentity,
     };
     Event::Error {
         request_id: Some(request_id),
@@ -1710,6 +1819,9 @@ struct Startup<S> {
     databases: Vec<(AccountId, AppDb)>,
     /// Whether the window is locked ([`Command::LockApp`]).
     locked: bool,
+    /// Whether an older keyring entry still holds a key while the lock is on, as last
+    /// found with the passphrase ([`Event::AppLock`]'s `old_key_copies`).
+    old_key_copies: bool,
     /// The app lock without a plan (the demo and fake backends).
     memory_lock: MemoryLock,
     /// Startup stopped at the keyring step because the keyring is locked: the core
@@ -1943,6 +2055,7 @@ impl<S: SecretStore> Startup<S> {
             progress: Progress::new(),
             databases: Vec::new(),
             locked: false,
+            old_key_copies: false,
             memory_lock: MemoryLock::default(),
             keyring_locked: false,
             schedules: Scheduler::default(),
@@ -2110,6 +2223,59 @@ fn push_now(events: &mpsc::Sender<Event>, event: Event) {
     }
 }
 
+/// An attachment load or a video to open, running beside the command loop.
+type Load<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Event> + 'a>>;
+
+/// What a [`Load`] is, so its answer goes the right way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    /// An attachment load or a video to open: at most [`ATTACHMENTS_AT_ONCE`].
+    Load,
+    /// Saving a Telegram import (#81).
+    Import,
+}
+
+/// The work running beside the command loop: started through `start`, answered
+/// through `done`.
+struct Loads<'a> {
+    start: mpsc::UnboundedSender<(Beside, Load<'a>)>,
+    done: mpsc::UnboundedReceiver<(Beside, Event)>,
+    /// Attachment loads and video opens running.
+    running: usize,
+}
+
+impl<'a> Loads<'a> {
+    fn start(&mut self, kind: Beside, load: Load<'a>) {
+        if self.start.send((kind, load)).is_ok() && kind == Beside::Load {
+            self.running += 1;
+        }
+    }
+}
+
+/// Runs every load it is handed until it answers, whatever the command loop is waiting
+/// on. A load can hold the app database's only connection across a wait; if it moved
+/// only when the loop polled it, a command waiting for that connection would wait for
+/// ever (the stall of 27/12/2026).
+async fn run_loads(
+    mut started: mpsc::UnboundedReceiver<(Beside, Load<'_>)>,
+    done: mpsc::UnboundedSender<(Beside, Event)>,
+) {
+    let mut running = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            load = started.recv() => match load {
+                Some((kind, load)) => running.push(async move { (kind, load.await) }),
+                None => break,
+            },
+            Some(event) = running.next(), if !running.is_empty() => {
+                if done.send(event).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Answers commands, pushes updates and follows the backend's catch-up until shutdown.
 async fn run_commands<B: Backend, S: SecretStore>(
     backend: &B,
@@ -2121,8 +2287,33 @@ async fn run_commands<B: Backend, S: SecretStore>(
     drain: &CancellationToken,
 ) {
     // Attachment loads run beside the other commands, a few at a time: a download (400 ms
-    // in the demo, a CDN round trip on Signal) must not hold up opening a chat.
-    let mut loading = FuturesUnordered::new();
+    // in the demo, a CDN round trip on Signal) must not hold up opening a chat. They run
+    // in their own future, polled whatever the loop waits on.
+    let (start, started) = mpsc::unbounded_channel();
+    let (finished, done) = mpsc::unbounded_channel();
+    let loads = Loads {
+        start,
+        done,
+        running: 0,
+    };
+    tokio::select! {
+        () = command_loop(backend, allow, startup, commands, events, cancel, drain, loads) => {}
+        () = run_loads(started, finished) => {}
+    }
+}
+
+/// [`run_commands`]'s loop, with the loads running beside it.
+#[allow(clippy::too_many_arguments)]
+async fn command_loop<'a, B: Backend, S: SecretStore>(
+    backend: &'a B,
+    allow: &'a SendAllowList,
+    startup: &mut Startup<S>,
+    commands: &mut mpsc::Receiver<Command>,
+    events: &'a mpsc::Sender<Event>,
+    cancel: &CancellationToken,
+    drain: &CancellationToken,
+    mut loads: Loads<'a>,
+) {
     let mut waiting: VecDeque<(Command, Option<VideoSlot>)> = VecDeque::new();
     // Videos being played (#237), served from memory on loopback; started the first time
     // one opens. Dropping it at the end of the loop stops it and frees every video.
@@ -2131,7 +2322,7 @@ async fn run_commands<B: Backend, S: SecretStore>(
     let mut linking: Option<Linking<'_>> = None;
     // Saving a Telegram import runs beside the other commands as well (#81): a large
     // one takes minutes.
-    let mut importing: Option<Importing<'_>> = None;
+    let mut importing: Option<Importing> = None;
     // Recordings for voice notes: one owner-only folder, emptied now, so a
     // recording left by a crash or a failed send doesn't stay on disk. The instance lock
     // is held, so no other Lunfa is recording there.
@@ -2208,7 +2399,7 @@ async fn run_commands<B: Backend, S: SecretStore>(
             None => (SCHEDULE_TICK, false),
         };
         // `recv`, `cancelled`, `next_update` and `catch_up` are all cancellation safe
-        // (the last two by the Backend contract), and so is polling `loading` and the
+        // (the last two by the Backend contract), and so is `loads.done` and the
         // schedule's sleep. Commands come first, then updates, so the backlog is pushed
         // before `ready`.
         let command = tokio::select! {
@@ -2229,15 +2420,10 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
                 continue;
             }
-            event = poll_import(&mut importing), if importing.is_some() => {
-                importing = None;
-                if !send(events, cancel, event).await {
-                    break;
-                }
-                continue;
-            }
             event = poll_link(&mut linking), if linking.is_some() => {
-                let tried_first = linking.take().and_then(|link| link.tried_first);
+                let (tried_first, made) = linking
+                    .take()
+                    .map_or((None, None), |link| (link.tried_first, link.made));
                 let linked = match &event {
                     Event::Linked { account, .. } => Some(account.id.clone()),
                     _ => None,
@@ -2246,16 +2432,25 @@ async fn run_commands<B: Backend, S: SecretStore>(
                     break;
                 }
                 // Not again if it was tried before the link and failed: that was said once.
-                if let Some(account) = linked
-                    && tried_first.as_ref() != Some(&account)
-                {
-                    startup.open_linked(backend, &account, events, cancel).await;
+                match (linked, made) {
+                    (Some(account), _) if tried_first.as_ref() != Some(&account) => {
+                        startup.open_linked(backend, &account, events, cancel).await;
+                    }
+                    (None, Some(account)) => startup.forget_unlinked(&account).await,
+                    _ => {}
                 }
                 continue;
             }
-            Some(event) = loading.next(), if !loading.is_empty() => {
-                if let Some((next, slot)) = waiting.pop_front() {
-                    loading.push(Box::pin(beside(backend, allow, slot, next, events)));
+            Some((kind, event)) = loads.done.recv() => {
+                match kind {
+                    Beside::Import => importing = None,
+                    Beside::Load => {
+                        loads.running -= 1;
+                        if let Some((next, slot)) = waiting.pop_front() {
+                            let next = beside(backend, allow, slot, next, events);
+                            loads.start(Beside::Load, Box::pin(next));
+                        }
+                    }
                 }
                 if !send(events, cancel, event).await {
                     break;
@@ -2357,8 +2552,11 @@ async fn run_commands<B: Backend, S: SecretStore>(
             command,
             Command::LoadAttachment { .. } | Command::OpenVideo { .. }
         ) {
-            if loading.len() < ATTACHMENTS_AT_ONCE {
-                loading.push(Box::pin(beside(backend, allow, slot, command, events)));
+            if loads.running < ATTACHMENTS_AT_ONCE {
+                loads.start(
+                    Beside::Load,
+                    Box::pin(beside(backend, allow, slot, command, events)),
+                );
             } else {
                 waiting.push_back((command, slot));
             }
@@ -2426,7 +2624,10 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 account: running_account,
                 batch: running_batch,
                 stop: running_stop,
-                run: Box::pin(async move {
+            });
+            loads.start(
+                Beside::Import,
+                Box::pin(async move {
                     // Progress is rare and must not wait on a slow reader; the rows that
                     // follow must all arrive, so they are sent after, waiting.
                     let mut rows = Vec::new();
@@ -2460,7 +2661,7 @@ async fn run_commands<B: Backend, S: SecretStore>(
                     }
                     answer
                 }),
-            });
+            );
             continue;
         }
         if let Command::CancelLink { request_id, link } = command {
@@ -2473,7 +2674,10 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 Some(running) if running.request_id == link => {
                     // Dropping the future stops the link; then what it began goes.
                     let Linking {
-                        tried_first, run, ..
+                        tried_first,
+                        made,
+                        run,
+                        ..
                     } = running;
                     drop(run);
                     if let Some(account) = backend.link_abandoned().await {
@@ -2494,6 +2698,9 @@ async fn run_commands<B: Backend, S: SecretStore>(
                         not_running(format!("link {link} had already finished"))
                     } else {
                         tracing::info!("the link was cancelled");
+                        if let Some(account) = &made {
+                            startup.forget_unlinked(account).await;
+                        }
                         let stopped = Event::Error {
                             request_id: Some(link),
                             code: ErrorCode::Cancelled,
@@ -2534,18 +2741,49 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
                 continue;
             }
+            // A relink keeps the account's app database, so it needs one that opens; the
+            // backend would only say its store's key isn't read.
+            if let Some(account) = relinked
+                && let Some(broken) = startup.broken.iter().find(|b| &b.id == account)
+            {
+                let why = broken
+                    .problem
+                    .as_ref()
+                    .map(|problem| format!(" ({problem})"))
+                    .unwrap_or_default();
+                let refused = Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::NotAllowed,
+                    message: format!(
+                        "{account} can't be linked again: its database doesn't open{why}. \
+                         Link it as a new account instead"
+                    ),
+                };
+                if !send(events, cancel, refused).await {
+                    break;
+                }
+                continue;
+            }
             // A new account's database (and so its key) comes before the link, so the
             // backend's own store is encrypted from its first write (#28).
             // A relink keeps its account's database, already open: marked as tried, so
             // it isn't opened a second time once linked.
             let mut tried_first = relinked.clone();
+            let mut made = None;
             if !relink && let Some(account) = backend.link_slot().await {
+                // Only an app database this link makes may go if the link fails: one
+                // already there (history kept from an earlier link) never does.
+                let existed = startup.has_app_db(&account);
                 startup.open_linked(backend, &account, events, cancel).await;
+                if !existed && startup.has_app_db(&account) {
+                    made = Some(account.clone());
+                }
                 tried_first = Some(account);
             }
             linking = Some(Linking {
                 request_id,
                 tried_first,
+                made,
                 run: Box::pin(async move {
                     // Progress (the QR code's URL) must not wait on a slow reader, so it
                     // is queued without waiting; the queue holds EVENT_QUEUE events.
@@ -2580,6 +2818,11 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 if retried {
                     // Not raced against `cancel`: it watches it itself (see above).
                     startup.open_databases(backend, events, cancel).await;
+                    if startup.look_for_old_key_copies().await
+                        && !send(events, cancel, startup.lock_state(None)).await
+                    {
+                        break;
+                    }
                 }
                 continue;
             }
@@ -2770,26 +3013,33 @@ struct Linking<'a> {
     request_id: RequestId,
     /// The new account whose database was opened before the link (#28).
     tried_first: Option<AccountId>,
+    /// The new account whose app database this link made, to remove if it fails.
+    made: Option<AccountId>,
     run: std::pin::Pin<Box<dyn std::future::Future<Output = Event> + 'a>>,
 }
 
 /// A [`Command::CommitTelegramImport`] running beside the other commands.
-struct Importing<'a> {
+struct Importing {
     /// Whose import.
     account: AccountId,
     /// Which one.
     batch: String,
     /// [`Command::CancelTelegramImport`] trips it; the commit stops and undoes itself.
     stop: CancellationToken,
-    run: std::pin::Pin<Box<dyn std::future::Future<Output = Event> + 'a>>,
 }
 
-/// The running import's answer; pending while there is none.
-async fn poll_import(importing: &mut Option<Importing<'_>>) -> Event {
-    match importing {
-        Some(import) => import.run.as_mut().await,
-        None => std::future::pending().await,
-    }
+/// The files opening a new account's app database makes in its slot, and nothing else:
+/// what [`Startup::forget_unlinked`] may remove.
+fn unlinked_files() -> [String; 6] {
+    let db = crate::db::APP_DB_FILE;
+    [
+        db.to_owned(),
+        format!("{db}-wal"),
+        format!("{db}-shm"),
+        format!("{db}-journal"),
+        crate::storage::ACCOUNT_LOCK.to_owned(),
+        crate::passphrase::WRAPPED_KEY_FILE.to_owned(),
+    ]
 }
 
 /// The running link's answer; pending while there is none.
@@ -3258,6 +3508,87 @@ async fn beside<B: Backend>(
 }
 
 impl<S: SecretStore> Startup<S> {
+    /// Whether `account`'s app database file exists. Always `false` without a plan.
+    fn has_app_db(&self, account: &AccountId) -> bool {
+        self.plan.as_ref().is_some_and(|plan| {
+            crate::storage::account_dir(&plan.server_dir, account)
+                .join(crate::db::APP_DB_FILE)
+                .exists()
+        })
+    }
+
+    /// Removes what [`Self::open_linked`] made for a new account before its link, once
+    /// that link failed or was cancelled: the app database, its key and the slot's
+    /// directory. Without this a failed link left a slot that looked like an account
+    /// (#298). Only called when this link made that database (`Linking::made`): one
+    /// that was there before, with whatever history it holds, is never removed. And
+    /// nothing goes unless the directory holds only what opening the app database
+    /// makes: a slot with a backend store, or anything else, is kept.
+    async fn forget_unlinked(&mut self, account: &AccountId) {
+        let Some(plan) = &self.plan else {
+            return;
+        };
+        let dir = crate::storage::account_dir(&plan.server_dir, account);
+        let ours = unlinked_files();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => {
+                tracing::warn!(%account, error = %err, "could not read a failed link's slot: kept");
+                return;
+            }
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                tracing::warn!(%account, "could not read a failed link's slot: kept");
+                return;
+            };
+            let name = entry.file_name();
+            if !ours.iter().any(|ours| name == std::ffi::OsStr::new(ours)) {
+                tracing::info!(%account, "a failed link's slot holds more than its app database: kept");
+                return;
+            }
+            found.push(entry.path());
+        }
+        if let Some(at) = self.databases.iter().position(|(open, _)| open == account) {
+            let (_, db) = self.databases.remove(at);
+            db.close().await;
+        }
+        // A key wrapped by the passphrase lives in the directory and goes with it.
+        if !found
+            .iter()
+            .any(|path| path.ends_with(crate::passphrase::WRAPPED_KEY_FILE))
+        {
+            // This folder's own entry only (#306): never an old-style shared one, which
+            // another data folder may use. No scope yet means no key was made here.
+            let scope = crate::secrets::KeyringScope::read(&plan.server_dir)
+                .ok()
+                .flatten();
+            let name =
+                scope.map(|scope| crate::secrets::SecretName::app_db(plan.server, &scope, account));
+            if let Some(name) = name
+                && let Err(err) = plan.store.delete(&name).await
+            {
+                // Harmless: the next link to this slot uses the key again.
+                tracing::warn!(%account, error = %err, "could not remove a failed link's key");
+            }
+        }
+        for path in &found {
+            if let Err(err) = std::fs::remove_file(path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%account, error = %err, "could not remove a failed link's file");
+            }
+        }
+        match std::fs::remove_dir(&dir) {
+            Ok(()) => tracing::info!(%account, "removed the app database a failed link made"),
+            Err(err) => {
+                tracing::warn!(%account, error = %err, "could not remove a failed link's slot")
+            }
+        }
+    }
+
     /// Opens a new account's app database and hands it and its store key to the backend:
     /// before the link when the backend names the slot ([`Backend::link_slot`]), so its
     /// store is encrypted from the start, and again right after (a no-op then), so
@@ -3369,7 +3700,8 @@ fn only_this_account(err: &OpenError) -> bool {
     match err {
         OpenError::Key(KeyError::Missing(_) | KeyError::NotAKey(_))
         | OpenError::Db(_)
-        | OpenError::Storage(_) => true,
+        | OpenError::Storage(_)
+        | OpenError::CopyKeyGone => true,
         OpenError::Passphrase(err) => !matches!(
             err,
             PassphraseError::WrongPassphrase
@@ -3392,6 +3724,10 @@ fn problem(err: &OpenError) -> String {
         OpenError::Key(KeyError::NotAKey(_)) => "its key in the keyring is damaged",
         OpenError::Db(_) => "its database didn't open with its key",
         OpenError::Storage(_) => "its folder couldn't be read",
+        OpenError::CopyKeyGone => {
+            "this folder is a copy, and the original's key no longer opens it (the original \
+             turned the app lock on or linked again)"
+        }
         OpenError::Passphrase(_) => "its passphrase-protected key file is damaged",
         OpenError::Key(_)
         | OpenError::NeedsPassphrase
@@ -3437,12 +3773,25 @@ impl<S: SecretStore> Startup<S> {
         self.lock_enabled() && self.locked
     }
 
+    /// Looks, with the passphrase startup was given, for older keyring entries that
+    /// still hold a key while the lock is on. Returns whether that changed.
+    async fn look_for_old_key_copies(&mut self) -> bool {
+        let found = match (self.lock_accounts(), &self.passphrase) {
+            (Some(accounts), Some(passphrase)) => accounts.has_old_key_copies(passphrase).await,
+            _ => false,
+        };
+        let changed = found != self.old_key_copies;
+        self.old_key_copies = found;
+        changed
+    }
+
     fn lock_state(&self, request_id: Option<RequestId>) -> Event {
         let enabled = self.lock_enabled();
         Event::AppLock {
             request_id,
             enabled,
             locked: enabled && self.locked,
+            old_key_copies: enabled && self.old_key_copies,
         }
     }
 
@@ -3484,12 +3833,26 @@ impl<S: SecretStore> Startup<S> {
                 };
                 checked.map(|()| self.locked = false)
             }
-            Command::EnableAppLock { passphrase, .. } => {
+            Command::EnableAppLock {
+                passphrase,
+                remove_old_key_copies,
+                ..
+            } => {
                 let enabled = match self.lock_accounts() {
-                    Some(accounts) => accounts.enable(&passphrase).await,
+                    Some(accounts) => accounts.enable(&passphrase, remove_old_key_copies).await,
                     None => self.memory_lock.enable(&passphrase),
                 };
-                if matches!(enabled, Ok(()) | Err(LockError::LeftInKeyring(..))) {
+                self.old_key_copies = matches!(
+                    enabled,
+                    Err(LockError::OldKeyCopies(..) | LockError::OriginalHoldsKey(..))
+                );
+                if matches!(
+                    enabled,
+                    Ok(())
+                        | Err(LockError::LeftInKeyring(..)
+                            | LockError::OldKeyCopies(..)
+                            | LockError::OriginalHoldsKey(..))
+                ) {
                     self.passphrase = Some(passphrase);
                 }
                 enabled
@@ -3536,7 +3899,11 @@ impl<S: SecretStore> Startup<S> {
                         ErrorCode::InvalidCommand
                     }
                     LockError::Keyring(_) | LockError::LeftInKeyring(..) => ErrorCode::Keyring,
-                    LockError::Passphrase(_) | LockError::Partly(_) => ErrorCode::Backend,
+                    LockError::OldKeyCopies(_) => ErrorCode::OldKeyCopies,
+                    LockError::OriginalHoldsKey(_) => ErrorCode::Keyring,
+                    LockError::Passphrase(_) | LockError::Partly(_) | LockError::Storage(_) => {
+                        ErrorCode::Backend
+                    }
                 };
                 error(code, err.to_string())
             }

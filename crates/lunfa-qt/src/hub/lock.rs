@@ -83,6 +83,43 @@ pub(super) fn disable_app_lock(hub: &mut UiHub, passphrase: String) {
     hub.change_lock(LockChange::Disable(Passphrase::new(passphrase)));
 }
 
+/// "Remove the old copy", with the passphrase typed again: the enable goes again, with the
+/// removal. The lock is already on, so the passphrase must open it.
+pub(super) fn remove_old_key_copies(hub: &mut UiHub, passphrase: String) {
+    if !hub.lock_old_copies {
+        return;
+    }
+    if passphrase.is_empty() {
+        hub.lock
+            .refuse(String::from("Type your passphrase to remove the old copy."));
+        hub.sync_lock();
+        return;
+    }
+    if !hub.lock.changing() {
+        return;
+    }
+    hub.lock_old_copies = false;
+    hub.lock_changed();
+    hub.sync_lock();
+    let request_id = hub.request_id();
+    hub.pending.insert(request_id, Pending::LockSetting(true));
+    hub.send_lock(
+        request_id,
+        LockChange::Enable(Passphrase::new(passphrase)),
+        true,
+    );
+}
+
+/// "Not now": the question goes; nothing is sent.
+pub(super) fn dismiss_old_key_copies(hub: &mut UiHub) {
+    if hub.lock_old_copies {
+        hub.lock_old_copies = false;
+        hub.lock.refuse(String::new());
+        hub.lock_changed();
+        hub.sync_lock();
+    }
+}
+
 pub(super) fn clear_lock_problem(hub: &mut UiHub) {
     hub.lock.refuse(String::new());
     hub.sync_lock();
@@ -130,8 +167,10 @@ impl UiHub {
         }
         self.sync_lock();
         let request_id = self.request_id();
-        self.pending.insert(request_id, Pending::LockSetting);
-        self.send_lock(request_id, change);
+        let enabling = matches!(change, LockChange::Enable(_));
+        self.pending
+            .insert(request_id, Pending::LockSetting(enabling));
+        self.send_lock(request_id, change, false);
     }
 
     /// The window was just covered: let go of what it showed that's private.
@@ -187,12 +226,20 @@ impl UiHub {
         request_id: Option<RequestId>,
         enabled: bool,
         locked: bool,
+        old_key_copies: bool,
     ) {
         let pending = request_id.and_then(|id| self.pending.remove(&id));
         let was_covered = self.lock.covered();
         match pending {
-            Some(Pending::LockSetting) => self.lock.changed(enabled, locked),
+            Some(Pending::LockSetting(_)) => self.lock.changed(enabled, locked),
             _ => self.lock.reported(enabled, locked),
+        }
+        // The core says whether an old keyring copy is left (it checks again at startup);
+        // with the lock off there's nothing left to complete.
+        let ask = enabled && old_key_copies;
+        if self.lock_old_copies != ask {
+            self.lock_old_copies = ask;
+            self.lock_changed();
         }
         match (was_covered, self.lock.covered()) {
             (false, true) => self.covered(),
@@ -246,11 +293,23 @@ impl UiHub {
         }
     }
 
-    fn send_lock(&mut self, request_id: RequestId, change: LockChange) {
+    /// The lock went on, but an old keyring copy of a key is still there: the settings ask
+    /// whether to remove it. The passphrase isn't kept: removing asks for it again.
+    pub(super) fn old_key_copies_found(&mut self) {
+        tracing::info!("app lock on, with old keyring copies left");
+        let locked = self.lock.covered();
+        self.lock.changed(true, locked);
+        self.lock_old_copies = true;
+        self.lock_changed();
+        self.sync_lock();
+    }
+
+    fn send_lock(&mut self, request_id: RequestId, change: LockChange, remove_old: bool) {
         self.submit(match change {
             LockChange::Enable(passphrase) => Command::EnableAppLock {
                 request_id,
                 passphrase,
+                remove_old_key_copies: remove_old,
             },
             LockChange::Change { old, new } => Command::ChangeAppLock {
                 request_id,

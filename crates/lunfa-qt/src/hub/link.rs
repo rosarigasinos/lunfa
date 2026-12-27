@@ -7,6 +7,16 @@ use lunfa_core::{AccountSummary, DEVICE_NAME_MAX_CHARS, LINK_TIMEOUT_DEFAULT_SEC
 use super::*;
 use crate::linking::{DEFAULT_DEVICE_NAME, Phase, countdown};
 
+/// Settings' real-account switch: the core keeps it (release builds on production).
+pub(super) fn set_production_link(hub: &mut UiHub, on: bool) {
+    if !hub.production_link_shown {
+        return;
+    }
+    let request_id = hub.request_id();
+    hub.pending.insert(request_id, Pending::ProductionLink);
+    hub.submit(Command::SetProductionLink { request_id, on });
+}
+
 pub(super) fn prepare_link(hub: &mut UiHub, again: bool) -> bool {
     if hub.link.phase() != Phase::Idle {
         // A link runs: the dialog shows it, whichever it is.
@@ -112,8 +122,11 @@ impl UiHub {
     }
 
     /// The core sent the QR code's URL for our link.
-    pub(super) fn link_url(&mut self, for_request: RequestId, url: &str) {
-        if matches!(self.pending.get(&for_request), Some(Pending::Link)) && self.link.show(url) {
+    pub(super) fn link_url(&mut self, for_request: RequestId, url: &str, code_secs: u32) {
+        let now = self.clock.now_ms();
+        if matches!(self.pending.get(&for_request), Some(Pending::Link))
+            && self.link.show(url, now, code_secs)
+        {
             self.sync_link();
         }
     }
@@ -149,7 +162,18 @@ impl UiHub {
     /// Our link failed: the dialog says why, with Try again.
     pub(super) fn link_failed(&mut self, code: ErrorCode, message: &str) {
         tracing::info!(?code, "linking failed");
-        self.link.failed(code, message);
+        if code == ErrorCode::NotAllowed
+            && message == lunfa_core::PRODUCTION_LINK_OFF
+            && self.production_link_shown
+        {
+            // The switch exists but is off: point at it.
+            self.link.fail(String::from(
+                "Linking a real Signal account is off. Turn it on in Settings › Real Signal \
+                 account, once Lunfa has passed its test on staging.",
+            ));
+        } else {
+            self.link.failed(code, message);
+        }
         self.sync_link();
     }
 }

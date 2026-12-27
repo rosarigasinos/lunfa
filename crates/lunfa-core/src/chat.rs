@@ -409,6 +409,10 @@ pub enum MessageKind {
     /// `extras.expire_timer_s` is the new timer (absent: turned off) and `from_me` says
     /// who; `text` is a plain wording to fall back on. It has no timer of its own.
     TimerChange,
+    /// A contact's safety number changed (their identity key: a new phone, a reinstall,
+    /// or someone else), drawn as a centred line. `text` says whose ("Your safety number
+    /// with Ana changed"); `sender_name` is that contact. Never unread, no timer.
+    SafetyNumberChange,
 }
 
 impl MessageKind {
@@ -423,7 +427,10 @@ impl MessageKind {
     /// missed call from an answered one yet.
     #[must_use]
     pub fn counts_as_unread(&self) -> bool {
-        !matches!(self, Self::GroupUpdate | Self::Call | Self::TimerChange)
+        !matches!(
+            self,
+            Self::GroupUpdate | Self::Call | Self::TimerChange | Self::SafetyNumberChange
+        )
     }
 }
 
@@ -514,6 +521,42 @@ pub struct Mention {
     /// [`OutgoingMention::recipient`] takes. Absent when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipient: Option<ChatId>,
+}
+
+/// A chat a forward went to ([`crate::Event::Forwarded`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardSent {
+    /// The chat.
+    pub chat: ChatId,
+    /// The new message there.
+    pub message: MessageId,
+    /// The comment sent after it, if one was asked and it went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<MessageId>,
+}
+
+/// A chat a forward didn't go to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardFailed {
+    /// The chat.
+    pub chat: ChatId,
+    /// Why, for code to match on.
+    pub code: crate::api::ErrorCode,
+    /// Why, for people.
+    pub message: String,
+}
+
+/// Someone we can start a one-to-one chat with, as `list_contacts` gives them: the
+/// contacts the phone synced, by name. Never a phone number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Contact {
+    /// Their one-to-one chat's id, whether it exists yet or not: what
+    /// `open_direct_chat` takes.
+    pub recipient: ChatId,
+    /// Their name as the UI shows it.
+    pub name: String,
+    /// Whether that chat is in the chat list already.
+    pub has_chat: bool,
 }
 
 /// A member of a group, as `list_group_members` gives them (#255): to pick whom to

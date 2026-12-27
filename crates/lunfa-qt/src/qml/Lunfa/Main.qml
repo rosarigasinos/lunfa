@@ -167,6 +167,7 @@ ApplicationWindow {
                 searchAccount: window.hub.searchAccount
                 onSearchAccountPicked: (account) => window.hub.setSearchAccount(account)
                 onSettingsRequested: settingsScreen.open()
+                onNewChatRequested: newChatDialog.begin()
                 onTelegramImportRequested: window.openTelegramImport()
                 onBackupImportRequested: window.openBackupImport()
                 onBackupMakeRequested: window.openBackupMake()
@@ -511,6 +512,17 @@ ApplicationWindow {
                 onLinkRequested: window.beginLink(false)
             }
 
+            NewChatDialog {
+                id: newChatDialog
+                phase: window.hub.newChatState
+                contacts: JSON.parse(window.hub.newChatContacts)
+                problem: window.hub.newChatProblem
+                onOpenRequested: window.hub.openNewChat()
+                onFilterEdited: (query) => window.hub.filterNewChat(query)
+                onStartRequested: (recipient) => window.hub.startChat(recipient)
+                onCloseRequested: window.hub.closeNewChat()
+            }
+
             LinkDialog {
                 id: linkDialog
                 phase: window.hub.linkState
@@ -599,6 +611,11 @@ ApplicationWindow {
         enabled: window.unlocked && window.hub.currentChatId.length > 0
         sequences: window.keysFor("reply_newer")
         onActivated: conversation.stepReply(false)
+    }
+    Shortcut {
+        enabled: window.unlocked && window.hub.currentAccount.length > 0
+        sequences: window.keysFor("new_chat")
+        onActivated: newChatDialog.begin()
     }
     Shortcut {
         enabled: window.unlocked
@@ -846,6 +863,10 @@ ApplicationWindow {
     }
 
     // Import from Telegram (#87): the staged import, or the folder step.
+    function openNewChat() {
+        newChatDialog.begin()
+    }
+
     function openTelegramImport() {
         window.hub.openTelegram()
         telegramDialog.open()

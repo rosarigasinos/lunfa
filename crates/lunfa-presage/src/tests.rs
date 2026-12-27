@@ -391,8 +391,7 @@ fn production_linking_is_refused_before_touching_the_network_or_disk() {
     let err = block_on(b.link_device("Lunfa", true, &mut |url| urls.push(url))).unwrap_err();
     assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
     assert!(
-        err.message
-            .contains("linking to production is not allowed yet"),
+        err.message.contains("linking a real Signal account is off"),
         "{err}"
     );
     assert!(urls.is_empty());
@@ -408,8 +407,7 @@ fn production_linking_with_history_is_refused_and_reports_nothing() {
     let mut urls = Vec::new();
     let err = block_on(b.link_device("Lunfa", true, &mut |url| urls.push(url))).unwrap_err();
     assert!(
-        err.message
-            .contains("linking to production is not allowed yet"),
+        err.message.contains("linking a real Signal account is off"),
         "{err}"
     );
     assert!(urls.is_empty());
@@ -659,6 +657,182 @@ fn a_stale_linking_marker_never_hides_an_account() {
 }
 
 #[test]
+fn diagnose_names_an_unfinished_link_without_checking_its_store() {
+    use lunfa_core::Backend as _;
+    let (_root, b) = backend(Server::Staging);
+    let (done, half) = (slot(1).unwrap(), slot(2).unwrap());
+    block_on(async {
+        let store = fake_link(&b, &done).await;
+        presage::store::Store::close(&store).await.unwrap();
+    });
+    // A link stopped after its store was made: marker and store, no account.
+    let path = b.store_path(&half);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"half made").unwrap();
+    std::fs::write(path.with_file_name("linking"), b"").unwrap();
+    assert_eq!(b.unfinished_links(), vec![half.clone()]);
+    // A slot with an app database but no store had an account (the keyring may have
+    // been switched under it): not an unfinished link, so its key is still checked.
+    let kept = slot(3).unwrap();
+    let dir = lunfa_core::storage::account_dir(&b.server_dir, &kept);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(lunfa_core::db::APP_DB_FILE), b"data").unwrap();
+    assert_eq!(b.unfinished_links(), vec![half.clone()]);
+    let lines: Vec<String> = b.diagnose().iter().map(ToString::to_string).collect();
+    assert!(
+        lines.iter().any(|l| l.contains("account acc-1 store")),
+        "{lines:#?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("account acc-2 store")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("account acc-2") && l.contains("never finished")),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn a_contact_without_a_chat_gets_an_accepted_empty_one() {
+    use lunfa_core::db::{APP_DB_FILE, DbKey};
+    use presage::libsignal_service::prelude::Uuid;
+    use presage::model::contacts::Contact;
+    use presage::store::ContentsStore as _;
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        let account = slot(1).unwrap();
+        let mut store = fake_link(&b, &account).await;
+        use presage::libsignal_service::prelude::phonenumber;
+        let valentina = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0042);
+        let requester = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0044);
+        let number = || Some(phonenumber::parse(None, "+15555550142").unwrap());
+        for (uuid, name, phone) in [
+            (valentina, "Valentina", number()),
+            // No usable name: left out, never shown as a number.
+            (Uuid::from_u128(0x43), "+31 6 1234 5678", number()),
+            // Ourselves: left out.
+            (
+                Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0001),
+                "Me",
+                number(),
+            ),
+            // Saved by presage when they wrote, with a name they chose: not the phone's.
+            (Uuid::from_u128(0x45), "Mom", None),
+            // Known to the phone, but their chat is a message request.
+            (requester, "Rita", number()),
+        ] {
+            store
+                .save_contact(&Contact {
+                    uuid,
+                    phone_number: phone,
+                    name: name.to_owned(),
+                    verified: presage::proto::Verified::default(),
+                    profile_key: Vec::new(),
+                    expire_timer: 0,
+                    expire_timer_version: 1,
+                    inbox_position: 0,
+                    avatar: None,
+                })
+                .await
+                .unwrap();
+        }
+        presage::store::Store::close(&store).await.unwrap();
+        let dir = lunfa_core::storage::account_dir(&b.server_dir, &account);
+        let db = AppDb::open(&dir.join(APP_DB_FILE), &DbKey::from_bytes([6; 32]))
+            .await
+            .unwrap();
+        // Rita wrote first and nobody accepted: a message request.
+        let rita = ChatId::try_from(format!("aci:{requester}")).unwrap();
+        db.save_chat(&lunfa_core::db::NewChat {
+            id: rita.clone(),
+            kind: lunfa_core::ChatKind::Direct,
+            title: "Rita".into(),
+        })
+        .await
+        .unwrap();
+        db.save_message(&lunfa_core::db::NewMessage {
+            id: MessageId::try_from(format!("7:aci:{requester}")).unwrap(),
+            chat: rita.clone(),
+            author: lunfa_core::db::RecipientId::try_from(format!("aci:{requester}").as_str())
+                .unwrap(),
+            from_me: false,
+            sent_at_ms: 7,
+            received_at_ms: 7,
+            body: Some("hola".into()),
+            status: None,
+            attachments: Vec::new(),
+            extras: lunfa_core::db::NewExtras::default(),
+        })
+        .await
+        .unwrap();
+        b.attach_app_db(&account, db.clone());
+        std::fs::write(dir.join(BACKFILL_MARKER), b"").unwrap();
+        assert!(db.chat(&rita).await.unwrap().unwrap().request);
+
+        let contacts = Box::pin(b.contacts(&account)).await.unwrap();
+        assert_eq!(contacts.len(), 1, "{contacts:?}");
+        assert_eq!(contacts[0].name, "Valentina");
+        assert!(!contacts[0].has_chat);
+        let recipient = contacts[0].recipient.clone();
+
+        let row = Box::pin(b.open_direct_chat(&account, &recipient))
+            .await
+            .unwrap();
+        assert_eq!(row.id, recipient);
+        assert_eq!(row.title, "Valentina");
+        assert!(!row.request, "a chat we start is accepted");
+        assert!(row.last_activity_ms > 0, "comes first in the list");
+        let contacts = Box::pin(b.contacts(&account)).await.unwrap();
+        assert!(contacts[0].has_chat);
+        // Again: the same row, nothing new.
+        let again = Box::pin(b.open_direct_chat(&account, &recipient))
+            .await
+            .unwrap();
+        assert_eq!(again.id, row.id);
+
+        // Opening a request chat by hand doesn't answer it: only its Accept does,
+        // which tells the phone.
+        let opened = Box::pin(b.open_direct_chat(&account, &rita)).await.unwrap();
+        assert!(opened.request, "still a request");
+        assert!(!db.consent(&rita).await.unwrap().accepted);
+
+        let stranger = ChatId::try_from("aci:00000000-0000-4000-8000-000000000099").unwrap();
+        let err = Box::pin(b.open_direct_chat(&account, &stranger))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound);
+        let group = ChatId::try_from("note-to-self").unwrap();
+        let err = Box::pin(b.open_direct_chat(&account, &group))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
+        b.close().await;
+        db.close().await;
+    });
+}
+
+#[test]
+fn a_debug_build_has_no_production_switch_and_never_links_production() {
+    let (_root, b) = backend(Server::Production);
+    // Test and agent runs are debug builds: they stay on staging whatever is on disk.
+    std::fs::write(
+        b.server_dir.join(crate::accounts::PRODUCTION_LINK_FILE),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(lunfa_core::Backend::production_link(&b), None);
+    let err = block_on(lunfa_core::Backend::set_production_link(&b, true)).unwrap_err();
+    assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
+    let err = block_on(b.link_device("Lunfa", false, &mut |_| panic!("no code"))).unwrap_err();
+    assert_eq!(err.message, lunfa_core::PRODUCTION_LINK_OFF);
+    let (_root, staging) = backend(Server::Staging);
+    assert_eq!(lunfa_core::Backend::production_link(&staging), None);
+}
+
+#[test]
 fn a_relink_stopped_before_the_phone_linked_removes_only_its_own_store() {
     let (_root, b) = backend(Server::Staging);
     let account = slot(1).unwrap();
@@ -755,4 +929,150 @@ fn a_relink_store_left_with_its_wal_is_not_moved() {
     });
     assert_eq!(block_on(b.link_abandoned()), None);
     assert_eq!(std::fs::read(&path).unwrap(), b"the unlinked account");
+}
+
+#[test]
+fn a_changed_safety_number_holds_sends_and_both_sides_see_the_same_number() {
+    use lunfa_core::MessageKind;
+    use lunfa_core::db::{APP_DB_FILE, DbKey};
+    use lunfa_core::safety::Verified;
+    use presage::libsignal_service::protocol::{
+        Aci, DeviceId, Direction, IdentityKeyPair, IdentityKeyStore as _, ProtocolAddress,
+    };
+    use presage::store::Store as _;
+
+    use crate::identity::{Trust, number};
+
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        // Account A (ours, linked) and Bea, a second account whose keys we see.
+        let account = slot(1).unwrap();
+        let mut store = fake_link(&b, &account).await;
+        let dir = lunfa_core::storage::account_dir(&b.server_dir, &account);
+        let db = AppDb::open(&dir.join(APP_DB_FILE), &DbKey::from_bytes([3; 32]))
+            .await
+            .unwrap();
+        let me = Aci::from_uuid_bytes([0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 1]);
+        let bea = Aci::from_uuid_bytes([7; 16]);
+        store
+            .save_contact(&presage::model::contacts::Contact {
+                uuid: bea.into(),
+                phone_number: None,
+                name: "Bea".into(),
+                verified: Default::default(),
+                profile_key: Vec::new(),
+                expire_timer: 0,
+                expire_timer_version: 2,
+                inbox_position: 0,
+                avatar: None,
+            })
+            .await
+            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let trust = Trust {
+            account: &account,
+            store: &store,
+            db: db.clone(),
+            me,
+            updates: &tx,
+        };
+        let address = ProtocolAddress::new(
+            ServiceId::from(bea).service_id_string(),
+            DeviceId::new(1).unwrap(),
+        );
+        let mut protocol = store.aci_protocol_store();
+        let keys: Vec<IdentityKeyPair> = (0..4)
+            .map(|_| IdentityKeyPair::generate(&mut rand::rng()))
+            .collect();
+        let notice = |rx: &mut tokio::sync::mpsc::Receiver<lunfa_core::Update>| {
+            let mut found = 0;
+            while let Ok(update) = rx.try_recv() {
+                if let lunfa_core::Update::MessageAdded { message, .. } = update {
+                    assert_eq!(message.extras.kind, MessageKind::SafetyNumberChange);
+                    assert_eq!(message.text, "Your safety number with Bea changed");
+                    found += 1;
+                }
+            }
+            found
+        };
+
+        // No key yet: nothing to hold. The first key is taken silently.
+        trust.check([bea]).await.unwrap();
+        protocol
+            .save_identity(&address, keys[0].identity_key())
+            .await
+            .unwrap();
+        trust.check([bea]).await.unwrap();
+        assert_eq!(notice(&mut rx), 0);
+
+        // Bea reinstalls: presage takes her new key as it decrypts her next message.
+        assert!(
+            protocol
+                .is_trusted_identity(&address, keys[1].identity_key(), Direction::Receiving)
+                .await
+                .unwrap()
+        );
+        protocol
+            .save_identity(&address, keys[1].identity_key())
+            .await
+            .unwrap();
+        let err = trust.check([bea]).await.unwrap_err();
+        assert_eq!(err.kind, lunfa_core::BackendErrorKind::UntrustedIdentity);
+        assert!(err.message.contains("Bea"), "{}", err.message);
+        assert_eq!(notice(&mut rx), 1, "the notice is pushed once");
+        let chat = convert::Chat::Direct(bea.into()).id().unwrap();
+        let page = db.messages(&chat, None, 10).await.unwrap();
+        assert!(
+            page.messages
+                .iter()
+                .any(|m| m.extras.kind == MessageKind::SafetyNumberChange),
+            "and kept in her chat"
+        );
+        assert!(db.accept_identity(&chat).await.unwrap().is_some());
+        trust.check([bea]).await.unwrap();
+
+        // Her key changes during a send (libsignal-service fetched it on a 409/410): the
+        // store refuses it for sending, so nothing is encrypted to it, and keeps it.
+        // The check after the send adds the notice, and the next send is held.
+        assert!(
+            !protocol
+                .is_trusted_identity(&address, keys[2].identity_key(), Direction::Sending)
+                .await
+                .unwrap(),
+            "the send stops before it is encrypted"
+        );
+        assert_eq!(
+            protocol.get_identity(&address).await.unwrap().as_ref(),
+            Some(keys[2].identity_key())
+        );
+        trust.recheck([bea]).await;
+        assert_eq!(notice(&mut rx), 1);
+        assert!(trust.check([bea]).await.is_err());
+        db.accept_identity(&chat).await.unwrap();
+
+        // Verified on the phone: a change holds sends until accepted, however late.
+        trust.observe(bea, 1, Some(true)).await.unwrap();
+        protocol
+            .save_identity(&address, keys[3].identity_key())
+            .await
+            .unwrap();
+        let held = trust.observe(bea, 2, None).await.unwrap();
+        assert_eq!(held.verified, Verified::Unverified);
+        assert!(held.sending(u64::MAX).is_err());
+        assert_eq!(notice(&mut rx), 1);
+
+        // Both sides work out the same 60 digits; a new key changes them.
+        let ours = IdentityKeyPair::generate(&mut rand::rng());
+        let (mine, qr) = number(me, ours.identity_key(), bea, keys[3].identity_key()).unwrap();
+        let (hers, _) = number(bea, keys[3].identity_key(), me, ours.identity_key()).unwrap();
+        assert_eq!(mine.len(), 60);
+        assert!(mine.bytes().all(|b| b.is_ascii_digit()));
+        assert_eq!(mine, hers);
+        assert!(!qr.is_empty());
+        let (old, _) = number(me, ours.identity_key(), bea, keys[2].identity_key()).unwrap();
+        assert_ne!(mine, old);
+        drop(protocol);
+        db.close().await;
+        presage::store::Store::close(&store).await.unwrap();
+    });
 }

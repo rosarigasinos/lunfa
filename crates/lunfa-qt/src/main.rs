@@ -98,6 +98,10 @@ struct Args {
     /// unless the bar counts it (`cargo smoke`, #42).
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_find: bool,
+    /// With --screenshot: open the new-chat dialog, filter it to "val", and fail unless
+    /// Valentina (no chat yet) is the one left (`cargo smoke`).
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_new_chat: bool,
     /// With --screenshot: open the composer's emoji picker with one recent emoji, and
     /// fail unless it shows (`cargo smoke`).
     #[arg(long, requires = "screenshot", hide = true)]
@@ -114,6 +118,10 @@ struct Args {
     /// (`cargo smoke`). Changes nothing.
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_settings: bool,
+    /// With --screenshot: open the settings screen at the real-account switch, and fail
+    /// unless it shows (`cargo smoke`). Changes nothing.
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_real_account: bool,
     /// With --screenshot and --open-chat: scroll up, switch chats and back, and fail
     /// unless the chat opens where it was left (`cargo smoke`, #41).
     #[arg(long, requires_all = ["screenshot", "open_chat"], hide = true)]
@@ -186,6 +194,10 @@ struct Args {
     /// for a few people (#85).
     #[arg(long, hide = true)]
     demo_receipts_off: bool,
+    /// With the demo backend: Ana, verified, has a new safety number from the start, so
+    /// her chat shows the notice and sends to her (and the group) are held.
+    #[arg(long, hide = true)]
+    demo_changed_safety_number: bool,
 }
 
 /// The history import states `--preview-history` can show. Made up, like the demo's.
@@ -327,6 +339,7 @@ fn main() -> ExitCode {
 /// whatever `LUNFA_LOG` says: some log message text below that
 /// ([`lunfa_core::logging`]). Same as `lunfa-cli`'s `init_logging`.
 fn init_logging() {
+    lunfa_core::logging::redact_panics();
     use tracing_subscriber::Layer as _;
     use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;
@@ -340,7 +353,7 @@ fn init_logging() {
         ))
         .with(
             tracing_subscriber::fmt::layer()
-                .with_writer(std::io::stderr)
+                .with_writer(lunfa_core::logging::redacting_stderr)
                 .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
                 .with_filter(filter),
         )
@@ -419,7 +432,13 @@ fn run(args: &Args) -> Result<ExitCode> {
         BackendChoice::Demo if args.demo_receipts_off => {
             Core::spawn(|| FakeBackend::demo().with_read_receipts_off())
         }
+        BackendChoice::Demo if args.demo_changed_safety_number => {
+            Core::spawn(FakeBackend::demo_changed_safety_number)
+        }
         BackendChoice::Demo => Core::spawn(FakeBackend::demo),
+        BackendChoice::Presage if args.demo_changed_safety_number => {
+            anyhow::bail!("--demo-changed-safety-number needs the demo backend (--backend demo)")
+        }
         BackendChoice::Presage if args.demo_receipts_off => {
             anyhow::bail!("--demo-receipts-off needs the demo backend (--backend demo)")
         }
@@ -592,6 +611,7 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
     text(&args.screenshot_search, "search")
         .or_else(|| flag(args.screenshot_scroll_check, "scroll-check"))
         .or_else(|| flag(args.screenshot_settings, "settings"))
+        .or_else(|| flag(args.screenshot_real_account, "real-account"))
         .or_else(|| flag(args.screenshot_edit_jump, "edit-jump"))
         .or_else(|| flag(args.screenshot_compose, "compose"))
         .or_else(|| flag(args.screenshot_shortcuts, "shortcuts"))
@@ -600,6 +620,7 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
         .or_else(|| text(&args.screenshot_video, "video"))
         .or_else(|| flag(args.screenshot_telegram, "telegram"))
         .or_else(|| flag(args.screenshot_find, "find"))
+        .or_else(|| flag(args.screenshot_new_chat, "new-chat"))
         .or_else(|| flag(args.screenshot_emoji, "emoji"))
         .or_else(|| flag(args.screenshot_backup, "backup"))
         .or_else(|| flag(args.screenshot_backup_make, "backup-make"))
@@ -715,11 +736,13 @@ mod tests {
         assert_eq!(mode(&["--screenshot-search", "mar"]), m("search", "mar"));
         assert_eq!(mode(&["--screenshot-scroll-check"]), m("scroll-check", ""));
         assert_eq!(mode(&["--screenshot-settings"]), m("settings", ""));
+        assert_eq!(mode(&["--screenshot-real-account"]), m("real-account", ""));
         assert_eq!(mode(&["--screenshot-edit-jump"]), m("edit-jump", ""));
         assert_eq!(mode(&["--screenshot-compose"]), m("compose", ""));
         assert_eq!(mode(&["--screenshot-shortcuts"]), m("shortcuts", ""));
         assert_eq!(mode(&["--screenshot-telegram"]), m("telegram", ""));
         assert_eq!(mode(&["--screenshot-find"]), m("find", ""));
+        assert_eq!(mode(&["--screenshot-new-chat"]), m("new-chat", ""));
         assert_eq!(mode(&["--screenshot-emoji"]), m("emoji", ""));
         assert_eq!(mode(&["--screenshot-backup"]), m("backup", ""));
         assert_eq!(mode(&["--screenshot-backup-make"]), m("backup-make", ""));

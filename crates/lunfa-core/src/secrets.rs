@@ -36,15 +36,24 @@ pub const QUICK: Duration = Duration::from_secs(5);
 /// The limit for a keyring call that may show an unlock prompt.
 pub const PROMPT: Duration = Duration::from_secs(60);
 
-/// The name of one secret in the keyring, such as `staging/acc-1/app-db`. Never holds a
-/// phone number: account ids are Lunfa's own.
+/// The name of one secret in the keyring, such as `staging/3f9c…/acc-1/app-db`. Never
+/// holds a phone number: account ids are Lunfa's own.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SecretName(String);
 
 impl SecretName {
-    /// The key of `account`'s app database on `server`.
+    /// The key of `account`'s app database on `server`, in the data folder `scope`
+    /// stands for. Two data folders that both have an `acc-1` never share an entry.
     #[must_use]
-    pub fn app_db(server: Server, account: &AccountId) -> Self {
+    pub fn app_db(server: Server, scope: &KeyringScope, account: &AccountId) -> Self {
+        Self(format!("{server}/{}/{account}/app-db", scope.id))
+    }
+
+    /// The name keys had before [`KeyringScope`] (until 27/12/2026): the same for every
+    /// data folder. Read only, to move a folder's key to its own name; never written or
+    /// removed, since another data folder may still be using it.
+    #[must_use]
+    pub fn legacy_app_db(server: Server, account: &AccountId) -> Self {
         Self(format!("{server}/{account}/app-db"))
     }
 
@@ -122,6 +131,233 @@ pub trait SecretStore: Send + Sync + fmt::Debug {
     }
 }
 
+/// The file in a server directory that holds its [`KeyringScope`].
+pub const KEYRING_SCOPE_FILE: &str = "keyring-scope";
+
+/// A random id for one data folder's server directory, part of each keyring entry's
+/// name ([`SecretName::app_db`]). Without it, a test folder (`LUNFA_DATA_DIR`) and the
+/// real one shared `staging/acc-1/app-db`, and cleaning up one deleted the other's key
+/// (#298, live staging test).
+///
+/// Kept in [`KEYRING_SCOPE_FILE`]: the id, the directory's path, and the id it had
+/// before, if any. A folder found at another path (copied, or moved) gets a new id,
+/// so a copy never shares the original's entries; its keys are copied over from the
+/// old id's entries as each database opens ([`KeyringScope::previous`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyringScope {
+    id: String,
+    previous: Option<String>,
+    /// Where the folder was when it had `previous`, if known.
+    previous_path: Option<String>,
+}
+
+impl KeyringScope {
+    /// The scope of `server_dir`, made the first time, and made anew when the folder is
+    /// not where the file says (a copy, or a move).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::storage::StorageError::Io`] if the file can't be read or written, or
+    /// holds something that is not a scope; a damaged file is never replaced.
+    pub fn open(server_dir: &std::path::Path) -> Result<Self, crate::storage::StorageError> {
+        let here = canonical(server_dir);
+        let found = read_scope_file(server_dir)?;
+        match (&found, &here) {
+            (Some((scope, Some(path))), Some(here)) if path == here => return Ok(scope.clone()),
+            // Written before the path was kept (or where it can't be known): the same
+            // folder, now with its path, so a later copy is told apart.
+            (Some((scope, None)), here) => {
+                if here.is_some() {
+                    write_scope_file(server_dir, scope, here.as_deref(), true)?;
+                }
+                return Ok(scope.clone());
+            }
+            (Some((scope, Some(_))), None) => return Ok(scope.clone()),
+            _ => {}
+        }
+        let scope = Self {
+            id: random_id(server_dir)?,
+            previous_path: found.as_ref().and_then(|(_, path)| path.clone()),
+            previous: found.map(|(scope, _)| scope.id),
+        };
+        let replace = scope.previous.is_some();
+        write_scope_file(server_dir, &scope, here.as_deref(), replace)?;
+        Ok(read_scope_file(server_dir)?.map_or(scope, |(kept, _)| kept))
+    }
+
+    /// The scope of `server_dir` as its file says, or `None` if it has none yet. Writes
+    /// nothing (for `--diagnose` and cleanup).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::storage::StorageError::Io`] if the file can't be read or isn't a scope.
+    pub fn read(
+        server_dir: &std::path::Path,
+    ) -> Result<Option<Self>, crate::storage::StorageError> {
+        Ok(read_scope_file(server_dir)?.map(|(scope, _)| scope))
+    }
+
+    /// The scope this folder had before it was copied or moved, whose entries still hold
+    /// its keys until they are copied to this scope.
+    #[must_use]
+    pub fn previous(&self) -> Option<Self> {
+        self.previous.clone().map(|id| Self {
+            id,
+            previous: None,
+            previous_path: None,
+        })
+    }
+
+    /// Whether the folder this one was copied or moved from is gone: its old path no
+    /// longer holds a scope file with the previous id. Then the previous scope's entries
+    /// belong to nobody else. `false` when that can't be told.
+    #[must_use]
+    pub fn previous_is_gone(&self) -> bool {
+        let (Some(id), Some(path)) = (&self.previous, &self.previous_path) else {
+            return false;
+        };
+        match read_scope_file(std::path::Path::new(path)) {
+            Ok(Some((there, _))) => there.id != *id,
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// A fixed scope, for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn for_tests(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            previous: None,
+            previous_path: None,
+        }
+    }
+}
+
+/// The folder's canonical path, as one line of text. `None` when it can't be known or
+/// written as one line (a newline in it): such a folder isn't told apart from copies.
+fn canonical(dir: &std::path::Path) -> Option<String> {
+    std::fs::canonicalize(dir)
+        .ok()
+        .and_then(|path| path.to_str().map(str::to_owned))
+        .filter(|path| !path.contains(['\n', '\r']))
+}
+
+fn is_scope_id(text: &str) -> bool {
+    text.len() == 32
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn random_id(server_dir: &std::path::Path) -> Result<String, crate::storage::StorageError> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|err| crate::storage::StorageError::Io {
+        path: server_dir.join(KEYRING_SCOPE_FILE),
+        source: std::io::Error::other(err.to_string()),
+    })?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// The scope file's scope and the path it was written for (`None` if it names none).
+fn read_scope_file(
+    server_dir: &std::path::Path,
+) -> Result<Option<(KeyringScope, Option<String>)>, crate::storage::StorageError> {
+    let path = server_dir.join(KEYRING_SCOPE_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(crate::storage::StorageError::Io { path, source }),
+    };
+    let mut lines = text.lines();
+    let id = lines.next().unwrap_or_default().trim();
+    let dir = lines
+        .next()
+        .map(str::to_owned)
+        .filter(|dir| !dir.is_empty());
+    let previous = lines.next().map(str::trim).filter(|id| !id.is_empty());
+    let previous_path = lines
+        .next()
+        .map(str::to_owned)
+        .filter(|path| !path.is_empty());
+    if !is_scope_id(id) || previous.is_some_and(|id| !is_scope_id(id)) {
+        return Err(crate::storage::StorageError::Io {
+            path,
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, "not a keyring scope"),
+        });
+    }
+    let scope = KeyringScope {
+        id: id.to_owned(),
+        previous: previous.map(str::to_owned),
+        previous_path,
+    };
+    Ok(Some((scope, dir)))
+}
+
+/// Writes the scope file: to a temporary file first, so a crash never leaves half of
+/// one. A new folder's file (`replace` false) is put in place without replacing one
+/// another process wrote meanwhile; a copied folder's file, or one gaining its path,
+/// replaces the one there (a copy's old id stays in `previous`).
+fn write_scope_file(
+    server_dir: &std::path::Path,
+    scope: &KeyringScope,
+    here: Option<&str>,
+    replace: bool,
+) -> Result<(), crate::storage::StorageError> {
+    use std::io::Write as _;
+    let path = server_dir.join(KEYRING_SCOPE_FILE);
+    let io = |source| crate::storage::StorageError::Io {
+        path: path.clone(),
+        source,
+    };
+    let text = format!(
+        "{}\n{}\n{}\n{}\n",
+        scope.id,
+        here.unwrap_or_default(),
+        scope.previous.as_deref().unwrap_or_default(),
+        scope.previous_path.as_deref().unwrap_or_default()
+    );
+    let partial = server_dir.join(format!("{KEYRING_SCOPE_FILE}.new"));
+    let _stale = std::fs::remove_file(&partial);
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)
+            .map_err(io)?;
+        file.write_all(text.as_bytes()).map_err(io)?;
+        file.sync_all().map_err(io)?;
+    }
+    let placed = if replace {
+        std::fs::rename(&partial, &path)
+    } else {
+        match std::fs::hard_link(&partial, &path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            // No hard links here (exFAT, some FUSE mounts): write the file in place,
+            // still never over one that exists.
+            Err(_) => std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .and_then(|mut file| {
+                    file.write_all(text.as_bytes())?;
+                    file.sync_all()
+                })
+                .or_else(|err| {
+                    if err.kind() == std::io::ErrorKind::AlreadyExists {
+                        Ok(())
+                    } else {
+                        Err(err)
+                    }
+                }),
+        }
+    };
+    let _gone = std::fs::remove_file(&partial);
+    placed.map_err(io)
+}
+
 /// Failure to get a database key. Never contains the key.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -191,6 +427,25 @@ pub async fn app_db_key(
     match timed(access, store.get(name)).await? {
         Some(kept) if kept.as_slice() == key.as_bytes() => Ok(key),
         _ => Err(KeyError::NotKept(name.clone())),
+    }
+}
+
+/// The app database key called `name`, or `None` if the keyring has none. Makes
+/// nothing.
+///
+/// # Errors
+///
+/// [`KeyError`]: the keyring timed out or failed, or the entry is not a key.
+pub async fn read_app_db_key(
+    store: &impl SecretStore,
+    name: &SecretName,
+) -> Result<Option<DbKey>, KeyError> {
+    timed(PROMPT, store.unlock()).await?;
+    match timed(access_limit(store), store.get(name)).await? {
+        Some(bytes) => DbKey::from_slice(&bytes)
+            .map(Some)
+            .ok_or_else(|| KeyError::NotAKey(name.clone())),
+        None => Ok(None),
     }
 }
 
@@ -686,13 +941,49 @@ impl SecretStore for MemorySecretStore {
 mod tests {
     use super::*;
 
+    fn scope() -> KeyringScope {
+        KeyringScope::for_tests("0123456789abcdef0123456789abcdef")
+    }
+
     fn name() -> SecretName {
-        SecretName::app_db(Server::Staging, &AccountId::try_from("acc-1").unwrap())
+        SecretName::app_db(
+            Server::Staging,
+            &scope(),
+            &AccountId::try_from("acc-1").unwrap(),
+        )
     }
 
     #[test]
-    fn names_say_server_account_and_purpose() {
-        assert_eq!(name().as_str(), "staging/acc-1/app-db");
+    fn names_say_server_data_folder_account_and_purpose() {
+        assert_eq!(
+            name().as_str(),
+            "staging/0123456789abcdef0123456789abcdef/acc-1/app-db"
+        );
+        let legacy =
+            SecretName::legacy_app_db(Server::Staging, &AccountId::try_from("acc-1").unwrap());
+        assert_eq!(legacy.as_str(), "staging/acc-1/app-db");
+    }
+
+    #[test]
+    fn each_data_folder_gets_its_own_scope_once() {
+        let one = tempfile::tempdir().unwrap();
+        let two = tempfile::tempdir().unwrap();
+        let first = KeyringScope::open(one.path()).unwrap();
+        assert_eq!(KeyringScope::open(one.path()).unwrap(), first);
+        assert_eq!(KeyringScope::read(one.path()).unwrap(), Some(first.clone()));
+        assert_ne!(KeyringScope::open(two.path()).unwrap(), first);
+        assert!(
+            !one.path()
+                .join(format!("{KEYRING_SCOPE_FILE}.new"))
+                .exists()
+        );
+        // Never made by a read.
+        let three = tempfile::tempdir().unwrap();
+        assert_eq!(KeyringScope::read(three.path()).unwrap(), None);
+        assert!(!three.path().join(KEYRING_SCOPE_FILE).exists());
+        // A damaged file is an error, never replaced by a new scope.
+        std::fs::write(three.path().join(KEYRING_SCOPE_FILE), "nope\n").unwrap();
+        assert!(KeyringScope::open(three.path()).is_err());
     }
 
     #[tokio::test]
@@ -707,7 +998,11 @@ mod tests {
     #[tokio::test]
     async fn accounts_get_different_keys() {
         let store = MemorySecretStore::new();
-        let other = SecretName::app_db(Server::Staging, &AccountId::try_from("acc-2").unwrap());
+        let other = SecretName::app_db(
+            Server::Staging,
+            &scope(),
+            &AccountId::try_from("acc-2").unwrap(),
+        );
         let a = app_db_key(&store, &name(), false).await.unwrap();
         let b = app_db_key(&store, &other, false).await.unwrap();
         assert_ne!(a.as_bytes(), b.as_bytes());

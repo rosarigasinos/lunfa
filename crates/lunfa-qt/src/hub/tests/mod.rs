@@ -361,6 +361,7 @@ mod groups;
 mod link;
 mod lock;
 mod messages;
+mod new_chat;
 mod notifications;
 mod receipts;
 mod recording;
