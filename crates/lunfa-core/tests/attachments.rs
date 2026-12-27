@@ -324,3 +324,108 @@ fn slow_attachment_loads_do_not_hold_up_other_commands() {
     assert!(started.elapsed() < SLOW_LOAD * 4, "{:?}", started.elapsed());
     core.shutdown().unwrap();
 }
+
+/// One connection, as the app database has (`max_connections(1)`): a load holds it
+/// across a wait, the way a parked query does, and listing chats needs it too.
+#[derive(Debug, Default)]
+struct OneConnection {
+    connection: tokio::sync::Mutex<()>,
+}
+
+impl Backend for OneConnection {
+    fn name(&self) -> &'static str {
+        "one-connection"
+    }
+    fn server(&self) -> Option<Server> {
+        None
+    }
+    async fn accounts(&self) -> Result<Vec<AccountSummary>, BackendError> {
+        Ok(Vec::new())
+    }
+    async fn link_device(
+        &self,
+        _: &str,
+        _: bool,
+        _: &mut dyn FnMut(String),
+    ) -> Result<AccountSummary, BackendError> {
+        Err(BackendError::unsupported("not here"))
+    }
+    async fn chats(&self, _: &AccountId) -> Result<Vec<ChatSummary>, BackendError> {
+        let _held = self.connection.lock().await;
+        Ok(Vec::new())
+    }
+    async fn messages(
+        &self,
+        _: &AccountId,
+        _: &ChatId,
+        _: Option<&MessageId>,
+        _: u32,
+    ) -> Result<MessagePage, BackendError> {
+        Err(BackendError::unsupported("not here"))
+    }
+    async fn send_text(&self, _: &AccountId, _: &ChatId, _: &str) -> Result<Message, BackendError> {
+        Err(BackendError::unsupported("not here"))
+    }
+    async fn mark_read(
+        &self,
+        _: &AccountId,
+        _: &ChatId,
+        _: &MessageId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::unsupported("not here"))
+    }
+    async fn load_attachment(
+        &self,
+        _: &AccountId,
+        _: &ChatId,
+        _: &MessageId,
+        _: &AttachmentId,
+        _: AttachmentVariant,
+    ) -> Result<AttachmentBytes, BackendError> {
+        let _held = self.connection.lock().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        Ok(AttachmentBytes {
+            content_type: "application/octet-stream".into(),
+            data: vec![b'x'; 8],
+        })
+    }
+}
+
+/// A load that holds the database connection must keep running while a command waits
+/// for that connection: if loads only moved between commands, the command would wait
+/// for ever (the live stall of 27/12, where every database call failed until a restart).
+#[test]
+fn a_load_holding_the_connection_still_finishes_while_a_command_waits_for_it() {
+    let (core, mut events) = lunfa_core::Core::spawn(OneConnection::default).unwrap();
+    let sender = core.sender();
+    sender
+        .submit_blocking(load(AttachmentVariant::Full))
+        .unwrap();
+    // Let the load start and take the connection first.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    sender
+        .submit_blocking(Command::ListChats {
+            request_id: RequestId(2),
+            account: AccountId::try_from(DEMO_ACCOUNT).unwrap(),
+        })
+        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mut loaded, mut listed) = (false, false);
+    rt.block_on(async {
+        while !(loaded && listed) {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                .await
+                .expect("the command and the load waited on each other")
+                .unwrap();
+            match event.request_id() {
+                Some(RequestId(9)) => loaded = true,
+                Some(RequestId(2)) => listed = true,
+                _ => {}
+            }
+        }
+    });
+    core.shutdown().unwrap();
+}
