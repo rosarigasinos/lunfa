@@ -10,7 +10,7 @@ would refuse to open it. Keep anything new in Lunfa's app database instead.
 
 | Fork | Upstream | Base rev (upstream) | Lunfa pins | Patches |
 |---|---|---|---|---|
-| [rosarigasinos/presage](https://github.com/rosarigasinos/presage) | whisperfish/presage | `529da9b` | `b54ab73` | 4 |
+| [rosarigasinos/presage](https://github.com/rosarigasinos/presage) | whisperfish/presage | `529da9b` | `0f824aa` | 5 |
 | [rosarigasinos/libsignal-service-rs](https://github.com/rosarigasinos/libsignal-service-rs) | whisperfish/libsignal-service-rs | `bd40cb4` | `289f572` | 3 |
 
 Both pinned commits are on the forks' `lunfa/2026-12-25` branch (Nico, 25/12/2026). Never
@@ -37,6 +37,7 @@ every upstream bump.
 | 5 | libsignal-service-rs | `289f572` "Fetch a group's membership token for the calling server" | `GroupsManager::group_call_token`: `GET /v1/groups/token` for the group's `ExternalGroupCredential` (the proto was already there). Additive. | whether a group call still runs (#32), `lunfa-presage/src/calls.rs` | upstream exposes the external credential |
 | 6 | presage | `cbc3a1e` "Add Manager::group_call_token" | Passes it through `Manager`. Needs patch 5. | as patch 5 | upstream presage exposes it |
 | 7 | presage | `b54ab73` "Add Manager::set_group_disappearing_timer" | Builds the timer change (libsignal-service's `build_modify_disappearing_messages_timer_action`), has the group server sign it (`modify_group`), saves the group's new state and sends the change to the members; `send_message_to_group_members` keeps a `group_change` the caller set. No store schema change. Nico OK'd it 27/12. | a group's timer (#38), `lunfa-presage/src/timers.rs` | upstream presage can change a group's timer |
+| 8 | presage | `0f824aa` "Add OnNewIdentity::TrustReceivingOnly" | A changed identity key is trusted when receiving; when sending, `presage-store-sqlite` saves the new key and answers "not trusted", so libsignal refuses the send before anything is encrypted (`UntrustedIdentity`). The next send trusts the saved key. Has a unit test (`protocol::test::changed_identity_is_refused_once_when_sending`). No store schema change. Nico OK'd it 27/12. | safety numbers: a key that changes during a send stops it (`lunfa-presage/src/identity.rs`, `accounts.rs`, `send.rs`) | upstream presage can refuse a changed key only for sending |
 
 Lunfa's side of patches 1 and 2 is upload progress for sent files (#35): `Event::UploadProgress`.
 The research is in `research/upload-progress.md`.
@@ -58,7 +59,7 @@ Do this whenever Lunfa wants a newer upstream presage.
    On a conflict, redo the patch by hand: it only touches `src/push_service/cdn.rs` and
    `src/sender.rs`. If upstream changed the upload path a lot, check that the callback is
    still called from the body that goes on the network, not from the copy into memory.
-3. presage fork, the same way: branch from `P`, cherry-pick `d63cb73 e0e7e5d d30db42 cbc3a1e b54ab73`, then check it
+3. presage fork, the same way: branch from `P`, cherry-pick `d63cb73 e0e7e5d d30db42 cbc3a1e b54ab73 0f824aa`, then check it
    builds against the patched libsignal-service-rs. Add to presage's root `Cargo.toml`,
    for the check only (don't commit it):
    ```toml

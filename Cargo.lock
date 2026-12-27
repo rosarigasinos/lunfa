@@ -3149,6 +3149,7 @@ name = "lunfa-qt"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "cc",
  "clap",
  "futures-util",
@@ -3994,7 +3995,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 [[package]]
 name = "presage"
 version = "0.8.0-dev"
-source = "git+https://github.com/rosarigasinos/presage?rev=b54ab73de1d4daed8ea1fc52240caa248b76b53e#b54ab73de1d4daed8ea1fc52240caa248b76b53e"
+source = "git+https://github.com/rosarigasinos/presage?rev=0f824aade4c33518d0ac287c3dc2b3d09ab7cb9a#0f824aade4c33518d0ac287c3dc2b3d09ab7cb9a"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4021,7 +4022,7 @@ dependencies = [
 [[package]]
 name = "presage-store-sqlite"
 version = "0.8.0-dev"
-source = "git+https://github.com/rosarigasinos/presage?rev=b54ab73de1d4daed8ea1fc52240caa248b76b53e#b54ab73de1d4daed8ea1fc52240caa248b76b53e"
+source = "git+https://github.com/rosarigasinos/presage?rev=0f824aade4c33518d0ac287c3dc2b3d09ab7cb9a#0f824aade4c33518d0ac287c3dc2b3d09ab7cb9a"
 dependencies = [
  "async-trait",
  "bytes",

@@ -465,7 +465,7 @@ fn prepare(files: Vec<OutgoingFile>) -> Result<Vec<Upload>, BackendError> {
                 height,
                 blurhash: None,
                 file_name: file_name.clone(),
-                voice_note: false,
+                voice_note: file.voice_note,
                 state: AttachmentState::Ready,
             };
             let spec = AttachmentSpec {
@@ -473,7 +473,8 @@ fn prepare(files: Vec<OutgoingFile>) -> Result<Vec<Upload>, BackendError> {
                 length: file.data.len(),
                 file_name,
                 preview: None,
-                voice_note: None,
+                // libsignal-service-rs sets the pointer's VOICE_MESSAGE flag from this.
+                voice_note: file.voice_note.then_some(true),
                 borderless: None,
                 width,
                 height,
@@ -498,6 +499,7 @@ mod tests {
             file_name: name.to_owned(),
             content_type: content_type.to_owned(),
             data,
+            voice_note: false,
         }
     }
 
@@ -525,6 +527,22 @@ mod tests {
         assert_eq!(notes.spec.length, 4);
         assert_eq!(notes.summary.id.as_str(), "1");
         assert_eq!(notes.summary.width, None);
+    }
+
+    #[test]
+    fn a_voice_note_carries_signal_s_voice_flag_and_no_name() {
+        let mut note = file("voice-0a.m4a", "audio/aac", b"m4a".to_vec());
+        note.voice_note = true;
+        let [note, song] = prepare(vec![note, file("song.mp3", "audio/mpeg", b"mp3".to_vec())])
+            .unwrap()
+            .try_into()
+            .unwrap_or_else(|_| panic!("two uploads"));
+        // libsignal-service-rs turns this into AttachmentPointer flag VOICE_MESSAGE.
+        assert_eq!(note.spec.voice_note, Some(true));
+        assert!(note.summary.voice_note);
+        assert_eq!(note.spec.file_name, None);
+        assert_eq!(song.spec.voice_note, None);
+        assert!(!song.summary.voice_note);
     }
 
     fn watch(sizes: &[usize]) -> (Arc<UploadWatch>, mpsc::Receiver<Update>) {

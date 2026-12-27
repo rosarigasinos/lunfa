@@ -20,6 +20,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `disable_app_lock` | `app_lock` | Turn the app lock off: keys go back into the keyring. |
 | `get_log` | `log` | Read this run's newest log lines (no message text, numbers or keys). |
 | `get_connection_state` | `connection_state` | Ask whether an account is offline, connecting, catching up or connected. |
+| `reconnect` | `reconnect_started` | Reconnect to Signal now, after a network change, instead of waiting. |
 | `list_accounts` | `accounts` | List the Signal accounts Lunfa has linked. |
 | `link_device` | `linked` | Link to a Signal account as a secondary device (sends link_url first); with account, link an unlinked one again. |
 | `cancel_link` | `link_cancelled` | Stop a running link; it answers cancelled and leaves nothing behind. |
@@ -28,6 +29,9 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `search` | `search_results` | Search messages and chat titles across accounts, offline, newest first. |
 | `send_text` | `message_sent` | Send a text message, optionally replying to one; progress follows as message_updated. |
 | `send_files` | `message_sent` | Send files as one message with an optional caption; the upload follows as message_updated. |
+| `voice_note_path` | `voice_note_path` | Make an empty file to record a voice note into, for send_files with voice. |
+| `discard_voice_note` | `voice_note_discarded` | Throw away a recording made with voice_note_path. |
+| `forward_message` | `forwarded` | Forward a message to up to 5 chats, with an optional comment after it. |
 | `list_group_members` | `group_members` | List a group's members, to pick whom to mention. |
 | `list_contacts` | `contacts` | List the contacts the account can start a chat with, by name. |
 | `open_direct_chat` | `direct_chat_opened` | Open the one-to-one chat with a contact, making it if needed. |
@@ -43,6 +47,9 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `set_chat_timer` | `chat_timer_set` | Set or turn off a chat's disappearing-message timer. |
 | `get_read_receipts` | `read_receipts` | Ask an account's read-receipt list and its Signal read-receipt setting. |
 | `set_read_receipts` | `read_receipts_set` | Put a person on the read-receipt list (they get receipts with Signal's setting off), or take them off. |
+| `get_safety_number` | `safety_number` | Show the safety number with a person: 60 digits and a QR code's bytes. |
+| `accept_safety_number` | `safety_number_accepted` | Accept that a person's safety number changed, so sends to them go again. |
+| `list_held_people` | `held_people` | List who in a chat has a changed safety number that holds sends there. |
 | `schedule_send` | `scheduled` | Schedule a text for later; Lunfa sends it while running (scheduled_sent is pushed then). |
 | `list_scheduled` | `scheduled_sends` | List an account's scheduled sends, soonest first. |
 | `edit_scheduled` | `scheduled` | Change a scheduled send's text and time; a missed or failed one waits again. |
@@ -86,6 +93,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"disable_app_lock","request_id":1,"passphrase":"battery staple horse"}
 {"type":"get_log","request_id":1,"limit":50}
 {"type":"get_connection_state","request_id":1,"account":"demo-1"}
+{"type":"reconnect","request_id":1}
 {"type":"list_accounts","request_id":1}
 {"type":"link_device","request_id":1,"device_name":"Lunfa","timeout_secs":60,"history":true}
 {"type":"cancel_link","request_id":1,"link":0}
@@ -94,6 +102,9 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"search","request_id":1,"query":"asado","limit":20}
 {"type":"send_text","request_id":1,"account":"demo-1","chat":"chat-ana","text":"hola","quote":"chat-ana-0000"}
 {"type":"send_files","request_id":1,"account":"demo-1","chat":"chat-ana","files":["/home/ana/Pictures/asado.jpg"],"text":"el asado del sábado"}
+{"type":"voice_note_path","request_id":1,"account":"demo-1","extension":"m4a"}
+{"type":"discard_voice_note","request_id":1,"path":"/home/me/.local/share/lunfa/staging/tmp/voice/voice-0123456789abcdef0123456789abcdef.m4a"}
+{"type":"forward_message","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0000","to":["chat-sofia"],"comment":"mirá esto"}
 {"type":"list_group_members","request_id":1,"account":"demo-1","chat":"group-asado"}
 {"type":"list_contacts","request_id":1,"account":"demo-1","query":"ana"}
 {"type":"open_direct_chat","request_id":1,"account":"demo-1","recipient":"chat-ana"}
@@ -109,6 +120,9 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"set_chat_timer","request_id":1,"account":"demo-1","chat":"chat-ana","seconds":604800}
 {"type":"get_read_receipts","request_id":1,"account":"demo-1"}
 {"type":"set_read_receipts","request_id":1,"account":"demo-1","chat":"chat-ana","on":true}
+{"type":"get_safety_number","request_id":1,"account":"demo-1","chat":"chat-ana"}
+{"type":"accept_safety_number","request_id":1,"account":"demo-1","chat":"chat-ana"}
+{"type":"list_held_people","request_id":1,"account":"demo-1","chat":"chat-ana"}
 {"type":"schedule_send","request_id":1,"account":"demo-1","chat":"chat-ana","text":"feliz cumple 🎂","send_at_ms":4102444800000}
 {"type":"list_scheduled","request_id":1,"account":"demo-1"}
 {"type":"edit_scheduled","request_id":1,"account":"demo-1","id":"demo-scheduled-1","text":"¡feliz cumple! 🎂","send_at_ms":4102444800000}

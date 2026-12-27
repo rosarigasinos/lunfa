@@ -114,9 +114,8 @@ impl PresageBackend {
             });
             self.push_row(account, &db, chat).await;
             let sync = delete_for_me_sync(&to, live.me, &target);
-            if let Err(err) = live
-                .deliver(account, live.me.into(), sync, sent_at_ms)
-                .await
+            if let Err(err) =
+                Box::pin(live.deliver(account, live.me.into(), sync, sent_at_ms)).await
             {
                 tracing::warn!(%account, error = %err, "could not tell our other devices about a delete");
             } else {

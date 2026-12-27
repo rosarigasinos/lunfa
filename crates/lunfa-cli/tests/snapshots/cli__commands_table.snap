@@ -16,6 +16,7 @@ change_app_lock      -> app_lock         Change the app lock's passphrase.
 disable_app_lock     -> app_lock         Turn the app lock off: keys go back into the keyring.
 get_log              -> log              Read this run's newest log lines (no message text, numbers or keys).
 get_connection_state -> connection_state Ask whether an account is offline, connecting, catching up or connected.
+reconnect            -> reconnect_started Reconnect to Signal now, after a network change, instead of waiting.
 list_accounts        -> accounts         List the Signal accounts Lunfa has linked.
 link_device          -> linked           Link to a Signal account as a secondary device (sends link_url first); with account, link an unlinked one again.
 cancel_link          -> link_cancelled   Stop a running link; it answers cancelled and leaves nothing behind.
@@ -24,6 +25,9 @@ load_messages        -> messages         Load a window of a chat's messages, old
 search               -> search_results   Search messages and chat titles across accounts, offline, newest first.
 send_text            -> message_sent     Send a text message, optionally replying to one; progress follows as message_updated.
 send_files           -> message_sent     Send files as one message with an optional caption; the upload follows as message_updated.
+voice_note_path      -> voice_note_path  Make an empty file to record a voice note into, for send_files with voice.
+discard_voice_note   -> voice_note_discarded Throw away a recording made with voice_note_path.
+forward_message      -> forwarded        Forward a message to up to 5 chats, with an optional comment after it.
 list_group_members   -> group_members    List a group's members, to pick whom to mention.
 list_contacts        -> contacts         List the contacts the account can start a chat with, by name.
 open_direct_chat     -> direct_chat_opened Open the one-to-one chat with a contact, making it if needed.
@@ -39,6 +43,9 @@ set_typing           -> typing_sent      Say whether we are typing in a chat (th
 set_chat_timer       -> chat_timer_set   Set or turn off a chat's disappearing-message timer.
 get_read_receipts    -> read_receipts    Ask an account's read-receipt list and its Signal read-receipt setting.
 set_read_receipts    -> read_receipts_set Put a person on the read-receipt list (they get receipts with Signal's setting off), or take them off.
+get_safety_number    -> safety_number    Show the safety number with a person: 60 digits and a QR code's bytes.
+accept_safety_number -> safety_number_accepted Accept that a person's safety number changed, so sends to them go again.
+list_held_people     -> held_people      List who in a chat has a changed safety number that holds sends there.
 schedule_send        -> scheduled        Schedule a text for later; Lunfa sends it while running (scheduled_sent is pushed then).
 list_scheduled       -> scheduled_sends  List an account's scheduled sends, soonest first.
 edit_scheduled       -> scheduled        Change a scheduled send's text and time; a missed or failed one waits again.
