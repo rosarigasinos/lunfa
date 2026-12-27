@@ -634,7 +634,8 @@ pub trait Backend {
     }
 
     /// Opens the one-to-one chat with `recipient` ([`Command::OpenDirectChat`]): its row,
-    /// made (accepted, with nothing in it) if missing and then pushed as
+    /// made (accepted, with nothing in it) if missing, an existing one left as it is
+    /// (a message request too), then pushed as
     /// [`Update::ChatUpdated`]. Sends nothing. The default answers `unsupported`.
     ///
     /// # Errors

@@ -325,8 +325,9 @@ pub enum Command {
         /// Which group.
         chat: ChatId,
     },
-    /// The people the account can start a chat with: its contacts, by name, sorted. The
-    /// answer is [`Event::Contacts`]. Needs no network.
+    /// The people the account can start a chat with: the phone's contacts, by name,
+    /// sorted. Message requests and blocked people are left out. The answer is
+    /// [`Event::Contacts`]. Needs no network.
     ListContacts {
         /// Echoed back in the answer.
         request_id: RequestId,
@@ -338,8 +339,9 @@ pub enum Command {
     },
     /// Opens the one-to-one chat with a contact, making it if it doesn't exist yet. The
     /// answer is [`Event::DirectChatOpened`] with its row; a new row is also pushed as
-    /// [`Event::ChatUpdated`]. A chat we start is accepted, never a message request.
-    /// Nothing is sent until the first message.
+    /// [`Event::ChatUpdated`]. A new chat is accepted, since we write first; one that
+    /// exists is opened as it is (a message request stays one until its Accept). Nothing
+    /// is sent until the first message.
     OpenDirectChat {
         /// Echoed back in the answer.
         request_id: RequestId,

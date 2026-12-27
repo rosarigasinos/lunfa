@@ -2243,8 +2243,14 @@ impl Backend for FakeBackend {
         names.extend(DEMO_NEW_CONTACTS);
         names.sort_unstable();
         names.dedup();
+        // Requests and blocked people are answered in their own chat, as in presage.
+        let closed = |id: &ChatId| {
+            mine.iter()
+                .any(|c| &c.summary.id == id && (c.summary.request || c.summary.blocked))
+        };
         Ok(names
             .into_iter()
+            .filter(|name| !closed(&demo_person_chat(name)))
             .map(|name| {
                 let recipient = demo_person_chat(name);
                 let has_chat = mine.iter().any(|c| c.summary.id == recipient);

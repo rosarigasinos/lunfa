@@ -60,9 +60,10 @@ impl AppDb {
         set_consent(&mut *self.pool.acquire().await?, chat, consent).await
     }
 
-    /// Starts a one-to-one chat we open ourselves (`open_direct_chat`): saves it if it
-    /// isn't there yet, with its activity at `now_ms` so it comes first, and accepts it,
-    /// since we started it. Blocking is kept as it was. Returns whether it was new.
+    /// Starts a one-to-one chat we open ourselves (`open_direct_chat`). A new one is saved
+    /// with its activity at `now_ms`, so it comes first, and accepted, since we write
+    /// first. One already there is left as it is: a message request is answered only by
+    /// its own Accept, which tells the phone (#208). Returns whether it was new.
     ///
     /// # Errors
     ///
@@ -85,6 +86,9 @@ impl AppDb {
         .await?
         .rows_affected()
             == 1;
+        if !inserted {
+            return Ok(false);
+        }
         let blocked: Option<bool> =
             sqlx::query_scalar("SELECT blocked FROM chat_consent WHERE chat = ?")
                 .bind(chat.id.as_str())

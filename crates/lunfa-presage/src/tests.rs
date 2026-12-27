@@ -663,21 +663,29 @@ fn a_contact_without_a_chat_gets_an_accepted_empty_one() {
     block_on(async {
         let account = slot(1).unwrap();
         let mut store = fake_link(&b, &account).await;
+        use presage::libsignal_service::prelude::phonenumber;
         let valentina = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0042);
-        for (uuid, name) in [
-            (valentina, "Valentina"),
+        let requester = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0044);
+        let number = || Some(phonenumber::parse(None, "+15555550142").unwrap());
+        for (uuid, name, phone) in [
+            (valentina, "Valentina", number()),
             // No usable name: left out, never shown as a number.
-            (Uuid::from_u128(0x43), "+31 6 1234 5678"),
+            (Uuid::from_u128(0x43), "+31 6 1234 5678", number()),
             // Ourselves: left out.
             (
                 Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0001),
                 "Me",
+                number(),
             ),
+            // Saved by presage when they wrote, with a name they chose: not the phone's.
+            (Uuid::from_u128(0x45), "Mom", None),
+            // Known to the phone, but their chat is a message request.
+            (requester, "Rita", number()),
         ] {
             store
                 .save_contact(&Contact {
                     uuid,
-                    phone_number: None,
+                    phone_number: phone,
                     name: name.to_owned(),
                     verified: presage::proto::Verified::default(),
                     profile_key: Vec::new(),
@@ -694,8 +702,33 @@ fn a_contact_without_a_chat_gets_an_accepted_empty_one() {
         let db = AppDb::open(&dir.join(APP_DB_FILE), &DbKey::from_bytes([6; 32]))
             .await
             .unwrap();
+        // Rita wrote first and nobody accepted: a message request.
+        let rita = ChatId::try_from(format!("aci:{requester}")).unwrap();
+        db.save_chat(&lunfa_core::db::NewChat {
+            id: rita.clone(),
+            kind: lunfa_core::ChatKind::Direct,
+            title: "Rita".into(),
+        })
+        .await
+        .unwrap();
+        db.save_message(&lunfa_core::db::NewMessage {
+            id: MessageId::try_from(format!("7:aci:{requester}")).unwrap(),
+            chat: rita.clone(),
+            author: lunfa_core::db::RecipientId::try_from(format!("aci:{requester}").as_str())
+                .unwrap(),
+            from_me: false,
+            sent_at_ms: 7,
+            received_at_ms: 7,
+            body: Some("hola".into()),
+            status: None,
+            attachments: Vec::new(),
+            extras: lunfa_core::db::NewExtras::default(),
+        })
+        .await
+        .unwrap();
         b.attach_app_db(&account, db.clone());
         std::fs::write(dir.join(BACKFILL_MARKER), b"").unwrap();
+        assert!(db.chat(&rita).await.unwrap().unwrap().request);
 
         let contacts = Box::pin(b.contacts(&account)).await.unwrap();
         assert_eq!(contacts.len(), 1, "{contacts:?}");
@@ -717,6 +750,12 @@ fn a_contact_without_a_chat_gets_an_accepted_empty_one() {
             .await
             .unwrap();
         assert_eq!(again.id, row.id);
+
+        // Opening a request chat by hand doesn't answer it: only its Accept does,
+        // which tells the phone.
+        let opened = Box::pin(b.open_direct_chat(&account, &rita)).await.unwrap();
+        assert!(opened.request, "still a request");
+        assert!(!db.consent(&rita).await.unwrap().accepted);
 
         let stranger = ChatId::try_from("aci:00000000-0000-4000-8000-000000000099").unwrap();
         let err = Box::pin(b.open_direct_chat(&account, &stranger))
