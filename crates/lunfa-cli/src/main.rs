@@ -166,6 +166,20 @@ enum Cmd {
         #[arg(long)]
         media_in_folder: bool,
     },
+    /// Make a Signal on-device backup of an account's history (#45) that Signal for
+    /// Android or iOS can restore when it is installed again: a new `signal-backup-…`
+    /// folder in FOLDER's `SignalBackups` folder, opened with the account's recovery
+    /// key. Restoring it replaces the phone's history with what Lunfa has: texts,
+    /// replies, reactions and mentions; not photos and files yet. Asks the phone for
+    /// the key a backup needs the first time (keep Signal open on it). Waits until done.
+    Backup {
+        /// Where: a `SignalBackups` folder, or the folder to make one in.
+        #[arg(long, value_name = "FOLDER")]
+        to: std::path::PathBuf,
+        /// Whose history; needed only when several accounts are linked.
+        #[arg(long, value_parser = parse_account)]
+        account: Option<AccountId>,
+    },
     /// Read commands as JSON lines on stdin and print events as JSON lines on stdout.
     ///
     /// Each command is answered before the next line is read, so the output order is
@@ -257,6 +271,7 @@ fn main() -> Result<()> {
                 media,
             )
         }
+        Cmd::Backup { to, account } => create_backup(&cli.opts, &mut out, &to, account),
         Cmd::Session => session(&cli.opts, io::stdin().lock(), &mut out),
     }
 }
@@ -900,6 +915,91 @@ fn import_backup(
         }
         HistoryImport::Failed { reason } => bail!(
             "the import stopped ({}); what was saved stays, and importing again fills the rest",
+            <&str>::from(reason)
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// `backup --to`: makes a backup and prints where it got to.
+fn create_backup(
+    opts: &Opts,
+    out: &mut impl Write,
+    folder: &std::path::Path,
+    account: Option<AccountId>,
+) -> Result<()> {
+    use lunfa_core::backup::BackupCreation;
+
+    let folder = std::path::absolute(folder)
+        .with_context(|| format!("can't resolve {}", folder.display()))?
+        .display()
+        .to_string();
+    let mut client = Client::start(opts)?;
+    client.drain_startup(|_| Ok(()))?;
+    let account = match account {
+        Some(account) => account,
+        None => only_account(&mut client)?,
+    };
+    let command = Command::CreateBackup {
+        request_id: RequestId(2),
+        account: account.clone(),
+        folder,
+    };
+    match client.request(command, |_| Ok(()))? {
+        Event::BackupCreateStarted { .. } => {}
+        Event::Error { code, message, .. } => {
+            client.finish()?;
+            bail!("{message} ({})", <&str>::from(code))
+        }
+        other => {
+            client.finish()?;
+            bail!("the core answered create_backup with {:?}", other.kind())
+        }
+    }
+    let end = loop {
+        if let Event::BackupCreate {
+            account: of,
+            progress,
+        } = client.next_event()?
+            && of == account
+        {
+            match progress {
+                BackupCreation::WaitingForPhone => {
+                    writeln!(
+                        out,
+                        "asking the phone for the key backups need: keep Signal open on it"
+                    )?;
+                    out.flush().context("could not write to stdout")?;
+                }
+                BackupCreation::Done { .. } | BackupCreation::Failed { .. } => break progress,
+                _ => {}
+            }
+        }
+    };
+    client.finish()?;
+    match end {
+        BackupCreation::Done {
+            snapshot,
+            folder,
+            chats,
+            messages,
+            skipped,
+            files,
+            files_left_out,
+        } => {
+            writeln!(out, "made: {folder}/{snapshot}")?;
+            writeln!(
+                out,
+                "  {chats} chats, {messages} messages ({skipped} left out: disappearing, view-once, stickers and the like)"
+            )?;
+            writeln!(
+                out,
+                "  {files} photos and files ({files_left_out} Lunfa couldn't read are only described)"
+            )?;
+            Ok(())
+        }
+        BackupCreation::Failed { reason } => bail!(
+            "no backup was made ({}); nothing was left in the folder",
             <&str>::from(reason)
         ),
         _ => Ok(()),

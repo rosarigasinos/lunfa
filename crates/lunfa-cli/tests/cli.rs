@@ -531,6 +531,30 @@ fn import_reads_the_recovery_key_from_stdin_and_waits_for_the_end() {
 }
 
 #[test]
+fn backup_waits_until_the_backup_is_made() {
+    let out = run(
+        &[
+            "--backend",
+            "demo",
+            "backup",
+            "--to",
+            lunfa_core::backup::DEMO_BACKUP_TARGET,
+        ],
+        "",
+    );
+    assert!(
+        out.starts_with("made: /demo/Backups/SignalBackups/signal-backup-2026-12-20-10-00-00\n  "),
+        "{out}"
+    );
+    assert!(
+        out.contains(" chats, ") && out.contains(" messages ("),
+        "{out}"
+    );
+    let out = Run::new().output(&["--backend", "demo", "backup", "--to", "/elsewhere"], "");
+    assert!(!out.status.success());
+}
+
+#[test]
 fn video_prints_the_demo_clip_s_loopback_url() {
     let out = run(
         &[

@@ -770,6 +770,24 @@ pub async fn dispatch<B: Backend>(
                 Err(err) => backend_error(request_id, err),
             }
         }
+        Command::CreateBackup {
+            request_id,
+            account,
+            folder,
+        } => {
+            // As ImportBackup's: the demo's folder has no drive letter on Windows.
+            let path = std::path::Path::new(&folder);
+            if !path.is_absolute() && folder != crate::backup::DEMO_BACKUP_TARGET {
+                return invalid(request_id, "folder must be an absolute path".to_owned());
+            }
+            match backend.create_backup(&account, path).await {
+                Ok(()) => Event::BackupCreateStarted {
+                    request_id,
+                    account,
+                },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
         Command::CancelBackupImport {
             request_id,
             account,
@@ -1262,6 +1280,7 @@ fn pushed(update: Update) -> Event {
         Update::ChatUpdated { account, chat } => Event::ChatUpdated { account, chat },
         Update::HistoryImport { account, progress } => Event::HistoryImport { account, progress },
         Update::BackupImport { account, progress } => Event::BackupImport { account, progress },
+        Update::BackupCreate { account, progress } => Event::BackupCreate { account, progress },
         Update::AccountUpdated { account } => Event::AccountUpdated { account },
         Update::ConnectionState { account, state } => Event::ConnectionState {
             request_id: None,

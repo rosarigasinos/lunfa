@@ -55,6 +55,7 @@ mod import;
 mod live;
 mod mark_read;
 mod marks;
+mod media_key;
 mod mirror;
 mod mutes;
 mod phones;
@@ -171,6 +172,9 @@ pub struct PresageBackend {
     /// Backup imports (#45), one per account at most; stopped if the backend goes away
     /// first.
     backup_imports: RefCell<HashMap<AccountId, tasks::BackupTask>>,
+    /// Backups being made (#45), one per account at most; stopped if the backend goes
+    /// away first.
+    backup_creates: RefCell<HashMap<AccountId, Transfer>>,
 }
 
 impl PresageBackend {
@@ -201,6 +205,7 @@ impl PresageBackend {
             sides: RefCell::new(HashMap::new()),
             attachment_cache: RefCell::new(attachments::Cache::default()),
             backup_imports: RefCell::new(HashMap::new()),
+            backup_creates: RefCell::new(HashMap::new()),
         }
     }
 
@@ -569,6 +574,14 @@ impl Backend for PresageBackend {
         Box::pin(self.cancel_backup(account)).await
     }
 
+    async fn create_backup(
+        &self,
+        account: &AccountId,
+        folder: &std::path::Path,
+    ) -> Result<(), BackendError> {
+        Box::pin(self.start_backup_create(account, folder)).await
+    }
+
     async fn connection_state(&self, account: &AccountId) -> Result<ConnectionState, BackendError> {
         let live = self.linked(account).await?;
         let state = *live.connection.borrow();
@@ -610,6 +623,7 @@ impl Backend for PresageBackend {
             Update::ConnectionState { .. }
             | Update::HistoryImport { .. }
             | Update::BackupImport { .. }
+            | Update::BackupCreate { .. }
             | Update::AccountUpdated { .. }
             | Update::MessageRemoved { .. }
             | Update::ChatRemoved { .. }

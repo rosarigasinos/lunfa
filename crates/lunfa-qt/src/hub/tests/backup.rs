@@ -151,3 +151,122 @@ fn stopping_an_import_keeps_what_it_saved_and_can_start_again() {
     assert_eq!(rig.hub.backup_state, "", "a new import can start");
     rig.finish();
 }
+
+// Making a Signal backup (#284, on the core's #281 and #282).
+
+#[test]
+fn the_demo_makes_a_backup_and_says_what_it_holds() {
+    let mut rig = Rig::demo();
+    rig.hub.open_backup_make();
+    rig.hub.start_backup_make();
+    assert_eq!(rig.hub.backup_make_state, "", "no folder picked yet");
+    rig.hub
+        .choose_backup_make_folder(String::from("demo:backup-target"));
+    assert_eq!(
+        rig.hub.backup_make_folder,
+        lunfa_core::backup::DEMO_BACKUP_TARGET
+    );
+    rig.hub.start_backup_make();
+    assert_eq!(rig.hub.backup_make_state, "starting");
+    assert!(
+        rig.pump_until(Duration::from_secs(10), |hub| hub.backup_make_state
+            == "writing")
+    );
+    assert!(
+        rig.hub.backup_make_text.starts_with("Writing "),
+        "{}",
+        rig.hub.backup_make_text
+    );
+    rig.hub.open_backup_make();
+    assert_eq!(
+        rig.hub.backup_make_state, "writing",
+        "reopening shows the backup being made"
+    );
+    assert!(
+        rig.pump_until(Duration::from_secs(10), |hub| hub.backup_make_state
+            == "done")
+    );
+    let text = &rig.hub.backup_make_text;
+    assert!(
+        text.starts_with(&format!(
+            "Made {}:",
+            lunfa_core::backup::DEMO_BACKUP_SNAPSHOT
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("photos and files") || text.contains("photo or file"),
+        "{text}"
+    );
+    assert!(
+        rig.hub.backup_make_folder.ends_with("SignalBackups"),
+        "{}",
+        rig.hub.backup_make_folder
+    );
+    assert_eq!(rig.hub.backup_make_problem, "");
+    rig.hub.close_backup_make();
+    assert_eq!(
+        rig.hub.backup_make_state, "",
+        "closing a finished backup resets it"
+    );
+    rig.finish();
+}
+
+#[test]
+fn a_folder_the_demo_won_t_write_says_why_on_the_folder_step() {
+    let mut rig = Rig::demo();
+    rig.hub.open_backup_make();
+    rig.hub
+        .choose_backup_make_folder(String::from("file:///tmp/lunfa-nowhere"));
+    rig.hub.start_backup_make();
+    rig.settle();
+    assert_eq!(rig.hub.backup_make_state, "");
+    assert!(
+        rig.hub.backup_make_problem.starts_with("Can't make it now"),
+        "{}",
+        rig.hub.backup_make_problem
+    );
+    assert!(
+        rig.hub.last_error.is_empty(),
+        "no error bar: {}",
+        rig.hub.last_error
+    );
+    rig.finish();
+}
+
+#[test]
+fn every_way_a_backup_fails_is_said_plainly() {
+    use lunfa_core::backup::{BackupCreateFailure, BackupCreation};
+    let mut rig = Rig::demo();
+    rig.hub.open_backup_make();
+    for reason in [
+        BackupCreateFailure::NoMediaKey,
+        BackupCreateFailure::NotRead,
+        BackupCreateFailure::NotWritten,
+        BackupCreateFailure::CheckFailed,
+    ] {
+        rig.hub.apply(Event::BackupCreate {
+            account: Rig::account(),
+            progress: BackupCreation::Failed { reason },
+        });
+        assert_eq!(rig.hub.backup_make_state, "failed");
+        assert!(
+            rig.hub.backup_make_problem.contains("Nothing")
+                || rig.hub.backup_make_problem.contains("nothing")
+                || rig.hub.backup_make_problem.contains("wasn't kept"),
+            "{reason:?}: {}",
+            rig.hub.backup_make_problem
+        );
+    }
+    rig.hub.apply(Event::BackupCreate {
+        account: Rig::account(),
+        progress: BackupCreation::WaitingForPhone,
+    });
+    assert_eq!(rig.hub.backup_make_state, "waiting");
+    assert!(rig.hub.backup_make_text.contains("Keep Signal open"));
+    assert_eq!(
+        rig.hub.backup_make_problem, "",
+        "a new backup clears the old problem"
+    );
+    rig.finish();
+}
