@@ -161,6 +161,7 @@ impl PresageBackend {
                 if history {
                     self.start_transfer(&account, &manager, self.history.clone());
                 }
+                let name = new_account_name(manager.clone()).await;
                 // Received from now on, like the accounts linked before it.
                 drop(manager);
                 if let Err(err) = self.live(&account).await {
@@ -168,7 +169,7 @@ impl PresageBackend {
                 }
                 Ok(AccountSummary {
                     id: account,
-                    name: None,
+                    name,
                     problem: None,
                 })
             }
@@ -396,6 +397,26 @@ pub(crate) fn signal_servers(server: Server) -> SignalServers {
     match server {
         Server::Staging => SignalServers::Staging,
         Server::Production => SignalServers::Production,
+    }
+}
+
+/// How long a new link waits for the account's own profile name before it answers.
+const NEW_NAME_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A newly linked account's own profile name, fetched now so the link's answer has it:
+/// the fetch that `live` starts runs in the background, and `lunfa-cli link` exits
+/// before it ends. `None` if it doesn't come within [`NEW_NAME_WAIT`].
+async fn new_account_name(mut manager: crate::Registered) -> Option<String> {
+    match tokio::time::timeout(NEW_NAME_WAIT, Box::pin(manager.retrieve_profile())).await {
+        Ok(Ok(_)) => own_name(manager.store()).await,
+        Ok(Err(err)) => {
+            tracing::info!(error = %err, "could not fetch the new account's profile name");
+            None
+        }
+        Err(_) => {
+            tracing::info!("the new account's profile name did not come in time");
+            None
+        }
     }
 }
 

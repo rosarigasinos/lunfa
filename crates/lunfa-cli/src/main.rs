@@ -93,7 +93,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Print messages as they arrive, one per line: chat, sender, text. Stops on Ctrl-C,
+    /// Print messages as they arrive, one per line: account, chat, sender, text. Stops on Ctrl-C,
     /// or after --seconds.
     Receive {
         /// Stop after this many seconds instead of running until interrupted.
@@ -287,7 +287,7 @@ fn init_logging() {
         ))
         .with(
             tracing_subscriber::fmt::layer()
-                .with_writer(io::stderr)
+                .with_writer(lunfa_core::logging::redacting_stderr)
                 .with_ansi(io::IsTerminal::is_terminal(&io::stderr()))
                 .with_filter(filter),
         )
@@ -640,13 +640,16 @@ fn receive(opts: &Opts, out: &mut impl Write, seconds: Option<u64>) -> Result<()
     loop {
         let event = client.next_event()?;
         match event {
-            Event::MessageAdded { message, .. } => {
+            Event::MessageAdded {
+                account, message, ..
+            } => {
                 let from = if message.from_me {
                     "me"
                 } else {
                     message.sender_name.as_deref().unwrap_or("?")
                 };
-                writeln!(out, "{}\t{from}\t{}", message.chat, message.text)?;
+                // The account first: with two accounts linked, which one got it.
+                writeln!(out, "{account}\t{}\t{from}\t{}", message.chat, message.text)?;
                 out.flush().context("could not write to stdout")?;
             }
             Event::Pong { request_id } if request_id == STOP => break,
@@ -733,9 +736,13 @@ fn send(
     }
     client.finish()?;
     if status == Some(MessageStatus::Failed) {
-        bail!("could not send {}: the upload failed", sent.id);
+        bail!(
+            "could not send the message of {}: the upload failed",
+            sent.sent_at_ms
+        );
     }
-    writeln!(out, "sent: {}", sent.id)?;
+    // Its time only: the message id holds the recipient's service id.
+    writeln!(out, "sent: {}", sent.sent_at_ms)?;
     Ok(())
 }
 
