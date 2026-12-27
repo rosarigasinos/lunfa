@@ -401,18 +401,38 @@ Item {
                     spacing: 8
                     Hint {
                         color: Theme.danger
-                        text: qsTr("The system keyring still holds an older copy of this account's key. Until it's removed, anyone who can read your keyring can open your messages without the passphrase. Removing it also stops any copy of this Lunfa data folder made before 27/12/2026 from opening.")
+                        text: qsTr("The system keyring still holds an older copy of this account's key. Until it's removed, anyone who can read your keyring can open your messages without the passphrase. Removing it also stops any backup copy of this data folder that you haven't opened since from opening.")
+                    }
+                    TextField {
+                        id: oldCopiesPassphrase
+                        width: Math.min(body.width, 320)
+                        echoMode: TextInput.Password
+                        placeholderText: qsTr("Your passphrase")
+                        onAccepted: removeOldButton.clicked()
+                    }
+                    Hint {
+                        visible: settings.hub.lockSettingProblem !== "" && lockForm.mode === ""
+                        color: Theme.danger
+                        text: settings.hub.lockSettingProblem
                     }
                     Row {
                         spacing: 8
                         Button {
+                            id: removeOldButton
                             text: qsTr("Remove the old copy")
                             highlighted: true
-                            onClicked: settings.hub.removeOldKeyCopies(true)
+                            enabled: !settings.hub.lockSettingBusy
+                            onClicked: {
+                                settings.hub.removeOldKeyCopies(oldCopiesPassphrase.text)
+                                oldCopiesPassphrase.clear()
+                            }
                         }
                         Button {
                             text: qsTr("Not now")
-                            onClicked: settings.hub.removeOldKeyCopies(false)
+                            onClicked: {
+                                oldCopiesPassphrase.clear()
+                                settings.hub.dismissOldKeyCopies()
+                            }
                         }
                     }
                 }

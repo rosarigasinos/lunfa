@@ -250,7 +250,7 @@ fn lock_request(rig: &Rig) -> RequestId {
 }
 
 #[test]
-fn an_old_keyring_copy_is_removed_only_when_the_person_agrees() {
+fn an_old_keyring_copy_is_removed_with_the_passphrase_typed_again() {
     let mut rig = Rig::demo();
     rig.hub
         .enable_app_lock("correct horse".into(), "correct horse".into());
@@ -264,7 +264,17 @@ fn an_old_keyring_copy_is_removed_only_when_the_person_agrees() {
     assert!(rig.hub.app_lock_enabled, "the lock is on");
     assert!(rig.hub.lock_old_copies, "the settings ask");
     assert_eq!(rig.hub.lock_setting_problem, "");
-    rig.hub.remove_old_key_copies(true);
+    assert!(
+        !rig.hub
+            .pending
+            .values()
+            .any(|p| matches!(p, Pending::LockSetting(_))),
+        "no passphrase is held for later"
+    );
+    rig.hub.remove_old_key_copies(String::new());
+    assert!(rig.hub.lock_old_copies, "it needs the passphrase");
+    assert!(rig.hub.lock_setting_problem.contains("passphrase"));
+    rig.hub.remove_old_key_copies("correct horse".into());
     assert!(!rig.hub.lock_old_copies);
     let again = lock_request(&rig);
     assert_ne!(again, first, "asked the core again, with the removal");
@@ -273,7 +283,7 @@ fn an_old_keyring_copy_is_removed_only_when_the_person_agrees() {
 }
 
 #[test]
-fn not_now_leaves_the_old_copy_and_forgets_the_passphrase() {
+fn not_now_sends_nothing() {
     let mut rig = Rig::demo();
     rig.hub
         .enable_app_lock("correct horse".into(), "correct horse".into());
@@ -283,9 +293,8 @@ fn not_now_leaves_the_old_copy_and_forgets_the_passphrase() {
         code: ErrorCode::OldKeyCopies,
         message: "old copies".into(),
     }]);
-    rig.hub.remove_old_key_copies(false);
+    rig.hub.dismiss_old_key_copies();
     assert!(!rig.hub.lock_old_copies);
-    assert!(rig.hub.old_key_copies.is_none(), "the passphrase is gone");
     assert!(
         !rig.hub
             .pending

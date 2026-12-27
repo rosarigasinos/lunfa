@@ -770,10 +770,8 @@ impl UiHub {
                         return;
                     }
                     Some(Pending::LockSetting(enabling)) => {
-                        if code == ErrorCode::OldKeyCopies
-                            && let Some(passphrase) = enabling
-                        {
-                            self.old_key_copies_found(passphrase);
+                        if code == ErrorCode::OldKeyCopies && enabling {
+                            self.old_key_copies_found();
                         } else {
                             self.lock_failed(true, code, &message);
                         }

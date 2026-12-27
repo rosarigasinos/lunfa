@@ -122,10 +122,9 @@ enum Pending {
     /// The lock screen's passphrase, being checked (#44).
     Unlock,
     /// Turning the app lock on or off, or a new passphrase (#44).
-    /// A change to the app lock. Turning it on keeps the passphrase until the answer, in
-    /// case the core asks to remove old keyring copies (`old_key_copies`): asking again
-    /// needs it.
-    LockSetting(Option<lunfa_core::passphrase::Passphrase>),
+    /// A change to the app lock; true when it turns the lock on (only that can answer
+    /// `old_key_copies`).
+    LockSetting(bool),
     /// Locking the window (#44).
     LockNow,
     /// Linking a new account from the window (#213).
@@ -482,8 +481,7 @@ pub(crate) struct UiHub {
     lock_setting_busy: bool,
     lock_setting_problem: String,
     /// The lock is on, but the keyring still holds an old shared copy of a key: the
-    /// settings ask whether to remove it. Holds the passphrase to send again; wiped on drop.
-    old_key_copies: Option<lunfa_core::passphrase::Passphrase>,
+    /// settings ask whether to remove it, with the passphrase typed again.
     lock_old_copies: bool,
     /// Locking after a while without use (#44).
     auto_lock: crate::lock::AutoLock,
@@ -709,7 +707,6 @@ impl UiHub {
             lock_problem: String::new(),
             lock_setting_busy: false,
             lock_setting_problem: String::new(),
-            old_key_copies: None,
             lock_old_copies: false,
             auto_lock: crate::lock::AutoLock::default(),
             auto_lock_minutes: 0,
@@ -2236,11 +2233,17 @@ impl UiHub {
         lock::change_app_lock(self, old, new, repeat);
     }
 
-    /// The person agreed (true) or declined (false) to remove old keyring copies of the
-    /// keys, after turning the lock on.
+    /// Remove the old keyring copies of the keys: the passphrase, typed again, opens the
+    /// lock so the core can finish it.
     #[qslot]
-    fn remove_old_key_copies(&mut self, remove: bool) {
-        lock::remove_old_key_copies(self, remove);
+    fn remove_old_key_copies(&mut self, passphrase: String) {
+        lock::remove_old_key_copies(self, passphrase);
+    }
+
+    /// "Not now": the old copies stay, and the question goes.
+    #[qslot]
+    fn dismiss_old_key_copies(&mut self) {
+        lock::dismiss_old_key_copies(self);
     }
 
     /// Turns the app lock off; the keys go back to the keyring.
