@@ -2023,6 +2023,59 @@ fn push_now(events: &mpsc::Sender<Event>, event: Event) {
     }
 }
 
+/// An attachment load or a video to open, running beside the command loop.
+type Load<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Event> + 'a>>;
+
+/// What a [`Load`] is, so its answer goes the right way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    /// An attachment load or a video to open: at most [`ATTACHMENTS_AT_ONCE`].
+    Load,
+    /// Saving a Telegram import (#81).
+    Import,
+}
+
+/// The work running beside the command loop: started through `start`, answered
+/// through `done`.
+struct Loads<'a> {
+    start: mpsc::UnboundedSender<(Beside, Load<'a>)>,
+    done: mpsc::UnboundedReceiver<(Beside, Event)>,
+    /// Attachment loads and video opens running.
+    running: usize,
+}
+
+impl<'a> Loads<'a> {
+    fn start(&mut self, kind: Beside, load: Load<'a>) {
+        if self.start.send((kind, load)).is_ok() && kind == Beside::Load {
+            self.running += 1;
+        }
+    }
+}
+
+/// Runs every load it is handed until it answers, whatever the command loop is waiting
+/// on. A load can hold the app database's only connection across a wait; if it moved
+/// only when the loop polled it, a command waiting for that connection would wait for
+/// ever (the stall of 27/12/2026).
+async fn run_loads(
+    mut started: mpsc::UnboundedReceiver<(Beside, Load<'_>)>,
+    done: mpsc::UnboundedSender<(Beside, Event)>,
+) {
+    let mut running = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            load = started.recv() => match load {
+                Some((kind, load)) => running.push(async move { (kind, load.await) }),
+                None => break,
+            },
+            Some(event) = running.next(), if !running.is_empty() => {
+                if done.send(event).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Answers commands, pushes updates and follows the backend's catch-up until shutdown.
 async fn run_commands<B: Backend, S: SecretStore>(
     backend: &B,
@@ -2034,8 +2087,33 @@ async fn run_commands<B: Backend, S: SecretStore>(
     drain: &CancellationToken,
 ) {
     // Attachment loads run beside the other commands, a few at a time: a download (400 ms
-    // in the demo, a CDN round trip on Signal) must not hold up opening a chat.
-    let mut loading = FuturesUnordered::new();
+    // in the demo, a CDN round trip on Signal) must not hold up opening a chat. They run
+    // in their own future, polled whatever the loop waits on.
+    let (start, started) = mpsc::unbounded_channel();
+    let (finished, done) = mpsc::unbounded_channel();
+    let loads = Loads {
+        start,
+        done,
+        running: 0,
+    };
+    tokio::select! {
+        () = command_loop(backend, allow, startup, commands, events, cancel, drain, loads) => {}
+        () = run_loads(started, finished) => {}
+    }
+}
+
+/// [`run_commands`]'s loop, with the loads running beside it.
+#[allow(clippy::too_many_arguments)]
+async fn command_loop<'a, B: Backend, S: SecretStore>(
+    backend: &'a B,
+    allow: &'a SendAllowList,
+    startup: &mut Startup<S>,
+    commands: &mut mpsc::Receiver<Command>,
+    events: &'a mpsc::Sender<Event>,
+    cancel: &CancellationToken,
+    drain: &CancellationToken,
+    mut loads: Loads<'a>,
+) {
     let mut waiting: VecDeque<(Command, Option<VideoSlot>)> = VecDeque::new();
     // Videos being played (#237), served from memory on loopback; started the first time
     // one opens. Dropping it at the end of the loop stops it and frees every video.
@@ -2044,7 +2122,7 @@ async fn run_commands<B: Backend, S: SecretStore>(
     let mut linking: Option<Linking<'_>> = None;
     // Saving a Telegram import runs beside the other commands as well (#81): a large
     // one takes minutes.
-    let mut importing: Option<Importing<'_>> = None;
+    let mut importing: Option<Importing> = None;
     loop {
         let waits = startup.progress.waits_on_backend();
         let seen = startup.progress.seen;
@@ -2107,7 +2185,7 @@ async fn run_commands<B: Backend, S: SecretStore>(
             None => (SCHEDULE_TICK, false),
         };
         // `recv`, `cancelled`, `next_update` and `catch_up` are all cancellation safe
-        // (the last two by the Backend contract), and so is polling `loading` and the
+        // (the last two by the Backend contract), and so is `loads.done` and the
         // schedule's sleep. Commands come first, then updates, so the backlog is pushed
         // before `ready`.
         let command = tokio::select! {
@@ -2128,13 +2206,6 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
                 continue;
             }
-            event = poll_import(&mut importing), if importing.is_some() => {
-                importing = None;
-                if !send(events, cancel, event).await {
-                    break;
-                }
-                continue;
-            }
             event = poll_link(&mut linking), if linking.is_some() => {
                 let tried_first = linking.take().and_then(|link| link.tried_first);
                 let linked = match &event {
@@ -2152,9 +2223,16 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
                 continue;
             }
-            Some(event) = loading.next(), if !loading.is_empty() => {
-                if let Some((next, slot)) = waiting.pop_front() {
-                    loading.push(Box::pin(beside(backend, allow, slot, next, events)));
+            Some((kind, event)) = loads.done.recv() => {
+                match kind {
+                    Beside::Import => importing = None,
+                    Beside::Load => {
+                        loads.running -= 1;
+                        if let Some((next, slot)) = waiting.pop_front() {
+                            let next = beside(backend, allow, slot, next, events);
+                            loads.start(Beside::Load, Box::pin(next));
+                        }
+                    }
                 }
                 if !send(events, cancel, event).await {
                     break;
@@ -2236,8 +2314,11 @@ async fn run_commands<B: Backend, S: SecretStore>(
             command,
             Command::LoadAttachment { .. } | Command::OpenVideo { .. }
         ) {
-            if loading.len() < ATTACHMENTS_AT_ONCE {
-                loading.push(Box::pin(beside(backend, allow, slot, command, events)));
+            if loads.running < ATTACHMENTS_AT_ONCE {
+                loads.start(
+                    Beside::Load,
+                    Box::pin(beside(backend, allow, slot, command, events)),
+                );
             } else {
                 waiting.push_back((command, slot));
             }
@@ -2305,7 +2386,10 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 account: running_account,
                 batch: running_batch,
                 stop: running_stop,
-                run: Box::pin(async move {
+            });
+            loads.start(
+                Beside::Import,
+                Box::pin(async move {
                     // Progress is rare and must not wait on a slow reader; the rows that
                     // follow must all arrive, so they are sent after, waiting.
                     let mut rows = Vec::new();
@@ -2339,7 +2423,7 @@ async fn run_commands<B: Backend, S: SecretStore>(
                     }
                     answer
                 }),
-            });
+            );
             continue;
         }
         if let Command::CancelLink { request_id, link } = command {
@@ -2647,22 +2731,13 @@ struct Linking<'a> {
 }
 
 /// A [`Command::CommitTelegramImport`] running beside the other commands.
-struct Importing<'a> {
+struct Importing {
     /// Whose import.
     account: AccountId,
     /// Which one.
     batch: String,
     /// [`Command::CancelTelegramImport`] trips it; the commit stops and undoes itself.
     stop: CancellationToken,
-    run: std::pin::Pin<Box<dyn std::future::Future<Output = Event> + 'a>>,
-}
-
-/// The running import's answer; pending while there is none.
-async fn poll_import(importing: &mut Option<Importing<'_>>) -> Event {
-    match importing {
-        Some(import) => import.run.as_mut().await,
-        None => std::future::pending().await,
-    }
 }
 
 /// The running link's answer; pending while there is none.
