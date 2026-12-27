@@ -8,6 +8,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 |---|---|---|
 | `ping` | `pong` | Check that the core is alive and answering. |
 | `get_info` | `info` | Ask for the core's version, protocol version and backend. |
+| `set_production_link` | `production_link_set` | Let a real (production) account link, or stop letting it; release builds only. |
 | `get_startup_state` | `startup_state` | Ask where startup is (keyring, database, connection, ...). |
 | `retry_startup` | `startup_state` | Run the startup step that failed again; progress follows as startup_state. |
 | `use_passphrase` | `startup_state` | Open the databases with a passphrase instead of the keyring; progress follows as startup_state. |
@@ -19,8 +20,9 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `disable_app_lock` | `app_lock` | Turn the app lock off: keys go back into the keyring. |
 | `get_log` | `log` | Read this run's newest log lines (no message text, numbers or keys). |
 | `get_connection_state` | `connection_state` | Ask whether an account is offline, connecting, catching up or connected. |
+| `reconnect` | `reconnect_started` | Reconnect to Signal now, after a network change, instead of waiting. |
 | `list_accounts` | `accounts` | List the Signal accounts Lunfa has linked. |
-| `link_device` | `linked` | Link to a Signal account as a secondary device (sends link_url first). |
+| `link_device` | `linked` | Link to a Signal account as a secondary device (sends link_url first); with account, link an unlinked one again. |
 | `cancel_link` | `link_cancelled` | Stop a running link; it answers cancelled and leaves nothing behind. |
 | `list_chats` | `chats` | List an account's chats, most recent activity first. |
 | `load_messages` | `messages` | Load a window of a chat's messages, oldest first (`before`/`after` scroll, `around` jumps). |
@@ -30,6 +32,8 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `voice_note_path` | `voice_note_path` | Make an empty file to record a voice note into, for send_files with voice. |
 | `discard_voice_note` | `voice_note_discarded` | Throw away a recording made with voice_note_path. |
 | `list_group_members` | `group_members` | List a group's members, to pick whom to mention. |
+| `list_contacts` | `contacts` | List the contacts the account can start a chat with, by name. |
+| `open_direct_chat` | `direct_chat_opened` | Open the one-to-one chat with a contact, making it if needed. |
 | `retry_send` | `send_retried` | Send our group message again to the members it missed. |
 | `edit_text` | `message_edited` | Edit one of our sent text messages (within 24 hours of sending). |
 | `react` | `reacted` | React to a message with an emoji, or take our reaction off. |
@@ -73,17 +77,19 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 ```text
 {"type":"ping","request_id":1}
 {"type":"get_info","request_id":1}
+{"type":"set_production_link","request_id":1,"on":false}
 {"type":"get_startup_state","request_id":1}
 {"type":"retry_startup","request_id":1}
 {"type":"use_passphrase","request_id":1,"passphrase":"correct horse battery"}
 {"type":"get_app_lock","request_id":1}
-{"type":"enable_app_lock","request_id":1,"passphrase":"correct horse battery"}
+{"type":"enable_app_lock","request_id":1,"passphrase":"correct horse battery","remove_old_key_copies":false}
 {"type":"lock_app","request_id":1}
 {"type":"unlock_app","request_id":1,"passphrase":"correct horse battery"}
 {"type":"change_app_lock","request_id":1,"old_passphrase":"correct horse battery","new_passphrase":"battery staple horse"}
 {"type":"disable_app_lock","request_id":1,"passphrase":"battery staple horse"}
 {"type":"get_log","request_id":1,"limit":50}
 {"type":"get_connection_state","request_id":1,"account":"demo-1"}
+{"type":"reconnect","request_id":1}
 {"type":"list_accounts","request_id":1}
 {"type":"link_device","request_id":1,"device_name":"Lunfa","timeout_secs":60,"history":true}
 {"type":"cancel_link","request_id":1,"link":0}
@@ -95,6 +101,8 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"voice_note_path","request_id":1,"account":"demo-1","extension":"m4a"}
 {"type":"discard_voice_note","request_id":1,"path":"/home/me/.local/share/lunfa/staging/tmp/voice/voice-0123456789abcdef0123456789abcdef.m4a"}
 {"type":"list_group_members","request_id":1,"account":"demo-1","chat":"group-asado"}
+{"type":"list_contacts","request_id":1,"account":"demo-1","query":"ana"}
+{"type":"open_direct_chat","request_id":1,"account":"demo-1","recipient":"chat-ana"}
 {"type":"retry_send","request_id":1,"account":"demo-1","chat":"group-asado","message":"group-asado-0003"}
 {"type":"edit_text","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0299","text":"hola de nuevo"}
 {"type":"react","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0000","emoji":"👍"}

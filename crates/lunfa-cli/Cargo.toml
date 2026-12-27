@@ -17,7 +17,7 @@ qrcode.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # rt and time: --diagnose runs the keyring checks on a runtime of its own.
-tokio = { workspace = true, features = ["sync", "rt", "time"] }
+tokio = { workspace = true, features = ["sync", "rt", "time", "signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

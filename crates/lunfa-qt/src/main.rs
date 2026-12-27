@@ -10,6 +10,7 @@ mod blurhash;
 mod chats;
 mod demo;
 mod desktop;
+mod emoji;
 mod format;
 mod history;
 mod hub;
@@ -97,14 +98,30 @@ struct Args {
     /// unless the bar counts it (`cargo smoke`, #42).
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_find: bool,
+    /// With --screenshot: open the new-chat dialog, filter it to "val", and fail unless
+    /// Valentina (no chat yet) is the one left (`cargo smoke`).
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_new_chat: bool,
+    /// With --screenshot: open the composer's emoji picker with one recent emoji, and
+    /// fail unless it shows (`cargo smoke`).
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_emoji: bool,
     /// With --screenshot: import the demo's made-up Signal backup, and fail unless it
-    /// finishes (`cargo smoke`, #45).
+    /// finishes (`cargo smoke`, #284).
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_backup: bool,
+    /// With --screenshot: make a Signal backup in the demo's folder, and fail unless it
+    /// finishes (`cargo smoke`, #284).
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_backup_make: bool,
     /// With --screenshot: open the settings screen, waiting for new keys for search
     /// (`cargo smoke`). Changes nothing.
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_settings: bool,
+    /// With --screenshot: open the settings screen at the real-account switch, and fail
+    /// unless it shows (`cargo smoke`). Changes nothing.
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_real_account: bool,
     /// With --screenshot and --open-chat: scroll up, switch chats and back, and fail
     /// unless the chat opens where it was left (`cargo smoke`, #41).
     #[arg(long, requires_all = ["screenshot", "open_chat"], hide = true)]
@@ -136,6 +153,10 @@ struct Args {
     /// release builds.
     #[arg(long, value_name = "staging|production", default_value_t = Server::default_for_build())]
     servers: Server,
+    /// Start with the window hidden, for autostart: in the tray, or (Linux) until Lunfa is
+    /// started again. Ignored where neither can bring the window back.
+    #[arg(long)]
+    hidden: bool,
     /// Where Lunfa keeps its data. Defaults to LUNFA_DATA_DIR, then the platform's data
     /// directory. Each server gets its own subdirectory.
     #[arg(long, value_name = "PATH")]
@@ -161,6 +182,10 @@ struct Args {
     /// switcher.
     #[arg(long)]
     demo_two_accounts: bool,
+    /// With the demo backend: the second account unlinked from its phone (#50), to see
+    /// the banner and the relink flow.
+    #[arg(long, hide = true)]
+    demo_unlinked: bool,
     /// With the demo backend: no account linked, and a link whose QR code stays up (the
     /// phone never scans it), to see the first-run screen and the link dialog (#213).
     #[arg(long, hide = true)]
@@ -310,19 +335,21 @@ fn main() -> ExitCode {
 /// whatever `LUNFA_LOG` says: some log message text below that
 /// ([`lunfa_core::logging`]). Same as `lunfa-cli`'s `init_logging`.
 fn init_logging() {
+    lunfa_core::logging::redact_panics();
     use tracing_subscriber::Layer as _;
     use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;
 
-    let filter = tracing_subscriber::EnvFilter::try_from_env("LUNFA_LOG")
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,lunfa=info,lunfa_core=info"));
+    let filter = tracing_subscriber::EnvFilter::try_from_env("LUNFA_LOG").unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new("warn,lunfa=info,lunfa_core=info,zbus::connection=error")
+    });
     tracing_subscriber::registry()
         .with(tracing_subscriber::filter::filter_fn(
             lunfa_core::logging::may_log,
         ))
         .with(
             tracing_subscriber::fmt::layer()
-                .with_writer(std::io::stderr)
+                .with_writer(lunfa_core::logging::redacting_stderr)
                 .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
                 .with_filter(filter),
         )
@@ -366,11 +393,34 @@ fn allow_list_from(value: Option<&str>) -> SendAllowList {
 }
 
 fn run(args: &Args) -> Result<ExitCode> {
+    // One Lunfa per desktop session (Linux): a second start shows the first one's window,
+    // which is how a window closed to the background comes back without a tray.
+    #[cfg(target_os = "linux")]
+    let activation = match activation_name(args) {
+        Some(name) => match desktop::activation::claim(name) {
+            Ok(desktop::activation::Claim::Raised) => {
+                tracing::info!("Lunfa is already running: asked it to show its window");
+                return Ok(ExitCode::SUCCESS);
+            }
+            Ok(desktop::activation::Claim::Ours(activation)) => Some(activation),
+            Err(err) => {
+                tracing::info!("starting again won't bring this window back: {err:#}");
+                None
+            }
+        },
+        None => None,
+    };
+    #[cfg(target_os = "linux")]
+    let reopenable = activation.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let reopenable = false;
+
     let (core, events) = match backend_choice(args.backend) {
         // The demo talks to no server: nobody to protect, so no allow-list.
         BackendChoice::Demo if args.demo_fail_sends => {
             Core::spawn(|| FailingSends(FakeBackend::demo()))
         }
+        BackendChoice::Demo if args.demo_unlinked => Core::spawn(FakeBackend::demo_unlinked),
         BackendChoice::Demo if args.demo_two_accounts => {
             Core::spawn(FakeBackend::demo_two_accounts)
         }
@@ -387,6 +437,9 @@ fn run(args: &Args) -> Result<ExitCode> {
         }
         BackendChoice::Presage if args.demo_first_run => {
             anyhow::bail!("--demo-first-run needs the demo backend (--backend demo)")
+        }
+        BackendChoice::Presage if args.demo_unlinked => {
+            anyhow::bail!("--demo-unlinked needs the demo backend (--backend demo)")
         }
         BackendChoice::Presage if args.demo_two_accounts => {
             anyhow::bail!("--demo-two-accounts needs the demo backend (--backend demo)")
@@ -455,6 +508,11 @@ fn run(args: &Args) -> Result<ExitCode> {
         .map(settings::load_auto_lock)
         .unwrap_or(0);
     hub.borrow_mut().set_auto_lock_saved(auto_lock);
+    let recent_emoji = settings_path_for_shortcuts
+        .as_deref()
+        .map(settings::load_recent_emoji)
+        .unwrap_or_default();
+    hub.borrow_mut().set_recent_emoji_saved(recent_emoji);
     UiHub::attach_qobject(&hub);
     if let Some(preview) = args.preview_startup {
         let (state, elapsed_ms, failure) = preview.state();
@@ -464,6 +522,14 @@ fn run(args: &Args) -> Result<ExitCode> {
         hub.borrow_mut().preview_history(preview.state());
     }
     let handle = hub.borrow().get_thread_handle();
+    #[cfg(target_os = "linux")]
+    if let Some(activation) = &activation {
+        activation.attach(hub.borrow().get_thread_handle());
+    }
+    let keep_running = settings_path_for_shortcuts
+        .as_deref()
+        .is_none_or(settings::load_keep_running);
+    hub.borrow_mut().set_keep_running_saved(keep_running);
     let notifier = desktop_notifier(&hub);
     hub.borrow_mut().set_notifier(notifier);
     if let Some(path) = settings_path {
@@ -503,6 +569,8 @@ fn run(args: &Args) -> Result<ExitCode> {
     };
     app.set_initial_property("colorScheme", &QString::from(scheme));
     app.set_initial_property("trayAvailable", &tray_available());
+    app.set_initial_property("reopenable", &reopenable);
+    app.set_initial_property("startHidden", &args.hidden);
     load_main_qml(&mut app)?;
 
     let code = app.run();
@@ -533,6 +601,7 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
     text(&args.screenshot_search, "search")
         .or_else(|| flag(args.screenshot_scroll_check, "scroll-check"))
         .or_else(|| flag(args.screenshot_settings, "settings"))
+        .or_else(|| flag(args.screenshot_real_account, "real-account"))
         .or_else(|| flag(args.screenshot_edit_jump, "edit-jump"))
         .or_else(|| flag(args.screenshot_compose, "compose"))
         .or_else(|| flag(args.screenshot_shortcuts, "shortcuts"))
@@ -541,7 +610,10 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
         .or_else(|| text(&args.screenshot_video, "video"))
         .or_else(|| flag(args.screenshot_telegram, "telegram"))
         .or_else(|| flag(args.screenshot_find, "find"))
+        .or_else(|| flag(args.screenshot_new_chat, "new-chat"))
+        .or_else(|| flag(args.screenshot_emoji, "emoji"))
         .or_else(|| flag(args.screenshot_backup, "backup"))
+        .or_else(|| flag(args.screenshot_backup_make, "backup-make"))
         .or_else(|| text(&args.screenshot_search_from, "search-from"))
         .or_else(|| text(&args.screenshot_search_account, "search-account"))
         .unwrap_or(("", ""))
@@ -557,6 +629,29 @@ fn desktop_notifier(hub: &Rc<RefCell<UiHub>>) -> Box<dyn notify::Notifier> {
     }
     Box::new(TrayNotifier::new(hub.borrow().get_thread_handle()))
 }
+
+/// The session-bus name this run answers to (desktop.rs, `activation`), or none: only a
+/// real run in the usual data directory claims one, so demo and screenshot runs (which
+/// `cargo smoke` starts several of) and test data directories never stand in for it.
+#[cfg(target_os = "linux")]
+fn activation_name(args: &Args) -> Option<&'static str> {
+    let custom_dir = args.data_dir.is_some() || std::env::var_os("LUNFA_DATA_DIR").is_some();
+    if backend_choice(args.backend) != BackendChoice::Presage
+        || args.screenshot.is_some()
+        || custom_dir
+    {
+        return None;
+    }
+    Some(match args.servers {
+        Server::Production => identity::APP_ID,
+        Server::Staging => STAGING_BUS_NAME,
+    })
+}
+
+/// A staging run's bus name: the app id with a part after it, so a staging and a
+/// production Lunfa can run side by side.
+#[cfg(target_os = "linux")]
+const STAGING_BUS_NAME: &str = "io.github.rosarigasinos.Lunfa.Staging";
 
 /// Whether the platform can show a tray icon without Qt Widgets: Windows and macOS always
 /// can; Linux needs a StatusNotifierItem host. QML also skips it offscreen.
@@ -631,12 +726,16 @@ mod tests {
         assert_eq!(mode(&["--screenshot-search", "mar"]), m("search", "mar"));
         assert_eq!(mode(&["--screenshot-scroll-check"]), m("scroll-check", ""));
         assert_eq!(mode(&["--screenshot-settings"]), m("settings", ""));
+        assert_eq!(mode(&["--screenshot-real-account"]), m("real-account", ""));
         assert_eq!(mode(&["--screenshot-edit-jump"]), m("edit-jump", ""));
         assert_eq!(mode(&["--screenshot-compose"]), m("compose", ""));
         assert_eq!(mode(&["--screenshot-shortcuts"]), m("shortcuts", ""));
         assert_eq!(mode(&["--screenshot-telegram"]), m("telegram", ""));
         assert_eq!(mode(&["--screenshot-find"]), m("find", ""));
+        assert_eq!(mode(&["--screenshot-new-chat"]), m("new-chat", ""));
+        assert_eq!(mode(&["--screenshot-emoji"]), m("emoji", ""));
         assert_eq!(mode(&["--screenshot-backup"]), m("backup", ""));
+        assert_eq!(mode(&["--screenshot-backup-make"]), m("backup-make", ""));
         assert_eq!(
             mode(&["--screenshot-search-from", "lago"]),
             m("search-from", "lago")

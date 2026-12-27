@@ -4,7 +4,7 @@
 //! Followed from faro's `receive` (`crates/faro-presage/src/backend.rs`, rev 80662a2,
 //! its D63 "Reconnects"): presage's stream ends when the connection does, so the loop
 //! opens a new one after 1 s, doubling to 60 s while it keeps failing. An authorisation
-//! failure means this device was unlinked: the loop stops.
+//! failure means this device was unlinked: the loop pushes `unlinked` and stops (#50).
 //!
 //! The loop reports its connection as [`Update::ConnectionState`] (#63): `connecting`
 //! before each attempt, `catching_up` once connected, `connected` when presage says the
@@ -67,6 +67,7 @@ pub(crate) async fn run(
         if !report.set(ConnectionState::Connecting).await {
             return;
         }
+        let attempted_at = std::time::Instant::now();
         let mut connection = live.manager.clone();
         match Box::pin(connection.receive_messages()).await {
             Ok(stream) => {
@@ -78,7 +79,23 @@ pub(crate) async fn run(
                 let mut stream = Box::pin(stream);
                 let mut texts = 0_u64;
                 let mut mutes_read = false;
-                while let Some(received) = stream.next().await {
+                let connected_at = std::time::Instant::now();
+                loop {
+                    let received = tokio::select! {
+                        received = stream.next() => received,
+                        woken = crate::wake::woken(&live.bell) => {
+                            // A socket from before a sleep is likely dead: keepalives
+                            // would take up to a minute to say so.
+                            if woken == crate::wake::Woken::Asked
+                                && connected_at.elapsed() < crate::wake::KEEP_FRESH
+                            {
+                                continue;
+                            }
+                            tracing::info!(%account, ?woken, "reconnecting now");
+                            break;
+                        }
+                    };
+                    let Some(received) = received else { break };
                     match received {
                         Received::QueueEmpty => {
                             tracing::info!(%account, texts, "caught up with queued messages");
@@ -170,11 +187,18 @@ pub(crate) async fn run(
                     "Signal refused this device: it was unlinked. Link again to receive."
                 );
                 drained.send_replace(false);
-                report.set(ConnectionState::Offline).await;
+                report.set(ConnectionState::Unlinked).await;
                 return;
             }
             Err(error) => {
-                tracing::warn!(%account, %error, retry_in_s = backoff.as_secs(), "connecting to Signal failed");
+                // presage's websocket error doesn't chain to what it wraps: start there.
+                let cause = match &error {
+                    presage::Error::ServiceError(ServiceError::WsError(ws)) => {
+                        root_cause(ws.as_ref())
+                    }
+                    other => root_cause(other),
+                };
+                tracing::warn!(%account, %error, %cause, retry_in_s = backoff.as_secs(), "connecting to Signal failed");
             }
         }
         drained.send_replace(false);
@@ -184,8 +208,40 @@ pub(crate) async fn run(
         if updates.is_closed() {
             return;
         }
-        tokio::time::sleep(backoff).await;
-        backoff = next_backoff(backoff);
+        let retry_at = tokio::time::Instant::now() + backoff;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(retry_at) => {
+                    backoff = next_backoff(backoff);
+                    break;
+                }
+                woken = crate::wake::woken(&live.bell) => {
+                    // Too soon after the last attempt (None): the backoff runs on.
+                    if let Some(reset) = retry_on_wake(woken, attempted_at.elapsed()) {
+                        tracing::info!(%account, ?woken, "reconnecting now");
+                        if reset {
+                            backoff = BACKOFF.0;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether a receive loop waiting out its backoff tries again now when woken, and if so
+/// whether the backoff starts over: `Some(reset)`, or `None` to keep waiting.
+///
+/// A resume is a new situation (the network may be back): try now and start over. A
+/// ring ([`lunfa_core::Command::Reconnect`], wired to network changes) tries now only
+/// if the last attempt was at least [`crate::wake::KEEP_FRESH`] ago, and keeps the
+/// backoff: a flapping Wi-Fi or a VPN toggling every few seconds must not become a
+/// connect attempt every second (Signal's rate limits).
+pub(crate) fn retry_on_wake(woken: crate::wake::Woken, since_attempt: Duration) -> Option<bool> {
+    match woken {
+        crate::wake::Woken::Resumed => Some(true),
+        crate::wake::Woken::Asked => (since_attempt >= crate::wake::KEEP_FRESH).then_some(false),
     }
 }
 
@@ -264,6 +320,27 @@ fn hand_over(live: &Handle, item: mirror::Side) {
             );
         }
     }
+}
+
+/// Why a connection failed, from the bottom of `error`'s chain: "Connection refused",
+/// a DNS failure, a timeout. presage's own text often stops at "reqwest error". A
+/// cause that names a URL, a password, a login or an authorization header is skipped,
+/// since a URL can carry the login.
+pub(crate) fn root_cause(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut cause = None;
+    let mut next = error.source();
+    while let Some(err) = next {
+        let text = err.to_string();
+        let lower = text.to_ascii_lowercase();
+        let secret = ["://", "password", "login=", "authorization"]
+            .iter()
+            .any(|word| lower.contains(word));
+        if !secret && !text.is_empty() {
+            cause = Some(text);
+        }
+        next = err.source();
+    }
+    cause.unwrap_or_else(|| "not given".to_owned())
 }
 
 pub(crate) fn next_backoff(current: Duration) -> Duration {
@@ -533,6 +610,30 @@ async fn push_text(
 
 #[cfg(test)]
 mod tests {
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct Wrapped(
+        String,
+        #[source] Option<Box<dyn std::error::Error + 'static>>,
+    );
+
+    #[test]
+    fn the_root_cause_is_named_and_urls_are_left_out() {
+        let refused =
+            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "Connection refused");
+        let url = Wrapped(
+            "error sending request for url (https://example.invalid/?login=x)".into(),
+            Some(Box::new(refused)),
+        );
+        let top = Wrapped("Websocket error: reqwest error".into(), Some(Box::new(url)));
+        assert_eq!(super::root_cause(&top), "Connection refused");
+        let header = Wrapped("bad header Authorization: Basic eA==".into(), None);
+        let hidden = Wrapped("reqwest error".into(), Some(Box::new(header)));
+        assert_eq!(super::root_cause(&hidden), "not given");
+        let bare = Wrapped("Websocket error: reqwest error".into(), None);
+        assert_eq!(super::root_cause(&bare), "not given");
+    }
+
     use super::*;
 
     use presage::proto::{DataMessage, GroupContextV2, SyncMessage, sync_message};
@@ -673,6 +774,28 @@ mod tests {
                 );
                 assert!(!report.set(ConnectionState::Connecting).await);
             });
+    }
+
+    #[test]
+    fn ten_quick_rings_make_at_most_two_attempts() {
+        use crate::wake::{KEEP_FRESH, Woken};
+        // Offline since a failed attempt 30 s ago; a flapping network rings every second.
+        let mut last_attempt = Duration::ZERO;
+        let mut now = Duration::from_secs(30);
+        let mut attempts = 0_u32;
+        for _ in 0..10 {
+            if let Some(reset) = retry_on_wake(Woken::Asked, now - last_attempt) {
+                assert!(!reset, "a ring keeps the backoff");
+                attempts += 1;
+                // It failed again at once: offline, waiting.
+                last_attempt = now;
+            }
+            now += Duration::from_secs(1);
+        }
+        assert!(attempts <= 2, "{attempts} attempts");
+        assert_eq!(attempts, 1, "ten rings within {KEEP_FRESH:?}: one try");
+        // A resume always tries, and starts the backoff over.
+        assert_eq!(retry_on_wake(Woken::Resumed, Duration::ZERO), Some(true));
     }
 
     #[test]

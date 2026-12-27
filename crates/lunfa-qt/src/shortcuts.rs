@@ -80,6 +80,11 @@ pub(crate) const ACTIONS: &[Action] = &[
         keys: &["Ctrl+/", "F1"],
     },
     Action {
+        id: "new_chat",
+        label: "Start a chat with a contact",
+        keys: &["Ctrl+N"],
+    },
+    Action {
         id: "settings",
         label: "Open the settings",
         keys: &["Ctrl+,"],
@@ -88,6 +93,11 @@ pub(crate) const ACTIONS: &[Action] = &[
         id: "lock",
         label: "Lock Lunfa (when the app lock is on)",
         keys: &["Ctrl+L"],
+    },
+    Action {
+        id: "quit",
+        label: "Quit Lunfa (closing the window keeps it running)",
+        keys: &["Ctrl+Q"],
     },
 ];
 

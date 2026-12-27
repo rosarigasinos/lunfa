@@ -262,6 +262,51 @@ fn a_search_hit_in_the_other_account_opens_there_marked_read_and_still_filtered(
 }
 
 #[test]
+fn an_unlinked_account_is_marked_and_its_chats_cannot_send() {
+    let mut rig = rig(FakeBackend::demo_static_unlinked, None);
+    rig.hub.refresh();
+    rig.settle();
+    let list = account_list(&rig);
+    assert_eq!(list[0]["unlinked"], false);
+    assert_eq!(list[1]["unlinked"], true, "the rail marks it (#50)");
+    assert_ne!(rig.hub.connection, "unlinked", "the shown one is fine");
+    rig.hub.open_chat("chat-martin".to_owned());
+    rig.settle();
+    assert_eq!(rig.hub.current_chat_gate, "");
+
+    // The core said so once, at start: switching there still knows.
+    rig.hub.switch_account(DEMO_SECOND_ACCOUNT.to_owned());
+    assert_eq!(rig.hub.connection, "unlinked");
+    rig.settle();
+    rig.hub.open_chat("two-lucas".to_owned());
+    rig.settle();
+    assert_eq!(
+        rig.hub.current_chat_gate, "unlinked",
+        "a bar stands in for the composer"
+    );
+    assert_eq!(
+        rig.hub.connection, "unlinked",
+        "chats loading don't clear it"
+    );
+
+    rig.hub.switch_account(DEMO_ACCOUNT.to_owned());
+    rig.settle();
+    assert_ne!(rig.hub.connection, "unlinked");
+    rig.hub.open_chat("chat-martin".to_owned());
+    rig.settle();
+    assert_eq!(rig.hub.current_chat_gate, "");
+
+    // Linked again: the mark goes.
+    rig.hub.apply_events(vec![Event::ConnectionState {
+        request_id: None,
+        account: second(),
+        state: ConnectionState::Connected,
+    }]);
+    assert_eq!(account_list(&rig)[1]["unlinked"], false);
+    rig.finish();
+}
+
+#[test]
 fn another_account_drops_the_search_s_person_but_keeps_its_dates() {
     let mut rig = two_accounts();
     rig.hub.set_search_dates(String::from("year"));

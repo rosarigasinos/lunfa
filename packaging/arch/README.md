@@ -25,7 +25,7 @@ makepkg -si
 ```
 
 `-s` installs the dependencies from the repos (Qt 6 with Quick, Multimedia and its FFmpeg
-backend, SVG and Wayland; protobuf, clang and cmake to build). The first build takes a
+backend, SVG and Wayland, and Noto Color Emoji for emoji; protobuf, clang and cmake to build). The first build takes a
 while (10 to 20 minutes); later ones reuse `src/`.
 
 The package builds from GitHub's `main`. To build your own checkout instead (a branch you

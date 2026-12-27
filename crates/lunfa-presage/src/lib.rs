@@ -47,6 +47,7 @@ mod attachments;
 mod backup;
 mod calls;
 mod changes;
+mod contacts;
 mod convert;
 mod expire;
 mod groups;
@@ -61,6 +62,7 @@ mod mutes;
 mod phones;
 mod receipts;
 mod receive;
+mod relink;
 mod requests;
 mod send;
 mod send_files;
@@ -73,6 +75,7 @@ mod transfer;
 mod typing;
 mod video_stream;
 mod view_once;
+mod wake;
 
 pub use accounts::{ACCOUNT_SLOT, MAX_ACCOUNTS, STORE_FILE};
 pub use archive::{ArchiveError, ArchiveSummary};
@@ -177,6 +180,28 @@ pub struct PresageBackend {
 }
 
 impl PresageBackend {
+    /// The account slots left by a link that stopped without cleaning up (Lunfa quit
+    /// halfway, or a failed link's files could not be removed): not accounts, and the
+    /// next link reuses them. `--diagnose` says so instead of checking their keys and
+    /// stores. Told by the files only: a marker left by a link that had just finished
+    /// counts too, until the next start opens the store and clears it.
+    #[must_use]
+    pub fn unfinished_links(&self) -> Vec<AccountId> {
+        self.slots()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|account| {
+                // A slot that holds an app database had an account: its key is checked,
+                // store or not (the keyring may have been switched under it).
+                self.linking_marker(account).exists()
+                    || (!self.store_path(account).exists()
+                        && !lunfa_core::storage::account_dir(&self.server_dir, account)
+                            .join(lunfa_core::db::APP_DB_FILE)
+                            .exists())
+            })
+            .collect()
+    }
+
     /// A backend for `server` keeping its data in `server_dir`, which must come from
     /// [`lunfa_core::storage::open_server_dir`] for the same server. Touches nothing until
     /// a command needs it.
@@ -251,6 +276,24 @@ impl Backend for PresageBackend {
         Box::pin(self.link(device_name, history, on_url)).await
     }
 
+    fn production_link(&self) -> Option<bool> {
+        self.production_link_on()
+    }
+
+    async fn set_production_link(&self, on: bool) -> Result<(), BackendError> {
+        self.set_production_link_on(on)
+    }
+
+    async fn relink_device(
+        &self,
+        account: &AccountId,
+        device_name: &str,
+        history: bool,
+        on_url: &mut dyn FnMut(String),
+    ) -> Result<AccountSummary, BackendError> {
+        Box::pin(self.relink(account, device_name, history, on_url)).await
+    }
+
     async fn link_abandoned(&self) -> Option<AccountSummary> {
         Box::pin(self.forget_link()).await
     }
@@ -312,6 +355,21 @@ impl Backend for PresageBackend {
         chat: &ChatId,
     ) -> Result<Vec<lunfa_core::GroupMember>, BackendError> {
         Box::pin(self.list_group_members(account, chat)).await
+    }
+
+    async fn contacts(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<lunfa_core::Contact>, BackendError> {
+        Box::pin(self.contact_list(account)).await
+    }
+
+    async fn open_direct_chat(
+        &self,
+        account: &AccountId,
+        recipient: &ChatId,
+    ) -> Result<ChatSummary, BackendError> {
+        Box::pin(self.open_chat(account, recipient)).await
     }
 
     async fn send_with_mentions(
@@ -577,6 +635,25 @@ impl Backend for PresageBackend {
         Ok(state)
     }
 
+    async fn reconnect(&self, account: Option<&AccountId>) -> Result<(), BackendError> {
+        let live = self.live.borrow();
+        match account {
+            Some(account) => {
+                let one = live.get(account).ok_or_else(|| {
+                    BackendError::not_found(format!("{account} is not receiving"))
+                })?;
+                one.handle.bell.notify_one();
+            }
+            None => {
+                for one in live.values() {
+                    one.handle.bell.notify_one();
+                }
+            }
+        }
+        tracing::info!(accounts = live.len(), "asked to reconnect");
+        Ok(())
+    }
+
     async fn next_update(&self) -> Update {
         if let Err(err) = self.start_all().await {
             tracing::warn!(error = %err, "could not start receiving");
@@ -671,15 +748,25 @@ impl Backend for PresageBackend {
                 )];
             }
         };
-        slots
+        let unfinished = self.unfinished_links();
+        let mut checks: Vec<lunfa_core::diagnose::Check> = slots
             .iter()
+            .filter(|account| !unfinished.contains(account))
             .filter_map(|account| {
                 store_file::check(
                     format!("account {account} store"),
                     &self.store_path(account),
                 )
             })
-            .collect()
+            .collect();
+        for account in &unfinished {
+            checks.push(lunfa_core::diagnose::Check::ok(
+                format!("account {account}"),
+                "a link that never finished, not an account: the next link reuses it (if \
+                 Lunfa stopped just as a link finished, the next start finds the account)",
+            ));
+        }
+        checks
     }
 
     fn attach_app_db(&self, account: &AccountId, db: AppDb) {

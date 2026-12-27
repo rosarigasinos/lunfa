@@ -48,6 +48,8 @@ pub(crate) struct Handle {
     ///
     /// [`calls`]: crate::calls
     pub(crate) sfu: &'static str,
+    /// Rung to reconnect now ([`crate::wake`]).
+    pub(crate) bell: crate::wake::Bell,
 }
 
 impl std::fmt::Debug for Handle {
@@ -143,6 +145,7 @@ impl PresageBackend {
             app_db: self.app_db_watch(&account).subscribe(),
             settings_known,
             sfu: crate::calls::sfu_url(self.server),
+            bell: crate::wake::Bell::default(),
         };
         let task = tokio::task::spawn_local(receive::run(
             handle.clone(),
@@ -275,7 +278,8 @@ impl PresageBackend {
                 .map(|state| match *state.borrow_and_update() {
                     ConnectionState::Offline | ConnectionState::Connecting => CatchUp::Connecting,
                     ConnectionState::CatchingUp => CatchUp::Draining,
-                    ConnectionState::Connected => CatchUp::Drained,
+                    // An unlinked account has nothing to catch up on.
+                    ConnectionState::Connected | ConnectionState::Unlinked => CatchUp::Drained,
                 })
                 .min_by_key(|stage| match stage {
                     CatchUp::Connecting => 0,
@@ -285,6 +289,12 @@ impl PresageBackend {
                 .unwrap_or(CatchUp::Drained);
             if Some(now) != seen {
                 return Ok(now);
+            }
+            // An unlinked account's loop has ended (#50): nothing more comes from it, and
+            // its startup isn't held up for it.
+            states.retain(|state| *state.borrow() != ConnectionState::Unlinked);
+            if states.is_empty() {
+                std::future::pending::<()>().await;
             }
             let changes = states.iter_mut().map(|state| Box::pin(state.changed()));
             let (changed, _, _) = futures::future::select_all(changes).await;

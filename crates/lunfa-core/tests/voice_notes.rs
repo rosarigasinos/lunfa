@@ -155,6 +155,7 @@ fn only_m4a_and_ogg_and_never_while_locked() {
     let enable = Command::EnableAppLock {
         request_id: RequestId(2),
         passphrase: lunfa_core::passphrase::Passphrase::new("correct horse".to_owned()),
+        remove_old_key_copies: false,
     };
     let _ = ask(&core, &mut events, enable);
     let lock = Command::LockApp {
