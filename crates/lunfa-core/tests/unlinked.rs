@@ -55,6 +55,11 @@ fn an_unlinked_account_says_so_reads_and_refuses_every_send() {
     for command in [
         json!({"type": "send_text", "request_id": 3, "account": DEMO_SECOND_ACCOUNT, "chat": "two-lucas", "text": "hola"}),
         json!({"type": "set_chat_timer", "request_id": 5, "account": DEMO_SECOND_ACCOUNT, "chat": "two-lucas", "seconds": 60}),
+        // Answering a chat tells the phone and the sender: refused before the local write.
+        json!({"type": "accept_chat", "request_id": 7, "account": DEMO_SECOND_ACCOUNT, "chat": "two-lucas"}),
+        json!({"type": "block_chat", "request_id": 8, "account": DEMO_SECOND_ACCOUNT, "chat": "two-lucas"}),
+        json!({"type": "unblock_chat", "request_id": 9, "account": DEMO_SECOND_ACCOUNT, "chat": "two-lucas"}),
+        json!({"type": "delete_chat", "request_id": 10, "account": DEMO_SECOND_ACCOUNT, "chat": "two-lucas"}),
     ] {
         match run(&backend, command) {
             Event::Error { code, message, .. } => {
@@ -64,6 +69,21 @@ fn an_unlinked_account_says_so_reads_and_refuses_every_send() {
             other => panic!("expected not_allowed, got {other:?}"),
         }
     }
+    // Typing goes on every key press, so it's dropped quietly, not answered with an error.
+    let typing = run(
+        &backend,
+        json!({"type": "set_typing", "request_id": 11, "account": DEMO_SECOND_ACCOUNT, "chat": "two-lucas", "typing": true}),
+    );
+    assert!(matches!(typing, Event::TypingSent { .. }), "{typing:?}");
+    // The chat is still there: the delete was refused before it touched anything.
+    let chats = run(
+        &backend,
+        json!({"type": "list_chats", "request_id": 12, "account": DEMO_SECOND_ACCOUNT}),
+    );
+    assert!(
+        matches!(&chats, Event::Chats { chats, .. } if chats.iter().any(|c| c.id.as_str() == "two-lucas")),
+        "{chats:?}"
+    );
     // The other account is untouched.
     let sent = run(
         &backend,

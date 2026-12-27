@@ -523,6 +523,7 @@ pub async fn dispatch<B: Backend>(
             chat,
             on,
         } => match backend.set_read_receipts(&account, &chat, on).await {
+            // Lunfa's own list (#85), kept locally: allowed while unlinked too (#50).
             Ok(()) => Event::ReadReceiptsSet {
                 request_id,
                 account,
@@ -571,6 +572,9 @@ pub async fn dispatch<B: Backend>(
             let allowed = backend.server().is_none() || allow.allows(&chat);
             let sent = if !allowed {
                 tracing::debug!(%account, %chat, "typing not sent: not on the send allow-list");
+                Ok(())
+            } else if is_unlinked(backend, &account).await {
+                tracing::debug!(%account, %chat, "typing not sent: unlinked");
                 Ok(())
             } else if let Some(why) = backend.closed_to_sends(&account, &chat).await {
                 // A message request or a blocked chat (#208).
@@ -933,6 +937,11 @@ async fn respond<B: Backend>(
     chat: ChatId,
     response: ChatResponse,
 ) -> Event {
+    // Accepting, blocking or deleting tells the phone and the sender: refused before the
+    // local consent changes, so the two can't drift apart (#50).
+    if let Some(refused) = refuse_unlinked(backend, request_id, &account).await {
+        return refused;
+    }
     if let Err(err) = backend.respond_to_chat(&account, &chat, response).await {
         return backend_error(request_id, err);
     }
@@ -990,11 +999,32 @@ pub(crate) fn imported_stays(request_id: RequestId, message: &MessageId) -> Opti
     })
 }
 
-/// Refuses an outgoing change to a chat the send allow-list (the testing guard) doesn't
-/// name. Only real servers are guarded: the fake sends nothing anywhere.
 /// Why a send from an unlinked account (#50) is refused.
 pub const UNLINKED: &str = "this device was unlinked from the phone: link it again to send";
 
+/// Whether the phone unlinked `account` (#50): it can't send anything then.
+async fn is_unlinked<B: Backend>(backend: &B, account: &AccountId) -> bool {
+    matches!(
+        backend.connection_state(account).await,
+        Ok(crate::api::ConnectionState::Unlinked)
+    )
+}
+
+/// Refuses anything an unlinked account (#50) would have to send, before any local write.
+async fn refuse_unlinked<B: Backend>(
+    backend: &B,
+    request_id: RequestId,
+    account: &AccountId,
+) -> Option<Event> {
+    is_unlinked(backend, account).await.then(|| Event::Error {
+        request_id: Some(request_id),
+        code: ErrorCode::NotAllowed,
+        message: UNLINKED.to_owned(),
+    })
+}
+
+/// Refuses an outgoing change to a chat the send allow-list (the testing guard) doesn't
+/// name. Only real servers are guarded: the fake sends nothing anywhere.
 pub(crate) async fn check_allowed<B: Backend>(
     backend: &B,
     allow: &SendAllowList,
@@ -1003,15 +1033,8 @@ pub(crate) async fn check_allowed<B: Backend>(
     chat: &ChatId,
 ) -> Option<Event> {
     // An unlinked device can't send at all (#50), scheduled sends included.
-    if matches!(
-        backend.connection_state(account).await,
-        Ok(crate::api::ConnectionState::Unlinked)
-    ) {
-        return Some(Event::Error {
-            request_id: Some(request_id),
-            code: ErrorCode::NotAllowed,
-            message: UNLINKED.to_owned(),
-        });
+    if let Some(refused) = refuse_unlinked(backend, request_id, account).await {
+        return Some(refused);
     }
     // A message request or a blocked chat takes nothing from us (#208).
     if let Some(why) = backend.closed_to_sends(account, chat).await {
