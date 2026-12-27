@@ -107,7 +107,29 @@ Item {
             run.appWindow.hub.openVideo(parts[0], parts[1] || "")
             videoCheck.start()
         },
+        // `--screenshot-emoji`: pick 🧉 once, open the composer's emoji picker, and fail
+        // unless it opens with 🧉 in its recent tab.
+        "emoji": (arg) => {
+            run.grabbed = run.appWindow.contentItem.parent.parent
+            run.appWindow.hub.emojiUsed("🧉")
+            run.conversation.openEmoji()
+            emojiCheck.start()
+        },
     })
+
+    Timer {
+        id: emojiCheck
+        interval: 400
+        onTriggered: {
+            const tabs = JSON.parse(run.appWindow.hub.emojiSections())
+            if (!run.conversation.emojiOpen || tabs[0].id !== "recent" || tabs[0].emoji[0] !== "🧉") {
+                console.error("the emoji picker did not open with 🧉 in its recent tab")
+                Qt.exit(1)
+                return
+            }
+            run.takeScreenshot()
+        }
+    }
 
     Timer {
         interval: run.delay

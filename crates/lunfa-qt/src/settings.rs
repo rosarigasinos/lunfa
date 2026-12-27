@@ -51,6 +51,9 @@ struct UiSettings {
     /// Shortcut overrides: action id → keys ("" turns one off).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     shortcuts: BTreeMap<String, String>,
+    /// The emoji picker's recently used emoji, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recent_emoji: Vec<String>,
 }
 
 /// The shortcut overrides saved in `path`; none when the file is missing or invalid (the
@@ -70,6 +73,16 @@ pub(crate) fn load_auto_lock(path: &Path) -> u32 {
         .and_then(|text| serde_json::from_str::<UiSettings>(&text).ok())
         .and_then(|settings| settings.auto_lock_minutes)
         .unwrap_or(0)
+}
+
+/// The emoji picker's recent emoji saved in `path`, newest first; none when missing or
+/// invalid.
+pub(crate) fn load_recent_emoji(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<UiSettings>(&text).ok())
+        .map(|settings| settings.recent_emoji)
+        .unwrap_or_default()
 }
 
 /// The notification settings saved in `path`; what's missing takes its default. A file
@@ -137,6 +150,8 @@ pub(crate) enum Change {
     Shortcuts(BTreeMap<String, String>),
     /// The auto-lock minutes (0 is off).
     AutoLock(u32),
+    /// The emoji picker's recent emoji, newest first.
+    RecentEmoji(Vec<String>),
 }
 
 /// The newest of each kind of change in a burst: only those need writing.
@@ -145,6 +160,7 @@ struct Pending {
     prefs: Option<Prefs>,
     shortcuts: Option<BTreeMap<String, String>>,
     auto_lock: Option<u32>,
+    recent_emoji: Option<Vec<String>>,
 }
 
 impl Pending {
@@ -153,6 +169,7 @@ impl Pending {
             Change::Prefs(prefs) => self.prefs = Some(prefs),
             Change::Shortcuts(shortcuts) => self.shortcuts = Some(shortcuts),
             Change::AutoLock(minutes) => self.auto_lock = Some(minutes),
+            Change::RecentEmoji(recent) => self.recent_emoji = Some(recent),
         }
     }
 }
@@ -181,6 +198,9 @@ fn save(path: &Path, pending: Pending) -> Result<()> {
     }
     if let Some(minutes) = pending.auto_lock {
         settings.auto_lock_minutes = Some(minutes);
+    }
+    if let Some(recent) = pending.recent_emoji {
+        settings.recent_emoji = recent;
     }
     let text = serde_json::to_string_pretty(&settings).context("encoding the settings")?;
     if let Some(dir) = path.parent() {
@@ -243,6 +263,7 @@ mod tests {
             prefs: Some(prefs),
             shortcuts: None,
             auto_lock: None,
+            recent_emoji: None,
         }
     }
 
@@ -355,6 +376,20 @@ mod tests {
         pending.add(Change::AutoLock(5));
         save(&path, pending).unwrap();
         assert_eq!(load_auto_lock(&path), 5);
+        assert_eq!(load(&path), NAME_ONLY, "the notification settings stay");
+    }
+
+    #[test]
+    fn recent_emoji_are_none_until_saved_and_keep_the_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        assert!(load_recent_emoji(&path).is_empty(), "no file: none");
+        save(&path, prefs(NAME_ONLY)).unwrap();
+        assert!(load_recent_emoji(&path).is_empty(), "not saved yet: none");
+        let mut pending = Pending::default();
+        pending.add(Change::RecentEmoji(vec!["🧉".to_owned(), "👍".to_owned()]));
+        save(&path, pending).unwrap();
+        assert_eq!(load_recent_emoji(&path), ["🧉", "👍"]);
         assert_eq!(load(&path), NAME_ONLY, "the notification settings stay");
     }
 

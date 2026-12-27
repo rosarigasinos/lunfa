@@ -10,6 +10,7 @@ mod blurhash;
 mod chats;
 mod demo;
 mod desktop;
+mod emoji;
 mod format;
 mod history;
 mod hub;
@@ -97,6 +98,10 @@ struct Args {
     /// unless the bar counts it (`cargo smoke`, #42).
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_find: bool,
+    /// With --screenshot: open the composer's emoji picker with one recent emoji, and
+    /// fail unless it shows (`cargo smoke`).
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_emoji: bool,
     /// With --screenshot: import the demo's made-up Signal backup, and fail unless it
     /// finishes (`cargo smoke`, #45).
     #[arg(long, requires = "screenshot", hide = true)]
@@ -445,6 +450,11 @@ fn run(args: &Args) -> Result<ExitCode> {
         .map(settings::load_auto_lock)
         .unwrap_or(0);
     hub.borrow_mut().set_auto_lock_saved(auto_lock);
+    let recent_emoji = settings_path_for_shortcuts
+        .as_deref()
+        .map(settings::load_recent_emoji)
+        .unwrap_or_default();
+    hub.borrow_mut().set_recent_emoji_saved(recent_emoji);
     UiHub::attach_qobject(&hub);
     if let Some(preview) = args.preview_startup {
         let (state, elapsed_ms, failure) = preview.state();
@@ -531,6 +541,7 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
         .or_else(|| text(&args.screenshot_video, "video"))
         .or_else(|| flag(args.screenshot_telegram, "telegram"))
         .or_else(|| flag(args.screenshot_find, "find"))
+        .or_else(|| flag(args.screenshot_emoji, "emoji"))
         .or_else(|| flag(args.screenshot_backup, "backup"))
         .unwrap_or(("", ""))
 }
@@ -624,6 +635,7 @@ mod tests {
         assert_eq!(mode(&["--screenshot-shortcuts"]), m("shortcuts", ""));
         assert_eq!(mode(&["--screenshot-telegram"]), m("telegram", ""));
         assert_eq!(mode(&["--screenshot-find"]), m("find", ""));
+        assert_eq!(mode(&["--screenshot-emoji"]), m("emoji", ""));
         assert_eq!(mode(&["--screenshot-backup"]), m("backup", ""));
         assert_eq!(
             mode(&["--demo-fail-sends", "--screenshot-failed-send", "hi"]),

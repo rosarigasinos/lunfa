@@ -580,6 +580,8 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("compose", DEMO_SMOKE_CHAT, "1500", &["--screenshot-compose"]),
     // Click a reply's quote: its message lights up; Up edits our last message (#41).
     ("edit-jump", DEMO_KINDS_CHAT, "1500", &["--screenshot-edit-jump"]),
+    // The composer's emoji picker, with a recent emoji.
+    ("emoji", DEMO_SMOKE_CHAT, "1500", &["--screenshot-emoji"]),
     // A send that fails: the error shows and covers no message, at the smallest and a large window size (#60).
     ("failed-send", DEMO_SMOKE_CHAT, "1500", &["--demo-fail-sends", "--screenshot-failed-send", FAILED_SEND_TEXT]),
     // Find in this chat: the bar counts the hits and steps to the second (#42).

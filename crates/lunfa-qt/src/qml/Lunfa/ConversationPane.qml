@@ -134,6 +134,13 @@ Rectangle {
     property var pickMention: function (recipient) { return "" }
     // Esc: closes the mention list if it shows. Returns whether it did.
     function closeMentions() { return composer.closeMentions() }
+    // The composer's emoji picker (hub/emoji.rs).
+    property var emojiSections: function () { return "[]" }
+    property var emojiMatches: function (query) { return "[]" }
+    signal emojiUsed(string emoji)
+    function closeEmoji() { return composer.closeEmoji() }
+    function openEmoji() { if (!composer.emojiOpen) composer.toggleEmoji() }
+    readonly property bool emojiOpen: composer.emojiOpen
     signal editCancelled()
     // Esc: stops editing if it is. Returns whether it was.
     function cancelEdit() {
@@ -1099,6 +1106,9 @@ Rectangle {
         mentionsAllowed: pane.kind === "group"
         mentionMatches: pane.mentionMatches
         pickMention: pane.pickMention
+        emojiSections: pane.emojiSections
+        emojiMatches: pane.emojiMatches
+        onEmojiUsed: (emoji) => pane.emojiUsed(emoji)
         onEditCancelled: pane.editCancelled()
         replyingName: pane.replyingName
         replyingText: pane.replyingText

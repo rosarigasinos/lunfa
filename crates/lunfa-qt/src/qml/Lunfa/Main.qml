@@ -206,6 +206,9 @@ ApplicationWindow {
                 editLast: function () { return window.hub.editLast() }
                 mentionMatches: function (query) { return window.hub.mentionMatches(query) }
                 pickMention: function (recipient) { return window.hub.pickMention(recipient) }
+                emojiSections: function () { return window.hub.emojiSections() }
+                emojiMatches: function (query) { return window.hub.emojiMatches(query) }
+                onEmojiUsed: (emoji) => window.hub.emojiUsed(emoji)
                 onEditCancelled: window.hub.cancelEdit()
                 replyingName: window.hub.replyingName
                 replyingText: window.hub.replyingText
@@ -572,7 +575,7 @@ ApplicationWindow {
                     window.hub.closeVideo()
             } else if (viewer.open)
                 window.hub.closeViewer()
-            else if (!conversation.closeMentions() && !conversation.closeError() && !conversation.closeFind() && !conversation.cancelEdit() && !conversation.cancelReply()
+            else if (!conversation.closeEmoji() && !conversation.closeMentions() && !conversation.closeError() && !conversation.closeFind() && !conversation.cancelEdit() && !conversation.cancelReply()
                      && !chatList.clearSearch())
                 window.hub.closeChat()
         }
