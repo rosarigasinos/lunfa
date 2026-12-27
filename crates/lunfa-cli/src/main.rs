@@ -979,12 +979,17 @@ fn create_backup(
             chats,
             messages,
             skipped,
+            files,
             files_left_out,
         } => {
             writeln!(out, "made: {folder}/{snapshot}")?;
             writeln!(
                 out,
-                "  {chats} chats, {messages} messages ({skipped} left out: photo-only, disappearing, view-once and the like; {files_left_out} photos and files not in it yet)"
+                "  {chats} chats, {messages} messages ({skipped} left out: disappearing, view-once, stickers and the like)"
+            )?;
+            writeln!(
+                out,
+                "  {files} photos and files ({files_left_out} Lunfa couldn't read are only described)"
             )?;
             Ok(())
         }

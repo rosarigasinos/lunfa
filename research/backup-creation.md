@@ -1,6 +1,7 @@
 # Creating Signal backups from Lunfa (#45, part 2)
 
-Status: slice 1 built, 26/12/2026 (`crates/lunfa-presage/src/backup/write.rs`). Import is
+Status: slices 1 and 2 built, 26–27/12/2026 (`crates/lunfa-presage/src/backup/write.rs`,
+`write/media.rs`). Import is
 on main (#254, #270–#272); this is the other half.
 
 ## What the user gets
@@ -44,11 +45,27 @@ it's written under a temporary name and renamed once it passes.
   isn't known, is left out.
 - Left out, as Signal does: disappearing messages that go within 24 hours, view-once
   media.
-- Left out in slice 1, counted as `skipped`: messages with only photos or files,
-  stickers, call lines and group-change lines (they need structured frames Lunfa doesn't
-  keep). Photos and files of messages with text are counted as `files_left_out`; the
-  text goes in. Slice 2 copies each attachment into `files/` with a fresh local key.
+- Left out, counted as `skipped`: stickers, call lines and group-change lines (they
+  need structured frames Lunfa doesn't keep).
+- Photos and files (slice 2): each one Lunfa can read is copied, encrypted, into the
+  shared `files/` folder (see below) and counted in `files`. One it can't read (gone
+  from Signal's servers, or over 128 MiB) keeps its description and Signal's transit
+  copy if it had one, so a phone may still download it; it is counted in
+  `files_left_out`. Its message stays either way.
 - Telegram imports and their local chats: never (only with the opt-in of #86, later).
+
+## Photos and files
+
+Each copy is read the way the timeline reads it: kept in the app database (a backup
+import's copy), the folder of an imported backup, or Signal's servers, one download at a
+time. It is encrypted as an attachment is, with a 64-byte `localKey`, and named
+`hex(sha256(plaintextHash || localKey))` in a folder of its first two characters, as
+Signal-Desktop does. The `localKey` is HKDF-SHA256 of the media root key and the file's
+hash, so the same file has the same name in every backup of the account: a later backup
+reuses the copy (when its size is right) and writes only new files. Each copy is written
+to a hidden file, synced and renamed. A backup that fails keeps the copies it wrote; the
+next one reuses them. Nothing removes copies no backup uses any more: that comes with
+rotation (slice 3).
 
 ## Account settings
 
@@ -80,10 +97,12 @@ nothing.
 1. **Built.** `create_backup {account, folder}` answers `backup_create_started`, then
    pushes `backup_create {state}`: `waiting_for_phone`, `writing {done_messages,
    total_messages}`, `checking`, then `done {snapshot, folder, chats, messages, skipped,
-   files_left_out}` or `failed {reason: no_media_key | not_read | not_written |
+   files, files_left_out}` or `failed {reason: no_media_key | not_read | not_written |
    check_failed}`; `lunfa-cli backup --to FOLDER`. Text only, validated, written to a
    folder the user picks; the folder name uses local time, as Signal's do. The frames are
    built in memory, compressed (a 100k-message history is a few tens of MB); streaming
    to disk can come with media. No cancel yet. No UI yet.
-2. Media into `files/`, deduplicated by name.
+2. **Built.** Photos and files into `files/`, deduplicated by name; `done` gains
+   `files`. Progress is pushed after each message with files, since downloads are slow.
+   No free-space check yet.
 3. Schedule and rotation (keep the last N; Signal keeps 2), from the UI's settings.
