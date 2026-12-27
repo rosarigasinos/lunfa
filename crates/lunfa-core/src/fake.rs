@@ -1661,13 +1661,19 @@ impl Backend for FakeBackend {
                 "the demo writes no backups: pick the demo's folder",
             ));
         }
-        let (chats, messages) = {
+        let (chats, messages, files) = {
             let chats = self.chats.borrow();
             let mine = chats.iter().filter(|c| &c.account == account);
-            mine.fold((0_u64, 0_u64), |(n, m), c| {
+            let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+            mine.fold((0_u64, 0_u64, 0_u64), |(n, m, f), c| {
                 (
                     n + 1,
-                    m + u64::try_from(c.messages.len()).unwrap_or(u64::MAX),
+                    m + count(c.messages.len()),
+                    f + c
+                        .messages
+                        .iter()
+                        .map(|m| count(m.attachments.len()))
+                        .sum::<u64>(),
                 )
             })
         };
@@ -1691,6 +1697,7 @@ impl Backend for FakeBackend {
                 chats,
                 messages,
                 skipped: 0,
+                files,
                 files_left_out: 0,
             },
         ];
