@@ -58,6 +58,10 @@ impl UiHub {
             Event::VideoClosed { request_id } => {
                 self.pending.remove(&request_id);
             }
+            // Voice recording is the UI's next PR; nothing asks for these yet.
+            Event::VoiceNotePath { request_id, .. } | Event::VoiceNoteDiscarded { request_id } => {
+                self.pending.remove(&request_id);
+            }
             Event::AttachmentData {
                 request_id,
                 account,

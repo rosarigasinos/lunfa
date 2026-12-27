@@ -314,6 +314,44 @@ pub enum Command {
         /// otherwise). The sent message reads back `view_once` and `viewed`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         view_once: bool,
+        /// A voice note: exactly one `.m4a` (AAC) or `.ogg` (Opus) file whose bytes
+        /// match its name, and no caption or view-once (`invalid_command` otherwise). It
+        /// goes as `audio/aac` or `audio/ogg` with Signal's voice-message flag, so phones
+        /// show a voice note, not a file. A file from [`Command::VoiceNotePath`] is deleted
+        /// once the answer is [`Event::MessageSent`] (the upload has its bytes); after an
+        /// error it stays, to try again or [`Command::DiscardVoiceNote`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        voice: bool,
+        /// How long the voice note lasts, as the recorder measured it: 1 ms to
+        /// [`VOICE_NOTE_MAX_MS`](crate::voice::VOICE_NOTE_MAX_MS) (`invalid_command`
+        /// otherwise), and only with `voice`. Checked, not sent: Signal's attachments carry
+        /// no duration, and players read it from the file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
+    /// A fresh, empty file for the recorder to write a voice note into, then send
+    /// with [`Command::SendFiles`] `voice`, or throw away with
+    /// [`Command::DiscardVoiceNote`]. The answer is [`Event::VoiceNotePath`]. The file is
+    /// in the core's own folder for recordings (owner-only), which is emptied each time
+    /// the core starts, so a recording left behind by a crash goes too. While the app is
+    /// locked this answers `not_allowed`; an extension other than `m4a` or `ogg`
+    /// `invalid_command`.
+    VoiceNotePath {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Who will send it.
+        account: AccountId,
+        /// `m4a` (AAC, as Signal's phones record) or `ogg` (Opus).
+        extension: String,
+    },
+    /// Throw away a recording from [`Command::VoiceNotePath`]. A file already gone is
+    /// fine. Only files in the core's folder for recordings can go: any other path
+    /// answers `invalid_command`. The answer is [`Event::VoiceNoteDiscarded`].
+    DiscardVoiceNote {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The path [`Event::VoiceNotePath`] gave.
+        path: String,
     },
     /// The members of a group, not us, to pick whom to @mention (#255). The answer is
     /// [`Event::GroupMembers`]; a chat that isn't a group answers `not_allowed`.
@@ -997,6 +1035,8 @@ impl Command {
             | Self::LoadAttachment { request_id, .. }
             | Self::OpenVideo { request_id, .. }
             | Self::CloseVideo { request_id, .. }
+            | Self::VoiceNotePath { request_id, .. }
+            | Self::DiscardVoiceNote { request_id, .. }
             | Self::OpenViewOnce { request_id, .. }
             | Self::ImportBackup { request_id, .. }
             | Self::CancelBackupImport { request_id, .. }
@@ -1577,6 +1617,18 @@ pub enum Event {
         /// From the command.
         request_id: RequestId,
     },
+    /// Answer to [`Command::VoiceNotePath`]: record into this file.
+    VoiceNotePath {
+        /// From the command.
+        request_id: RequestId,
+        /// An absolute path to an empty file only this user can read.
+        path: String,
+    },
+    /// Answer to [`Command::DiscardVoiceNote`]: the recording is gone.
+    VoiceNoteDiscarded {
+        /// From the command.
+        request_id: RequestId,
+    },
     /// Answer to [`Command::OpenViewOnce`]: the photo or video, this once. Keep it in
     /// memory only while it shows.
     ViewOnceOpened {
@@ -1793,6 +1845,8 @@ impl Event {
             | Self::AttachmentData { request_id, .. }
             | Self::VideoReady { request_id, .. }
             | Self::VideoClosed { request_id, .. }
+            | Self::VoiceNotePath { request_id, .. }
+            | Self::VoiceNoteDiscarded { request_id, .. }
             | Self::ViewOnceOpened { request_id, .. }
             | Self::BackupImportStarted { request_id, .. }
             | Self::BackupImportCancelled { request_id, .. }
@@ -2237,6 +2291,14 @@ impl CommandKind {
                 "Stop serving a video opened with open_video.",
                 EventKind::VideoClosed,
             ),
+            Self::VoiceNotePath => (
+                "Make an empty file to record a voice note into, for send_files with voice.",
+                EventKind::VoiceNotePath,
+            ),
+            Self::DiscardVoiceNote => (
+                "Throw away a recording made with voice_note_path.",
+                EventKind::VoiceNoteDiscarded,
+            ),
             Self::OpenViewOnce => (
                 "Open a view-once photo or video, once (base64); then it is gone.",
                 EventKind::ViewOnceOpened,
@@ -2393,6 +2455,8 @@ impl CommandKind {
                 text: "el asado del sábado".to_owned(),
                 quote: None,
                 view_once: false,
+                voice: false,
+                duration_ms: None,
             },
             Self::ListGroupMembers => Command::ListGroupMembers {
                 request_id,
@@ -2537,6 +2601,15 @@ impl CommandKind {
             Self::CloseVideo => Command::CloseVideo {
                 request_id,
                 url: "http://127.0.0.1:1/v/0".to_owned(),
+            },
+            Self::VoiceNotePath => Command::VoiceNotePath {
+                request_id,
+                account: example_account(),
+                extension: "m4a".to_owned(),
+            },
+            Self::DiscardVoiceNote => Command::DiscardVoiceNote {
+                request_id,
+                path: "/home/me/.local/share/lunfa/staging/tmp/voice/voice-0123456789abcdef0123456789abcdef.m4a".to_owned(),
             },
             Self::OpenViewOnce => Command::OpenViewOnce {
                 request_id,

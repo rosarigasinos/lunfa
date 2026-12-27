@@ -1026,10 +1026,11 @@ impl FakeBackend {
                 height: picture_size(&file.data).map(|(_, h)| h),
                 blurhash: None,
                 // As Signal: never for pictures, videos or voice notes.
-                file_name: (!file.content_type.starts_with("image/")
+                file_name: (!file.voice_note
+                    && !file.content_type.starts_with("image/")
                     && !file.content_type.starts_with("video/"))
                 .then_some(file.file_name),
-                voice_note: false,
+                voice_note: file.voice_note,
                 state: AttachmentState::Ready,
                 content_type: file.content_type.clone(),
             };
@@ -3357,6 +3358,7 @@ mod tests {
             file_name: format!("notes-{n}.txt"),
             content_type: "text/plain".to_owned(),
             data: vec![b'a'; 1_000 * n],
+            voice_note: false,
         };
         let sent = rt
             .block_on(fake.send_files(&account(), &sofia, "", vec![file(1), file(2)], None))

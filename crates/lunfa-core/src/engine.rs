@@ -44,6 +44,7 @@ use crate::startup::{OpenError, StartupPlan, open_app_db};
 use crate::storage::InstanceLock;
 use crate::telegram::commit::{self, ImportStore, TelegramMemory};
 use crate::telegram::stage::{self, StagingStore};
+use crate::voice::VoiceNotes;
 
 /// How many commands may wait for the core before senders get [`ErrorCode::Busy`].
 pub const COMMAND_QUEUE: usize = 64;
@@ -272,8 +273,15 @@ pub async fn dispatch<B: Backend>(
             text,
             quote,
             view_once,
+            voice,
+            duration_ms,
         } => {
             if let Some(refused) = quote.as_ref().and_then(|q| imported_stays(request_id, q)) {
+                return refused;
+            }
+            if let Some(refused) =
+                check_voice(request_id, &files, &text, view_once, voice, duration_ms)
+            {
                 return refused;
             }
             if files.is_empty() || files.len() > SEND_FILES_MAX {
@@ -305,7 +313,12 @@ pub async fn dispatch<B: Backend>(
                 return refused;
             }
             let read = match tokio::task::spawn_blocking(move || read_files(&files)).await {
-                Ok(Ok(read)) => read,
+                Ok(Ok(mut read)) => {
+                    if voice && let Some(refused) = mark_voice_note(request_id, &mut read) {
+                        return refused;
+                    }
+                    read
+                }
                 Ok(Err((code, message))) => {
                     return Event::Error {
                         request_id: Some(request_id),
@@ -660,6 +673,13 @@ pub async fn dispatch<B: Backend>(
             request_id: Some(request_id),
             code: ErrorCode::NotFound,
             message: format!("no link {link} is running"),
+        },
+        // A running core keeps the recordings folder; alone, dispatch has none.
+        Command::VoiceNotePath { request_id, .. }
+        | Command::DiscardVoiceNote { request_id, .. } => Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::Unavailable,
+            message: "voice notes are recorded through the running core".to_owned(),
         },
         // A running core serves videos (it owns the media server); alone, dispatch has
         // none.
@@ -1138,9 +1158,76 @@ pub(crate) fn read_files(paths: &[String]) -> Result<Vec<OutgoingFile>, (ErrorCo
             content_type: content_type_for(&file_name).to_owned(),
             file_name,
             data,
+            voice_note: false,
         });
     }
     Ok(read)
+}
+
+/// [`Command::SendFiles`]'s voice-note rules, before any file is read: one file named
+/// `.m4a` or `.ogg`, no caption, not view-once, and a duration only with `voice`.
+fn check_voice(
+    request_id: RequestId,
+    files: &[String],
+    text: &str,
+    view_once: bool,
+    voice: bool,
+    duration_ms: Option<u64>,
+) -> Option<Event> {
+    if !voice {
+        return duration_ms.is_some().then(|| {
+            invalid(
+                request_id,
+                "duration_ms is only for a voice note".to_owned(),
+            )
+        });
+    }
+    let [file] = files else {
+        return Some(invalid(request_id, "a voice note is one file".to_owned()));
+    };
+    let extension = file
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !crate::voice::VOICE_NOTE_EXTENSIONS.contains(&extension.as_str()) {
+        return Some(invalid(
+            request_id,
+            "a voice note is .m4a or .ogg".to_owned(),
+        ));
+    }
+    if !text.trim().is_empty() || view_once {
+        return Some(invalid(
+            request_id,
+            "a voice note goes alone: no caption, not view-once".to_owned(),
+        ));
+    }
+    if duration_ms.is_some_and(|ms| ms == 0 || ms > crate::voice::VOICE_NOTE_MAX_MS) {
+        return Some(invalid(
+            request_id,
+            format!(
+                "a voice note lasts 1 ms to {} minutes",
+                crate::voice::VOICE_NOTE_MAX_MS / 60_000
+            ),
+        ));
+    }
+    None
+}
+
+/// Marks the one file read as a voice note, under the type its bytes show; a file that
+/// isn't what its name says is refused.
+fn mark_voice_note(request_id: RequestId, read: &mut [OutgoingFile]) -> Option<Event> {
+    let [file] = read else {
+        return Some(invalid(request_id, "a voice note is one file".to_owned()));
+    };
+    let Some(content_type) = crate::voice::voice_content_type(&file.file_name, &file.data) else {
+        return Some(invalid(
+            request_id,
+            "the voice note isn't AAC in .m4a or Opus in .ogg".to_owned(),
+        ));
+    };
+    content_type.clone_into(&mut file.content_type);
+    file.voice_note = true;
+    None
 }
 
 /// Whether a [`Command::SendFiles`] may go as view-once media: one photo or video, by its
@@ -1977,6 +2064,20 @@ async fn run_commands<B: Backend, S: SecretStore>(
     // Saving a Telegram import runs beside the other commands as well (#81): a large
     // one takes minutes.
     let mut importing: Option<Importing<'_>> = None;
+    // Recordings for voice notes: one owner-only folder, emptied now, so a
+    // recording left by a crash or a failed send doesn't stay on disk. The instance lock
+    // is held, so no other Lunfa is recording there.
+    let voice = match &startup.plan {
+        Some(plan) => VoiceNotes::new(crate::voice::voice_dir(&plan.server_dir)),
+        None => VoiceNotes::temporary(),
+    };
+    let swept = voice.sweep();
+    if swept > 0 {
+        tracing::info!(
+            recordings = swept,
+            "removed voice recordings left from before"
+        );
+    }
     loop {
         let waits = startup.progress.waits_on_backend();
         let seen = startup.progress.seen;
@@ -2164,6 +2265,26 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
             }
         }
+        if matches!(
+            command,
+            Command::VoiceNotePath { .. } | Command::DiscardVoiceNote { .. }
+        ) {
+            let event = voice_command(&voice, startup.is_locked(), command);
+            if !send(events, cancel, event).await {
+                break;
+            }
+            continue;
+        }
+        // A recording is deleted once its voice note is sent: the upload has its bytes.
+        let recording = match &command {
+            Command::SendFiles {
+                files, voice: true, ..
+            } => files
+                .first()
+                .map(std::path::PathBuf::from)
+                .filter(|path| voice.owns(path)),
+            _ => None,
+        };
         if matches!(
             command,
             Command::LoadAttachment { .. } | Command::OpenVideo { .. }
@@ -2546,6 +2667,12 @@ async fn run_commands<B: Backend, S: SecretStore>(
             }
         };
         let mut event = event;
+        if let (Some(path), Event::MessageSent { .. }) = (&recording, &event)
+            && let Err(err) = voice.discard(path)
+        {
+            // The next start sweeps it.
+            tracing::warn!(error = %err.kind(), "could not delete a sent voice recording");
+        }
         // The backend lists every linked account; the core knows which didn't open.
         if let Event::Accounts { accounts, .. } = &mut event {
             for account in accounts {
@@ -2727,6 +2854,64 @@ async fn answer_while_draining<B: Backend>(
         }
     };
     send(events, cancel, event).await
+}
+
+/// Answers [`Command::VoiceNotePath`] and [`Command::DiscardVoiceNote`].
+fn voice_command(voice: &VoiceNotes, locked: bool, command: Command) -> Event {
+    let failed = |request_id, err: std::io::Error| {
+        let code = if err.kind() == std::io::ErrorKind::InvalidInput {
+            ErrorCode::InvalidCommand
+        } else {
+            ErrorCode::Backend
+        };
+        Event::Error {
+            request_id: Some(request_id),
+            code,
+            message: err.to_string(),
+        }
+    };
+    match command {
+        Command::VoiceNotePath {
+            request_id,
+            extension,
+            ..
+        } => {
+            if locked {
+                // The lock covers what the window does too.
+                return Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::NotAllowed,
+                    message: "Lunfa is locked".to_owned(),
+                };
+            }
+            match voice.new_path(&extension) {
+                Ok(path) => match path.to_str() {
+                    Some(path) => Event::VoiceNotePath {
+                        request_id,
+                        path: path.to_owned(),
+                    },
+                    None => {
+                        let _ = voice.discard(&path);
+                        Event::Error {
+                            request_id: Some(request_id),
+                            code: ErrorCode::Unavailable,
+                            message: "the data folder's path isn't UTF-8, so it can't \
+                                      be passed to the recorder"
+                                .to_owned(),
+                        }
+                    }
+                },
+                Err(err) => failed(request_id, err),
+            }
+        }
+        Command::DiscardVoiceNote { request_id, path } => {
+            match voice.discard(std::path::Path::new(&path)) {
+                Ok(()) => Event::VoiceNoteDiscarded { request_id },
+                Err(err) => failed(request_id, err),
+            }
+        }
+        other => invalid(other.request_id(), "not a voice-note command".to_owned()),
+    }
 }
 
 /// How many attachment loads run at once; more wait their turn, in order.
@@ -3329,6 +3514,7 @@ mod imported_tests {
             file_name: "a.txt".to_owned(),
             content_type: "text/plain".to_owned(),
             data: b"hola".to_vec(),
+            voice_note: false,
         };
         let answer = rt.block_on(send_read_files(
             &FakeBackend::demo_static(),
