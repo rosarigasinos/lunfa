@@ -37,6 +37,9 @@ pub(crate) struct Linking {
     pub(crate) linked: bool,
     /// Linking an unlinked account again (#50): a cancel removes only the new store.
     pub(crate) relink: bool,
+    /// A relink's phone proved to be the same account: a cancel from then on finishes
+    /// putting the new store in place, so the account isn't left half swapped.
+    pub(crate) same_account: bool,
 }
 
 impl PresageBackend {
@@ -122,6 +125,7 @@ impl PresageBackend {
             account: account.clone(),
             linked: false,
             relink: false,
+            same_account: false,
         });
         let store = match &file.key {
             Some(key) => Self::open_new_store(&file.path, key).await?,
@@ -196,8 +200,7 @@ impl PresageBackend {
         let now = self.linking_now.borrow_mut().take()?;
         let account = now.account;
         if now.relink && !now.linked {
-            self.forget_relink(&account);
-            return None;
+            return self.forget_relink(&account, now.same_account).await;
         }
         let file = self.store_file(&account);
         if now.linked || self.registered(&file).await == Some(true) {
