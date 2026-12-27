@@ -27,6 +27,10 @@ pub const STORE_FILE: &str = "presage.sqlite";
 /// before the phone answered, isn't an account until the link finishes. A store found
 /// with it is left over from a link that never finished, and goes at the next link.
 const LINKING_MARKER: &str = "linking";
+/// A link that failed at least this long after its code was shown ran out unscanned
+/// (staging drops a code after about 90 s): a new code follows. One that fails sooner
+/// is a real failure, and is answered.
+const CODE_RAN_OUT_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The link under way (#213), so a cancel can tell what to remove.
 #[derive(Debug)]
@@ -120,34 +124,21 @@ impl PresageBackend {
             account: account.clone(),
             linked: false,
         });
-        let store = match &file.key {
-            Some(key) => Self::open_new_store(&file.path, key).await?,
-            None => {
-                self.linked_this_run.borrow_mut().insert(account.clone());
-                Self::open_store(&file.path).await?
+        if file.key.is_none() {
+            self.linked_this_run.borrow_mut().insert(account.clone());
+        }
+        let linked = loop {
+            let attempt = Box::pin(self.link_attempt(&file, device_name, history, on_url)).await;
+            match attempt {
+                (Ok(manager), _) => break Ok(manager),
+                // The phone never scanned it and Signal dropped the code: show a new one,
+                // as Signal Desktop does, until the link finishes or is stopped.
+                (Err(err), Some(shown)) if shown.elapsed() >= CODE_RAN_OUT_AFTER => {
+                    tracing::info!(%account, error = %err, "the linking code ran out; showing a new one");
+                }
+                (Err(err), _) => break Err(err),
             }
         };
-
-        let (url_tx, url_rx) = oneshot::channel();
-        let link = Manager::link_secondary_device(
-            store,
-            signal_servers(self.server),
-            device_name.to_owned(),
-            url_tx,
-        );
-        let offer_history = history;
-        let show_url = async {
-            // An Err here means linking failed before it had a URL; `link` reports why.
-            if let Ok(url) = url_rx.await {
-                let url = if offer_history {
-                    transfer::offer_history(&url)
-                } else {
-                    url
-                };
-                on_url(url.to_string());
-            }
-        };
-        let (linked, ()) = futures::join!(link, show_url);
         let result = match linked {
             Ok(manager) => {
                 if let Some(now) = self.linking_now.borrow_mut().as_mut() {
@@ -172,10 +163,62 @@ impl PresageBackend {
                     problem: None,
                 })
             }
-            Err(err) => Err(BackendError::new(format!("linking failed: {err}"))),
+            Err(err) => {
+                // Nothing linked: what this link began goes now, as for a cancel.
+                let _kept = self.forget_link().await;
+                Err(err)
+            }
         };
         self.linking_now.borrow_mut().take();
         result
+    }
+
+    /// One linking code: opens the store to link into, shows the code, and waits for the
+    /// phone. Also says when the code was shown, so a code that ran out unscanned can be
+    /// told from a link that failed.
+    async fn link_attempt(
+        &self,
+        file: &StoreFile,
+        device_name: &str,
+        history: bool,
+        on_url: &mut dyn FnMut(String),
+    ) -> (
+        Result<crate::Registered, BackendError>,
+        Option<std::time::Instant>,
+    ) {
+        let store = match &file.key {
+            Some(key) => Self::open_new_store(&file.path, key).await,
+            None => Self::open_store(&file.path).await,
+        };
+        let store = match store {
+            Ok(store) => store,
+            Err(err) => return (Err(err), None),
+        };
+        let (url_tx, url_rx) = oneshot::channel();
+        let link = Manager::link_secondary_device(
+            store,
+            signal_servers(self.server),
+            device_name.to_owned(),
+            url_tx,
+        );
+        let mut shown = None;
+        let show_url = async {
+            // An Err here means linking failed before it had a URL; `link` reports why.
+            if let Ok(url) = url_rx.await {
+                let url = if history {
+                    transfer::offer_history(&url)
+                } else {
+                    url
+                };
+                shown = Some(std::time::Instant::now());
+                on_url(url.to_string());
+            }
+        };
+        let (linked, ()) = futures::join!(link, show_url);
+        (
+            linked.map_err(|err| BackendError::new(format!("linking failed: {err}"))),
+            shown,
+        )
     }
 
     /// Removes what a cancelled or timed-out link began ([`lunfa_core::Backend::link_abandoned`]):

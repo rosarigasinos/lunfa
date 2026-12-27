@@ -38,7 +38,9 @@ impl UiHub {
                 let server = server.map(|s| s.as_str().to_owned()).unwrap_or_default();
                 update!(self.server = server, server_changed);
             }
-            Event::LinkUrl { for_request, url } => self.link_url(for_request, &url),
+            Event::LinkUrl {
+                for_request, url, ..
+            } => self.link_url(for_request, &url),
             Event::Linked {
                 request_id,
                 account,

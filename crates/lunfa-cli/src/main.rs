@@ -427,14 +427,25 @@ fn link(
         timeout_secs,
         history,
     };
+    let mut codes = 0_u32;
     let answer = client.request(command, |event| {
-        if let Event::LinkUrl { url, .. } = event {
+        if let Event::LinkUrl {
+            url,
+            expires_in_secs,
+            ..
+        } = event
+        {
+            codes += 1;
+            if codes > 1 {
+                writeln!(out, "\nThat code ran out. A new one:")?;
+            }
             writeln!(out, "{}", render_qr(url)?)?;
             writeln!(out, "{url}")?;
             writeln!(
                 out,
                 "\nOn the phone: Signal > Settings > Linked devices > Link new device, then \
-                 scan this code. Waiting up to {timeout_secs} s..."
+                 scan this code. It lasts about {expires_in_secs} s; a new one follows until \
+                 {timeout_secs} s have passed (Ctrl-C stops)."
             )?;
             if history {
                 writeln!(

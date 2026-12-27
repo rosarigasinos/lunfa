@@ -31,7 +31,7 @@ fn the_first_link_shows_a_code_then_opens_the_new_account() {
     rig.hub.apply_events(vec![url]);
     assert_eq!(rig.hub.link_state, "showing");
     assert!(rig.hub.link_qr.starts_with("data:image/bmp;base64,"));
-    assert_eq!(rig.hub.link_countdown, "5:00");
+    assert_eq!(rig.hub.link_countdown, "15:00");
 
     rig.settle();
     assert_eq!(rig.hub.link_state, "", "the dialog closes onto the account");

@@ -835,6 +835,7 @@ async fn link_device<B: Backend>(
         progress(Event::LinkUrl {
             for_request: request_id,
             url,
+            expires_in_secs: crate::api::LINK_CODE_SECS,
         });
     };
     let limit = Duration::from_secs(u64::from(timeout_secs));

@@ -931,8 +931,12 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// The default for [`Command::LinkDevice`]'s `timeout_secs`.
-pub const LINK_TIMEOUT_DEFAULT_SECS: u32 = 300;
+/// The default for [`Command::LinkDevice`]'s `timeout_secs`: the longest, since a new
+/// code comes whenever one runs out, until the person cancels.
+pub const LINK_TIMEOUT_DEFAULT_SECS: u32 = LINK_TIMEOUT_MAX_SECS;
+/// About how long one linking code lasts before Signal's server drops it (about 90 s
+/// on staging, 27/12/2026); a new [`Event::LinkUrl`] replaces it then.
+pub const LINK_CODE_SECS: u32 = 90;
 /// The longest a link may wait.
 pub const LINK_TIMEOUT_MAX_SECS: u32 = 900;
 /// The longest device name accepted by [`Command::LinkDevice`], in characters.
@@ -1129,12 +1133,16 @@ pub enum Event {
         accounts: Vec<AccountSummary>,
     },
     /// Progress of [`Command::LinkDevice`]: show this URL as a QR code for the phone to
-    /// scan. Not the answer; the answer comes later.
+    /// scan. Not the answer; the answer comes later. A code lasts about
+    /// `expires_in_secs`; when Signal drops it, a new `link_url` replaces it, until the
+    /// link finishes, times out or is cancelled.
     LinkUrl {
         /// The [`Command::LinkDevice`] this belongs to.
         for_request: RequestId,
         /// A `sgnl://linkdevice` URL. It holds a one-time public key, no secret.
         url: String,
+        /// About how long this code lasts ([`LINK_CODE_SECS`]): for a countdown.
+        expires_in_secs: u32,
     },
     /// Answer to [`Command::CancelLink`]: the link stopped, and answered `cancelled`.
     LinkCancelled {
@@ -2694,6 +2702,7 @@ mod tests {
         let ev = Event::LinkUrl {
             for_request: RequestId(4),
             url: "sgnl://linkdevice".into(),
+            expires_in_secs: LINK_CODE_SECS,
         };
         assert_eq!(ev.request_id(), None, "progress is not the answer");
     }

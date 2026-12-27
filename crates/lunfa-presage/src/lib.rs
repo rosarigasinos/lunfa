@@ -671,7 +671,7 @@ impl Backend for PresageBackend {
                 )];
             }
         };
-        slots
+        let mut checks: Vec<lunfa_core::diagnose::Check> = slots
             .iter()
             .filter_map(|account| {
                 store_file::check(
@@ -679,7 +679,18 @@ impl Backend for PresageBackend {
                     &self.store_path(account),
                 )
             })
-            .collect()
+            .collect();
+        // Left by a link that stopped without cleaning up (Lunfa quit halfway): not an
+        // account, and the next link reuses the slot.
+        for account in &slots {
+            if self.linking_marker(account).exists() {
+                checks.push(lunfa_core::diagnose::Check::ok(
+                    format!("account {account}"),
+                    "a link that never finished, not an account: the next link reuses it",
+                ));
+            }
+        }
+        checks
     }
 
     fn attach_app_db(&self, account: &AccountId, db: AppDb) {
