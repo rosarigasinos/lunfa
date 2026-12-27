@@ -409,6 +409,10 @@ pub enum MessageKind {
     /// `extras.expire_timer_s` is the new timer (absent: turned off) and `from_me` says
     /// who; `text` is a plain wording to fall back on. It has no timer of its own.
     TimerChange,
+    /// A contact's safety number changed (their identity key: a new phone, a reinstall,
+    /// or someone else), drawn as a centred line. `text` says whose ("Your safety number
+    /// with Ana changed"); `sender_name` is that contact. Never unread, no timer.
+    SafetyNumberChange,
 }
 
 impl MessageKind {
@@ -423,7 +427,10 @@ impl MessageKind {
     /// missed call from an answered one yet.
     #[must_use]
     pub fn counts_as_unread(&self) -> bool {
-        !matches!(self, Self::GroupUpdate | Self::Call | Self::TimerChange)
+        !matches!(
+            self,
+            Self::GroupUpdate | Self::Call | Self::TimerChange | Self::SafetyNumberChange
+        )
     }
 }
 

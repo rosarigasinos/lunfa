@@ -426,6 +426,10 @@ The aim is to beat Signal Desktop on all four.
   such as SPQR.
 - No spam tooling: no bulk sends, and no auto-replies to strangers. Respect rate limits
   and Signal's remote configuration.
+- Safety numbers as Signal Desktop handles them (27/12/2026): a changed key adds a notice
+  in the chat and shared groups; sends wait for an accept to someone verified, or for
+  5 s after any change. Lunfa checks before and after each send; a key that changes
+  inside a send is seen only after it (no fork patch yet, `lunfa-presage/src/identity.rs`).
 - Never send our users to Signal's support. Report problems upstream (presage first)
   with a minimal reproduction.
 - **Give back:**

@@ -143,10 +143,24 @@ impl Handle {
         only: Option<&[Aci]>,
     ) -> Result<Reached, BackendError> {
         self.catch_up(account).await;
+        // Who it goes to, for the safety number check: the members, or the retry's few.
+        let people: Vec<Aci> = match only {
+            Some(only) => only.to_vec(),
+            None => match self.store().group(key).await {
+                Ok(Some(group)) => group.members.iter().map(|m| m.aci).collect(),
+                Ok(None) => Vec::new(),
+                Err(error) => {
+                    tracing::warn!(%account, %error, "could not read a group's members");
+                    Vec::new()
+                }
+            },
+        };
+        Box::pin(self.check_trust(account, people.iter().copied())).await?;
         let mut sender = self.manager.clone();
         let report = Box::pin(sender.send_message_to_group_members(&key, body, sent_at_ms, only))
             .await
             .map_err(|err| BackendError::new(format!("sending failed: {err}")))?;
+        Box::pin(self.recheck_trust(account, people.iter().copied())).await;
         let mut reached = Vec::with_capacity(report.results.len());
         let mut first_error = None;
         for (aci, result) in report.results {
@@ -243,11 +257,19 @@ impl Handle {
         {
             crate::timers::reconcile(self.store(), &db, to).await;
         }
+        // Held while the safety number with them changed (crate::identity). Our own
+        // devices are ours: never held.
+        let person = match to {
+            ServiceId::Aci(person) if person != self.me => Some(person),
+            _ => None,
+        };
+        Box::pin(self.check_trust(account, person)).await?;
         let mut sender = self.manager.clone();
-        Box::pin(sender.send_message(to, body, sent_at_ms))
+        let sent = Box::pin(sender.send_message(to, body, sent_at_ms))
             .await
-            .map_err(|err| BackendError::new(format!("sending failed: {err}")))?;
-        Ok(())
+            .map_err(|err| BackendError::new(format!("sending failed: {err}")));
+        Box::pin(self.recheck_trust(account, person)).await;
+        sent.map(|_| ())
     }
 }
 

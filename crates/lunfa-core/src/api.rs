@@ -561,6 +561,31 @@ pub enum Command {
         /// On the list or off it.
         on: bool,
     },
+    /// Show the safety number with the person in a direct chat: 60 digits to compare
+    /// aloud, and the bytes a QR code carries. The answer is [`Event::SafetyNumber`].
+    /// `not_found` until a key is known for them (nothing was sent or received yet);
+    /// a group or Note to Self answers `not_allowed`.
+    GetSafetyNumber {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose safety number: ours.
+        account: AccountId,
+        /// The person, by their direct chat.
+        chat: ChatId,
+    },
+    /// Accept that a person's safety number changed: Signal's "Send anyway". Sends to
+    /// them, refused with `untrusted_identity` while the change was new or they were
+    /// verified, go again; someone verified is unverified from then on (verify again on
+    /// the phone). The answer is [`Event::SafetyNumberAccepted`]; accepting when
+    /// nothing changed changes nothing.
+    AcceptSafetyNumber {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose contact.
+        account: AccountId,
+        /// The person, by their direct chat.
+        chat: ChatId,
+    },
     /// Schedule a text for later (#39). Lunfa sends it itself at `send_at_ms`, while it
     /// runs: Signal's servers can't hold it. The answer is [`Event::Scheduled`]; when it
     /// goes out, [`Event::ScheduledSent`] is pushed with the message. A send that comes due
@@ -1049,6 +1074,8 @@ impl Command {
             | Self::SetChatTimer { request_id, .. }
             | Self::GetReadReceipts { request_id, .. }
             | Self::SetReadReceipts { request_id, .. }
+            | Self::GetSafetyNumber { request_id, .. }
+            | Self::AcceptSafetyNumber { request_id, .. }
             | Self::ScheduleSend { request_id, .. }
             | Self::ListScheduled { request_id, .. }
             | Self::EditScheduled { request_id, .. }
@@ -1422,6 +1449,33 @@ pub enum Event {
         chat: ChatId,
         /// From the command.
         on: bool,
+    },
+    /// Answer to [`Command::GetSafetyNumber`].
+    SafetyNumber {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// The safety number: 60 digits, shown in 12 groups of 5. The same on both
+        /// phones when nobody is in between.
+        digits: String,
+        /// What the QR code carries, in standard base64 with padding: the phone scans it.
+        scannable: String,
+        /// Whether it was verified on the phone.
+        verified: crate::safety::Verified,
+        /// It changed since the first key we saw for them.
+        changed: bool,
+    },
+    /// Answer to [`Command::AcceptSafetyNumber`].
+    SafetyNumberAccepted {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
     },
     /// Answer to [`Command::SetTyping`].
     TypingSent {
@@ -1889,6 +1943,8 @@ impl Event {
             | Self::ChatTimerSet { request_id, .. }
             | Self::ReadReceipts { request_id, .. }
             | Self::ReadReceiptsSet { request_id, .. }
+            | Self::SafetyNumber { request_id, .. }
+            | Self::SafetyNumberAccepted { request_id, .. }
             | Self::Scheduled { request_id, .. }
             | Self::ScheduledSends { request_id, .. }
             | Self::ScheduleCancelled { request_id, .. }
@@ -2153,6 +2209,10 @@ pub enum ErrorCode {
     AlreadyRunning,
     /// Stopped on request: a link stopped by [`Command::CancelLink`].
     Cancelled,
+    /// Nothing was sent: the safety number with someone in the chat changed, and the
+    /// message waits until it is accepted ([`Command::AcceptSafetyNumber`]). The message
+    /// names who.
+    UntrustedIdentity,
 }
 
 /// What the registry says about one command.
@@ -2314,6 +2374,14 @@ impl CommandKind {
             Self::GetReadReceipts => (
                 "Ask an account's read-receipt list and its Signal read-receipt setting.",
                 EventKind::ReadReceipts,
+            ),
+            Self::GetSafetyNumber => (
+                "Show the safety number with a person: 60 digits and a QR code's bytes.",
+                EventKind::SafetyNumber,
+            ),
+            Self::AcceptSafetyNumber => (
+                "Accept that a person's safety number changed, so sends to them go again.",
+                EventKind::SafetyNumberAccepted,
             ),
             Self::SetReadReceipts => (
                 "Put a person on the read-receipt list (they get receipts with Signal's setting off), or take them off.",
@@ -2608,6 +2676,16 @@ impl CommandKind {
                 account: example_account(),
                 chat: example_chat(),
                 on: true,
+            },
+            Self::GetSafetyNumber => Command::GetSafetyNumber {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+            },
+            Self::AcceptSafetyNumber => Command::AcceptSafetyNumber {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
             },
             Self::ScheduleSend => Command::ScheduleSend {
                 request_id,

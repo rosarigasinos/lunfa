@@ -49,6 +49,9 @@ pub enum BackendErrorKind {
     TooLarge,
     /// A rule refuses it, such as editing a message that is not ours or too old.
     NotAllowed,
+    /// Held: the safety number with someone it would go to changed
+    /// ([`crate::safety`]).
+    UntrustedIdentity,
 }
 
 /// A failure inside the Signal backend.
@@ -96,6 +99,15 @@ impl BackendError {
     pub fn not_allowed(message: impl Into<String>) -> Self {
         Self {
             kind: BackendErrorKind::NotAllowed,
+            message: message.into(),
+        }
+    }
+
+    /// A send held because the safety number with someone in it changed.
+    #[must_use]
+    pub fn untrusted_identity(message: impl Into<String>) -> Self {
+        Self {
+            kind: BackendErrorKind::UntrustedIdentity,
             message: message.into(),
         }
     }
@@ -281,6 +293,19 @@ pub enum CatchUp {
     Draining,
     /// The queue is empty: what arrives now is new.
     Drained,
+}
+
+/// What [`Backend::safety_number`] answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetyNumber {
+    /// 60 digits.
+    pub digits: String,
+    /// The QR code's bytes, in standard base64.
+    pub scannable: String,
+    /// Whether it was verified on the phone.
+    pub verified: crate::safety::Verified,
+    /// It changed since the first key we saw.
+    pub changed: bool,
 }
 
 /// What [`Backend::read_receipts`] answers (#85).
@@ -1148,6 +1173,40 @@ pub trait Backend {
         let _ = (account, chat, response);
         Err(BackendError::unsupported(
             "message requests are not built for this backend",
+        ))
+    }
+
+    /// The safety number with the person in direct chat `chat`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendError`] `not_found` while no key is known for them; `not_allowed` for a
+    /// group or Note to Self; `unsupported` by default.
+    async fn safety_number(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<SafetyNumber, BackendError> {
+        let _ = (account, chat);
+        Err(BackendError::unsupported(
+            "safety numbers are not built for this backend",
+        ))
+    }
+
+    /// Accepts the change to the safety number with the person in direct chat `chat`
+    /// ([`crate::safety::IdentityRecord::accept`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::safety_number`].
+    async fn accept_safety_number(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<(), BackendError> {
+        let _ = (account, chat);
+        Err(BackendError::unsupported(
+            "safety numbers are not built for this backend",
         ))
     }
 

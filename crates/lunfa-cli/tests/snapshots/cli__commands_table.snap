@@ -39,6 +39,8 @@ set_typing           -> typing_sent      Say whether we are typing in a chat (th
 set_chat_timer       -> chat_timer_set   Set or turn off a chat's disappearing-message timer.
 get_read_receipts    -> read_receipts    Ask an account's read-receipt list and its Signal read-receipt setting.
 set_read_receipts    -> read_receipts_set Put a person on the read-receipt list (they get receipts with Signal's setting off), or take them off.
+get_safety_number    -> safety_number    Show the safety number with a person: 60 digits and a QR code's bytes.
+accept_safety_number -> safety_number_accepted Accept that a person's safety number changed, so sends to them go again.
 schedule_send        -> scheduled        Schedule a text for later; Lunfa sends it while running (scheduled_sent is pushed then).
 list_scheduled       -> scheduled_sends  List an account's scheduled sends, soonest first.
 edit_scheduled       -> scheduled        Change a scheduled send's text and time; a missed or failed one waits again.

@@ -43,6 +43,8 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `set_chat_timer` | `chat_timer_set` | Set or turn off a chat's disappearing-message timer. |
 | `get_read_receipts` | `read_receipts` | Ask an account's read-receipt list and its Signal read-receipt setting. |
 | `set_read_receipts` | `read_receipts_set` | Put a person on the read-receipt list (they get receipts with Signal's setting off), or take them off. |
+| `get_safety_number` | `safety_number` | Show the safety number with a person: 60 digits and a QR code's bytes. |
+| `accept_safety_number` | `safety_number_accepted` | Accept that a person's safety number changed, so sends to them go again. |
 | `schedule_send` | `scheduled` | Schedule a text for later; Lunfa sends it while running (scheduled_sent is pushed then). |
 | `list_scheduled` | `scheduled_sends` | List an account's scheduled sends, soonest first. |
 | `edit_scheduled` | `scheduled` | Change a scheduled send's text and time; a missed or failed one waits again. |
@@ -109,6 +111,8 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"set_chat_timer","request_id":1,"account":"demo-1","chat":"chat-ana","seconds":604800}
 {"type":"get_read_receipts","request_id":1,"account":"demo-1"}
 {"type":"set_read_receipts","request_id":1,"account":"demo-1","chat":"chat-ana","on":true}
+{"type":"get_safety_number","request_id":1,"account":"demo-1","chat":"chat-ana"}
+{"type":"accept_safety_number","request_id":1,"account":"demo-1","chat":"chat-ana"}
 {"type":"schedule_send","request_id":1,"account":"demo-1","chat":"chat-ana","text":"feliz cumple 🎂","send_at_ms":4102444800000}
 {"type":"list_scheduled","request_id":1,"account":"demo-1"}
 {"type":"edit_scheduled","request_id":1,"account":"demo-1","id":"demo-scheduled-1","text":"¡feliz cumple! 🎂","send_at_ms":4102444800000}

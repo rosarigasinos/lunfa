@@ -21,6 +21,7 @@ pub mod ids;
 pub mod logging;
 pub mod media_server;
 pub mod passphrase;
+pub mod safety;
 pub mod schedule;
 pub mod search;
 pub mod secrets;

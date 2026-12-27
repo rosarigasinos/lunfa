@@ -52,6 +52,7 @@ mod convert;
 mod expire;
 mod groups;
 mod history;
+mod identity;
 mod import;
 mod live;
 mod mark_read;
@@ -504,6 +505,22 @@ impl Backend for PresageBackend {
         on: bool,
     ) -> Result<(), BackendError> {
         Box::pin(self.set_receipt_person(account, chat, on)).await
+    }
+
+    async fn safety_number(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<lunfa_core::SafetyNumber, BackendError> {
+        Box::pin(self.safety_number_of(account, chat)).await
+    }
+
+    async fn accept_safety_number(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<(), BackendError> {
+        Box::pin(self.accept_safety_number_of(account, chat)).await
     }
 
     async fn respond_to_chat(

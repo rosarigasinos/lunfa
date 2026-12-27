@@ -102,6 +102,9 @@ pub(crate) async fn run(
                                 drop_blocked(&live, &content, me).await;
                                 continue;
                             }
+                            // presage saved the sender's key as it decrypted: a changed
+                            // one gets its notice before the message.
+                            crate::identity::received(&live, &account, &content).await;
                             if let Some(key) = crate::media_key::from_sync(&content, me) {
                                 crate::media_key::save(&live, &key).await;
                             }
