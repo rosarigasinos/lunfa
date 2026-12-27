@@ -21,6 +21,7 @@ depends=(
   'qt6-declarative'        # QtQuick, Controls (Fusion), Dialogs, Layouts, Shapes, Qt.labs.platform (tray)
   'qt6-multimedia'         # in-app video (QtMultimedia)
   'qt6-multimedia-ffmpeg'  # its FFmpeg backend: the one Lunfa is built and tested with
+  'libpulse'               # Qt Multimedia links it (its audio output and recording, for videos and voice notes); qt6-multimedia doesn't pull it in
   'qt6-svg'                # the tray icons and the app icon are SVG
   'qt6-wayland'            # Sway and other Wayland desktops
   'alsa-lib'               # voice notes (rodio)
