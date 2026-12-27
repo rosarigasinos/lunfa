@@ -11,7 +11,9 @@ impl UiHub {
         self.keep_running = on;
     }
 
-    /// Another start of Lunfa asked for this one's window (desktop.rs, `activation`).
+    /// Another start of Lunfa asked for this one's window (desktop.rs, `activation`,
+    /// Linux only).
+    #[cfg(target_os = "linux")]
     pub(crate) fn raise_window(&mut self) {
         self.raise_requested();
     }
