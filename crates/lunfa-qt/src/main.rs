@@ -101,6 +101,10 @@ struct Args {
     /// finishes (`cargo smoke`, #45).
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_backup: bool,
+    /// With --screenshot: make a Signal backup in the demo's folder, and fail unless it
+    /// finishes (`cargo smoke`, #45).
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_backup_make: bool,
     /// With --screenshot: open the settings screen, waiting for new keys for search
     /// (`cargo smoke`). Changes nothing.
     #[arg(long, requires = "screenshot", hide = true)]
@@ -532,6 +536,7 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
         .or_else(|| flag(args.screenshot_telegram, "telegram"))
         .or_else(|| flag(args.screenshot_find, "find"))
         .or_else(|| flag(args.screenshot_backup, "backup"))
+        .or_else(|| flag(args.screenshot_backup_make, "backup-make"))
         .unwrap_or(("", ""))
 }
 
@@ -625,6 +630,7 @@ mod tests {
         assert_eq!(mode(&["--screenshot-telegram"]), m("telegram", ""));
         assert_eq!(mode(&["--screenshot-find"]), m("find", ""));
         assert_eq!(mode(&["--screenshot-backup"]), m("backup", ""));
+        assert_eq!(mode(&["--screenshot-backup-make"]), m("backup-make", ""));
         assert_eq!(
             mode(&["--demo-fail-sends", "--screenshot-failed-send", "hi"]),
             m("failed-send", "hi")

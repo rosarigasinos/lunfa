@@ -141,6 +141,8 @@ enum Pending {
     BackupInspect,
     /// Stopping a backup import.
     BackupCancel,
+    /// Making a Signal backup (#45).
+    BackupMake,
     /// Where one staged Telegram chat goes.
     TelegramMatch,
     /// Dropping the staged Telegram import.
@@ -176,6 +178,7 @@ macro_rules! update {
 mod accounts;
 mod attachments;
 mod backup;
+mod backup_make;
 mod chats;
 mod events;
 mod files;
@@ -392,6 +395,19 @@ pub(crate) struct UiHub {
     backup_progress: String,
     /// Why it can't go on, for the screen.
     backup_problem: String,
+    /// The screen for making a Signal backup (#45).
+    backup_make: backup_make::BackupMake,
+    /// "" (folder step), "starting", "waiting" (for the phone), "writing", "checking",
+    /// "done" or "failed".
+    backup_make_state: String,
+    /// The folder picked, then the `SignalBackups` folder it went in.
+    backup_make_folder: String,
+    /// Where it is, or what it holds once done.
+    backup_make_text: String,
+    /// How far the writing is, 0..1; below 0 while there's nothing to measure.
+    backup_make_fraction: f64,
+    /// Why it couldn't start or was not kept.
+    backup_make_problem: String,
     telegram_state: String,
     telegram_progress: f64,
     telegram_problem: String,
@@ -634,6 +650,12 @@ impl UiHub {
             backup_folder: String::new(),
             backup_progress: String::new(),
             backup_problem: String::new(),
+            backup_make: backup_make::BackupMake::default(),
+            backup_make_state: String::new(),
+            backup_make_folder: String::new(),
+            backup_make_text: String::new(),
+            backup_make_fraction: -1.0,
+            backup_make_problem: String::new(),
             telegram_state: String::new(),
             telegram_progress: -1.0,
             telegram_problem: String::new(),
@@ -985,6 +1007,32 @@ impl UiHub {
         Member = backup_fraction,
         Notify = backup_changed
     );
+    // Making a Signal backup (#45).
+    qproperty!(
+        "backupMakeState",
+        Member = backup_make_state,
+        Notify = backup_make_changed
+    );
+    qproperty!(
+        "backupMakeFolder",
+        Member = backup_make_folder,
+        Notify = backup_make_changed
+    );
+    qproperty!(
+        "backupMakeText",
+        Member = backup_make_text,
+        Notify = backup_make_changed
+    );
+    qproperty!(
+        "backupMakeFraction",
+        Member = backup_make_fraction,
+        Notify = backup_make_changed
+    );
+    qproperty!(
+        "backupMakeProblem",
+        Member = backup_make_problem,
+        Notify = backup_make_changed
+    );
     qproperty!(
         "telegramChats",
         Member = telegram_chats,
@@ -1330,6 +1378,8 @@ impl UiHub {
     fn telegram_changed(&mut self);
     #[qsignal]
     fn backup_changed(&mut self);
+    #[qsignal]
+    fn backup_make_changed(&mut self);
     #[qsignal]
     fn telegram_imports_changed(&mut self);
     #[qsignal]
@@ -1703,6 +1753,30 @@ impl UiHub {
     #[qslot]
     fn close_backup(&mut self) {
         backup::close_backup(self);
+    }
+
+    /// Opens the screen for making a Signal backup (#45).
+    #[qslot]
+    fn open_backup_make(&mut self) {
+        backup_make::open_backup_make(self);
+    }
+
+    /// The folder picker chose where the backup goes (a `file:` URL).
+    #[qslot]
+    fn choose_backup_make_folder(&mut self, folder: String) {
+        backup_make::choose_backup_make_folder(self, &folder);
+    }
+
+    /// Makes the backup in the picked folder.
+    #[qslot]
+    fn start_backup_make(&mut self) {
+        backup_make::start_backup_make(self);
+    }
+
+    /// Closes the screen; a backup being made goes on.
+    #[qslot]
+    fn close_backup_make(&mut self) {
+        backup_make::close_backup_make(self);
     }
 
     /// Copy the backup's photos and files into Lunfa (`true`), or leave them in its folder.

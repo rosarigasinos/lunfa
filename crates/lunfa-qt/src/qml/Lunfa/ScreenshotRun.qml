@@ -63,6 +63,15 @@ Item {
             }
             backupCheck.start()
         },
+        // `--screenshot-backup-make`: make a Signal backup in the demo's folder, and fail
+        // unless it finishes (#45; the demo takes about 5 s).
+        "backup-make": (arg) => {
+            run.grabbed = run.appWindow.contentItem.parent.parent
+            run.appWindow.openBackupMake()
+            run.appWindow.hub.chooseBackupMakeFolder("demo:backup-target")
+            run.appWindow.hub.startBackupMake()
+            backupMakeCheck.start()
+        },
         // `--screenshot-find`: find in the open chat, step to the second hit, and fail
         // unless the bar counts it (#42).
         "find": (arg) => {
@@ -130,6 +139,24 @@ Item {
         onTriggered: {
             run.settingsScreen.scrollToEnd()
             Qt.callLater(run.takeScreenshot)
+        }
+    }
+
+    Timer {
+        id: backupMakeCheck
+        property int tries: 0
+        interval: 100
+        repeat: true
+        onTriggered: {
+            const hub = run.appWindow.hub
+            if (hub.backupMakeState === "done") {
+                stop()
+                Qt.callLater(run.takeScreenshot)
+            } else if (++tries > 120) {
+                stop()
+                console.error("the backup was not made: " + hub.backupMakeState + " " + hub.backupMakeProblem)
+                Qt.exit(1)
+            }
         }
     }
 

@@ -137,6 +137,7 @@ ApplicationWindow {
                 onSettingsRequested: settingsScreen.open()
                 onTelegramImportRequested: window.openTelegramImport()
                 onBackupImportRequested: window.openBackupImport()
+                onBackupMakeRequested: window.openBackupMake()
                 onAddAccountRequested: linkDialog.begin()
             }
 
@@ -390,6 +391,30 @@ ApplicationWindow {
                 }
                 start: function (key) { return window.hub.startBackupImport(key) }
                 onClosed_: window.hub.closeBackup()
+            }
+
+            // Make a Signal backup (#45): a folder, the restore warning, the progress.
+            FolderDialog {
+                id: backupMakeFolder
+                title: qsTr("Where the backup goes")
+                onAccepted: window.hub.chooseBackupMakeFolder(backupMakeFolder.selectedFolder.toString())
+            }
+            BackupMakeDialog {
+                id: backupMakeDialog
+                state_: window.hub.backupMakeState
+                folder: window.hub.backupMakeFolder
+                progress: window.hub.backupMakeText
+                problem: window.hub.backupMakeProblem
+                fraction: window.hub.backupMakeFraction
+                // The demo writes nothing to disk: it takes its own made-up folder.
+                onFolderRequested: {
+                    if (window.hub.backend.startsWith("demo"))
+                        window.hub.chooseBackupMakeFolder("demo:backup-target")
+                    else
+                        backupMakeFolder.open()
+                }
+                onStartRequested: window.hub.startBackupMake()
+                onClosed_: window.hub.closeBackupMake()
             }
 
             // Import from Telegram (#87): the export's folder, then where each chat goes.
@@ -752,6 +777,12 @@ ApplicationWindow {
     function openBackupImport() {
         window.hub.openBackup()
         backupDialog.open()
+    }
+
+    // Make a Signal backup (#45).
+    function openBackupMake() {
+        window.hub.openBackupMake()
+        backupMakeDialog.open()
     }
 
     // Import from Telegram (#87): the staged import, or the folder step.
