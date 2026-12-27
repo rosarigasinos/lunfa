@@ -523,6 +523,19 @@ pub struct Mention {
     pub recipient: Option<ChatId>,
 }
 
+/// Someone we can start a one-to-one chat with, as `list_contacts` gives them: the
+/// contacts the phone synced, by name. Never a phone number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Contact {
+    /// Their one-to-one chat's id, whether it exists yet or not: what
+    /// `open_direct_chat` takes.
+    pub recipient: ChatId,
+    /// Their name as the UI shows it.
+    pub name: String,
+    /// Whether that chat is in the chat list already.
+    pub has_chat: bool,
+}
+
 /// A member of a group, as `list_group_members` gives them (#255): to pick whom to
 /// mention.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

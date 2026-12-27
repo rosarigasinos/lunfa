@@ -15,7 +15,8 @@ Row {
 
     Text {
         visible: meta.disappears
-        text: "⏱"
+        text: Theme.icon.timer
+        font.family: Theme.iconFont
         color: meta.onPicture ? "white" : (meta.mine ? Theme.secondaryMine : Theme.secondary)
         font.pixelSize: Theme.fontSmall - 1
         Accessible.name: qsTr("Disappears")
@@ -31,14 +32,16 @@ Row {
         visible: meta.mine && meta.status.length > 0
         text: {
             switch (meta.status) {
-            case "sending": return "◷"
-            case "sent": return "✓"
+            case "sending": return Theme.icon.clock
+            case "sent": return Theme.icon.check
             case "delivered":
-            case "read": return "✓✓"
+            case "read": return Theme.icon.checkCheck
             case "failed": return qsTr("! Not sent")
             default: return ""
             }
         }
+        // The ticks are icons; "! Not sent" is words.
+        font.family: meta.status === "failed" ? Qt.application.font.family : Theme.iconFont
         // Only ours have ticks: the colours for our bubble.
         color: meta.status === "read" ? (meta.onPicture ? "#9fd0ff" : Theme.accentMine)
              : meta.status === "failed" ? Theme.dangerMine

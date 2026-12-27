@@ -129,7 +129,8 @@ Rectangle {
 
                     Text {
                         anchors.centerIn: parent
-                        text: "✕"
+                        text: Theme.icon.close
+                        font.family: Theme.iconFont
                         color: Theme.accentText
                         font.pixelSize: Theme.fontSmall - 3
                         font.weight: Font.Bold
