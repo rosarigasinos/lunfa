@@ -61,12 +61,11 @@ Popup {
                 width: parent.width - 24
                 spacing: 3
 
-                Text {
-                    text: Theme.icon.clock + " " + row.modelData.when
-                    font.family: Theme.iconFont
+                IconText {
+                    icon: Theme.icon.clock
+                    text: row.modelData.when
                     color: row.modelData.state === "waiting" ? Theme.accent : Theme.danger
-                    font.pixelSize: Theme.fontSmall
-                    font.weight: Font.DemiBold
+                    weight: Font.DemiBold
                 }
                 Text {
                     visible: text.length > 0

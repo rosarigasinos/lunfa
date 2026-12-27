@@ -80,15 +80,16 @@ Rectangle {
 
         // Telegram's mark for a muted chat, beside the time; and "Telegram" for a chat
         // imported from there that only Lunfa has (#87).
-        Text {
+        // Right to left: the bell sits last, after "Telegram".
+        IconText {
             id: muteMark
-            anchors { right: timeText.left; rightMargin: 6; baseline: titleText.baseline }
+            anchors { right: timeText.left; rightMargin: 6; verticalCenter: titleText.verticalCenter }
             visible: row.muted || row.imported
-            text: (row.imported ? qsTr("Telegram") : "") + (row.imported && row.muted ? " " : "")
-                + (row.muted ? Theme.icon.bellOff : "")
-                font.family: Theme.iconFont
+            layoutDirection: Qt.RightToLeft
+            icon: row.muted ? Theme.icon.bellOff : ""
+            text: row.imported ? qsTr("Telegram") : ""
             color: row.faint
-            font.pixelSize: Theme.fontSmall
+            Accessible.role: Accessible.StaticText
             Accessible.name: row.imported ? qsTr("Imported from Telegram") : qsTr("Muted")
         }
 
