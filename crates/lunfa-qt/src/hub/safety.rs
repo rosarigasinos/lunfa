@@ -26,17 +26,26 @@ pub(crate) struct Safety {
 struct Held {
     command: Command,
     pending: Pending,
-    /// The people to accept, by their direct chats. Empty when the core didn't say
-    /// (a group send): then only the phone can accept.
+    /// Where it was sent.
+    account: AccountId,
+    chat: ChatId,
+    /// The people to accept, by their direct chats, once list_held_people answers.
     people: Vec<ChatId>,
+    /// The list_held_people request, while it is out.
+    asking: Option<RequestId>,
     /// accept_safety_number answers still to come.
     accepting: Vec<RequestId>,
 }
 
 /// A send to remember until it is answered.
 pub(super) fn sent(hub: &mut UiHub, command: &Command) {
-    if matches!(command, Command::SendText { .. } | Command::SendFiles { .. }) {
-        hub.safety.sends.insert(command.request_id(), command.clone());
+    if matches!(
+        command,
+        Command::SendText { .. } | Command::SendFiles { .. }
+    ) {
+        hub.safety
+            .sends
+            .insert(command.request_id(), command.clone());
     }
 }
 
@@ -47,15 +56,13 @@ pub(super) fn answered(hub: &mut UiHub, request_id: RequestId) {
 
 /// "Send anyway": accept the new numbers, then send again.
 pub(super) fn send_anyway(hub: &mut UiHub) {
-    let Some(account) = hub.account.clone() else {
-        return;
-    };
     let Some(held) = hub.safety.held.as_mut() else {
         return;
     };
     if held.people.is_empty() || !held.accepting.is_empty() {
         return;
     }
+    let account = held.account.clone();
     let people = held.people.clone();
     let mut asked = Vec::new();
     for chat in people {
@@ -87,7 +94,11 @@ pub(super) fn show(hub: &mut UiHub) {
     let (Some(account), Some(chat)) = (hub.account.clone(), hub.timeline.chat().cloned()) else {
         return;
     };
-    if hub.chats.get(&chat).is_some_and(|c| c.kind != ChatKind::Direct) {
+    if hub
+        .chats
+        .get(&chat)
+        .is_some_and(|c| c.kind != ChatKind::Direct)
+    {
         return;
     }
     hub.safety.shown = Some((account.clone(), chat.clone()));
@@ -125,6 +136,15 @@ pub(crate) fn grouped(digits: &str) -> String {
         .join("\n")
 }
 
+/// "Ana", "Ana and Bruno", "Ana, Bruno and Carla".
+pub(crate) fn names_text(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// Standard base64 (with or without padding) to bytes; `None` if it isn't.
 fn base64_decode(text: &str) -> Option<Vec<u8>> {
     fn value(c: u8) -> Option<u32> {
@@ -158,38 +178,75 @@ impl UiHub {
         &mut self,
         request_id: RequestId,
         pending: Pending,
-        message: &str,
+        _message: &str,
     ) -> Result<(), Pending> {
         let Some(command) = self.safety.sends.remove(&request_id) else {
             return Err(pending);
         };
-        let chat = match &command {
-            Command::SendText { chat, .. } | Command::SendFiles { chat, .. } => chat.clone(),
+        let (account, chat) = match &command {
+            Command::SendText { account, chat, .. } | Command::SendFiles { account, chat, .. } => {
+                (account.clone(), chat.clone())
+            }
             _ => return Err(pending),
         };
         // A newer hold replaces an older one: that one stays failed.
         if let Some(old) = self.safety.held.take() {
             self.held_send_dropped(old.pending);
         }
-        let direct = self.chats.get(&chat).is_none_or(|c| c.kind == ChatKind::Direct);
-        let people = if direct { vec![chat.clone()] } else { Vec::new() };
-        let names = if direct {
-            self.chats
-                .get(&chat)
-                .map(|c| c.title.clone())
-                .unwrap_or_default()
-        } else {
-            message.to_owned()
-        };
+        // Who holds it: the core names them with their direct chats.
+        let asking = self.request_id();
+        self.pending.insert(asking, Pending::HeldPeople);
+        self.submit(Command::ListHeldPeople {
+            request_id: asking,
+            account: account.clone(),
+            chat: chat.clone(),
+        });
         self.safety.held = Some(Held {
             command,
             pending,
-            people,
+            account,
+            chat,
+            people: Vec::new(),
+            asking: Some(asking),
             accepting: Vec::new(),
         });
-        self.safety_held_names = names;
+        self.safety_held_names.clear();
         self.sync_safety();
         Ok(())
+    }
+
+    /// list_held_people answered: the dialog names them, and Send anyway can go. Nobody
+    /// held (accepted meanwhile, on the phone say): the send goes again at once.
+    pub(super) fn held_people(
+        &mut self,
+        request_id: RequestId,
+        account: &AccountId,
+        chat: &ChatId,
+        people: Vec<lunfa_core::safety::HeldPerson>,
+    ) {
+        let Some(held) = self.safety.held.as_mut() else {
+            return;
+        };
+        if held.asking != Some(request_id) || &held.account != account || &held.chat != chat {
+            return;
+        }
+        held.asking = None;
+        if people.is_empty() {
+            self.resend_held();
+            return;
+        }
+        held.people = people.iter().map(|p| p.chat.clone()).collect();
+        let names: Vec<&str> = people.iter().map(|p| p.name.as_str()).collect();
+        self.safety_held_names = names_text(&names);
+        self.sync_safety();
+    }
+
+    /// list_held_people failed: the held send stays failed.
+    pub(super) fn held_people_failed(&mut self) {
+        if let Some(held) = self.safety.held.take() {
+            self.held_send_dropped(held.pending);
+        }
+        self.sync_safety();
     }
 
     /// accept_safety_number answered: once all have, the held send goes again.
@@ -201,6 +258,11 @@ impl UiHub {
         if !held.accepting.is_empty() {
             return;
         }
+        self.resend_held();
+    }
+
+    /// The held send goes again, as it was.
+    fn resend_held(&mut self) {
         let Some(Held {
             mut command,
             pending,
@@ -211,7 +273,8 @@ impl UiHub {
         };
         let request_id = self.request_id();
         match &mut command {
-            Command::SendText { request_id: id, .. } | Command::SendFiles { request_id: id, .. } => {
+            Command::SendText { request_id: id, .. }
+            | Command::SendFiles { request_id: id, .. } => {
                 *id = request_id;
             }
             _ => return,
@@ -277,7 +340,9 @@ impl UiHub {
             ErrorCode::NotFound => String::from(
                 "There's no safety number yet: it comes with the first message either of you sends.",
             ),
-            ErrorCode::NotAllowed => String::from("Only a chat with one person has a safety number."),
+            ErrorCode::NotAllowed => {
+                String::from("Only a chat with one person has a safety number.")
+            }
             _ => format!("Couldn't get the safety number: {message}"),
         };
         self.set_safety_number("failed", problem);
@@ -292,7 +357,11 @@ impl UiHub {
     /// Copies the held send into the properties QML reads.
     fn sync_safety(&mut self) {
         let (held, can_accept, accepting) = match &self.safety.held {
-            Some(h) => (true, !h.people.is_empty(), !h.accepting.is_empty()),
+            Some(h) => (
+                true,
+                !h.people.is_empty() && h.accepting.is_empty(),
+                !h.accepting.is_empty(),
+            ),
             None => (false, false, false),
         };
         if !held {
@@ -316,6 +385,16 @@ mod tests {
         assert_eq!(shown.lines().count(), 3);
         assert_eq!(shown.lines().next().unwrap(), "01234 56789 01234 56789");
         assert_eq!(shown.split_whitespace().count(), 12);
+    }
+
+    #[test]
+    fn names_read_as_a_sentence() {
+        assert_eq!(names_text(&["Ana"]), "Ana");
+        assert_eq!(names_text(&["Ana", "Bruno"]), "Ana and Bruno");
+        assert_eq!(
+            names_text(&["Ana", "Bruno", "Carla"]),
+            "Ana, Bruno and Carla"
+        );
     }
 
     #[test]

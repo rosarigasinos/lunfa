@@ -58,6 +58,8 @@ enum Pending {
     SafetyNumber,
     /// "Send anyway": accepting a changed safety number.
     AcceptSafetyNumber,
+    /// Who holds a send (a changed safety number).
+    HeldPeople,
     ListChats,
     /// Changing the open chat's disappearing-message timer (#38).
     ChatTimer,
@@ -202,10 +204,10 @@ mod lock;
 mod mentions;
 mod messages;
 mod new_chat;
-mod safety;
 mod notifications;
 mod receipts;
 mod requests;
+mod safety;
 mod schedule;
 mod search;
 mod shortcuts;
@@ -1249,8 +1251,16 @@ impl UiHub {
     // The safety-number view: "" closed, "loading", "shown", "failed"; the digits in
     // three rows of four groups; the QR code (a data: URL); "default", "verified" or
     // "unverified"; whether it changed; what went wrong.
-    qproperty!("safetyState", Member = safety_state, Notify = safety_changed);
-    qproperty!("safetyDigits", Member = safety_digits, Notify = safety_changed);
+    qproperty!(
+        "safetyState",
+        Member = safety_state,
+        Notify = safety_changed
+    );
+    qproperty!(
+        "safetyDigits",
+        Member = safety_digits,
+        Notify = safety_changed
+    );
     qproperty!("safetyQr", Member = safety_qr, Notify = safety_changed);
     qproperty!(
         "safetyVerified",
