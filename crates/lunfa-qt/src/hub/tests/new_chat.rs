@@ -22,6 +22,10 @@ fn a_contact_without_a_chat_gets_one_and_it_opens() {
     assert_eq!(valentina["hasChat"], false);
     assert_eq!(named(&all, "Martín")["hasChat"], true);
     assert!(
+        all.iter().all(|r| r["name"] != "Diego"),
+        "message requests aren't contacts: {all:?}"
+    );
+    assert!(
         all.iter().all(|r| !r.to_string().contains('+')),
         "no phone numbers: {all:?}"
     );
