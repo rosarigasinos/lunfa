@@ -108,17 +108,8 @@ impl PresageBackend {
             .map_err(group_change_failed)?;
         tracing::info!(%account, on = seconds.is_some(), "set a group's timer");
         let notice = notice(live, chat, seconds, sent_at_ms)?;
-        if let Some(db) = live.app_db.borrow().clone() {
-            // Versions only order a 1:1 chat's timers; a group's follow its revisions,
-            // which presage's store keeps. One more, so the row reads as changed.
-            let version = match db.chat_timer(chat).await {
-                Ok(Some((_, version))) => version.saturating_add(1),
-                _ => 1,
-            };
-            if let Err(err) = db.set_chat_timer(chat, seconds, version).await {
-                tracing::warn!(error = %err, "could not save a group's timer");
-            }
-        }
+        // presage saved the group's new state: the row takes its timer from there.
+        crate::groups::timer_to_row(live, key).await;
         self.push(lunfa_core::Update::MessageAdded {
             account: account.clone(),
             message: notice.clone(),
