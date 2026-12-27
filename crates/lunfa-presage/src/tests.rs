@@ -656,6 +656,38 @@ fn a_stale_linking_marker_never_hides_an_account() {
 }
 
 #[test]
+fn diagnose_names_an_unfinished_link_without_checking_its_store() {
+    use lunfa_core::Backend as _;
+    let (_root, b) = backend(Server::Staging);
+    let (done, half) = (slot(1).unwrap(), slot(2).unwrap());
+    block_on(async {
+        let store = fake_link(&b, &done).await;
+        presage::store::Store::close(&store).await.unwrap();
+    });
+    // A link stopped after its store was made: marker and store, no account.
+    let path = b.store_path(&half);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"half made").unwrap();
+    std::fs::write(path.with_file_name("linking"), b"").unwrap();
+    assert_eq!(b.unfinished_links(), vec![half.clone()]);
+    let lines: Vec<String> = b.diagnose().iter().map(ToString::to_string).collect();
+    assert!(
+        lines.iter().any(|l| l.contains("account acc-1 store")),
+        "{lines:#?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("account acc-2 store")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("account acc-2") && l.contains("never finished")),
+        "{lines:#?}"
+    );
+}
+
+#[test]
 fn a_contact_without_a_chat_gets_an_accepted_empty_one() {
     use lunfa_core::db::{APP_DB_FILE, DbKey};
     use presage::libsignal_service::prelude::Uuid;

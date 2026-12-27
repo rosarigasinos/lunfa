@@ -179,6 +179,22 @@ pub struct PresageBackend {
 }
 
 impl PresageBackend {
+    /// The account slots left by a link that stopped without cleaning up (Lunfa quit
+    /// halfway, or a failed link's files could not be removed): not accounts, and the
+    /// next link reuses them. `--diagnose` says so instead of checking their keys and
+    /// stores. Told by the files only: a marker left by a link that had just finished
+    /// counts too, until the next start opens the store and clears it.
+    #[must_use]
+    pub fn unfinished_links(&self) -> Vec<AccountId> {
+        self.slots()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|account| {
+                self.linking_marker(account).exists() || !self.store_path(account).exists()
+            })
+            .collect()
+    }
+
     /// A backend for `server` keeping its data in `server_dir`, which must come from
     /// [`lunfa_core::storage::open_server_dir`] for the same server. Touches nothing until
     /// a command needs it.
@@ -706,8 +722,10 @@ impl Backend for PresageBackend {
                 )];
             }
         };
+        let unfinished = self.unfinished_links();
         let mut checks: Vec<lunfa_core::diagnose::Check> = slots
             .iter()
+            .filter(|account| !unfinished.contains(account))
             .filter_map(|account| {
                 store_file::check(
                     format!("account {account} store"),
@@ -715,16 +733,12 @@ impl Backend for PresageBackend {
                 )
             })
             .collect();
-        // Left by a link that stopped without cleaning up (Lunfa quit halfway, or a
-        // failed link's files could not be removed): not an account, and the next link
-        // reuses the slot.
-        for account in &slots {
-            if self.linking_marker(account).exists() || !self.store_path(account).exists() {
-                checks.push(lunfa_core::diagnose::Check::ok(
-                    format!("account {account}"),
-                    "a link that never finished, not an account: the next link reuses it",
-                ));
-            }
+        for account in &unfinished {
+            checks.push(lunfa_core::diagnose::Check::ok(
+                format!("account {account}"),
+                "a link that never finished, not an account: the next link reuses it (if \
+                 Lunfa stopped just as a link finished, the next start finds the account)",
+            ));
         }
         checks
     }
