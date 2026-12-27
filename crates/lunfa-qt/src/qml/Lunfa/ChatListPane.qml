@@ -19,7 +19,8 @@ Rectangle {
     property real historyProgress: -1
     signal historyDismissed()
 
-    // "", "offline", "connecting", "catching_up" or "failed" (hub.rs, connection).
+    // "", "offline", "connecting", "catching_up", "unlinked" or "failed" (hub.rs,
+    // connection).
     property string connection: ""
     // Why the connection line says "failed".
     property string connectionDetail: ""
@@ -31,7 +32,7 @@ Rectangle {
         if (pane.connection.length === 0) {
             connectionDelay.stop()
             pane.shownConnection = ""
-        } else if (pane.shownConnection.length > 0 || pane.connection === "failed") {
+        } else if (pane.shownConnection.length > 0 || pane.connection === "failed" || pane.connection === "unlinked") {
             pane.shownConnection = pane.connection
         } else {
             connectionDelay.restart()
@@ -108,6 +109,7 @@ Rectangle {
             BusyIndicator {
                 anchors.verticalCenter: parent.verticalCenter
                 visible: pane.shownConnection.length > 0 && pane.shownConnection !== "failed"
+                    && pane.shownConnection !== "unlinked"
                 running: visible
                 width: 18; height: 18
             }
@@ -120,8 +122,9 @@ Rectangle {
                     : pane.shownConnection === "catching_up" ? qsTr("Updating…")
                     : pane.shownConnection === "offline" ? qsTr("Waiting for network…")
                     : pane.shownConnection === "failed" ? qsTr("Not connected")
+                    : pane.shownConnection === "unlinked" ? qsTr("Unlinked from phone")
                     : "Lunfa"
-                color: pane.shownConnection === "failed" ? Theme.danger
+                color: pane.shownConnection === "failed" || pane.shownConnection === "unlinked" ? Theme.danger
                     : pane.shownConnection.length > 0 ? Theme.secondary : Theme.text
                 font.pixelSize: pane.shownConnection.length > 0 ? 14 : 18
                 font.weight: Font.DemiBold
@@ -129,10 +132,12 @@ Rectangle {
 
                 // Why it isn't connected, in the core's words.
                 HoverHandler { id: connectionHover }
-                ToolTip.visible: connectionHover.hovered && pane.connectionDetail.length > 0
-                    && pane.shownConnection === "failed"
+                ToolTip.visible: connectionHover.hovered && (pane.shownConnection === "unlinked"
+                    || (pane.connectionDetail.length > 0 && pane.shownConnection === "failed"))
                 ToolTip.delay: 400
-                ToolTip.text: pane.connectionDetail
+                ToolTip.text: pane.shownConnection === "unlinked"
+                    ? qsTr("Your phone unlinked this computer, or Signal did. Messages don't arrive or send here until you link it again. The chats you have stay readable.")
+                    : pane.connectionDetail
             }
 
             // Startup stopped after the chats showed (connecting failed): try again. A

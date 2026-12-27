@@ -220,3 +220,29 @@ fn a_view_once_photo_is_not_scheduled() {
     let _ = std::fs::remove_dir_all(dir);
     rig.finish();
 }
+
+#[test]
+fn schedules_say_they_are_paused_while_unlinked() {
+    let mut rig = open_ana();
+    let problems = |rig: &Rig| -> Vec<String> {
+        let rows: serde_json::Value = serde_json::from_str(&rig.hub.chat_scheduled).unwrap();
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["problem"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    assert!(problems(&rig).iter().all(String::is_empty));
+    rig.hub.apply_events(vec![Event::ConnectionState {
+        request_id: None,
+        account: Rig::account(),
+        state: ConnectionState::Unlinked,
+    }]);
+    assert!(
+        problems(&rig).iter().all(|p| p.starts_with("Paused until")),
+        "{:?}",
+        problems(&rig)
+    );
+    assert_eq!(rig.hub.current_chat_gate, "unlinked");
+    rig.finish();
+}

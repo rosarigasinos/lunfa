@@ -72,9 +72,15 @@ impl UiHub {
         video::close_video(self);
         find::close_find(self);
         self.stop_voice();
-        self.account_connection = None;
-        self.notifications
-            .connection_changed(ConnectionState::Connected);
+        // An unlinked account stays so (#50); the others say again when they connect.
+        self.account_connection = account
+            .as_ref()
+            .filter(|a| self.unlinked.contains(*a))
+            .map(|_| ConnectionState::Unlinked);
+        self.notifications.connection_changed(
+            self.account_connection
+                .unwrap_or(ConnectionState::Connected),
+        );
         self.chats = account
             .as_ref()
             .and_then(|a| self.others.remove(a))
@@ -180,6 +186,7 @@ impl UiHub {
                 let problem = self.account_problems.get(id).cloned().unwrap_or_default();
                 serde_json::json!({
                     "problem": problem,
+                    "unlinked": self.unlinked.contains(id),
                     "id": id.as_str(),
                     "label": label,
                     "menuText": menu_text,

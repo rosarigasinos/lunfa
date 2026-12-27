@@ -7,7 +7,8 @@ import QtQuick.Controls.Fusion
 Rectangle {
     id: bar
 
-    // "request", "blocked" or "imported" (hub.rs, currentChatGate).
+    // "request", "blocked", "imported", "not_member", "admins_only" or "unlinked"
+    // (hub.rs, currentChatGate).
     property string gate: ""
     property string name: ""
     signal acceptRequested()
@@ -38,7 +39,9 @@ Rectangle {
             wrapMode: Text.Wrap
             color: Theme.secondary
             font.pixelSize: Theme.fontBody
-            text: bar.gate === "imported"
+            text: bar.gate === "unlinked"
+                ? qsTr("This computer was unlinked from your phone, so it can't send or get messages. Link it again to carry on; your chats stay here.")
+                : bar.gate === "imported"
                 ? qsTr("Imported from Telegram. This chat is only in Lunfa, on this computer: it can't send messages.")
                 : bar.gate === "not_member"
                 ? qsTr("You're no longer in this group, so you can't send messages to it.")

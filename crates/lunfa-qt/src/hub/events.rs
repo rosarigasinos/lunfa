@@ -94,10 +94,23 @@ impl UiHub {
                 if let Some(id) = request_id {
                     self.pending.remove(&id);
                 }
+                let unlinked = state == ConnectionState::Unlinked;
+                let changed = if unlinked {
+                    self.unlinked.insert(account.clone())
+                } else {
+                    self.unlinked.remove(&account)
+                };
+                if changed {
+                    self.sync_accounts();
+                }
                 if self.account.as_ref() == Some(&account) {
                     self.account_connection = Some(state);
                     self.notifications.connection_changed(state);
                     self.sync_startup();
+                    if changed {
+                        self.sync_header();
+                        self.sync_scheduled();
+                    }
                 }
             }
             // Show log, on the startup screen.

@@ -217,6 +217,8 @@ pub(crate) struct UiHub {
     account_names: HashMap<AccountId, String>,
     /// Why an account didn't open (startup went on without it), for the rail.
     account_problems: HashMap<AccountId, String>,
+    /// The accounts Signal unlinked (#50): final for the run, until linked again.
+    unlinked: std::collections::HashSet<AccountId>,
     /// The shown account's chats.
     chats: ChatList,
     /// The other accounts' chats, kept current for their unread counts and notifications.
@@ -528,6 +530,7 @@ impl UiHub {
             account_ids: Vec::new(),
             account_names: HashMap::new(),
             account_problems: HashMap::new(),
+            unlinked: std::collections::HashSet::new(),
             chats: ChatList::default(),
             others: HashMap::new(),
             timeline: Timeline::default(),
@@ -922,7 +925,8 @@ impl UiHub {
         Notify = current_chat_changed
     );
     // A message request ("request") or a blocked chat ("blocked"): a bar with what to do
-    // stands in for the composer (#208). "" otherwise.
+    // stands in for the composer (#208); "unlinked" when the phone unlinked this
+    // account (#50). "" otherwise.
     qproperty!(
         "currentChatGate",
         Member = current_chat_gate,
