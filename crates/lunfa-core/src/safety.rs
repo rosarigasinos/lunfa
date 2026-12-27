@@ -46,7 +46,7 @@ impl Verified {
 
     /// From [`Verified::as_str`].
     #[must_use]
-    pub fn from_str(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
             "default" => Some(Self::Default),
             "verified" => Some(Self::Verified),

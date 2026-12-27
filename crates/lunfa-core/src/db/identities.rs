@@ -22,7 +22,7 @@ impl AppDb {
         row.map(|(key, verified, changed_at_ms, approved)| {
             Ok(IdentityRecord {
                 key,
-                verified: Verified::from_str(&verified)
+                verified: Verified::parse(&verified)
                     .ok_or(DbError::Invalid("identities.verified"))?,
                 changed_at_ms: changed_at_ms
                     .map(|at| {

@@ -755,3 +755,136 @@ fn a_relink_store_left_with_its_wal_is_not_moved() {
     assert_eq!(block_on(b.link_abandoned()), None);
     assert_eq!(std::fs::read(&path).unwrap(), b"the unlinked account");
 }
+
+#[test]
+fn a_changed_safety_number_holds_sends_and_both_sides_see_the_same_number() {
+    use lunfa_core::MessageKind;
+    use lunfa_core::db::{APP_DB_FILE, DbKey};
+    use lunfa_core::safety::Verified;
+    use presage::libsignal_service::protocol::{
+        Aci, DeviceId, IdentityKeyPair, IdentityKeyStore as _, ProtocolAddress,
+    };
+    use presage::store::Store as _;
+
+    use crate::identity::{Trust, number};
+
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        // Account A (ours, linked) and Bea, a second account whose keys we see.
+        let account = slot(1).unwrap();
+        let mut store = fake_link(&b, &account).await;
+        let dir = lunfa_core::storage::account_dir(&b.server_dir, &account);
+        let db = AppDb::open(&dir.join(APP_DB_FILE), &DbKey::from_bytes([3; 32]))
+            .await
+            .unwrap();
+        let me = Aci::from_uuid_bytes([0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 1]);
+        let bea = Aci::from_uuid_bytes([7; 16]);
+        store
+            .save_contact(&presage::model::contacts::Contact {
+                uuid: bea.into(),
+                phone_number: None,
+                name: "Bea".into(),
+                verified: Default::default(),
+                profile_key: Vec::new(),
+                expire_timer: 0,
+                expire_timer_version: 2,
+                inbox_position: 0,
+                avatar: None,
+            })
+            .await
+            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let trust = Trust {
+            account: &account,
+            store: &store,
+            db: db.clone(),
+            me,
+            updates: &tx,
+        };
+        let address = ProtocolAddress::new(
+            ServiceId::from(bea).service_id_string(),
+            DeviceId::new(1).unwrap(),
+        );
+        let mut protocol = store.aci_protocol_store();
+        let keys: Vec<IdentityKeyPair> = (0..4)
+            .map(|_| IdentityKeyPair::generate(&mut rand::rng()))
+            .collect();
+        let notice = |rx: &mut tokio::sync::mpsc::Receiver<lunfa_core::Update>| {
+            let mut found = 0;
+            while let Ok(update) = rx.try_recv() {
+                if let lunfa_core::Update::MessageAdded { message, .. } = update {
+                    assert_eq!(message.extras.kind, MessageKind::SafetyNumberChange);
+                    assert_eq!(message.text, "Your safety number with Bea changed");
+                    found += 1;
+                }
+            }
+            found
+        };
+
+        // No key yet: nothing to hold. The first key is taken silently.
+        trust.check([bea]).await.unwrap();
+        protocol
+            .save_identity(&address, keys[0].identity_key())
+            .await
+            .unwrap();
+        trust.check([bea]).await.unwrap();
+        assert_eq!(notice(&mut rx), 0);
+
+        // Bea reinstalls: presage saves her new key as it decrypts her next message.
+        protocol
+            .save_identity(&address, keys[1].identity_key())
+            .await
+            .unwrap();
+        let err = trust.check([bea]).await.unwrap_err();
+        assert_eq!(err.kind, lunfa_core::BackendErrorKind::UntrustedIdentity);
+        assert!(err.message.contains("Bea"), "{}", err.message);
+        assert_eq!(notice(&mut rx), 1, "the notice is pushed once");
+        let chat = convert::Chat::Direct(bea.into()).id().unwrap();
+        let page = db.messages(&chat, None, 10).await.unwrap();
+        assert!(
+            page.messages
+                .iter()
+                .any(|m| m.extras.kind == MessageKind::SafetyNumberChange),
+            "and kept in her chat"
+        );
+        assert!(db.accept_identity(&chat).await.unwrap().is_some());
+        trust.check([bea]).await.unwrap();
+
+        // Her key changes during a send (libsignal-service fetched it on a 409/410 and
+        // encrypted at once): the check before passed, the one after adds the notice,
+        // and the next send is held. This is the gap a fork patch would close.
+        protocol
+            .save_identity(&address, keys[2].identity_key())
+            .await
+            .unwrap();
+        trust.recheck([bea]).await;
+        assert_eq!(notice(&mut rx), 1);
+        assert!(trust.check([bea]).await.is_err());
+        db.accept_identity(&chat).await.unwrap();
+
+        // Verified on the phone: a change holds sends until accepted, however late.
+        trust.observe(bea, 1, Some(true)).await.unwrap();
+        protocol
+            .save_identity(&address, keys[3].identity_key())
+            .await
+            .unwrap();
+        let held = trust.observe(bea, 2, None).await.unwrap();
+        assert_eq!(held.verified, Verified::Unverified);
+        assert!(held.sending(u64::MAX).is_err());
+        assert_eq!(notice(&mut rx), 1);
+
+        // Both sides work out the same 60 digits; a new key changes them.
+        let ours = IdentityKeyPair::generate(&mut rand::rng());
+        let (mine, qr) = number(me, ours.identity_key(), bea, keys[3].identity_key()).unwrap();
+        let (hers, _) = number(bea, keys[3].identity_key(), me, ours.identity_key()).unwrap();
+        assert_eq!(mine.len(), 60);
+        assert!(mine.bytes().all(|b| b.is_ascii_digit()));
+        assert_eq!(mine, hers);
+        assert!(!qr.is_empty());
+        let (old, _) = number(me, ours.identity_key(), bea, keys[2].identity_key()).unwrap();
+        assert_ne!(mine, old);
+        drop(protocol);
+        db.close().await;
+        presage::store::Store::close(&store).await.unwrap();
+    });
+}
