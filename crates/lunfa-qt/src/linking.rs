@@ -171,7 +171,13 @@ const QUIET_MODULES: usize = 4;
 /// The QR code for `url`, black on white with its quiet zone, as a `data:image/bmp` URL.
 /// `None` if the URL doesn't fit in a QR code.
 pub(crate) fn qr_data_url(url: &str) -> Option<String> {
-    let code = qrcode::QrCode::new(url.as_bytes()).ok()?;
+    qr_bytes_data_url(url.as_bytes())
+}
+
+/// The QR code that carries `bytes` (a safety number's scannable form, say), as
+/// [`qr_data_url`] draws it.
+pub(crate) fn qr_bytes_data_url(bytes: &[u8]) -> Option<String> {
+    let code = qrcode::QrCode::new(bytes).ok()?;
     let modules = code.width();
     let colors = code.to_colors();
     let side_modules = modules.checked_add(QUIET_MODULES * 2)?;

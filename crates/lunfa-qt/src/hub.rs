@@ -54,6 +54,10 @@ enum Pending {
     OpenDirect,
     /// Turning the real-account switch on or off.
     ProductionLink,
+    /// The safety-number view's number.
+    SafetyNumber,
+    /// "Send anyway": accepting a changed safety number.
+    AcceptSafetyNumber,
     ListChats,
     /// Changing the open chat's disappearing-message timer (#38).
     ChatTimer,
@@ -198,6 +202,7 @@ mod lock;
 mod mentions;
 mod messages;
 mod new_chat;
+mod safety;
 mod notifications;
 mod receipts;
 mod requests;
@@ -318,6 +323,18 @@ pub(crate) struct UiHub {
     new_chat_state: String,
     new_chat_contacts: String,
     new_chat_problem: String,
+    /// Safety numbers (hub/safety.rs): a send held by a changed one, and the view.
+    safety: safety::Safety,
+    safety_held: bool,
+    safety_held_names: String,
+    safety_held_accept: bool,
+    safety_accepting: bool,
+    safety_state: String,
+    safety_digits: String,
+    safety_qr: String,
+    safety_verified: String,
+    safety_changed_flag: bool,
+    safety_problem: String,
     find: find::Find,
     find_state: String,
     find_position: String,
@@ -628,6 +645,17 @@ impl UiHub {
             new_chat_state: String::new(),
             new_chat_contacts: String::from("[]"),
             new_chat_problem: String::new(),
+            safety: safety::Safety::default(),
+            safety_held: false,
+            safety_held_names: String::new(),
+            safety_held_accept: false,
+            safety_accepting: false,
+            safety_state: String::new(),
+            safety_digits: String::new(),
+            safety_qr: String::new(),
+            safety_verified: String::new(),
+            safety_changed_flag: false,
+            safety_problem: String::new(),
             find_state: String::new(),
             find_position: String::new(),
             find_older: false,
@@ -795,6 +823,7 @@ impl UiHub {
     }
 
     fn submit(&mut self, command: Command) {
+        safety::sent(self, &command);
         if let Err(err) = self.commands.try_submit(command) {
             self.apply(err.into_event());
         }
@@ -1199,6 +1228,45 @@ impl UiHub {
         Member = new_chat_problem,
         Notify = new_chat_changed
     );
+    // A send held because a safety number changed: held, whose (a name, or the core's
+    // words for a group), whether "Send anyway" can accept it here, and accepting now.
+    qproperty!("safetyHeld", Member = safety_held, Notify = safety_changed);
+    qproperty!(
+        "safetyHeldNames",
+        Member = safety_held_names,
+        Notify = safety_changed
+    );
+    qproperty!(
+        "safetyHeldAccept",
+        Member = safety_held_accept,
+        Notify = safety_changed
+    );
+    qproperty!(
+        "safetyAccepting",
+        Member = safety_accepting,
+        Notify = safety_changed
+    );
+    // The safety-number view: "" closed, "loading", "shown", "failed"; the digits in
+    // three rows of four groups; the QR code (a data: URL); "default", "verified" or
+    // "unverified"; whether it changed; what went wrong.
+    qproperty!("safetyState", Member = safety_state, Notify = safety_changed);
+    qproperty!("safetyDigits", Member = safety_digits, Notify = safety_changed);
+    qproperty!("safetyQr", Member = safety_qr, Notify = safety_changed);
+    qproperty!(
+        "safetyVerified",
+        Member = safety_verified,
+        Notify = safety_changed
+    );
+    qproperty!(
+        "safetyChanged",
+        Member = safety_changed_flag,
+        Notify = safety_changed
+    );
+    qproperty!(
+        "safetyProblem",
+        Member = safety_problem,
+        Notify = safety_changed
+    );
 
     // Find in this chat (#42): the state ("", "searching", "none", "found"), "3 of 12",
     // and whether there's an older and a newer hit to step to.
@@ -1510,6 +1578,8 @@ impl UiHub {
     fn find_changed(&mut self);
     #[qsignal]
     fn new_chat_changed(&mut self);
+    #[qsignal]
+    fn safety_changed(&mut self);
     #[qsignal]
     fn receipts_changed(&mut self);
     #[qsignal]
@@ -2141,6 +2211,30 @@ impl UiHub {
     #[qslot]
     fn close_new_chat(&mut self) {
         new_chat::close(self);
+    }
+
+    /// "Send anyway" on a send held by a changed safety number: accept it and send.
+    #[qslot]
+    fn send_anyway(&mut self) {
+        safety::send_anyway(self);
+    }
+
+    /// Cancel on that dialog: the message stays, failed.
+    #[qslot]
+    fn cancel_held_send(&mut self) {
+        safety::cancel_held(self);
+    }
+
+    /// The header's shield: the open direct chat's safety number.
+    #[qslot]
+    fn show_safety_number(&mut self) {
+        safety::show(self);
+    }
+
+    /// The safety-number view closed.
+    #[qslot]
+    fn close_safety_number(&mut self) {
+        safety::close(self);
     }
 
     /// The find bar closed.

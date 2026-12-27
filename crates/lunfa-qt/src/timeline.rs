@@ -77,9 +77,9 @@ fn kind_name(message: &Message) -> &'static str {
     match message.extras.kind {
         MessageKind::Text => "text",
         MessageKind::Sticker => "sticker",
-        // Drawn as a centred line like a group change, until the window gives it a look
-        // of its own.
-        MessageKind::GroupUpdate | MessageKind::SafetyNumberChange => "group_update",
+        MessageKind::GroupUpdate => "group_update",
+        // A centred line with a shield (MessageDelegate.qml).
+        MessageKind::SafetyNumberChange => "safety_number",
         MessageKind::TimerChange => "timer",
         MessageKind::Call => "call",
         MessageKind::StoryReply => "story_reply",

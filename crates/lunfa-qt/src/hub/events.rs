@@ -29,6 +29,18 @@ impl UiHub {
     }
 
     pub(super) fn apply(&mut self, event: Event) {
+        // A send answered: forget the copy kept for "Send anyway", unless this answer
+        // holds it (the Error arm takes it then).
+        let holds = matches!(
+            &event,
+            Event::Error {
+                code: ErrorCode::UntrustedIdentity,
+                ..
+            }
+        );
+        if let (false, Some(id)) = (holds, event.request_id()) {
+            safety::answered(self, id);
+        }
         match event {
             Event::Pong { request_id } => {
                 if let Some(Pending::Ping(sent)) = self.pending.remove(&request_id) {
@@ -215,10 +227,29 @@ impl UiHub {
                 self.pending.remove(&request_id);
                 self.forget_receipts(&account);
             }
-            // The window has no safety-number view yet: nothing to draw.
+            // Safety numbers (hub/safety.rs).
+            Event::SafetyNumber {
+                request_id,
+                account,
+                chat,
+                digits,
+                scannable,
+                verified,
+                changed,
+            } => {
+                if matches!(self.pending.remove(&request_id), Some(Pending::SafetyNumber)) {
+                    self.safety_number_shown(&account, &chat, &digits, &scannable, verified, changed);
+                }
+            }
+            Event::SafetyNumberAccepted { request_id, .. } => {
+                if matches!(
+                    self.pending.remove(&request_id),
+                    Some(Pending::AcceptSafetyNumber)
+                ) {
+                    self.safety_number_accepted(request_id);
+                }
+            }
             Event::ChatAccepted { request_id, .. }
-            | Event::SafetyNumber { request_id, .. }
-            | Event::SafetyNumberAccepted { request_id, .. }
             | Event::ChatUnblocked { request_id, .. }
             | Event::ChatDeleted { request_id, .. } => {
                 self.pending.remove(&request_id);
@@ -760,6 +791,18 @@ impl UiHub {
                     self.refused_while_waiting = true;
                     return;
                 }
+                if code == ErrorCode::UntrustedIdentity
+                    && let Some(id) = request_id
+                    && let Some(pending) = self.pending.remove(&id)
+                {
+                    match self.send_held(id, pending, &message) {
+                        Ok(()) => return,
+                        Err(pending) => {
+                            safety::answered(self, id);
+                            self.pending.insert(id, pending);
+                        }
+                    }
+                }
                 let message = match request_id.and_then(|id| self.pending.remove(&id)) {
                     Some(Pending::LoadOlder(_)) => {
                         update!(self.loading_older = false, loading_older_changed);
@@ -788,6 +831,14 @@ impl UiHub {
                     }
                     Some(Pending::SendFiles) => send_failure_text(code, message),
                     Some(Pending::React) => format!("Couldn't react: {message}"),
+                    Some(Pending::SafetyNumber) => {
+                        self.safety_number_failed(code, &message);
+                        return;
+                    }
+                    Some(Pending::AcceptSafetyNumber) => {
+                        self.safety_accept_failed();
+                        format!("Couldn't accept the new safety number: {message}")
+                    }
                     Some(Pending::Retry) => format!("Couldn't send it again: {message}"),
                     Some(Pending::Delete { for_everyone: true })
                         if code == ErrorCode::NotAllowed =>
