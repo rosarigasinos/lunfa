@@ -489,16 +489,15 @@ fn is_imported(message: &Message) -> bool {
 }
 
 /// Forward…: something people wrote that Signal has, not view-once (Signal never lets
-/// those go further). Imported history counts: the core says if an attachment is missing.
+/// those go further) nor a sticker (the core doesn't forward those). Imported history counts: the core says if an attachment is missing.
 pub(super) fn can_forward(message: &Message) -> bool {
     is_stored(message)
         && is_conversation(message)
         && message.extras.kind != lunfa_core::MessageKind::StoryReply
         && has_reached_signal(message)
         && !message.extras.view_once
-        && (!message.text.is_empty()
-            || !message.attachments.is_empty()
-            || message.extras.kind == lunfa_core::MessageKind::Sticker)
+        && message.extras.kind != lunfa_core::MessageKind::Sticker
+        && (!message.text.is_empty() || !message.attachments.is_empty())
 }
 
 fn can_react(message: &Message) -> bool {

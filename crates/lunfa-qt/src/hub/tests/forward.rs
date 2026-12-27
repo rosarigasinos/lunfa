@@ -99,3 +99,74 @@ fn a_message_that_cannot_go_opens_nothing() {
     assert_eq!(rig.hub.forward_state, "");
     rig.finish();
 }
+
+#[test]
+fn send_forwards_to_each_chat_picked_with_the_comment() {
+    let mut rig = forwarding();
+    let preview = rig.hub.forward_preview.clone();
+    let to = targets(&rig)
+        .iter()
+        .map(|r| r["chat"].as_str().unwrap().to_owned())
+        .find(|c| c != "chat-ana")
+        .unwrap();
+    assert!(rig.hub.toggle_forward_target(to.clone()));
+    rig.hub.send_forward(String::from("  mirá esto "));
+    assert_eq!(rig.hub.forward_state, "sending");
+    rig.settle();
+    assert_eq!(rig.hub.forward_state, "", "all went: closed");
+    assert_eq!(rig.hub.last_error, "");
+    rig.hub.open_chat(to);
+    rig.settle();
+    let texts: Vec<String> = rig
+        .models
+        .messages
+        .borrow()
+        .iter()
+        .take(2)
+        .map(|m| m.text.clone())
+        .collect();
+    assert_eq!(texts[0], "mirá esto", "the comment goes after");
+    assert!(
+        texts[1].contains(preview.as_str()) || preview.is_empty(),
+        "{texts:?}"
+    );
+    rig.finish();
+}
+
+#[test]
+fn chats_it_missed_stay_picked_and_the_dialog_says_why() {
+    let mut rig = forwarding();
+    let rows = targets(&rig);
+    let (a, b) = (
+        rows[0]["chat"].as_str().unwrap().to_owned(),
+        rows[1]["chat"].as_str().unwrap().to_owned(),
+    );
+    rig.hub.toggle_forward_target(a.clone());
+    rig.hub.toggle_forward_target(b.clone());
+    rig.hub.send_forward(String::new());
+    let request = rig.hub.forward.sending.unwrap();
+    rig.hub.pending.remove(&request);
+    rig.hub.pending.insert(request, Pending::Forward);
+    let (account, chat, message) = rig.hub.forward.source.clone().unwrap();
+    rig.hub.apply_events(vec![Event::Forwarded {
+        request_id: request,
+        account,
+        chat,
+        message,
+        sent: Vec::new(),
+        failed: vec![lunfa_core::chat::ForwardFailed {
+            chat: ChatId::try_from(b.clone()).unwrap(),
+            code: ErrorCode::Backend,
+            message: "no network".into(),
+        }],
+    }]);
+    assert_eq!(rig.hub.forward_state, "failed");
+    assert_eq!(rig.hub.forward_picked, 1, "only the one it missed");
+    assert!(
+        rig.hub.forward_problem.contains("no network"),
+        "{}",
+        rig.hub.forward_problem
+    );
+    rig.settle();
+    rig.finish();
+}

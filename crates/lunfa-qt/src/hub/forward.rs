@@ -7,8 +7,9 @@ use lunfa_core::{AccountId, ChatId, ErrorCode, MessageId, RequestId};
 use serde_json::json;
 
 use super::messages::{can_forward, message_by_key, quote_preview};
-use super::{UiHub, requests};
+use super::{Pending, UiHub, requests};
 use crate::format;
+use lunfa_core::Command;
 
 /// Signal's cap on chats one forward goes to.
 pub(crate) const FORWARD_TARGETS_MAX: usize = 5;
@@ -79,6 +80,15 @@ pub(super) fn close(hub: &mut UiHub) {
     hub.set_forward("", String::new());
 }
 
+/// "Ana", "Ana and Bruno", "Ana, Bruno and Carla".
+fn names_text(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// Why the core refused, in the dialog's words.
 pub(super) fn failure_text(code: ErrorCode, message: String) -> String {
     match code {
@@ -88,6 +98,52 @@ pub(super) fn failure_text(code: ErrorCode, message: String) -> String {
 }
 
 impl UiHub {
+    /// forward_message answered. All went: the dialog closes. Some didn't: it stays
+    /// with only those picked, and says why, so Send tries them again.
+    pub(super) fn forwarded(
+        &mut self,
+        request_id: RequestId,
+        failed: Vec<lunfa_core::chat::ForwardFailed>,
+    ) {
+        if self.forward.sending != Some(request_id) {
+            return;
+        }
+        self.forward.sending = None;
+        if failed.is_empty() {
+            close(self);
+            return;
+        }
+        self.forward.picked = failed.iter().map(|f| f.chat.clone()).collect();
+        let names: Vec<String> = failed
+            .iter()
+            .map(|f| {
+                self.chats
+                    .get(&f.chat)
+                    .map_or_else(|| f.chat.as_str().to_owned(), |c| c.title.clone())
+            })
+            .collect();
+        let why = failed
+            .first()
+            .map(|f| failure_text(f.code, f.message.clone()))
+            .unwrap_or_default();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let problem = format!("Not sent to {}. {why}", names_text(&names));
+        self.set_forward("failed", problem);
+    }
+
+    /// forward_message refused before anything went.
+    pub(super) fn forward_failed(
+        &mut self,
+        request_id: Option<RequestId>,
+        code: ErrorCode,
+        message: String,
+    ) {
+        if request_id.is_some() && self.forward.sending == request_id {
+            self.forward.sending = None;
+            self.set_forward("failed", failure_text(code, message));
+        }
+    }
+
     pub(super) fn set_forward(&mut self, state: &str, problem: String) {
         state.clone_into(&mut self.forward_state);
         self.forward_problem = problem;
@@ -138,7 +194,28 @@ impl UiHub {
     }
 }
 
-/// Send: waits for core's forward_message.
+/// Send: the core sends a copy to each chat picked, and `comment` after it if not empty.
 pub(super) fn send(hub: &mut UiHub, comment: String) {
-    let _ = (hub, comment);
+    if hub.forward_state != "picking" && hub.forward_state != "failed" {
+        return;
+    }
+    let Some((account, chat, message)) = hub.forward.source.clone() else {
+        return;
+    };
+    if hub.forward.picked.is_empty() || hub.account.as_ref() != Some(&account) {
+        return;
+    }
+    let comment = comment.trim();
+    let request_id = hub.request_id();
+    hub.forward.sending = Some(request_id);
+    hub.pending.insert(request_id, Pending::Forward);
+    hub.submit(Command::ForwardMessage {
+        request_id,
+        account,
+        chat,
+        message,
+        to: hub.forward.picked.clone(),
+        comment: (!comment.is_empty()).then(|| comment.to_owned()),
+    });
+    hub.set_forward("sending", String::new());
 }

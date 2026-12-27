@@ -215,9 +215,14 @@ impl UiHub {
                 self.pending.remove(&request_id);
                 self.forget_receipts(&account);
             }
+            Event::Forwarded {
+                request_id, failed, ..
+            } => {
+                if matches!(self.pending.remove(&request_id), Some(Pending::Forward)) {
+                    self.forwarded(request_id, failed);
+                }
+            }
             Event::ChatAccepted { request_id, .. }
-            // The window has no forward dialog yet.
-            | Event::Forwarded { request_id, .. }
             | Event::ChatUnblocked { request_id, .. }
             | Event::ChatDeleted { request_id, .. } => {
                 self.pending.remove(&request_id);
@@ -787,6 +792,10 @@ impl UiHub {
                     }
                     Some(Pending::SendFiles) => send_failure_text(code, message),
                     Some(Pending::React) => format!("Couldn't react: {message}"),
+                    Some(Pending::Forward) => {
+                        self.forward_failed(request_id, code, message);
+                        return;
+                    }
                     Some(Pending::Retry) => format!("Couldn't send it again: {message}"),
                     Some(Pending::Delete { for_everyone: true })
                         if code == ErrorCode::NotAllowed =>

@@ -54,6 +54,8 @@ enum Pending {
     OpenDirect,
     /// Turning the real-account switch on or off.
     ProductionLink,
+    /// A forward from the forward dialog.
+    Forward,
     ListChats,
     /// Changing the open chat's disappearing-message timer (#38).
     ChatTimer,
