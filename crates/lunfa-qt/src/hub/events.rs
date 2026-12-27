@@ -7,9 +7,15 @@ use super::*;
 /// its own words.
 pub(super) fn send_failure_text(code: ErrorCode, message: String) -> String {
     match code {
-        ErrorCode::NotAllowed => {
+        // The core refuses for three reasons: unlinked (#50), a chat closed to sends
+        // (#208), and the testing guard. Only the guard's gets the guard's words.
+        ErrorCode::NotAllowed if message == lunfa_core::UNLINKED => String::from(
+            "Not sent: this computer was unlinked from your phone. Link it again to send.",
+        ),
+        ErrorCode::NotAllowed if message.contains("send allow-list") => {
             format!("Not sent: this chat isn't on the send allow-list ({SEND_ALLOW_LIST_ENV}).")
         }
+        ErrorCode::NotAllowed => format!("Not sent: {message}"),
         _ => message,
     }
 }
