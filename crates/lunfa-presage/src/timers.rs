@@ -4,7 +4,8 @@
 //! send reads. Our other devices get it as a sent sync. The timeline gets a
 //! [`MessageKind::TimerChange`] notice, and the app database the chat's new timer.
 //!
-//! Only one-to-one chats for now: a group's timer is a group change.
+//! A group's timer is a group change instead ([`PresageBackend::send_group_timer`]): the
+//! group server signs it, and the members get it with the message.
 //!
 //! presage gives each message we send the chat's timer from its store, at the version
 //! it keeps there. Its store learns timers only from live messages, while Link & Sync
@@ -36,11 +37,14 @@ impl PresageBackend {
         seconds: Option<u32>,
     ) -> Result<(), BackendError> {
         let live = self.linked(account).await?;
+        if let Some(convert::Target::Group(id)) = convert::parse_chat(chat) {
+            return self
+                .send_group_timer(account, &live, chat, id, seconds)
+                .await;
+        }
         let recipient = live.recipient(chat)?;
         if !matches!(recipient.chat, Chat::Direct(_)) {
-            return Err(BackendError::unsupported(
-                "only one-to-one chats take a timer for now",
-            ));
+            return Err(BackendError::unsupported("Note to Self takes no timer"));
         }
         let sent_at_ms = now_ms()?;
         let message = timer_message(seconds, sent_at_ms);
@@ -69,6 +73,81 @@ impl PresageBackend {
         .await;
         self.queue_mirror(account, mirror::Job::Sent(notice));
         Ok(())
+    }
+}
+
+impl PresageBackend {
+    /// A group's timer: a group change, which the group server refuses unless the
+    /// account may make it (an admin, or any member when the group lets members change
+    /// its settings). presage saves the group's new state, so every later send in the
+    /// group carries the new timer.
+    async fn send_group_timer(
+        &self,
+        account: &AccountId,
+        live: &crate::Handle,
+        chat: &ChatId,
+        id: [u8; 32],
+        seconds: Option<u32>,
+    ) -> Result<(), BackendError> {
+        let key = crate::send::group_key(live.store(), id)
+            .await
+            .ok_or_else(|| BackendError::not_found(format!("no group {chat}")))?;
+        if matches!(
+            live.group_blocked(key).await,
+            Some(lunfa_core::SendBlocked::NotMember)
+        ) {
+            return Err(BackendError::not_allowed(
+                "you're not a member of this group",
+            ));
+        }
+        live.catch_up(account).await;
+        let sent_at_ms = now_ms()?;
+        let mut manager = live.manager.clone();
+        Box::pin(manager.set_group_disappearing_timer(&key, seconds.unwrap_or(0), sent_at_ms))
+            .await
+            .map_err(group_change_failed)?;
+        tracing::info!(%account, on = seconds.is_some(), "set a group's timer");
+        let notice = notice(live, chat, seconds, sent_at_ms)?;
+        if let Some(db) = live.app_db.borrow().clone() {
+            // Versions only order a 1:1 chat's timers; a group's follow its revisions,
+            // which presage's store keeps. One more, so the row reads as changed.
+            let version = match db.chat_timer(chat).await {
+                Ok(Some((_, version))) => version.saturating_add(1),
+                _ => 1,
+            };
+            if let Err(err) = db.set_chat_timer(chat, seconds, version).await {
+                tracing::warn!(error = %err, "could not save a group's timer");
+            }
+        }
+        self.push(lunfa_core::Update::MessageAdded {
+            account: account.clone(),
+            message: notice.clone(),
+        });
+        self.push_chat_row(
+            account,
+            live,
+            &Chat::Group(key),
+            chat,
+            lunfa_core::chat::timer_summary(seconds),
+            sent_at_ms,
+        )
+        .await;
+        self.queue_mirror(account, mirror::Job::Sent(notice));
+        Ok(())
+    }
+}
+
+/// What a refused group change tells the user.
+fn group_change_failed(
+    err: presage::Error<presage_store_sqlite::SqliteStoreError>,
+) -> BackendError {
+    use presage::libsignal_service::prelude::ServiceError;
+    match err {
+        // The group server answers 401 or 403 for a change the account may not make.
+        presage::Error::ServiceError(ServiceError::Unauthorized) => BackendError::not_allowed(
+            "only the group's admins can change its disappearing-message timer",
+        ),
+        other => BackendError::new(format!("changing the group's timer failed: {other}")),
     }
 }
 

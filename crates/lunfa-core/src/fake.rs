@@ -1812,11 +1812,6 @@ impl Backend for FakeBackend {
             .iter_mut()
             .find(|c| &c.account == account && &c.summary.id == chat)
             .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
-        if c.summary.kind == ChatKind::Group {
-            return Err(BackendError::unsupported(
-                "setting a group's timer is not built yet",
-            ));
-        }
         c.summary.expire_timer_s = seconds;
         c.messages.push(notice.clone());
         touch(&mut c.summary, &notice);

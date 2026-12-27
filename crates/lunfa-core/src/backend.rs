@@ -970,8 +970,8 @@ pub trait Backend {
     ///
     /// # Errors
     ///
-    /// [`BackendError`] `not_found` for an unknown chat; `unsupported` by default, and
-    /// for groups.
+    /// [`BackendError`] `not_found` for an unknown chat; `not_allowed` when a group
+    /// refuses the change; `unsupported` by default.
     async fn set_chat_timer(
         &self,
         account: &AccountId,
@@ -1024,8 +1024,8 @@ pub trait Backend {
     ///
     /// # Errors
     ///
-    /// [`BackendError`] `not_found` for an unknown chat; `unsupported` by default, and
-    /// for groups.
+    /// [`BackendError`] `not_found` for an unknown chat; `not_allowed` when a group
+    /// refuses the change; `unsupported` by default.
     async fn respond_to_chat(
         &self,
         account: &AccountId,

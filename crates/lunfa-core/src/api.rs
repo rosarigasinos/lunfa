@@ -466,8 +466,9 @@ pub enum Command {
     /// [`Event::ChatTimerSet`], after [`Event::ChatUpdated`] and the chat's
     /// [`MessageKind::TimerChange`](crate::MessageKind::TimerChange) notice
     /// ([`Event::MessageAdded`]) are pushed. Our other devices and the other person get
-    /// it as Signal sends it. Message requests and blocked chats answer `not_allowed`;
-    /// groups answer `unsupported` for now.
+    /// it as Signal sends it; in a group it is a group change, which only the group's
+    /// admins may make unless the group lets every member. Message requests, blocked
+    /// chats, groups we're not in and refused group changes answer `not_allowed`.
     SetChatTimer {
         /// Echoed back in the answer.
         request_id: RequestId,
