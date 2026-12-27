@@ -150,7 +150,8 @@ Dialog {
             wrapMode: Text.Wrap
             color: Theme.secondary
             font.pixelSize: Theme.fontSmall
-            text: "⚠ " + dialog.missing
+            text: Theme.icon.warning + " " + dialog.missing
+            font.family: Theme.iconFont
         }
         RowLayout {
             Layout.fillWidth: true

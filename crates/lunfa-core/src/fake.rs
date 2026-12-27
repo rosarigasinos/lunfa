@@ -64,6 +64,10 @@ pub const DEMO_SECOND_ACCOUNT: &str = "demo-2";
 pub const DEMO_SECOND_ACCOUNT_NAME: &str = "Club";
 /// The demo chat the command examples use (300 messages, for scrolling).
 pub const DEMO_EXAMPLE_CHAT: &str = "chat-ana";
+/// Demo contacts with no chat yet, to start one with ([`Command::OpenDirectChat`]).
+///
+/// [`Command::OpenDirectChat`]: crate::Command::OpenDirectChat
+pub const DEMO_NEW_CONTACTS: [&str; 2] = ["Valentina", "Tomás"];
 /// The demo's message request (#208): someone we never wrote to. Its bots stay quiet
 /// there, and nothing can be sent to it until it is accepted.
 pub const DEMO_REQUEST_CHAT: &str = "chat-request-diego";
@@ -252,6 +256,8 @@ pub struct FakeBackend {
     catch_up_started: Cell<bool>,
     /// Whether the next startup connection fails (the demo's failed connection).
     connect_fails: Cell<bool>,
+    /// The demo's production-link switch, in memory, so the UI can show it.
+    production_link: Cell<bool>,
     /// The bytes of files we sent, by attachment id, so they load like received ones.
     sent_files: RefCell<BTreeMap<AttachmentId, AttachmentBytes>>,
     /// How many file sends there were, to fail every [`DEMO_UPLOAD_FAILS_EVERY`]th.
@@ -1402,6 +1408,15 @@ impl Backend for FakeBackend {
         Ok(self.connection_of(account))
     }
 
+    fn production_link(&self) -> Option<bool> {
+        Some(self.production_link.get())
+    }
+
+    async fn set_production_link(&self, on: bool) -> Result<(), BackendError> {
+        self.production_link.set(on);
+        Ok(())
+    }
+
     async fn link_slot(&self) -> Option<AccountId> {
         let next = self.accounts.borrow().len().saturating_add(1);
         AccountId::try_from(format!("fake-{next}")).ok()
@@ -1959,11 +1974,6 @@ impl Backend for FakeBackend {
             .iter_mut()
             .find(|c| &c.account == account && &c.summary.id == chat)
             .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
-        if c.summary.kind == ChatKind::Group {
-            return Err(BackendError::unsupported(
-                "setting a group's timer is not built yet",
-            ));
-        }
         c.summary.expire_timer_s = seconds;
         c.messages.push(notice.clone());
         touch(&mut c.summary, &notice);
@@ -2298,6 +2308,89 @@ impl Backend for FakeBackend {
         text: &str,
     ) -> Result<Message, BackendError> {
         self.edit(account, chat, message, text, Vec::new())
+    }
+
+    async fn contacts(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<crate::chat::Contact>, BackendError> {
+        self.check_account(account)?;
+        let chats = self.chats.borrow();
+        let mine: Vec<&FakeChat> = chats.iter().filter(|c| &c.account == account).collect();
+        let mut names: Vec<&str> = mine.iter().flat_map(|c| c.people.iter().copied()).collect();
+        names.extend(DEMO_NEW_CONTACTS);
+        names.sort_unstable();
+        names.dedup();
+        // Requests and blocked people are answered in their own chat, as in presage.
+        let closed = |id: &ChatId| {
+            mine.iter()
+                .any(|c| &c.summary.id == id && (c.summary.request || c.summary.blocked))
+        };
+        Ok(names
+            .into_iter()
+            .map(|name| (name, person_chat(&mine, name)))
+            .filter(|(_, recipient)| !closed(recipient))
+            .map(|(name, recipient)| {
+                let has_chat = mine.iter().any(|c| c.summary.id == recipient);
+                crate::chat::Contact {
+                    recipient,
+                    name: name.to_owned(),
+                    has_chat,
+                }
+            })
+            .collect())
+    }
+
+    async fn open_direct_chat(
+        &self,
+        account: &AccountId,
+        recipient: &ChatId,
+    ) -> Result<ChatSummary, BackendError> {
+        self.check_account(account)?;
+        let name: Option<&'static str> = self
+            .chats
+            .borrow()
+            .iter()
+            .filter(|c| &c.account == account)
+            .flat_map(|c| c.people.iter().copied())
+            .chain(DEMO_NEW_CONTACTS)
+            .find(|n| {
+                let chats = self.chats.borrow();
+                let mine: Vec<&FakeChat> = chats.iter().filter(|c| &c.account == account).collect();
+                &person_chat(&mine, n) == recipient
+            });
+        let Some(name) = name else {
+            return Err(BackendError::not_found(format!("no contact {recipient}")));
+        };
+        let mut chats = self.chats.borrow_mut();
+        if let Some(c) = chats
+            .iter()
+            .find(|c| &c.account == account && &c.summary.id == recipient)
+        {
+            if c.summary.kind != ChatKind::Direct {
+                return Err(BackendError::not_allowed(
+                    "only one-to-one chats are opened by contact",
+                ));
+            }
+            return Ok(c.summary.clone());
+        }
+        let mut row = summary(recipient.as_str(), ChatKind::Direct, name);
+        row.last_activity_ms = self.now_ms();
+        chats.push(FakeChat {
+            account: account.clone(),
+            summary: row.clone(),
+            messages: Vec::new(),
+            people: vec![name],
+        });
+        drop(chats);
+        self.schedule(
+            Duration::ZERO,
+            Pending::Ready(Box::new(Update::ChatUpdated {
+                account: account.clone(),
+                chat: row.clone(),
+            })),
+        );
+        Ok(row)
     }
 
     async fn group_members(
@@ -2759,6 +2852,14 @@ const REPLY_LINES: &[&str] = &["Dale 👍", "jaja sí", "Ahí te contesto", "Bue
 
 /// The demo's one-to-one chat id for a person: `chat-` and their name in plain lower-case
 /// letters ("Martín" is `chat-martin`), whether or not that chat exists.
+/// A demo person's one-to-one chat: the one they have, else the id a new one gets.
+fn person_chat(chats: &[&FakeChat], name: &str) -> ChatId {
+    chats
+        .iter()
+        .find(|c| c.summary.kind == ChatKind::Direct && c.people == [name])
+        .map_or_else(|| demo_person_chat(name), |c| c.summary.id.clone())
+}
+
 fn demo_person_chat(name: &str) -> ChatId {
     let plain: String = name
         .chars()

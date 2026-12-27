@@ -190,7 +190,7 @@ impl Handle {
     }
 
     /// Waits a while for the receive loop to bring in queued messages.
-    async fn catch_up(&self, account: &AccountId) {
+    pub(crate) async fn catch_up(&self, account: &AccountId) {
         // presage advises sending only after the queued messages are in, so sessions and
         // keys are current. Do not wait forever: the send itself reports a dead network.
         let mut drained = self.drained.clone();

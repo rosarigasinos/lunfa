@@ -85,7 +85,8 @@ Rectangle {
             anchors { right: timeText.left; rightMargin: 6; baseline: titleText.baseline }
             visible: row.muted || row.imported
             text: (row.imported ? qsTr("Telegram") : "") + (row.imported && row.muted ? " " : "")
-                + (row.muted ? "🔕" : "")
+                + (row.muted ? Theme.icon.bellOff : "")
+                font.family: Theme.iconFont
             color: row.faint
             font.pixelSize: Theme.fontSmall
             Accessible.name: row.imported ? qsTr("Imported from Telegram") : qsTr("Muted")

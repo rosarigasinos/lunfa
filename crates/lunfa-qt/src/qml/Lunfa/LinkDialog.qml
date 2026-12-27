@@ -223,7 +223,8 @@ Popup {
 
                 Text {
                     Layout.topMargin: 6
-                    text: qsTr("The code expires in %1").arg(dialog.countdown)
+                    // Signal drops an unscanned code after about 90 s; the core sends a new one.
+                    text: qsTr("A new code comes in %1 if this one isn't scanned").arg(dialog.countdown)
                     color: Theme.secondary
                     font.pixelSize: Theme.fontSmall
                     Accessible.role: Accessible.StaticText

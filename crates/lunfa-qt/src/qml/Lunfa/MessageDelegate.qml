@@ -179,7 +179,8 @@ Item {
                     width: Math.min(implicitWidth, eventPill.width - 24)
                     // The core wrote this text ("Lucía added Ana"), but names come from
                     // strangers: plain text.
-                    text: (message.kind === "call" ? "📞 " : message.kind === "timer" ? "⏱ " : "") + message.text
+                    text: (message.kind === "call" ? Theme.icon.phone + " " : message.kind === "timer" ? Theme.icon.timer + " " : "") + message.text
+                    font.family: Theme.iconFont
                         + (message.more.callActive === true ? "  ·  " + qsTr("In progress") : "")
                         + "  ·  " + message.time
                     textFormat: Text.PlainText
@@ -326,7 +327,9 @@ Item {
 
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
-                            text: message.viewOnce !== null && message.viewOnce.media === "video" ? "🎥" : "①"
+                            text: message.viewOnce !== null && message.viewOnce.media === "video" ? Theme.icon.video : "①"
+                            // ① is in every text font; the video mark is an icon.
+                            font.family: message.viewOnce !== null && message.viewOnce.media === "video" ? Theme.iconFont : Qt.application.font.family
                             color: message.canOpenOnce ? Theme.accent : Theme.secondary
                             font.pixelSize: Theme.fontBody + 2
                             Accessible.ignored: true

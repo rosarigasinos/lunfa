@@ -190,7 +190,8 @@ Rectangle {
         Text {
             id: editIcon
             anchors { left: parent.left; leftMargin: 16; verticalCenter: parent.verticalCenter }
-            text: composer.editing ? "✎" : "↩"
+            text: composer.editing ? Theme.icon.edit : Theme.icon.reply
+            font.family: Theme.iconFont
             color: Theme.accent
             font.pixelSize: 18
         }
@@ -231,7 +232,8 @@ Rectangle {
         Text {
             id: editClose
             anchors { right: parent.right; rightMargin: 18; verticalCenter: parent.verticalCenter }
-            text: "✕"
+            text: Theme.icon.close
+            font.family: Theme.iconFont
             color: Theme.secondary
             font.pixelSize: Theme.fontBody
             Accessible.role: Accessible.Button
@@ -298,7 +300,8 @@ Rectangle {
                             font.pixelSize: Theme.fontSmall
                         }
                         Text {
-                            text: "✕"
+                            text: Theme.icon.close
+                            font.family: Theme.iconFont
                             color: Theme.secondary
                             font.pixelSize: Theme.fontSmall
                             Accessible.role: Accessible.Button
@@ -368,7 +371,8 @@ Rectangle {
         visible: !composer.editing
         width: visible ? 24 : 0
         horizontalAlignment: Text.AlignHCenter
-        text: "📎"
+        text: Theme.icon.paperclip
+        font.family: Theme.iconFont
         color: Theme.secondary
         font.pixelSize: 20
         Accessible.role: Accessible.Button
@@ -472,7 +476,8 @@ Rectangle {
         anchors { right: sendButton.left; rightMargin: 8; bottom: parent.bottom; bottomMargin: 17 }
         width: 24
         horizontalAlignment: Text.AlignHCenter
-        text: "☺"
+        text: Theme.icon.emoji
+        font.family: Theme.iconFont
         color: emojiPicker.opened || emojiMouse.containsMouse ? Theme.accent : Theme.secondary
         font.pixelSize: 22
         Accessible.role: Accessible.Button
@@ -526,7 +531,8 @@ Rectangle {
         Text {
             anchors.centerIn: parent
             anchors.horizontalCenterOffset: 1
-            text: composer.editing ? "✓" : "➤"
+            text: composer.editing ? Theme.icon.check : Theme.icon.send
+            font.family: Theme.iconFont
             color: Theme.accentText
             font.pixelSize: 16
         }

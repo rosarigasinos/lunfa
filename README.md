@@ -21,10 +21,17 @@ Milestone M0 (`SPEC.md`). Lunfa talks to Signal through presage, and `lunfa-cli 
 shows a linking QR code. Debug builds use Signal's staging (test) servers; nothing is
 usable for real yet.
 
+## Install on Arch Linux
+
+A local pacman package, built on your machine (not on the AUR): see
+[`packaging/arch/README.md`](packaging/arch/README.md) for install, update, and the
+rebuild every Qt update needs.
+
 ## Build and run
 
 Needs Rust (rustup; the toolchain is pinned in `rust-toolchain.toml`) and Qt 6.10+ with
-Qt Quick (Arch: `qt6-base qt6-declarative`). For `cargo xtask test` and `cargo ci`:
+Qt Quick (Arch: `qt6-base qt6-declarative qt6-multimedia qt6-multimedia-ffmpeg qt6-svg
+qt6-wayland`). For `cargo xtask test` and `cargo ci`:
 `cargo-nextest` and `cargo-deny`.
 
 The tasks are cargo aliases and `cargo xtask` commands; `cargo xtask` lists them all.

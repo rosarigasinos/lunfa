@@ -62,7 +62,8 @@ Popup {
                 spacing: 3
 
                 Text {
-                    text: "🕓 " + row.modelData.when
+                    text: Theme.icon.clock + " " + row.modelData.when
+                    font.family: Theme.iconFont
                     color: row.modelData.state === "waiting" ? Theme.accent : Theme.danger
                     font.pixelSize: Theme.fontSmall
                     font.weight: Font.DemiBold

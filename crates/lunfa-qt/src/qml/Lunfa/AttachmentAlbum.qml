@@ -142,7 +142,8 @@ Item {
 
                     Text {
                         anchors.centerIn: parent
-                        text: "↻"
+                        text: Theme.icon.retry
+                        font.family: Theme.iconFont
                         color: "white"
                         font.pixelSize: 20
                     }

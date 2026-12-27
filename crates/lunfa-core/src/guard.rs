@@ -11,6 +11,10 @@
 //! Backends that talk to no server (the fake and the demo) have nobody to protect, so
 //! they are not guarded.
 //!
+//! The release app sends to anyone ([`SendAllowList::anyone`], Nico 27/12/2026), unless
+//! the variable names a list. Debug builds, `lunfa-cli` and agent runs keep the list, so
+//! a test can't message real people.
+//!
 //! Followed from faro's guard (`crates/faro-core/src/guard.rs`, its D62), reduced to the
 //! things Lunfa sends so far: text and its edits.
 
@@ -35,6 +39,8 @@ pub const SEND_ALLOW_LIST_ENV: &str = "LUNFA_SEND_ALLOW_LIST";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SendAllowList {
     chats: BTreeSet<ChatId>,
+    /// Every chat is allowed: the release app's everyday sends.
+    anyone: bool,
 }
 
 impl SendAllowList {
@@ -42,7 +48,23 @@ impl SendAllowList {
     pub fn new(chats: impl IntoIterator<Item = ChatId>) -> Self {
         Self {
             chats: chats.into_iter().collect(),
+            anyone: false,
         }
+    }
+
+    /// No guard: every chat is allowed. Only for the release app, where a person sends.
+    #[must_use]
+    pub fn anyone() -> Self {
+        Self {
+            chats: BTreeSet::new(),
+            anyone: true,
+        }
+    }
+
+    /// Whether this is [`SendAllowList::anyone`].
+    #[must_use]
+    pub fn allows_anyone(&self) -> bool {
+        self.anyone
     }
 
     /// Reads chat ids separated by commas or whitespace, as in [`SEND_ALLOW_LIST_ENV`].
@@ -58,7 +80,10 @@ impl SendAllowList {
             .filter(|entry| !entry.is_empty())
             .map(ChatId::try_from)
             .collect::<Result<_, _>>()?;
-        Ok(Self { chats })
+        Ok(Self {
+            chats,
+            anyone: false,
+        })
     }
 
     /// Adds one chat.
@@ -69,13 +94,13 @@ impl SendAllowList {
     /// Whether Lunfa may send to `chat`.
     #[must_use]
     pub fn allows(&self, chat: &ChatId) -> bool {
-        self.chats.contains(chat)
+        self.anyone || self.chats.contains(chat)
     }
 
-    /// Whether the list names no chat at all.
+    /// Whether nothing at all is allowed.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.chats.is_empty()
+        !self.anyone && self.chats.is_empty()
     }
 
     /// How many chats it names.
@@ -98,6 +123,9 @@ mod tests {
         let list = SendAllowList::default();
         assert!(list.is_empty());
         assert!(!list.allows(&chat("note-to-self")));
+        let anyone = SendAllowList::anyone();
+        assert!(anyone.allows(&chat("note-to-self")) && anyone.allows(&chat("aci:abc")));
+        assert!(!anyone.is_empty() && anyone.allows_anyone());
     }
 
     #[test]

@@ -48,6 +48,12 @@ enum Pending {
     Search,
     /// Find in the open chat (#42); only the latest one's answer counts.
     Find,
+    /// The new-chat dialog's contacts; only the latest one's answer counts.
+    Contacts,
+    /// Opening a contact's chat from the new-chat dialog.
+    OpenDirect,
+    /// Turning the real-account switch on or off.
+    ProductionLink,
     ListChats,
     /// Changing the open chat's disappearing-message timer (#38).
     ChatTimer,
@@ -122,7 +128,9 @@ enum Pending {
     /// The lock screen's passphrase, being checked (#44).
     Unlock,
     /// Turning the app lock on or off, or a new passphrase (#44).
-    LockSetting,
+    /// A change to the app lock; true when it turns the lock on (only that can answer
+    /// `old_key_copies`).
+    LockSetting(bool),
     /// Locking the window (#44).
     LockNow,
     /// Linking a new account from the window (#213).
@@ -189,6 +197,7 @@ mod link;
 mod lock;
 mod mentions;
 mod messages;
+mod new_chat;
 mod notifications;
 mod receipts;
 mod requests;
@@ -304,6 +313,11 @@ pub(crate) struct UiHub {
     search_dates: String,
     /// The account filter's id, "" when off.
     search_account: String,
+    /// The new-chat dialog (hub/new_chat.rs) and its state for QML.
+    new_chat: new_chat::NewChat,
+    new_chat_state: String,
+    new_chat_contacts: String,
+    new_chat_problem: String,
     find: find::Find,
     find_state: String,
     find_position: String,
@@ -340,6 +354,9 @@ pub(crate) struct UiHub {
     shortcut_defaults: Vec<String>,
     shortcut_note: String,
     server: String,
+    /// The real-account link switch (release builds on production only): shown, and on.
+    production_link_shown: bool,
+    production_link: bool,
     startup_state: String,
     startup: StartupView,
     /// The shown account's connection, once the core has said (#63).
@@ -498,6 +515,9 @@ pub(crate) struct UiHub {
     lock_problem: String,
     lock_setting_busy: bool,
     lock_setting_problem: String,
+    /// The lock is on, but the keyring still holds an old shared copy of a key: the
+    /// settings ask whether to remove it, with the passphrase typed again.
+    lock_old_copies: bool,
     /// Locking after a while without use (#44).
     auto_lock: crate::lock::AutoLock,
     /// Its minutes for QML; 0 is off.
@@ -604,6 +624,10 @@ impl UiHub {
             search_dates: String::new(),
             search_account: String::new(),
             find: find::Find::default(),
+            new_chat: new_chat::NewChat::default(),
+            new_chat_state: String::new(),
+            new_chat_contacts: String::from("[]"),
+            new_chat_problem: String::new(),
             find_state: String::new(),
             find_position: String::new(),
             find_older: false,
@@ -627,6 +651,8 @@ impl UiHub {
             shortcut_note: String::new(),
             backend: waiting.clone(),
             server: String::new(),
+            production_link_shown: false,
+            production_link: false,
             startup_state: waiting.clone(),
             startup: StartupView::default(),
             account_connection: None,
@@ -737,6 +763,7 @@ impl UiHub {
             lock_problem: String::new(),
             lock_setting_busy: false,
             lock_setting_problem: String::new(),
+            lock_old_copies: false,
             auto_lock: crate::lock::AutoLock::default(),
             auto_lock_minutes: 0,
             recent_emoji: Vec::new(),
@@ -810,6 +837,18 @@ impl UiHub {
     qproperty!("backend", Member = backend, Notify = backend_changed);
     // "staging", "production", or "" when the backend talks to no servers.
     qproperty!("server", Member = server, Notify = server_changed);
+    // The switch that lets a real Signal account link (off by default). Shown only where
+    // it exists: release builds on Signal's production servers.
+    qproperty!(
+        "productionLinkShown",
+        Member = production_link_shown,
+        Notify = server_changed
+    );
+    qproperty!(
+        "productionLink",
+        Member = production_link,
+        Notify = server_changed
+    );
     qproperty!(
         "startupState",
         Member = startup_state,
@@ -1142,6 +1181,25 @@ impl UiHub {
         Notify = search_changed
     );
 
+    // Starting a chat (new-chat dialog): the state ("", "loading", "ready", "opening",
+    // "failed"), the contacts matching the filter as JSON [{recipient, name, initials,
+    // tint, hasChat}], and what went wrong.
+    qproperty!(
+        "newChatState",
+        Member = new_chat_state,
+        Notify = new_chat_changed
+    );
+    qproperty!(
+        "newChatContacts",
+        Member = new_chat_contacts,
+        Notify = new_chat_changed
+    );
+    qproperty!(
+        "newChatProblem",
+        Member = new_chat_problem,
+        Notify = new_chat_changed
+    );
+
     // Find in this chat (#42): the state ("", "searching", "none", "found"), "3 of 12",
     // and whether there's an older and a newer hit to step to.
     qproperty!("findState", Member = find_state, Notify = find_changed);
@@ -1347,6 +1405,12 @@ impl UiHub {
         Member = lock_setting_problem,
         Notify = lock_changed
     );
+    // The settings ask to remove an old keyring copy of a key (`old_key_copies`).
+    qproperty!(
+        "lockOldCopies",
+        Member = lock_old_copies,
+        Notify = lock_changed
+    );
     qproperty!(
         "autoLockMinutes",
         Member = auto_lock_minutes,
@@ -1444,6 +1508,8 @@ impl UiHub {
     fn search_changed(&mut self);
     #[qsignal]
     fn find_changed(&mut self);
+    #[qsignal]
+    fn new_chat_changed(&mut self);
     #[qsignal]
     fn receipts_changed(&mut self);
     #[qsignal]
@@ -2053,6 +2119,30 @@ impl UiHub {
         find::find_styled(self, &key)
     }
 
+    /// The new-chat dialog opened: asks the core for the shown account's contacts.
+    #[qslot]
+    fn open_new_chat(&mut self) {
+        new_chat::open(self);
+    }
+
+    /// The new-chat dialog's filter: only contacts whose name contains it.
+    #[qslot]
+    fn filter_new_chat(&mut self, query: String) {
+        new_chat::filter(self, query);
+    }
+
+    /// Opens the chat with `recipient` (a contact's), making it if they have none yet.
+    #[qslot]
+    fn start_chat(&mut self, recipient: String) {
+        new_chat::start(self, &recipient);
+    }
+
+    /// The new-chat dialog closed.
+    #[qslot]
+    fn close_new_chat(&mut self) {
+        new_chat::close(self);
+    }
+
     /// The find bar closed.
     #[qslot]
     fn close_find(&mut self) {
@@ -2349,6 +2439,19 @@ impl UiHub {
         lock::change_app_lock(self, old, new, repeat);
     }
 
+    /// Remove the old keyring copies of the keys: the passphrase, typed again, opens the
+    /// lock so the core can finish it.
+    #[qslot]
+    fn remove_old_key_copies(&mut self, passphrase: String) {
+        lock::remove_old_key_copies(self, passphrase);
+    }
+
+    /// "Not now": the old copies stay, and the question goes.
+    #[qslot]
+    fn dismiss_old_key_copies(&mut self) {
+        lock::dismiss_old_key_copies(self);
+    }
+
     /// Turns the app lock off; the keys go back to the keyring.
     #[qslot]
     fn disable_app_lock(&mut self, passphrase: String) {
@@ -2359,6 +2462,12 @@ impl UiHub {
     #[qslot]
     fn clear_lock_problem(&mut self) {
         lock::clear_lock_problem(self);
+    }
+
+    /// Settings: let a real Signal account link, or not (release builds on production).
+    #[qslot]
+    fn set_production_link(&mut self, on: bool) {
+        link::set_production_link(self, on);
     }
 
     /// Closing the window keeps Lunfa running (`on`), or quits it; saved.

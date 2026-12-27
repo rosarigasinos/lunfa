@@ -50,7 +50,8 @@ Rectangle {
     ToolButton {
         anchors { right: parent.right; top: parent.top; rightMargin: 2; topMargin: 2 }
         visible: !banner.working
-        text: "✕"
+        text: Theme.icon.close
+        font.family: Theme.iconFont
         font.pixelSize: 12
         Accessible.name: qsTr("Close")
         onClicked: banner.dismissed()

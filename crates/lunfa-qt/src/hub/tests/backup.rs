@@ -216,8 +216,10 @@ fn the_demo_makes_a_backup_and_says_what_it_holds() {
 fn a_folder_the_demo_won_t_write_says_why_on_the_folder_step() {
     let mut rig = Rig::demo();
     rig.hub.open_backup_make();
+    // An absolute path on every OS (Windows has no /tmp).
+    let nowhere = std::env::temp_dir().join("lunfa-nowhere");
     rig.hub
-        .choose_backup_make_folder(String::from("file:///tmp/lunfa-nowhere"));
+        .choose_backup_make_folder(super::files::file_url(&nowhere));
     rig.hub.start_backup_make();
     rig.settle();
     assert_eq!(rig.hub.backup_make_state, "");

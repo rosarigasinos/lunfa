@@ -105,6 +105,7 @@ Rectangle {
     signal listHovered(bool hovered)
     // ⋮ → Settings.
     signal settingsRequested()
+    signal newChatRequested()
     signal telegramImportRequested()
     signal backupImportRequested()
     signal backupMakeRequested()
@@ -219,11 +220,25 @@ Rectangle {
             }
         }
 
+        // ✎: start a chat with a contact.
+        ToolButton {
+            id: newChatButton
+            anchors { right: menuButton.left; verticalCenter: parent.verticalCenter }
+            text: "✎"
+            font.pixelSize: 16
+            Accessible.name: qsTr("New chat")
+            ToolTip.visible: hovered
+            ToolTip.delay: 600
+            ToolTip.text: qsTr("New chat")
+            onClicked: pane.newChatRequested()
+        }
+
         // The app menu: a stock button and menu, in the platform's style (docs/design.md).
         ToolButton {
             id: menuButton
             anchors { right: parent.right; rightMargin: 8; verticalCenter: parent.verticalCenter }
-            text: "⋮"
+            text: Theme.icon.menu
+            font.family: Theme.iconFont
             font.pixelSize: 18
             Accessible.name: qsTr("Menu")
             ToolTip.visible: hovered
@@ -236,6 +251,10 @@ Rectangle {
                 x: menuButton.width - width
                 y: menuButton.height
 
+                MenuItem {
+                    text: qsTr("New chat…")
+                    onTriggered: pane.newChatRequested()
+                }
                 MenuItem {
                     text: qsTr("Add account…")
                     onTriggered: pane.addAccountRequested()
