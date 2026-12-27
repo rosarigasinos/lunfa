@@ -82,6 +82,14 @@ enum Pending {
     SendScheduledNow(lunfa_core::ScheduleId),
     /// Files sent in one message; it shows when the core answers.
     SendFiles,
+    /// A voice note recorded here; its file is thrown away if the send fails.
+    SendVoice {
+        path: String,
+    },
+    /// A file to record a voice note into.
+    VoiceNotePath,
+    /// A recording thrown away.
+    DiscardVoiceNote,
     /// Telling a chat we type, or stopped (#37).
     Typing,
     /// A reaction (or taking ours off).
@@ -191,6 +199,7 @@ mod mentions;
 mod messages;
 mod notifications;
 mod receipts;
+mod recording;
 mod requests;
 mod schedule;
 mod search;
@@ -521,6 +530,10 @@ pub(crate) struct UiHub {
     voice_key: String,
     /// "", "loading", "playing" or "paused".
     voice_state: String,
+    /// Recording a voice note from the composer (hub/recording.rs).
+    recording: recording::Recording,
+    voice_path: String,
+    voice_allowed: bool,
     /// How far it has played, 0 to 1.
     voice_progress: f64,
     /// `0:03` while playing or paused, else "".
@@ -750,6 +763,11 @@ impl UiHub {
             relink_name: String::new(),
             voice_key: String::new(),
             voice_state: String::new(),
+            recording: recording::Recording::default(),
+            voice_path: String::new(),
+            // The composer only shows where sending is allowed; the core refuses the
+            // rest (locked, unlinked).
+            voice_allowed: true,
             voice_progress: 0.0,
             voice_time: String::new(),
             refused_while_waiting: false,
@@ -1358,6 +1376,13 @@ impl UiHub {
         Notify = window_changed
     );
     qproperty!("voiceKey", Member = voice_key, Notify = voice_changed);
+    // Recording a voice note: the file QML's recorder writes, "" when not recording.
+    qproperty!("voicePath", Member = voice_path, Notify = recording_changed);
+    qproperty!(
+        "voiceAllowed",
+        Member = voice_allowed,
+        Notify = recording_changed
+    );
     qproperty!("voiceState", Member = voice_state, Notify = voice_changed);
     qproperty!(
         "voiceProgress",
@@ -1486,6 +1511,8 @@ impl UiHub {
     fn uploads_changed(&mut self);
     #[qsignal]
     fn voice_changed(&mut self);
+    #[qsignal]
+    fn recording_changed(&mut self);
     #[qsignal]
     fn lock_changed(&mut self);
     #[qsignal]
@@ -2283,6 +2310,31 @@ impl UiHub {
     }
 
     /// Plays a voice note of the open chat, or pauses or resumes it if it is the one
+    /// The mic was clicked: ask the core for a file to record into, as `extension` (m4a
+    /// or ogg, whichever Qt can encode). `voicePath` names it.
+    #[qslot]
+    fn start_voice_note(&mut self, extension: String) {
+        recording::start(self, extension);
+    }
+
+    /// The recording is done: send it.
+    #[qslot]
+    fn send_voice_note(&mut self, duration_ms: i32) {
+        recording::send(self, duration_ms);
+    }
+
+    /// Throw the recording away.
+    #[qslot]
+    fn cancel_voice_note(&mut self) {
+        recording::cancel(self);
+    }
+
+    /// The recorder failed: say so, and throw the file away.
+    #[qslot]
+    fn voice_note_failed(&mut self, message: String) {
+        recording::failed(self, &message);
+    }
+
     /// playing. Its bytes load first; `voiceState` says "loading" meanwhile.
     #[qslot]
     fn toggle_voice(&mut self, message: String, attachment: String) {

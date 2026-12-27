@@ -363,6 +363,7 @@ mod lock;
 mod messages;
 mod notifications;
 mod receipts;
+mod recording;
 mod requests;
 mod schedule;
 mod search;

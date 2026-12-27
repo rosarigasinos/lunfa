@@ -64,8 +64,16 @@ impl UiHub {
             Event::VideoClosed { request_id } => {
                 self.pending.remove(&request_id);
             }
-            // Voice recording is the UI's next PR; nothing asks for these yet.
-            Event::VoiceNotePath { request_id, .. } | Event::VoiceNoteDiscarded { request_id } => {
+            // Recording a voice note (hub/recording.rs).
+            Event::VoiceNotePath { request_id, path } => {
+                if matches!(
+                    self.pending.remove(&request_id),
+                    Some(Pending::VoiceNotePath)
+                ) {
+                    self.voice_note_path(request_id, path);
+                }
+            }
+            Event::VoiceNoteDiscarded { request_id } => {
                 self.pending.remove(&request_id);
             }
             Event::AttachmentData {
@@ -569,7 +577,9 @@ impl UiHub {
                     let ops = self.timeline.replace(&*self.clock, &local, message);
                     self.sink.messages(ops);
                 }
-                Some(Pending::SendFiles) if self.account.as_ref() == Some(&account) => {
+                Some(Pending::SendFiles | Pending::SendVoice { .. })
+                    if self.account.as_ref() == Some(&account) =>
+                {
                     let ops = self.timeline.add_newest(&*self.clock, message);
                     self.sink.messages(ops);
                 }
@@ -746,6 +756,26 @@ impl UiHub {
                         format!("Couldn't edit the message: {message}")
                     }
                     Some(Pending::SendFiles) => send_failure_text(code, message),
+                    Some(Pending::SendVoice { path }) => {
+                        self.voice_send_failed(path);
+                        format!(
+                            "The voice message wasn't sent. {}",
+                            send_failure_text(code, message)
+                        )
+                    }
+                    Some(Pending::VoiceNotePath) => {
+                        if let Some(id) = request_id {
+                            self.voice_note_path_failed(id);
+                        }
+                        if code == ErrorCode::NotAllowed {
+                            return;
+                        }
+                        format!("Couldn't start recording: {message}")
+                    }
+                    Some(Pending::DiscardVoiceNote) => {
+                        tracing::warn!(?code, "a recording couldn't be thrown away");
+                        return;
+                    }
                     Some(Pending::React) => format!("Couldn't react: {message}"),
                     Some(Pending::Retry) => format!("Couldn't send it again: {message}"),
                     Some(Pending::Delete { for_everyone: true })

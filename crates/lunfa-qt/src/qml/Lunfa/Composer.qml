@@ -191,10 +191,14 @@ Rectangle {
         return true
     }
     onVoicePathChanged: {
-        if (voicePath !== "" && recorder !== null)
+        if (voicePath !== "" && recorder !== null) {
             recorder.start(voicePath)
-        else if (voicePath === "")
+        } else if (voicePath === "") {
+            // The hub threw it away (another chat, the lock): stop without sending.
+            if (recorder !== null && recorder.recording)
+                recorder.cancel()
             voiceAsked = false
+        }
     }
 
     Loader {
