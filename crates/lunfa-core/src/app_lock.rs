@@ -228,6 +228,21 @@ impl<S: SecretStore> Accounts<'_, S> {
         }
     }
 
+    /// Whether an older keyring entry still holds one of the accounts' keys, so the lock
+    /// is not complete ([`Self::old_key_copies`]). `false` while the lock is off.
+    pub(crate) async fn has_old_key_copies(&self, passphrase: &Passphrase) -> bool {
+        if !self.enabled() {
+            return false;
+        }
+        match self.old_key_copies(passphrase).await {
+            Ok(old) => !old.is_empty(),
+            Err(err) => {
+                tracing::warn!(error = %err, "could not look for old key copies");
+                false
+            }
+        }
+    }
+
     /// The older keyring entries that hold an account's key, read from its key file
     /// with `passphrase`: the old shared name, and the name this folder had before it
     /// was copied or moved. An entry with another key (another folder's) is not
