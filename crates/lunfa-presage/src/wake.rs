@@ -6,6 +6,12 @@
 //! wall clock jumping ahead of the monotonic one, which is what a resume looks like, and
 //! reconnects at once. [`lunfa_core::Command::Reconnect`] does the same on demand, for
 //! a network change the UI hears about.
+//!
+//! This needs a monotonic clock that stops during suspend: Linux's `CLOCK_MONOTONIC`
+//! and macOS's `CLOCK_UPTIME_RAW` do. On Windows `Instant` keeps counting through sleep,
+//! so a resume may never show here; the keepalives still notice a dead socket, only
+//! later, and `Reconnect` works the same. An NTP step forward of more than [`JUMP`]
+//! looks like a resume and costs one harmless reconnect.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};

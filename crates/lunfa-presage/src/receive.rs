@@ -67,6 +67,7 @@ pub(crate) async fn run(
         if !report.set(ConnectionState::Connecting).await {
             return;
         }
+        let attempted_at = std::time::Instant::now();
         let mut connection = live.manager.clone();
         match Box::pin(connection.receive_messages()).await {
             Ok(stream) => {
@@ -204,15 +205,40 @@ pub(crate) async fn run(
         if updates.is_closed() {
             return;
         }
-        tokio::select! {
-            () = tokio::time::sleep(backoff) => backoff = next_backoff(backoff),
-            woken = crate::wake::woken(&live.bell) => {
-                // Woken from sleep, or the network changed: try now, and start the
-                // backoff over.
-                tracing::info!(%account, ?woken, "reconnecting now");
-                backoff = BACKOFF.0;
+        let retry_at = tokio::time::Instant::now() + backoff;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(retry_at) => {
+                    backoff = next_backoff(backoff);
+                    break;
+                }
+                woken = crate::wake::woken(&live.bell) => {
+                    // Too soon after the last attempt (None): the backoff runs on.
+                    if let Some(reset) = retry_on_wake(woken, attempted_at.elapsed()) {
+                        tracing::info!(%account, ?woken, "reconnecting now");
+                        if reset {
+                            backoff = BACKOFF.0;
+                        }
+                        break;
+                    }
+                }
             }
         }
+    }
+}
+
+/// Whether a receive loop waiting out its backoff tries again now when woken, and if so
+/// whether the backoff starts over: `Some(reset)`, or `None` to keep waiting.
+///
+/// A resume is a new situation (the network may be back): try now and start over. A
+/// ring ([`lunfa_core::Command::Reconnect`], wired to network changes) tries now only
+/// if the last attempt was at least [`crate::wake::KEEP_FRESH`] ago, and keeps the
+/// backoff: a flapping Wi-Fi or a VPN toggling every few seconds must not become a
+/// connect attempt every second (Signal's rate limits).
+pub(crate) fn retry_on_wake(woken: crate::wake::Woken, since_attempt: Duration) -> Option<bool> {
+    match woken {
+        crate::wake::Woken::Resumed => Some(true),
+        crate::wake::Woken::Asked => (since_attempt >= crate::wake::KEEP_FRESH).then_some(false),
     }
 }
 
@@ -700,6 +726,28 @@ mod tests {
                 );
                 assert!(!report.set(ConnectionState::Connecting).await);
             });
+    }
+
+    #[test]
+    fn ten_quick_rings_make_at_most_two_attempts() {
+        use crate::wake::{KEEP_FRESH, Woken};
+        // Offline since a failed attempt 30 s ago; a flapping network rings every second.
+        let mut last_attempt = Duration::ZERO;
+        let mut now = Duration::from_secs(30);
+        let mut attempts = 0_u32;
+        for _ in 0..10 {
+            if let Some(reset) = retry_on_wake(Woken::Asked, now - last_attempt) {
+                assert!(!reset, "a ring keeps the backoff");
+                attempts += 1;
+                // It failed again at once: offline, waiting.
+                last_attempt = now;
+            }
+            now += Duration::from_secs(1);
+        }
+        assert!(attempts <= 2, "{attempts} attempts");
+        assert_eq!(attempts, 1, "ten rings within {KEEP_FRESH:?}: one try");
+        // A resume always tries, and starts the backoff over.
+        assert_eq!(retry_on_wake(Woken::Resumed, Duration::ZERO), Some(true));
     }
 
     #[test]
