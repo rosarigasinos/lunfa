@@ -309,22 +309,50 @@ fn the_search_s_account_chip_keeps_one_account_s_messages() {
 }
 
 #[test]
-fn a_person_and_another_account_don_t_go_together() {
+fn with_an_account_picked_from_lists_and_finds_that_account_s_people() {
     let mut rig = two_accounts();
-    rig.hub.set_search_account(String::from(DEMO_ACCOUNT));
-    rig.hub.set_search_sender(String::from("chat-ana"));
-    assert_eq!(rig.hub.search_sender, "Ana", "Ana is in the shown account");
-    assert_eq!(rig.hub.search_account, DEMO_ACCOUNT);
     rig.hub
         .set_search_account(String::from(DEMO_SECOND_ACCOUNT));
-    assert_eq!(rig.hub.search_sender, "", "Ana isn't in the second account");
+    let people = rig.hub.search_people(String::new());
+    assert!(people.contains("two-lucas"), "{people}");
+    assert!(
+        !people.contains("chat-ana"),
+        "Ana is the shown account's: {people}"
+    );
     rig.hub.set_search_sender(String::from("chat-ana"));
     assert_eq!(
-        rig.hub.search_account, "",
-        "picking Ana searches the shown account"
+        rig.hub.search_sender, "",
+        "not a chat of the account searched"
+    );
+    rig.hub.set_search_sender(String::from("two-lucas"));
+    assert_eq!(rig.hub.search_sender, "Lucas");
+    assert_eq!(
+        rig.hub.search_account, DEMO_SECOND_ACCOUNT,
+        "the chip stays"
+    );
+    rig.settle();
+    assert_eq!(rig.hub.search_state, "found");
+    assert!(
+        rig.hub
+            .search
+            .hits
+            .iter()
+            .all(|h| h.account == second() && h.chat.as_str() == "two-lucas"),
+        "{:?}",
+        rig.hub.search.hits
+    );
+    rig.hub.switch_account(String::from(DEMO_SECOND_ACCOUNT));
+    rig.settle();
+    assert_eq!(
+        rig.hub.search_sender, "Lucas",
+        "the person was the picked account's, not the shown one's"
+    );
+    rig.hub.set_search_account(String::from(DEMO_ACCOUNT));
+    assert_eq!(
+        rig.hub.search_sender, "",
+        "Lucas isn't in the first account"
     );
     rig.hub.clear_search_filters();
-    assert_eq!(rig.hub.search_sender, "");
     rig.settle();
     rig.finish();
 }

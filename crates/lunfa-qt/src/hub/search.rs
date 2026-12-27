@@ -126,21 +126,31 @@ fn refilter(hub: &mut UiHub, filters: Filters) {
     restart(hub, query, kind, filters);
 }
 
-/// The "From…" picker chose `chat` (a direct chat in the shown account); "" clears it.
+/// The "From…" picker chose `chat` (a direct chat in the account searched); "" clears
+/// it.
 pub(super) fn set_search_sender(hub: &mut UiHub, chat: &str) {
     let sender = ChatId::try_from(chat.to_owned()).ok().and_then(|id| {
-        let chat = hub.chats.get(&id).filter(|c| is_person(c))?;
+        let chat = scope_chats(hub)?.get(&id).filter(|c| is_person(c))?;
         let title = chat.title.clone();
         Some((id, title))
     });
     if chat.is_empty() || sender.is_some() {
         let mut filters = hub.search.filters.clone();
-        // A person is in the shown account: another account's chip goes.
-        if sender.is_some() && filters.account.as_ref() != hub.account.as_ref() {
-            filters.account = None;
-        }
         filters.sender = sender;
         refilter(hub, filters);
+    }
+}
+
+/// The account a "From" person belongs to: the account chip's, else the shown one.
+fn scope_account(hub: &UiHub) -> Option<&AccountId> {
+    hub.search.filters.account.as_ref().or(hub.account.as_ref())
+}
+
+/// That account's chat list, where the "From…" people come from.
+fn scope_chats(hub: &UiHub) -> Option<&crate::chats::ChatList> {
+    match scope_account(hub) {
+        Some(account) if Some(account) != hub.account.as_ref() => hub.others.get(account),
+        _ => Some(&hub.chats),
     }
 }
 
@@ -164,8 +174,8 @@ pub(super) fn set_search_account(hub: &mut UiHub, account: &str) {
         .filter(|a| hub.account_ids.contains(a));
     if account.is_empty() || picked.is_some() {
         let mut filters = hub.search.filters.clone();
-        // A person is in the shown account: searching another one drops them.
-        if picked.is_some() && picked.as_ref() != hub.account.as_ref() {
+        // A person belongs to the account searched: another one drops them.
+        if picked.as_ref().or(hub.account.as_ref()) != scope_account(hub) {
             filters.sender = None;
         }
         filters.account = picked;
@@ -173,9 +183,10 @@ pub(super) fn set_search_account(hub: &mut UiHub, account: &str) {
     }
 }
 
-/// The "From" filter off, keeping the rest (another account is shown).
+/// Another account is shown: with no account chip, the "From" person was the shown
+/// account's, so it goes; the rest stays.
 pub(super) fn drop_search_sender(hub: &mut UiHub) {
-    if hub.search.filters.sender.is_some() {
+    if hub.search.filters.sender.is_some() && hub.search.filters.account.is_none() {
         let mut filters = hub.search.filters.clone();
         filters.sender = None;
         refilter(hub, filters);
@@ -189,6 +200,8 @@ pub(super) fn drop_gone_search_account(hub: &mut UiHub) {
     {
         let mut filters = hub.search.filters.clone();
         filters.account = None;
+        // The person was that account's too.
+        filters.sender = None;
         refilter(hub, filters);
     }
 }
@@ -205,15 +218,17 @@ fn is_person(chat: &lunfa_core::ChatSummary) -> bool {
     chat.kind == ChatKind::Direct && !chat.local_only
 }
 
-/// The people whose name has `text` in it, for the "From…" picker: the shown account's
-/// one-to-one chats (not Note to Self, groups or imports), most recent first.
+/// The people whose name has `text` in it, for the "From…" picker: the searched
+/// account's one-to-one chats (not Note to Self, groups or imports), most recent first.
 pub(super) fn search_people(hub: &UiHub, text: &str) -> String {
     let needle = text.trim().to_lowercase();
-    let mut people: Vec<&lunfa_core::ChatSummary> = hub
-        .chats
+    let Some(chats) = scope_chats(hub) else {
+        return String::from("[]");
+    };
+    let mut people: Vec<&lunfa_core::ChatSummary> = chats
         .all_ids()
         .iter()
-        .filter_map(|id| hub.chats.get(id))
+        .filter_map(|id| chats.get(id))
         .filter(|c| is_person(c))
         .filter(|c| needle.is_empty() || c.title.to_lowercase().contains(&needle))
         .collect();
@@ -290,10 +305,10 @@ impl UiHub {
                     to.map(|d| now.saturating_sub(d * DAY_MS)),
                 )
             });
-        // A person is a chat of the shown account: search only there then.
+        // A person is a chat of one account: search only there then.
         let filters = &self.search.filters;
         let (account, sender) = match &filters.sender {
-            Some((chat, _)) => (self.account.clone(), Some(chat.clone())),
+            Some((chat, _)) => (scope_account(self).cloned(), Some(chat.clone())),
             None => (filters.account.clone(), None),
         };
         self.submit(Command::Search {
