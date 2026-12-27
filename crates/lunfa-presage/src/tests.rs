@@ -391,8 +391,7 @@ fn production_linking_is_refused_before_touching_the_network_or_disk() {
     let err = block_on(b.link_device("Lunfa", true, &mut |url| urls.push(url))).unwrap_err();
     assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
     assert!(
-        err.message
-            .contains("linking to production is not allowed yet"),
+        err.message.contains("linking a real Signal account is off"),
         "{err}"
     );
     assert!(urls.is_empty());
@@ -408,8 +407,7 @@ fn production_linking_with_history_is_refused_and_reports_nothing() {
     let mut urls = Vec::new();
     let err = block_on(b.link_device("Lunfa", true, &mut |url| urls.push(url))).unwrap_err();
     assert!(
-        err.message
-            .contains("linking to production is not allowed yet"),
+        err.message.contains("linking a real Signal account is off"),
         "{err}"
     );
     assert!(urls.is_empty());
@@ -655,6 +653,143 @@ fn a_stale_linking_marker_never_hides_an_account() {
         assert!(!marker.exists(), "the stale marker is cleared");
         assert_eq!(b.free_slot().await.unwrap(), slot(2).unwrap());
     });
+}
+
+#[test]
+fn a_contact_without_a_chat_gets_an_accepted_empty_one() {
+    use lunfa_core::db::{APP_DB_FILE, DbKey};
+    use presage::libsignal_service::prelude::Uuid;
+    use presage::model::contacts::Contact;
+    use presage::store::ContentsStore as _;
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        let account = slot(1).unwrap();
+        let mut store = fake_link(&b, &account).await;
+        use presage::libsignal_service::prelude::phonenumber;
+        let valentina = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0042);
+        let requester = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0044);
+        let number = || Some(phonenumber::parse(None, "+15555550142").unwrap());
+        for (uuid, name, phone) in [
+            (valentina, "Valentina", number()),
+            // No usable name: left out, never shown as a number.
+            (Uuid::from_u128(0x43), "+31 6 1234 5678", number()),
+            // Ourselves: left out.
+            (
+                Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0001),
+                "Me",
+                number(),
+            ),
+            // Saved by presage when they wrote, with a name they chose: not the phone's.
+            (Uuid::from_u128(0x45), "Mom", None),
+            // Known to the phone, but their chat is a message request.
+            (requester, "Rita", number()),
+        ] {
+            store
+                .save_contact(&Contact {
+                    uuid,
+                    phone_number: phone,
+                    name: name.to_owned(),
+                    verified: presage::proto::Verified::default(),
+                    profile_key: Vec::new(),
+                    expire_timer: 0,
+                    expire_timer_version: 1,
+                    inbox_position: 0,
+                    avatar: None,
+                })
+                .await
+                .unwrap();
+        }
+        presage::store::Store::close(&store).await.unwrap();
+        let dir = lunfa_core::storage::account_dir(&b.server_dir, &account);
+        let db = AppDb::open(&dir.join(APP_DB_FILE), &DbKey::from_bytes([6; 32]))
+            .await
+            .unwrap();
+        // Rita wrote first and nobody accepted: a message request.
+        let rita = ChatId::try_from(format!("aci:{requester}")).unwrap();
+        db.save_chat(&lunfa_core::db::NewChat {
+            id: rita.clone(),
+            kind: lunfa_core::ChatKind::Direct,
+            title: "Rita".into(),
+        })
+        .await
+        .unwrap();
+        db.save_message(&lunfa_core::db::NewMessage {
+            id: MessageId::try_from(format!("7:aci:{requester}")).unwrap(),
+            chat: rita.clone(),
+            author: lunfa_core::db::RecipientId::try_from(format!("aci:{requester}").as_str())
+                .unwrap(),
+            from_me: false,
+            sent_at_ms: 7,
+            received_at_ms: 7,
+            body: Some("hola".into()),
+            status: None,
+            attachments: Vec::new(),
+            extras: lunfa_core::db::NewExtras::default(),
+        })
+        .await
+        .unwrap();
+        b.attach_app_db(&account, db.clone());
+        std::fs::write(dir.join(BACKFILL_MARKER), b"").unwrap();
+        assert!(db.chat(&rita).await.unwrap().unwrap().request);
+
+        let contacts = Box::pin(b.contacts(&account)).await.unwrap();
+        assert_eq!(contacts.len(), 1, "{contacts:?}");
+        assert_eq!(contacts[0].name, "Valentina");
+        assert!(!contacts[0].has_chat);
+        let recipient = contacts[0].recipient.clone();
+
+        let row = Box::pin(b.open_direct_chat(&account, &recipient))
+            .await
+            .unwrap();
+        assert_eq!(row.id, recipient);
+        assert_eq!(row.title, "Valentina");
+        assert!(!row.request, "a chat we start is accepted");
+        assert!(row.last_activity_ms > 0, "comes first in the list");
+        let contacts = Box::pin(b.contacts(&account)).await.unwrap();
+        assert!(contacts[0].has_chat);
+        // Again: the same row, nothing new.
+        let again = Box::pin(b.open_direct_chat(&account, &recipient))
+            .await
+            .unwrap();
+        assert_eq!(again.id, row.id);
+
+        // Opening a request chat by hand doesn't answer it: only its Accept does,
+        // which tells the phone.
+        let opened = Box::pin(b.open_direct_chat(&account, &rita)).await.unwrap();
+        assert!(opened.request, "still a request");
+        assert!(!db.consent(&rita).await.unwrap().accepted);
+
+        let stranger = ChatId::try_from("aci:00000000-0000-4000-8000-000000000099").unwrap();
+        let err = Box::pin(b.open_direct_chat(&account, &stranger))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound);
+        let group = ChatId::try_from("note-to-self").unwrap();
+        let err = Box::pin(b.open_direct_chat(&account, &group))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
+        b.close().await;
+        db.close().await;
+    });
+}
+
+#[test]
+fn a_debug_build_has_no_production_switch_and_never_links_production() {
+    let (_root, b) = backend(Server::Production);
+    // Test and agent runs are debug builds: they stay on staging whatever is on disk.
+    std::fs::write(
+        b.server_dir.join(crate::accounts::PRODUCTION_LINK_FILE),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(lunfa_core::Backend::production_link(&b), None);
+    let err = block_on(lunfa_core::Backend::set_production_link(&b, true)).unwrap_err();
+    assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
+    let err = block_on(b.link_device("Lunfa", false, &mut |_| panic!("no code"))).unwrap_err();
+    assert_eq!(err.message, lunfa_core::PRODUCTION_LINK_OFF);
+    let (_root, staging) = backend(Server::Staging);
+    assert_eq!(lunfa_core::Backend::production_link(&staging), None);
 }
 
 #[test]

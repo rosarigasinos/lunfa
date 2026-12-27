@@ -195,7 +195,8 @@ Rectangle {
             spacing: 8
 
             ToolButton {
-                text: player.playbackState === MediaPlayer.PlayingState ? "⏸" : "▶"
+                text: player.playbackState === MediaPlayer.PlayingState ? Theme.icon.pause : Theme.icon.play
+                font.family: Theme.iconFont
                 font.pixelSize: 18
                 Accessible.name: player.playbackState === MediaPlayer.PlayingState
                     ? qsTr("Pause") : qsTr("Play")
@@ -251,7 +252,8 @@ Rectangle {
             spacing: 4
 
             ToolButton {
-                text: audio.muted || audio.volume === 0 ? "🔇" : "🔊"
+                text: audio.muted || audio.volume === 0 ? Theme.icon.volumeOff : Theme.icon.volume
+                font.family: Theme.iconFont
                 font.pixelSize: 16
                 Accessible.name: audio.muted ? qsTr("Unmute") : qsTr("Mute")
                 onClicked: audio.muted = !audio.muted
@@ -269,7 +271,8 @@ Rectangle {
                 }
             }
             ToolButton {
-                text: viewer.fullScreen ? "⤡" : "⤢"
+                text: viewer.fullScreen ? Theme.icon.leaveFullScreen : Theme.icon.fullScreen
+                font.family: Theme.iconFont
                 font.pixelSize: 16
                 Accessible.name: viewer.fullScreen ? qsTr("Leave full screen") : qsTr("Full screen")
                 onClicked: viewer.toggleFullScreen()
@@ -279,7 +282,8 @@ Rectangle {
 
     Text {
         anchors { top: parent.top; right: parent.right; margins: 16 }
-        text: "✕"
+        text: Theme.icon.close
+        font.family: Theme.iconFont
         color: "white"
         font.pixelSize: 20
         Accessible.role: Accessible.Button
