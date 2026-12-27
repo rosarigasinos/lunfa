@@ -588,6 +588,8 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("failed-send", DEMO_SMOKE_CHAT, "1500", &["--demo-fail-sends", "--screenshot-failed-send", FAILED_SEND_TEXT]),
     // Find in this chat: the bar counts the hits and steps to the second (#42).
     ("find", DEMO_SMOKE_CHAT, "1500", &["--screenshot-find"]),
+    // The forward dialog with two chats picked.
+    ("forward", DEMO_SMOKE_CHAT, "1500", &["--screenshot-forward"]),
     // The history import banner, held in one state (#31).
     ("history-downloading", DEMO_SMOKE_CHAT, "1500", &["--preview-history", "downloading"]),
     ("history-failed", DEMO_SMOKE_CHAT, "1500", &["--preview-history", "failed"]),

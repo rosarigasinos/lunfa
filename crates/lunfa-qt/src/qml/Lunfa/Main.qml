@@ -258,6 +258,7 @@ ApplicationWindow {
                 stepReplyTo: function (older) { return window.hub.stepReply(older) }
                 onReactRequested: (key, emoji) => window.hub.react(key, emoji)
                 onDeleteRequested: (key, forEveryone) => window.hub.deleteMessage(key, forEveryone)
+                onForwardRequested: (key) => window.openForward(key)
                 thumbnail: function (message, attachment) { return window.hub.attachmentThumbnail(message, attachment) }
                 problem: function (message, attachment) { return window.hub.attachmentProblem(message, attachment) }
                 onRetryRequested: (message, attachment) => window.hub.retryAttachment(message, attachment)
@@ -514,6 +515,19 @@ ApplicationWindow {
                 onFilterEdited: (query) => window.hub.filterNewChat(query)
                 onStartRequested: (recipient) => window.hub.startChat(recipient)
                 onCloseRequested: window.hub.closeNewChat()
+            }
+
+            ForwardDialog {
+                id: forwardDialog
+                phase: window.hub.forwardState
+                targets: JSON.parse(window.hub.forwardTargets)
+                picked: window.hub.forwardPicked
+                preview: window.hub.forwardPreview
+                problem: window.hub.forwardProblem
+                onFilterEdited: (query) => window.hub.filterForward(query)
+                onToggleRequested: (chat) => window.hub.toggleForwardTarget(chat)
+                onSendRequested: (comment) => window.hub.sendForward(comment)
+                onCloseRequested: window.hub.closeForward()
             }
 
             LinkDialog {
@@ -858,6 +872,14 @@ ApplicationWindow {
     // Import from Telegram (#87): the staged import, or the folder step.
     function openNewChat() {
         newChatDialog.begin()
+    }
+
+    // The message menu's Forward… (and `--screenshot-forward`).
+    function openForward(key) {
+        if (!window.hub.openForward(key))
+            return false
+        forwardDialog.begin()
+        return true
     }
 
     function openTelegramImport() {

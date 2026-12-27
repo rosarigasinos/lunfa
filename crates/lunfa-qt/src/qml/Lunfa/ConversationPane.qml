@@ -221,6 +221,8 @@ Rectangle {
     }
     signal reactRequested(string key, string emoji)
     signal deleteRequested(string key, bool forEveryone)
+    // The message menu's Forward…: Main opens the forward dialog.
+    signal forwardRequested(string key)
     // Bubbles call these through their `media` property.
     function openMenu(key, item, x, y) {
         messageMenu.openFor(key, pane.actions(key), item, x, y)
@@ -240,6 +242,18 @@ Rectangle {
             return false
         item.openMenu()
         return messageMenu.opened || messageMenu.visible
+    }
+    // Screenshot checks: the loaded messages' keys, newest first.
+    function loadedKeys() {
+        const keys = []
+        for (let i = 0; i < timeline.count; ++i) {
+            const item = timeline.itemAtIndex(i)
+            if (item === null)
+                break
+            if (!item.isEvent)
+                keys.push(item.key)
+        }
+        return keys
     }
     // Screenshot checks: reply to the newest message from someone else. Returns its key,
     // or "" when there was none to reply to.
@@ -1213,6 +1227,7 @@ Rectangle {
         onReactRequested: (key, emoji) => pane.react(key, emoji)
         onMoreReactionsRequested: (key) => pane.openReactPicker(key)
         onReplyRequested: (key) => pane.reply(key)
+        onForwardRequested: (key) => pane.forwardRequested(key)
         onCopyRequested: (key) => {
             const text = pane.messageText(key)
             if (text.length === 0)

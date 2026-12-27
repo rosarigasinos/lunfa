@@ -1,0 +1,144 @@
+//! Forwarding a message (the message menu's Forward…): pick up to [`FORWARD_TARGETS_MAX`]
+//! of the shown account's chats, add a comment if you like, and the core sends a copy to
+//! each. Only chats you can write in are offered: not requests, blocked people, groups
+//! that take nothing from you, or imported history.
+
+use lunfa_core::{AccountId, ChatId, ErrorCode, MessageId, RequestId};
+use serde_json::json;
+
+use super::messages::{can_forward, message_by_key, quote_preview};
+use super::{UiHub, requests};
+use crate::format;
+
+/// Signal's cap on chats one forward goes to.
+pub(crate) const FORWARD_TARGETS_MAX: usize = 5;
+
+/// The forward dialog's state.
+#[derive(Debug, Default)]
+pub(crate) struct Forward {
+    /// What is forwarded.
+    pub(super) source: Option<(AccountId, ChatId, MessageId)>,
+    /// The chats picked, in the order picked.
+    pub(super) picked: Vec<ChatId>,
+    query: String,
+    /// The forward the core is sending.
+    pub(super) sending: Option<RequestId>,
+}
+
+/// Forward… on message `key`: opens the dialog. False when it can't be forwarded.
+pub(super) fn open(hub: &mut UiHub, key: &str) -> bool {
+    let (Some(account), Some(chat)) = (hub.account.clone(), hub.timeline.chat().cloned()) else {
+        return false;
+    };
+    let Some(message) = message_by_key(hub, key).filter(|m| can_forward(m)) else {
+        return false;
+    };
+    let preview = quote_preview(message);
+    hub.forward = Forward {
+        source: Some((account, chat, message.id.clone())),
+        ..Forward::default()
+    };
+    hub.forward_preview = preview;
+    hub.set_forward("picking", String::new());
+    true
+}
+
+pub(super) fn filter(hub: &mut UiHub, query: String) {
+    hub.forward.query = query;
+    hub.sync_forward();
+}
+
+/// Picks chat `id`, or unpicks it. False when five are picked already.
+pub(super) fn toggle(hub: &mut UiHub, id: &str) -> bool {
+    if hub.forward_state != "picking" && hub.forward_state != "failed" {
+        return false;
+    }
+    let Ok(id) = ChatId::try_from(id.to_owned()) else {
+        return false;
+    };
+    if let Some(at) = hub.forward.picked.iter().position(|c| *c == id) {
+        hub.forward.picked.remove(at);
+    } else if hub.forward.picked.len() >= FORWARD_TARGETS_MAX {
+        return false;
+    } else if hub
+        .chats
+        .get(&id)
+        .is_some_and(|c| requests::gate(Some(c)).is_empty())
+    {
+        hub.forward.picked.push(id);
+    } else {
+        return false;
+    }
+    hub.sync_forward();
+    true
+}
+
+pub(super) fn close(hub: &mut UiHub) {
+    hub.forward = Forward::default();
+    hub.forward_preview.clear();
+    hub.set_forward("", String::new());
+}
+
+/// Why the core refused, in the dialog's words.
+pub(super) fn failure_text(code: ErrorCode, message: String) -> String {
+    match code {
+        ErrorCode::NotAllowed => super::events::send_failure_text(code, message),
+        _ => format!("Couldn't forward it: {message}"),
+    }
+}
+
+impl UiHub {
+    pub(super) fn set_forward(&mut self, state: &str, problem: String) {
+        state.clone_into(&mut self.forward_state);
+        self.forward_problem = problem;
+        self.sync_forward_list();
+        self.forward_changed();
+    }
+
+    pub(super) fn sync_forward(&mut self) {
+        if self.sync_forward_list() {
+            self.forward_changed();
+        }
+    }
+
+    /// The chats to offer, as JSON, in list order and filtered by name; picked ones stay
+    /// where they are, so a click doesn't move the row. Whether it changed.
+    fn sync_forward_list(&mut self) -> bool {
+        let rows = if self.forward_state.is_empty() {
+            Vec::new()
+        } else {
+            let query = crate::chats::fold(self.forward.query.trim());
+            let picked = &self.forward.picked;
+            self.chats
+                .all_ids()
+                .iter()
+                .filter_map(|id| self.chats.get(id))
+                .filter(|c| requests::gate(Some(c)).is_empty())
+                .filter(|c| query.is_empty() || crate::chats::fold(&c.title).contains(&query))
+                .map(|c| {
+                    json!({
+                        "chat": c.id.as_str(),
+                        "title": c.title,
+                        "initials": format::initials(&c.title),
+                        "tint": format::tint(c.id.as_str()),
+                        "group": c.kind == lunfa_core::ChatKind::Group,
+                        "picked": picked.contains(&c.id),
+                    })
+                })
+                .collect()
+        };
+        let list = serde_json::Value::Array(rows).to_string();
+        let count = i32::try_from(self.forward.picked.len()).unwrap_or(i32::MAX);
+        if list == self.forward_targets && count == self.forward_picked {
+            return false;
+        }
+        self.forward_targets = list;
+        self.forward_picked = count;
+        true
+    }
+}
+
+/// Send: waits for core's forward_message.
+pub(super) fn send(hub: &mut UiHub, comment: String) {
+    let _ = (hub, comment);
+}

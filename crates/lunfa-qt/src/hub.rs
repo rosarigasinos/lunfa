@@ -193,6 +193,7 @@ mod emoji;
 mod events;
 mod files;
 mod find;
+mod forward;
 mod link;
 mod lock;
 mod mentions;
@@ -318,6 +319,13 @@ pub(crate) struct UiHub {
     new_chat_state: String,
     new_chat_contacts: String,
     new_chat_problem: String,
+    /// The forward dialog (hub/forward.rs) and its state for QML.
+    forward: forward::Forward,
+    forward_state: String,
+    forward_targets: String,
+    forward_picked: i32,
+    forward_preview: String,
+    forward_problem: String,
     find: find::Find,
     find_state: String,
     find_position: String,
@@ -628,6 +636,12 @@ impl UiHub {
             new_chat_state: String::new(),
             new_chat_contacts: String::from("[]"),
             new_chat_problem: String::new(),
+            forward: forward::Forward::default(),
+            forward_state: String::new(),
+            forward_targets: String::from("[]"),
+            forward_picked: 0,
+            forward_preview: String::new(),
+            forward_problem: String::new(),
             find_state: String::new(),
             find_position: String::new(),
             find_older: false,
@@ -1199,6 +1213,34 @@ impl UiHub {
         Member = new_chat_problem,
         Notify = new_chat_changed
     );
+    // The forward dialog: its state ("" closed, "picking", "sending", "failed"), the
+    // chats to offer as JSON [{chat, title, initials, tint, group, picked}], how many are
+    // picked, what is forwarded (its text, or "Photo" and the like), and what went wrong.
+    qproperty!(
+        "forwardState",
+        Member = forward_state,
+        Notify = forward_changed
+    );
+    qproperty!(
+        "forwardTargets",
+        Member = forward_targets,
+        Notify = forward_changed
+    );
+    qproperty!(
+        "forwardPicked",
+        Member = forward_picked,
+        Notify = forward_changed
+    );
+    qproperty!(
+        "forwardPreview",
+        Member = forward_preview,
+        Notify = forward_changed
+    );
+    qproperty!(
+        "forwardProblem",
+        Member = forward_problem,
+        Notify = forward_changed
+    );
 
     // Find in this chat (#42): the state ("", "searching", "none", "found"), "3 of 12",
     // and whether there's an older and a newer hit to step to.
@@ -1510,6 +1552,8 @@ impl UiHub {
     fn find_changed(&mut self);
     #[qsignal]
     fn new_chat_changed(&mut self);
+    #[qsignal]
+    fn forward_changed(&mut self);
     #[qsignal]
     fn receipts_changed(&mut self);
     #[qsignal]
@@ -2141,6 +2185,37 @@ impl UiHub {
     #[qslot]
     fn close_new_chat(&mut self) {
         new_chat::close(self);
+    }
+
+    /// The message menu's Forward…: opens the dialog for message `key`. False when it
+    /// can't be forwarded.
+    #[qslot]
+    fn open_forward(&mut self, key: String) -> bool {
+        forward::open(self, &key)
+    }
+
+    /// The forward dialog's filter: only chats whose name contains it.
+    #[qslot]
+    fn filter_forward(&mut self, query: String) {
+        forward::filter(self, query);
+    }
+
+    /// Picks chat `chat` to forward to, or unpicks it. False when five are picked.
+    #[qslot]
+    fn toggle_forward_target(&mut self, chat: String) -> bool {
+        forward::toggle(self, &chat)
+    }
+
+    /// Sends the forward to the chats picked, with `comment` after it if not empty.
+    #[qslot]
+    fn send_forward(&mut self, comment: String) {
+        forward::send(self, comment);
+    }
+
+    /// The forward dialog closed.
+    #[qslot]
+    fn close_forward(&mut self) {
+        forward::close(self);
     }
 
     /// The find bar closed.

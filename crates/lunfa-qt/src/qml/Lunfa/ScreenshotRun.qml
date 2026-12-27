@@ -117,6 +117,21 @@ Item {
             run.appWindow.hub.startBackupMake()
             backupMakeCheck.start()
         },
+        // `--screenshot-forward`: Forward… on the newest message that can go, pick two
+        // chats, and fail unless the dialog counts them.
+        "forward": (arg) => {
+            run.grabbed = run.appWindow.contentItem.parent.parent
+            const hub = run.appWindow.hub
+            const key = run.conversation.loadedKeys().find((k) => run.appWindow.openForward(k))
+            const rows = key === undefined ? [] : JSON.parse(hub.forwardTargets)
+            if (rows.length < 2 || !hub.toggleForwardTarget(rows[0].chat) || !hub.toggleForwardTarget(rows[1].chat)
+                    || hub.forwardPicked !== 2 || hub.forwardState !== "picking") {
+                console.error("the forward dialog did not pick two chats: " + hub.forwardState + " " + hub.forwardTargets)
+                Qt.exit(1)
+                return
+            }
+            Qt.callLater(run.takeScreenshot)
+        },
         // `--screenshot-find`: find in the open chat, step to the second hit, and fail
         // unless the bar counts it (#42).
         "find": (arg) => {
