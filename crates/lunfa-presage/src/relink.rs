@@ -107,11 +107,6 @@ impl PresageBackend {
                  and remove this device from that phone's linked devices",
             ));
         }
-        // From here on a cancel finishes the swap rather than leave it half done
-        // (`forget_relink`): the phone has linked this device, and the old one is dead.
-        if let Some(now) = self.linking_now.borrow_mut().as_mut() {
-            now.same_account = true;
-        }
         // The archive's key lives only in this link's manager (presage doesn't keep it),
         // so the transfer starts here; it needs the credentials, not the store.
         if history {
@@ -119,6 +114,13 @@ impl PresageBackend {
         }
         close_new(&manager).await?;
         drop(manager);
+        // From here on a cancel finishes the swap rather than leave it half done
+        // (`forget_relink`): the phone has linked this device, the old one is dead, and
+        // the new store is closed, so all of it is in its main file. A cancel before
+        // this removes relink/ and the account stays unlinked.
+        if let Some(now) = self.linking_now.borrow_mut().as_mut() {
+            now.same_account = true;
+        }
         self.put_in_place(account).await?;
         if let Some(now) = self.linking_now.borrow_mut().as_mut() {
             now.linked = true;
@@ -151,6 +153,15 @@ impl PresageBackend {
         if !file.path.exists() {
             // Already in place.
             return Ok(());
+        }
+        // A store not closed cleanly may keep part of itself (the registration, even) in
+        // its -wal: never moved without it.
+        let mut wal = file.path.as_os_str().to_owned();
+        wal.push("-wal");
+        if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
+            return Err(BackendError::new(
+                "the new link's store was not closed cleanly: link again",
+            ));
         }
         self.stop_account(account).await?;
         // The new device hasn't heard the phone's settings yet (read receipts, typing).
