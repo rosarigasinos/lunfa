@@ -36,15 +36,24 @@ pub const QUICK: Duration = Duration::from_secs(5);
 /// The limit for a keyring call that may show an unlock prompt.
 pub const PROMPT: Duration = Duration::from_secs(60);
 
-/// The name of one secret in the keyring, such as `staging/acc-1/app-db`. Never holds a
-/// phone number: account ids are Lunfa's own.
+/// The name of one secret in the keyring, such as `staging/3f9c…/acc-1/app-db`. Never
+/// holds a phone number: account ids are Lunfa's own.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SecretName(String);
 
 impl SecretName {
-    /// The key of `account`'s app database on `server`.
+    /// The key of `account`'s app database on `server`, in the data folder `scope`
+    /// stands for. Two data folders that both have an `acc-1` never share an entry.
     #[must_use]
-    pub fn app_db(server: Server, account: &AccountId) -> Self {
+    pub fn app_db(server: Server, scope: &KeyringScope, account: &AccountId) -> Self {
+        Self(format!("{server}/{}/{account}/app-db", scope.0))
+    }
+
+    /// The name keys had before [`KeyringScope`] (until 27/12/2026): the same for every
+    /// data folder. Read only, to move a folder's key to its own name; never written or
+    /// removed, since another data folder may still be using it.
+    #[must_use]
+    pub fn legacy_app_db(server: Server, account: &AccountId) -> Self {
         Self(format!("{server}/{account}/app-db"))
     }
 
@@ -122,6 +131,108 @@ pub trait SecretStore: Send + Sync + fmt::Debug {
     }
 }
 
+/// The file in a server directory that holds its [`KeyringScope`].
+pub const KEYRING_SCOPE_FILE: &str = "keyring-scope";
+
+/// A random id for one data folder's server directory, part of each keyring entry's
+/// name ([`SecretName::app_db`]). Without it, a test folder (`LUNFA_DATA_DIR`) and the
+/// real one shared `staging/acc-1/app-db`, and cleaning up one deleted the other's key
+/// (#298, live staging test). Kept in [`KEYRING_SCOPE_FILE`]: a copy of the whole
+/// folder shares its keys, as it shares its databases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyringScope(String);
+
+impl KeyringScope {
+    /// The scope of `server_dir`, made and written the first time.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::storage::StorageError::Io`] if the file can't be read or written, or
+    /// holds something that is not a scope; [`KeyError::NoRandomness`] is reported as
+    /// I/O too, with the system's error.
+    pub fn open(server_dir: &std::path::Path) -> Result<Self, crate::storage::StorageError> {
+        let path = server_dir.join(KEYRING_SCOPE_FILE);
+        if let Some(scope) = Self::read(server_dir)? {
+            return Ok(scope);
+        }
+        let io = |source| crate::storage::StorageError::Io {
+            path: path.clone(),
+            source,
+        };
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes).map_err(|err| io(std::io::Error::other(err.to_string())))?;
+        let scope: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        // Written to a temporary file and renamed, so a crash never leaves half an id;
+        // `create_new` so two processes starting at once can't both write one.
+        let partial = server_dir.join(format!("{KEYRING_SCOPE_FILE}.new"));
+        let _stale = std::fs::remove_file(&partial);
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&partial)
+                .map_err(io)?;
+            file.write_all(format!("{scope}\n").as_bytes())
+                .map_err(io)?;
+            file.sync_all().map_err(io)?;
+        }
+        // Never replaces a scope another process wrote meanwhile: its keys use it.
+        match std::fs::hard_link(&partial, &path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                let _gone = std::fs::remove_file(&partial);
+                return Err(io(err));
+            }
+        }
+        let _gone = std::fs::remove_file(&partial);
+        Self::read(server_dir)?.ok_or_else(|| {
+            io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the keyring scope was not kept",
+            ))
+        })
+    }
+
+    /// The scope of `server_dir`, or `None` if it has none yet. Writes nothing (for
+    /// `--diagnose`).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::storage::StorageError::Io`] if the file can't be read or isn't a scope.
+    pub fn read(
+        server_dir: &std::path::Path,
+    ) -> Result<Option<Self>, crate::storage::StorageError> {
+        let path = server_dir.join(KEYRING_SCOPE_FILE);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(crate::storage::StorageError::Io { path, source }),
+        };
+        let scope = text.trim();
+        if scope.len() == 32
+            && scope
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            Ok(Some(Self(scope.to_owned())))
+        } else {
+            Err(crate::storage::StorageError::Io {
+                path,
+                source: std::io::Error::new(std::io::ErrorKind::InvalidData, "not a keyring scope"),
+            })
+        }
+    }
+
+    /// A fixed scope, for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn for_tests(id: &str) -> Self {
+        Self(id.to_owned())
+    }
+}
+
 /// Failure to get a database key. Never contains the key.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -191,6 +302,25 @@ pub async fn app_db_key(
     match timed(access, store.get(name)).await? {
         Some(kept) if kept.as_slice() == key.as_bytes() => Ok(key),
         _ => Err(KeyError::NotKept(name.clone())),
+    }
+}
+
+/// The app database key called `name`, or `None` if the keyring has none. Makes
+/// nothing.
+///
+/// # Errors
+///
+/// [`KeyError`]: the keyring timed out or failed, or the entry is not a key.
+pub async fn read_app_db_key(
+    store: &impl SecretStore,
+    name: &SecretName,
+) -> Result<Option<DbKey>, KeyError> {
+    timed(PROMPT, store.unlock()).await?;
+    match timed(access_limit(store), store.get(name)).await? {
+        Some(bytes) => DbKey::from_slice(&bytes)
+            .map(Some)
+            .ok_or_else(|| KeyError::NotAKey(name.clone())),
+        None => Ok(None),
     }
 }
 
@@ -686,13 +816,49 @@ impl SecretStore for MemorySecretStore {
 mod tests {
     use super::*;
 
+    fn scope() -> KeyringScope {
+        KeyringScope::for_tests("0123456789abcdef0123456789abcdef")
+    }
+
     fn name() -> SecretName {
-        SecretName::app_db(Server::Staging, &AccountId::try_from("acc-1").unwrap())
+        SecretName::app_db(
+            Server::Staging,
+            &scope(),
+            &AccountId::try_from("acc-1").unwrap(),
+        )
     }
 
     #[test]
-    fn names_say_server_account_and_purpose() {
-        assert_eq!(name().as_str(), "staging/acc-1/app-db");
+    fn names_say_server_data_folder_account_and_purpose() {
+        assert_eq!(
+            name().as_str(),
+            "staging/0123456789abcdef0123456789abcdef/acc-1/app-db"
+        );
+        let legacy =
+            SecretName::legacy_app_db(Server::Staging, &AccountId::try_from("acc-1").unwrap());
+        assert_eq!(legacy.as_str(), "staging/acc-1/app-db");
+    }
+
+    #[test]
+    fn each_data_folder_gets_its_own_scope_once() {
+        let one = tempfile::tempdir().unwrap();
+        let two = tempfile::tempdir().unwrap();
+        let first = KeyringScope::open(one.path()).unwrap();
+        assert_eq!(KeyringScope::open(one.path()).unwrap(), first);
+        assert_eq!(KeyringScope::read(one.path()).unwrap(), Some(first.clone()));
+        assert_ne!(KeyringScope::open(two.path()).unwrap(), first);
+        assert!(
+            !one.path()
+                .join(format!("{KEYRING_SCOPE_FILE}.new"))
+                .exists()
+        );
+        // Never made by a read.
+        let three = tempfile::tempdir().unwrap();
+        assert_eq!(KeyringScope::read(three.path()).unwrap(), None);
+        assert!(!three.path().join(KEYRING_SCOPE_FILE).exists());
+        // A damaged file is an error, never replaced by a new scope.
+        std::fs::write(three.path().join(KEYRING_SCOPE_FILE), "nope\n").unwrap();
+        assert!(KeyringScope::open(three.path()).is_err());
     }
 
     #[tokio::test]
@@ -707,7 +873,11 @@ mod tests {
     #[tokio::test]
     async fn accounts_get_different_keys() {
         let store = MemorySecretStore::new();
-        let other = SecretName::app_db(Server::Staging, &AccountId::try_from("acc-2").unwrap());
+        let other = SecretName::app_db(
+            Server::Staging,
+            &scope(),
+            &AccountId::try_from("acc-2").unwrap(),
+        );
         let a = app_db_key(&store, &name(), false).await.unwrap();
         let b = app_db_key(&store, &other, false).await.unwrap();
         assert_ne!(a.as_bytes(), b.as_bytes());
