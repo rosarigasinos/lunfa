@@ -392,6 +392,30 @@ Item {
                 }
 
                 // The form for the change picked above.
+
+                // The lock is on, but an old keyring copy of a key is left (core's
+                // `old_key_copies`): ask before removing it, as it breaks old copies.
+                Column {
+                    visible: settings.hub.lockOldCopies
+                    width: body.width
+                    spacing: 8
+                    Hint {
+                        color: Theme.danger
+                        text: qsTr("The system keyring still holds an older copy of this account's key. Until it's removed, anyone who can read your keyring can open your messages without the passphrase. Removing it also stops any copy of this Lunfa data folder made before 27/12/2026 from opening.")
+                    }
+                    Row {
+                        spacing: 8
+                        Button {
+                            text: qsTr("Remove the old copy")
+                            highlighted: true
+                            onClicked: settings.hub.removeOldKeyCopies(true)
+                        }
+                        Button {
+                            text: qsTr("Not now")
+                            onClicked: settings.hub.removeOldKeyCopies(false)
+                        }
+                    }
+                }
                 Column {
                     id: lockForm
                     // "", "enable", "change" or "disable".

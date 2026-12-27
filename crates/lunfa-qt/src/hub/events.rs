@@ -769,8 +769,14 @@ impl UiHub {
                         self.lock_failed(false, code, &message);
                         return;
                     }
-                    Some(Pending::LockSetting) => {
-                        self.lock_failed(true, code, &message);
+                    Some(Pending::LockSetting(enabling)) => {
+                        if code == ErrorCode::OldKeyCopies
+                            && let Some(passphrase) = enabling
+                        {
+                            self.old_key_copies_found(passphrase);
+                        } else {
+                            self.lock_failed(true, code, &message);
+                        }
                         return;
                     }
                     // The list says "no messages found"; a bad query isn't worth a bar.
