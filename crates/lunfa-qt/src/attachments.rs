@@ -105,10 +105,11 @@ struct Tile {
     h: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 struct FileRow {
     key: String,
-    /// `voice`, `video`, `audio` or `file`.
+    /// `voice`, `video`, `gif`, `audio` or `file`. A `gif` plays muted and looped in the
+    /// bubble (hub/gif.rs).
     kind: &'static str,
     /// What to call it: the file name, or the kind.
     name: String,
@@ -117,6 +118,8 @@ struct FileRow {
     state: &'static str,
     /// Why it isn't there, with `not_imported`; else empty.
     note: String,
+    /// A GIF's height over its width, from the sender (0 when not known, and for others).
+    ratio: f64,
 }
 
 fn state_name(state: AttachmentState) -> &'static str {
@@ -346,6 +349,8 @@ fn file_row(attachment: &AttachmentSummary) -> FileRow {
     let content_type = attachment.content_type.to_ascii_lowercase();
     let kind = if attachment.voice_note {
         "voice"
+    } else if content_type.starts_with("video/") && attachment.gif {
+        "gif"
     } else if content_type.starts_with("video/") {
         "video"
     } else if content_type.starts_with("audio/") {
@@ -357,6 +362,7 @@ fn file_row(attachment: &AttachmentSummary) -> FileRow {
     let (name, detail) = match kind {
         "voice" => (String::from("Voice message"), size),
         "video" => (String::from("Video"), size),
+        "gif" => (String::from("GIF"), size),
         "audio" => (
             attachment
                 .file_name
@@ -384,6 +390,10 @@ fn file_row(attachment: &AttachmentSummary) -> FileRow {
         detail,
         state: state_name(attachment.state),
         note: String::new(),
+        ratio: match (kind, attachment.width, attachment.height) {
+            ("gif", Some(w), Some(h)) if w > 0 && h > 0 => f64::from(h) / f64::from(w),
+            _ => 0.0,
+        },
     }
 }
 

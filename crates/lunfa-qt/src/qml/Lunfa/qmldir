@@ -12,6 +12,8 @@ Composer 1.0 Composer.qml
 ConversationPane 1.0 ConversationPane.qml
 EmojiPicker 1.0 EmojiPicker.qml
 FocusRing 1.0 FocusRing.qml
+GifPlayer 1.0 GifPlayer.qml
+GifTile 1.0 GifTile.qml
 HistoryBanner 1.0 HistoryBanner.qml
 LinkDialog 1.0 LinkDialog.qml
 LockScreen 1.0 LockScreen.qml

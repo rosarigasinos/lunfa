@@ -119,6 +119,8 @@ enum Pending {
     OpenVideo,
     /// Letting go of a video the viewer showed.
     CloseVideo,
+    /// A GIF to play in its bubble: its loopback URL (hub/gif.rs).
+    OpenGif,
     /// The lock screen's passphrase, being checked (#44).
     Unlock,
     /// Turning the app lock on or off, or a new passphrase (#44).
@@ -185,6 +187,7 @@ mod emoji;
 mod events;
 mod files;
 mod find;
+mod gif;
 mod link;
 mod lock;
 mod mentions;
@@ -460,6 +463,9 @@ pub(crate) struct UiHub {
     viewer_open: bool,
     /// The video viewer (#237): the video's loopback URL, or a problem to show.
     video: video::Video,
+    /// GIFs playing in their bubbles (hub/gif.rs), and `gifUrls`.
+    gifs: gif::Gifs,
+    gif_urls: String,
     video_open: bool,
     video_source: String,
     video_problem: String,
@@ -714,6 +720,8 @@ impl UiHub {
             muted_replies: prefs.muted_replies,
             viewer_open: false,
             video: video::Video::default(),
+            gifs: gif::Gifs::default(),
+            gif_urls: String::from("{}"),
             video_open: false,
             video_source: String::new(),
             video_problem: String::new(),
@@ -1288,6 +1296,8 @@ impl UiHub {
         Member = video_problem,
         Notify = video_changed
     );
+    // GIFs playing in their bubbles: `{"<message>\n<attachment>": url}` (hub/gif.rs).
+    qproperty!("gifUrls", Member = gif_urls, Notify = gifs_changed);
     // Our files uploading (#35): `{"<message key>": 0..1}` for messages still sending.
     qproperty!(
         "uploadProgress",
@@ -1482,6 +1492,8 @@ impl UiHub {
     fn viewer_changed(&mut self);
     #[qsignal]
     fn video_changed(&mut self);
+    #[qsignal]
+    fn gifs_changed(&mut self);
     #[qsignal]
     fn uploads_changed(&mut self);
     #[qsignal]
@@ -2274,6 +2286,18 @@ impl UiHub {
     #[qslot]
     fn close_video(&mut self) {
         video::close_video(self);
+    }
+
+    /// A GIF's tile was made in the open chat: play it muted and looped (`gifUrls`).
+    #[qslot]
+    fn show_gif(&mut self, message: String, attachment: String) {
+        gif::show_gif(self, message, attachment);
+    }
+
+    /// A GIF's tile went: stop serving it.
+    #[qslot]
+    fn hide_gif(&mut self, message: String, attachment: String) {
+        gif::hide_gif(self, &message, &attachment);
     }
 
     /// Closes the viewer and lets go of the whole picture.

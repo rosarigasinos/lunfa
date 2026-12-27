@@ -357,6 +357,7 @@ mod compose;
 mod emoji;
 mod files;
 mod find;
+mod gifs;
 mod groups;
 mod link;
 mod lock;

@@ -15,6 +15,8 @@ Rectangle {
     property string chatId: ""
     // Our uploads, `{message key: 0..1}` (hub uploadProgress), read by each bubble.
     property var uploads: ({})
+    // GIFs playing in their bubbles, `{"<message>\n<attachment>": url}` (hub gifUrls).
+    property var gifs: ({})
     property string title: ""
     property string kind: ""
     property string initials: ""
@@ -398,6 +400,11 @@ Rectangle {
     // A video row's ▶ (#237): Main.qml opens the viewer.
     signal videoOpened(string messageKey, string attachmentKey)
     function openVideo(messageKey, attachmentKey) { pane.videoOpened(messageKey, attachmentKey) }
+    // A GIF's tile was made, or went: Main.qml tells the hub, which serves it meanwhile.
+    signal gifShown(string messageKey, string attachmentKey)
+    signal gifHidden(string messageKey, string attachmentKey)
+    function showGif(messageKey, attachmentKey) { pane.gifShown(messageKey, attachmentKey) }
+    function hideGif(messageKey, attachmentKey) { pane.gifHidden(messageKey, attachmentKey) }
 
     // Shows `message` in the error bar above the composer for a few seconds (#60). The bar
     // takes layout space, so it never covers a message: the timeline gets shorter and,

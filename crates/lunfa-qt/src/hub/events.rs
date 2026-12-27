@@ -58,8 +58,10 @@ impl UiHub {
                 streaming,
                 ..
             } => {
-                self.pending.remove(&request_id);
-                self.video_ready(request_id, url, streaming);
+                let gif = matches!(self.pending.remove(&request_id), Some(Pending::OpenGif));
+                if !self.gif_ready(request_id, &url, gif) {
+                    self.video_ready(request_id, url, streaming);
+                }
             }
             Event::VideoClosed { request_id } => {
                 self.pending.remove(&request_id);
@@ -784,6 +786,13 @@ impl UiHub {
                     Some(Pending::OpenVideo) => {
                         if let Some(request_id) = request_id {
                             self.video_failed(request_id, code);
+                        }
+                        return;
+                    }
+                    // The GIF keeps its still placeholder; the viewer says why.
+                    Some(Pending::OpenGif) => {
+                        if let Some(request_id) = request_id {
+                            self.gif_failed(request_id);
                         }
                         return;
                     }

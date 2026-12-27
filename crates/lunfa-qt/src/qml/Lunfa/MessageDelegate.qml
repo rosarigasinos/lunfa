@@ -300,18 +300,38 @@ Item {
                         Repeater {
                             model: message.files
 
-                            AttachmentRow {
+                            // A GIF plays in the bubble; everything else is a row.
+                            Loader {
+                                id: fileItem
                                 required property var modelData
-                                info: modelData
-                                mine: message.mine
-                                messageKey: message.key
-                                media: message.media
-                                // A file of ours uploading: a thin bar under it (#35).
-                                upload: message.mine && message.status === "sending" ? message.upload : -2
                                 width: fileColumn.width
-                                onSaveRequested: {
-                                    if (message.media !== null)
-                                        message.media.saveAttachment(message.key, modelData.key)
+                                sourceComponent: modelData.kind === "gif" && modelData.state !== "failed"
+                                                 && modelData.state !== "not_imported"
+                                                 ? gifComponent : rowComponent
+
+                                Component {
+                                    id: gifComponent
+                                    GifTile {
+                                        info: fileItem.modelData
+                                        messageKey: message.key
+                                        media: message.media
+                                    }
+                                }
+
+                                Component {
+                                    id: rowComponent
+                                    AttachmentRow {
+                                        info: fileItem.modelData
+                                        mine: message.mine
+                                        messageKey: message.key
+                                        media: message.media
+                                        // A file of ours uploading: a thin bar under it (#35).
+                                        upload: message.mine && message.status === "sending" ? message.upload : -2
+                                        onSaveRequested: {
+                                            if (message.media !== null)
+                                                message.media.saveAttachment(message.key, fileItem.modelData.key)
+                                        }
+                                    }
                                 }
                             }
                         }
