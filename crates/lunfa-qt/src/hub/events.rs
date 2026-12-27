@@ -32,11 +32,18 @@ impl UiHub {
                 }
             }
             Event::Info {
-                backend, server, ..
+                backend,
+                server,
+                production_link,
+                ..
             } => {
                 update!(self.backend = backend, backend_changed);
                 let server = server.map(|s| s.as_str().to_owned()).unwrap_or_default();
-                update!(self.server = server, server_changed);
+                self.production_link_shown = production_link.is_some();
+                self.production_link = production_link.unwrap_or(false);
+                // server_changed also tells QML about the switch.
+                self.server = server;
+                self.server_changed();
             }
             Event::LinkUrl { for_request, url } => self.link_url(for_request, &url),
             Event::Linked {
@@ -250,9 +257,15 @@ impl UiHub {
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
-            // The window has no production-link switch yet.
-            Event::ProductionLinkSet { request_id, .. } => {
-                self.pending.remove(&request_id);
+            // Settings' real-account switch.
+            Event::ProductionLinkSet { request_id, on } => {
+                if matches!(
+                    self.pending.remove(&request_id),
+                    Some(Pending::ProductionLink)
+                ) {
+                    self.production_link = on;
+                    self.server_changed();
+                }
             }
             // The Telegram import screen (#87).
             Event::TelegramStaged {
@@ -782,6 +795,11 @@ impl UiHub {
                         tracing::debug!(?code, "search failed");
                         self.search_failed(request_id);
                         return;
+                    }
+                    Some(Pending::ProductionLink) => {
+                        // The switch goes back to what it was.
+                        self.server_changed();
+                        format!("Couldn't change real-account linking: {message}")
                     }
                     Some(Pending::Find) => {
                         tracing::debug!(?code, "find failed");

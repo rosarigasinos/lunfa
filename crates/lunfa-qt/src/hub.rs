@@ -48,6 +48,8 @@ enum Pending {
     Search,
     /// Find in the open chat (#42); only the latest one's answer counts.
     Find,
+    /// Turning the real-account switch on or off.
+    ProductionLink,
     ListChats,
     /// Changing the open chat's disappearing-message timer (#38).
     ChatTimer,
@@ -333,6 +335,9 @@ pub(crate) struct UiHub {
     shortcut_defaults: Vec<String>,
     shortcut_note: String,
     server: String,
+    /// The real-account link switch (release builds on production only): shown, and on.
+    production_link_shown: bool,
+    production_link: bool,
     startup_state: String,
     startup: StartupView,
     /// The shown account's connection, once the core has said (#63).
@@ -598,6 +603,8 @@ impl UiHub {
             shortcut_note: String::new(),
             backend: waiting.clone(),
             server: String::new(),
+            production_link_shown: false,
+            production_link: false,
             startup_state: waiting.clone(),
             startup: StartupView::default(),
             account_connection: None,
@@ -771,6 +778,18 @@ impl UiHub {
     qproperty!("backend", Member = backend, Notify = backend_changed);
     // "staging", "production", or "" when the backend talks to no servers.
     qproperty!("server", Member = server, Notify = server_changed);
+    // The switch that lets a real Signal account link (off by default). Shown only where
+    // it exists: release builds on Signal's production servers.
+    qproperty!(
+        "productionLinkShown",
+        Member = production_link_shown,
+        Notify = server_changed
+    );
+    qproperty!(
+        "productionLink",
+        Member = production_link,
+        Notify = server_changed
+    );
     qproperty!(
         "startupState",
         Member = startup_state,
@@ -2231,6 +2250,12 @@ impl UiHub {
     #[qslot]
     fn clear_lock_problem(&mut self) {
         lock::clear_lock_problem(self);
+    }
+
+    /// Settings: let a real Signal account link, or not (release builds on production).
+    #[qslot]
+    fn set_production_link(&mut self, on: bool) {
+        link::set_production_link(self, on);
     }
 
     /// Lock after `minutes` without use (one of the choices; 0 is off), and save it.

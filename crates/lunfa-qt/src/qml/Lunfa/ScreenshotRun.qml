@@ -71,6 +71,11 @@ Item {
         // the chat opens where it was left (#41).
         "scroll-check": (arg) => scrollCheck.start(),
         // `--screenshot-settings`: open the settings screen, waiting for search's keys.
+        // `--screenshot-real-account`: the settings at the real-account switch.
+        "real-account": (arg) => {
+            run.settingsScreen.open()
+            realAccountShot.start()
+        },
         "settings": (arg) => {
             run.settingsScreen.open()
             run.settingsScreen.listen("search")
@@ -161,6 +166,20 @@ Item {
         interval: 300
         onTriggered: {
             run.settingsScreen.scrollToEnd()
+            Qt.callLater(run.takeScreenshot)
+        }
+    }
+
+    // `--screenshot-real-account`: fail unless the switch shows (the demo has one).
+    Timer {
+        id: realAccountShot
+        interval: 300
+        onTriggered: {
+            if (!run.settingsScreen.showRealAccount()) {
+                console.error("the real-account switch isn't shown")
+                Qt.exit(1)
+                return
+            }
             Qt.callLater(run.takeScreenshot)
         }
     }

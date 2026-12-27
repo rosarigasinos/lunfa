@@ -589,6 +589,8 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("history-failed", DEMO_SMOKE_CHAT, "1500", &["--preview-history", "failed"]),
     // The group chat that has every kind of message (#32).
     ("message-kinds", DEMO_KINDS_CHAT, "1500", &[]),
+    // Settings at the switch that lets a real Signal account link.
+    ("real-account", DEMO_SMOKE_CHAT, "1500", &["--screenshot-real-account"]),
     // A chat opens where it was left: the app fails if the place isn't restored (#41).
     ("scroll", DEMO_SMOKE_CHAT, "1500", &["--screenshot-scroll-check"]),
     // Type-to-search in the chat list (#41).

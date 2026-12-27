@@ -42,6 +42,13 @@ Item {
         keyCatcher.forceActiveFocus()
     }
     // Shows the end: the shortcuts.
+    // The real-account switch at the top, for `--screenshot-real-account`; false if hidden.
+    function showRealAccount() {
+        if (!realAccountTitle.visible)
+            return false
+        flick.contentY = Math.min(realAccountTitle.y, Math.max(0, flick.contentHeight - flick.height))
+        return true
+    }
     function scrollToEnd() {
         flick.contentY = Math.max(0, flick.contentHeight - flick.height)
     }
@@ -325,6 +332,27 @@ Item {
                         }
                       }
                     }
+                }
+
+                // ---------------------------------------------------- real account
+                // Only release builds on Signal's production servers have this switch
+                // (off by default): the core refuses a real account's link until it's on.
+                SectionTitle {
+                    id: realAccountTitle
+                    visible: settings.hub.productionLinkShown
+                    text: qsTr("Real Signal account")
+                    topPadding: 18
+                }
+                SwitchRow {
+                    objectName: "productionLinkSwitch"
+                    visible: settings.hub.productionLinkShown
+                    text: qsTr("Allow linking a real Signal account")
+                    checked: settings.hub.productionLink
+                    onToggled: (on) => settings.hub.setProductionLink(on)
+                }
+                Hint {
+                    visible: settings.hub.productionLinkShown
+                    text: qsTr("Lunfa is unofficial and still young. Turn this on only after it has worked for you with a test account on Signal's staging servers. Keep Signal Desktop linked too, so you can go back to it. To stop, unlink Lunfa from your phone.")
                 }
 
                 // ---------------------------------------------------- app lock

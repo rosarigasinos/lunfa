@@ -104,7 +104,7 @@ impl LinkView {
         self.fail(problem_text(code, message));
     }
 
-    fn fail(&mut self, problem: String) {
+    pub(crate) fn fail(&mut self, problem: String) {
         self.phase = Phase::Failed;
         self.qr.clear();
         self.deadline_ms = None;
@@ -129,10 +129,13 @@ pub(crate) fn problem_text(code: ErrorCode, message: &str) -> String {
         ErrorCode::Timeout => {
             String::from("The code expired before your phone scanned it. Try again for a new one.")
         }
-        ErrorCode::NotAllowed => String::from(
-            "This build of Lunfa can't link to Signal's production servers yet. It links test \
+        // A build with no switch (debug): it never links a real account.
+        ErrorCode::NotAllowed if message == lunfa_core::PRODUCTION_LINK_OFF => String::from(
+            "This build of Lunfa can't link to Signal's production servers. It links test \
              accounts on Signal's staging servers.",
         ),
+        // Linking again with another phone's account, say: the core says why.
+        ErrorCode::NotAllowed => format!("Couldn't link: {message}."),
         ErrorCode::Unavailable | ErrorCode::Busy => {
             String::from("Another link is still running. Wait for it, or cancel it, and try again.")
         }
@@ -234,7 +237,14 @@ mod tests {
 
     #[test]
     fn each_error_gets_its_own_words() {
-        assert!(problem_text(ErrorCode::NotAllowed, "x").contains("staging"));
+        assert!(
+            problem_text(ErrorCode::NotAllowed, lunfa_core::PRODUCTION_LINK_OFF)
+                .contains("staging")
+        );
+        assert_eq!(
+            problem_text(ErrorCode::NotAllowed, "that phone is another account"),
+            "Couldn't link: that phone is another account."
+        );
         assert!(problem_text(ErrorCode::Unavailable, "x").contains("Another link"));
         assert_eq!(
             problem_text(ErrorCode::Backend, "the phone refused"),

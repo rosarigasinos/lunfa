@@ -105,6 +105,10 @@ struct Args {
     /// (`cargo smoke`). Changes nothing.
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_settings: bool,
+    /// With --screenshot: open the settings screen at the real-account switch, and fail
+    /// unless it shows (`cargo smoke`). Changes nothing.
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_real_account: bool,
     /// With --screenshot and --open-chat: scroll up, switch chats and back, and fail
     /// unless the chat opens where it was left (`cargo smoke`, #41).
     #[arg(long, requires_all = ["screenshot", "open_chat"], hide = true)]
@@ -531,6 +535,7 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
     text(&args.screenshot_search, "search")
         .or_else(|| flag(args.screenshot_scroll_check, "scroll-check"))
         .or_else(|| flag(args.screenshot_settings, "settings"))
+        .or_else(|| flag(args.screenshot_real_account, "real-account"))
         .or_else(|| flag(args.screenshot_edit_jump, "edit-jump"))
         .or_else(|| flag(args.screenshot_compose, "compose"))
         .or_else(|| flag(args.screenshot_shortcuts, "shortcuts"))
@@ -629,6 +634,7 @@ mod tests {
         assert_eq!(mode(&["--screenshot-search", "mar"]), m("search", "mar"));
         assert_eq!(mode(&["--screenshot-scroll-check"]), m("scroll-check", ""));
         assert_eq!(mode(&["--screenshot-settings"]), m("settings", ""));
+        assert_eq!(mode(&["--screenshot-real-account"]), m("real-account", ""));
         assert_eq!(mode(&["--screenshot-edit-jump"]), m("edit-jump", ""));
         assert_eq!(mode(&["--screenshot-compose"]), m("compose", ""));
         assert_eq!(mode(&["--screenshot-shortcuts"]), m("shortcuts", ""));
