@@ -97,6 +97,8 @@ pub const DEMO_LINK_DELAY: Duration = Duration::from_secs(4);
 pub const DEMO_VIDEO_MESSAGE: &str = "chat-sofia-0006";
 /// The video in [`DEMO_VIDEO_MESSAGE`]: the UI's demo clip.
 pub const DEMO_VIDEO_ATTACHMENT: &str = "sofia-video";
+/// A GIF (Signal sends one as a short silent MP4): Sofía's newest message.
+pub const DEMO_GIF_ATTACHMENT: &str = "sofia-gif";
 /// The demo's clip: 3 s of a test pattern and a 440 Hz tone, H.264 and AAC in MP4, 320 by
 /// 240 (how it was made: `lunfa-qt/src/hub/video.rs`).
 /// The demo video arrives in this many pieces ([`Backend::stream_video`]).
@@ -1058,6 +1060,7 @@ impl FakeBackend {
                     && !file.content_type.starts_with("video/"))
                 .then_some(file.file_name),
                 voice_note: false,
+                gif: false,
                 state: AttachmentState::Ready,
                 content_type: file.content_type.clone(),
             };
@@ -3098,6 +3101,8 @@ fn demo_chats(account: &AccountId, now: u64) -> Vec<FakeChat> {
     .attach(&[DEMO_VIDEO_ATTACHMENT])
     .say(None, "La vista desde el cerro", ago(60 * 48))
     .attach(&[DEMO_FAILS_ONCE])
+    .say(Some("Sofía"), "", ago(60 * 47 + 50))
+    .attach(&[DEMO_GIF_ATTACHMENT])
     .build();
 
     // A message request (#208), from someone we never wrote to.
@@ -3193,7 +3198,7 @@ fn demo_media(id: &str) -> Option<Media> {
             text: RECETA,
         }),
         "sofia-voice" => Some(Media::Voice { ms: 3_500 }),
-        DEMO_VIDEO_ATTACHMENT => Some(Media::Video),
+        DEMO_VIDEO_ATTACHMENT | DEMO_GIF_ATTACHMENT => Some(Media::Video),
         _ => None,
     }
 }
@@ -3230,6 +3235,7 @@ impl Media {
                 _ => None,
             },
             voice_note: matches!(self, Self::Voice { .. }),
+            gif: id == DEMO_GIF_ATTACHMENT,
             state: AttachmentState::NotDownloaded,
         }
     }

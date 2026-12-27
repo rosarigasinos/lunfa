@@ -201,6 +201,7 @@ pub(crate) struct RawAttachment {
     /// For files only: phones can put metadata in media file names (#61).
     pub(crate) file_name: Option<String>,
     pub(crate) voice_note: bool,
+    pub(crate) gif: bool,
     /// A [`crate::attachments::StoredPointer`], encoded. Holds the key.
     pub(crate) pointer: Vec<u8>,
 }
@@ -220,6 +221,8 @@ impl std::fmt::Debug for RawAttachment {
 pub(crate) fn raw_attachment(pointer: &AttachmentPointer) -> Option<RawAttachment> {
     /// `AttachmentPointer.Flags.VOICE_MESSAGE`.
     const VOICE_MESSAGE: u32 = 1;
+    /// `AttachmentPointer.Flags.GIF`: Android sends a GIF as an MP4 with this flag.
+    const GIF: u32 = 8;
     pointer.attachment_identifier.as_ref()?;
     pointer.key.as_ref().filter(|k| k.len() == 64)?;
     let content_type = pointer
@@ -247,6 +250,7 @@ pub(crate) fn raw_attachment(pointer: &AttachmentPointer) -> Option<RawAttachmen
             pointer.file_name.clone().filter(|n| !n.is_empty())
         },
         voice_note,
+        gif: pointer.flags() & GIF != 0,
         content_type,
         pointer: stored.to_bytes(),
     })
@@ -1184,6 +1188,28 @@ pub(crate) mod tests {
     use prost::Message as _;
 
     use super::*;
+
+    #[test]
+    fn a_gif_is_told_apart_from_a_video() {
+        let pointer = |flags| AttachmentPointer {
+            content_type: Some("video/mp4".into()),
+            key: Some(vec![1; 64]),
+            attachment_identifier: Some(
+                presage::proto::attachment_pointer::AttachmentIdentifier::CdnKey("k".into()),
+            ),
+            size: Some(174_000),
+            flags: Some(flags),
+            ..AttachmentPointer::default()
+        };
+        let gif = raw_attachment(&pointer(8)).unwrap();
+        assert!(gif.gif && !gif.voice_note);
+        let video = raw_attachment(&pointer(0)).unwrap();
+        assert!(!video.gif);
+        assert!(
+            crate::history::summaries(&[gif])[0].gif,
+            "and the timeline row says so"
+        );
+    }
 
     pub(crate) const ME: &str = "1b3c5f2e-0a6d-4c55-9f0e-7d2a1c9b8e44";
     pub(crate) const THEM: &str = "6f0c4b2e-8d1a-4c3b-9e5f-0a1b2c3d4e5f";

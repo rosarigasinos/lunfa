@@ -406,6 +406,9 @@ pub(super) struct MessageAttachment {
 /// `MessageAttachment.Flag.VOICE_MESSAGE`.
 pub(super) const VOICE_MESSAGE: i32 = 1;
 
+/// `MessageAttachment.Flag.GIF`.
+pub(super) const GIF: i32 = 3;
+
 /// `FilePointer`: what a photo or file is and where its bytes are.
 #[derive(Clone, PartialEq, prost::Message)]
 pub(super) struct FilePointer {

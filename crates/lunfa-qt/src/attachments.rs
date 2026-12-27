@@ -586,6 +586,7 @@ pub(crate) mod tests {
             blurhash: Some(String::from("00ABCD")),
             file_name: None,
             voice_note: false,
+            gif: false,
             state: AttachmentState::NotDownloaded,
         }
     }
@@ -600,6 +601,7 @@ pub(crate) mod tests {
             blurhash: None,
             file_name: name.map(str::to_owned),
             voice_note: voice,
+            gif: false,
             state: AttachmentState::NotDownloaded,
         }
     }

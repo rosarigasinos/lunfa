@@ -52,6 +52,7 @@ fn attachment(content_type: &str, voice_note: bool) -> NewAttachment {
         blurhash: Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj".into()),
         file_name: None,
         voice_note,
+        gif: false,
         state: AttachmentState::NotDownloaded,
         pointer: Some(vec![1, 2, 3]),
     }
