@@ -170,3 +170,16 @@ fn chats_it_missed_stay_picked_and_the_dialog_says_why() {
     rig.settle();
     rig.finish();
 }
+
+#[test]
+fn another_account_closes_the_dialog() {
+    let mut rig = forwarding();
+    rig.hub.use_account(None);
+    assert_eq!(
+        rig.hub.forward_state, "",
+        "its chats were the other account's"
+    );
+    assert_eq!(rig.hub.forward_preview, "");
+    rig.settle();
+    rig.finish();
+}

@@ -76,6 +76,8 @@ impl UiHub {
         // A "From" person is a chat of the account that was shown.
         search::drop_search_sender(self);
         self.stop_voice();
+        // The forward dialog lists the shown account's chats: another account, closed.
+        forward::close(self);
         // An unlinked account stays so (#50); the others say again when they connect.
         self.account_connection = account
             .as_ref()
