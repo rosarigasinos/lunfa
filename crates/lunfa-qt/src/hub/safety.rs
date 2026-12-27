@@ -1,11 +1,12 @@
 //! Safety numbers. A person's number changing shows as a line in the timeline; a send the
 //! core held because of it (`untrusted_identity`) opens a dialog that says so, with
 //! "Send anyway" (Signal's words), which accepts the new number and sends the same
-//! message again; and the shield in a direct chat's header shows the number itself, to
-//! compare aloud or scan with the phone.
+//! messages again, in order; and the shield in a direct chat's header shows the number
+//! itself, to compare aloud or scan with the phone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
+use base64::Engine as _;
 use lunfa_core::{AccountId, ChatId, ChatKind, Command, ErrorCode, RequestId};
 
 use super::{Pending, UiHub};
@@ -14,27 +15,32 @@ use super::{Pending, UiHub};
 #[derive(Debug, Default)]
 pub(crate) struct Safety {
     /// The sends on their way, kept so a held one can go again as it was.
-    sends: HashMap<RequestId, Command>,
-    /// The send the core held, waiting for "Send anyway" or Cancel.
-    held: Option<Held>,
+    pub(super) sends: HashMap<RequestId, Command>,
+    /// Sends the core held, one entry per chat, oldest first: the dialog asks about the
+    /// first.
+    pub(super) held: VecDeque<Held>,
     /// The safety number shown, or being asked for.
-    shown: Option<(AccountId, ChatId)>,
+    pub(super) shown: Option<(AccountId, ChatId)>,
 }
 
-/// A send held because someone's safety number changed.
+/// The sends to one chat held because someone's safety number changed.
 #[derive(Debug)]
-struct Held {
-    command: Command,
-    pending: Pending,
-    /// Where it was sent.
-    account: AccountId,
-    chat: ChatId,
-    /// The people to accept, by their direct chats, once list_held_people answers.
-    people: Vec<ChatId>,
+pub(super) struct Held {
+    pub(super) account: AccountId,
+    pub(super) chat: ChatId,
+    /// The sends, in the order they were made, with what the hub waits for on each.
+    pub(super) sends: Vec<(Command, Pending)>,
+    /// The people to accept, by their direct chats, once list_held_people answers. Empty
+    /// after it answered: nobody holds it any more, and Send anyway just sends again.
+    pub(super) people: Vec<ChatId>,
+    /// Who, for the dialog: their names, or the chat's when the core named nobody.
+    pub(super) names: String,
     /// The list_held_people request, while it is out.
-    asking: Option<RequestId>,
+    pub(super) asking: Option<RequestId>,
     /// accept_safety_number answers still to come.
-    accepting: Vec<RequestId>,
+    pub(super) accepting: Vec<RequestId>,
+    /// Send anyway was pressed.
+    pub(super) accepted: bool,
 }
 
 /// A send to remember until it is answered.
@@ -54,16 +60,20 @@ pub(super) fn answered(hub: &mut UiHub, request_id: RequestId) {
     hub.safety.sends.remove(&request_id);
 }
 
-/// "Send anyway": accept the new numbers, then send again.
+/// "Send anyway" on the dialog: accept the new numbers, then send them all again.
 pub(super) fn send_anyway(hub: &mut UiHub) {
-    let Some(held) = hub.safety.held.as_mut() else {
+    let Some(held) = hub.safety.held.front_mut() else {
         return;
     };
-    if held.people.is_empty() || !held.accepting.is_empty() {
+    if held.asking.is_some() || held.accepted {
         return;
     }
-    let account = held.account.clone();
-    let people = held.people.clone();
+    held.accepted = true;
+    let (account, people) = (held.account.clone(), held.people.clone());
+    if people.is_empty() {
+        hub.resend_held();
+        return;
+    }
     let mut asked = Vec::new();
     for chat in people {
         let request_id = hub.request_id();
@@ -75,21 +85,31 @@ pub(super) fn send_anyway(hub: &mut UiHub) {
             chat,
         });
     }
-    if let Some(held) = hub.safety.held.as_mut() {
+    if let Some(held) = hub.safety.held.front_mut() {
         held.accepting = asked;
     }
     hub.sync_safety();
 }
 
-/// Cancel on the dialog: the message stays, failed, as any failed send.
+/// Cancel on the dialog: those messages stay, failed, as any failed send.
 pub(super) fn cancel_held(hub: &mut UiHub) {
-    if let Some(held) = hub.safety.held.take() {
-        hub.held_send_dropped(held.pending);
+    if let Some(held) = hub.safety.held.pop_front() {
+        hub.held_sends_dropped(held);
     }
+    hub.ask_next_held();
     hub.sync_safety();
 }
 
-/// The shield: asks the core for the open direct chat's safety number.
+/// The window locked or another account shows: every held send stays failed, and the
+/// view closes.
+pub(super) fn drop_all(hub: &mut UiHub) {
+    while let Some(held) = hub.safety.held.pop_front() {
+        hub.held_sends_dropped(held);
+    }
+    hub.sync_safety();
+    close(hub);
+}
+
 pub(super) fn show(hub: &mut UiHub) {
     let (Some(account), Some(chat)) = (hub.account.clone(), hub.timeline.chat().cloned()) else {
         return;
@@ -147,28 +167,11 @@ pub(crate) fn names_text(names: &[&str]) -> String {
 
 /// Standard base64 (with or without padding) to bytes; `None` if it isn't.
 fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    fn value(c: u8) -> Option<u32> {
-        match c {
-            b'A'..=b'Z' => Some(u32::from(c - b'A')),
-            b'a'..=b'z' => Some(u32::from(c - b'a') + 26),
-            b'0'..=b'9' => Some(u32::from(c - b'0') + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let text = text.trim().trim_end_matches('=');
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let (mut acc, mut bits) = (0_u32, 0_u32);
-    for c in text.bytes() {
-        acc = (acc << 6) | value(c)?;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(u8::try_from((acc >> bits) & 0xff).ok()?);
-        }
-    }
-    Some(out)
+    let text = text.trim();
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(text))
+        .ok()
 }
 
 impl UiHub {
@@ -189,34 +192,57 @@ impl UiHub {
             }
             _ => return Err(pending),
         };
-        // A newer hold replaces an older one: that one stays failed.
-        if let Some(old) = self.safety.held.take() {
-            self.held_send_dropped(old.pending);
+        // Another send to a chat already held joins it: they go, or fail, together.
+        if let Some(held) = self
+            .safety
+            .held
+            .iter_mut()
+            .find(|h| h.account == account && h.chat == chat)
+        {
+            held.sends.push((command, pending));
+            return Ok(());
         }
-        // Who holds it: the core names them with their direct chats.
-        let asking = self.request_id();
-        self.pending.insert(asking, Pending::HeldPeople);
-        self.submit(Command::ListHeldPeople {
-            request_id: asking,
-            account: account.clone(),
-            chat: chat.clone(),
-        });
-        self.safety.held = Some(Held {
-            command,
-            pending,
+        self.safety.held.push_back(Held {
             account,
             chat,
+            sends: vec![(command, pending)],
             people: Vec::new(),
-            asking: Some(asking),
+            names: String::new(),
+            asking: None,
             accepting: Vec::new(),
+            accepted: false,
         });
-        self.safety_held_names.clear();
+        if self.safety.held.len() == 1 {
+            self.ask_next_held();
+        }
         self.sync_safety();
         Ok(())
     }
 
-    /// list_held_people answered: the dialog names them, and Send anyway can go. Nobody
-    /// held (accepted meanwhile, on the phone say): the send goes again at once.
+    /// The dialog's next held chat: ask the core who holds it.
+    fn ask_next_held(&mut self) {
+        let Some(held) = self.safety.held.front() else {
+            return;
+        };
+        if held.asking.is_some() || !held.names.is_empty() {
+            return;
+        }
+        let (account, chat) = (held.account.clone(), held.chat.clone());
+        let asking = self.request_id();
+        self.pending.insert(asking, Pending::HeldPeople);
+        self.submit(Command::ListHeldPeople {
+            request_id: asking,
+            account,
+            chat,
+        });
+        if let Some(held) = self.safety.held.front_mut() {
+            held.asking = Some(asking);
+        }
+    }
+
+    /// list_held_people answered: the dialog names them. Nobody named (the change was
+    /// accepted elsewhere, or its hold ran out) still asks, with the chat's name: the
+    /// send was refused, so it only goes again on Send anyway.
     pub(super) fn held_people(
         &mut self,
         request_id: RequestId,
@@ -224,79 +250,90 @@ impl UiHub {
         chat: &ChatId,
         people: Vec<lunfa_core::safety::HeldPerson>,
     ) {
-        let Some(held) = self.safety.held.as_mut() else {
+        let title = self
+            .chats
+            .get(chat)
+            .map(|c| c.title.clone())
+            .unwrap_or_default();
+        let Some(held) = self.safety.held.front_mut() else {
             return;
         };
         if held.asking != Some(request_id) || &held.account != account || &held.chat != chat {
             return;
         }
         held.asking = None;
-        if people.is_empty() {
-            self.resend_held();
-            return;
-        }
         held.people = people.iter().map(|p| p.chat.clone()).collect();
         let names: Vec<&str> = people.iter().map(|p| p.name.as_str()).collect();
-        self.safety_held_names = names_text(&names);
+        held.names = if names.is_empty() {
+            title
+        } else {
+            names_text(&names)
+        };
+        if held.names.is_empty() {
+            held.names = String::from("someone in this chat");
+        }
         self.sync_safety();
     }
 
-    /// list_held_people failed: the held send stays failed.
+    /// list_held_people failed: that chat's held sends stay failed.
     pub(super) fn held_people_failed(&mut self) {
-        if let Some(held) = self.safety.held.take() {
-            self.held_send_dropped(held.pending);
+        if let Some(held) = self.safety.held.pop_front() {
+            self.held_sends_dropped(held);
         }
+        self.ask_next_held();
         self.sync_safety();
     }
 
-    /// accept_safety_number answered: once all have, the held send goes again.
+    /// accept_safety_number answered: once all have, the held sends go again.
     pub(super) fn safety_number_accepted(&mut self, request_id: RequestId) {
-        let Some(held) = self.safety.held.as_mut() else {
+        let Some(held) = self.safety.held.front_mut() else {
             return;
         };
+        if !held.accepting.contains(&request_id) {
+            return;
+        }
         held.accepting.retain(|id| *id != request_id);
-        if !held.accepting.is_empty() {
-            return;
+        if held.accepting.is_empty() {
+            self.resend_held();
         }
-        self.resend_held();
     }
 
-    /// The held send goes again, as it was.
+    /// The dialog's held sends go again, as they were and in order.
     fn resend_held(&mut self) {
-        let Some(Held {
-            mut command,
-            pending,
-            ..
-        }) = self.safety.held.take()
-        else {
+        let Some(held) = self.safety.held.pop_front() else {
             return;
         };
-        let request_id = self.request_id();
-        match &mut command {
-            Command::SendText { request_id: id, .. }
-            | Command::SendFiles { request_id: id, .. } => {
-                *id = request_id;
+        for (mut command, pending) in held.sends {
+            let request_id = self.request_id();
+            match &mut command {
+                Command::SendText { request_id: id, .. }
+                | Command::SendFiles { request_id: id, .. } => *id = request_id,
+                _ => continue,
             }
-            _ => return,
+            self.pending.insert(request_id, pending);
+            self.submit(command);
         }
-        self.pending.insert(request_id, pending);
-        self.submit(command);
+        self.ask_next_held();
         self.sync_safety();
     }
 
-    /// accept_safety_number failed: the held send stays failed, and the bar says why.
+    /// accept_safety_number failed: that chat's held sends stay failed, and the bar says
+    /// why.
     pub(super) fn safety_accept_failed(&mut self) {
-        if let Some(held) = self.safety.held.take() {
-            self.held_send_dropped(held.pending);
+        if let Some(held) = self.safety.held.pop_front() {
+            self.held_sends_dropped(held);
         }
+        self.ask_next_held();
         self.sync_safety();
     }
 
-    /// A held send that won't go: its row shows failed, as any failed send.
-    fn held_send_dropped(&mut self, pending: Pending) {
-        if let Pending::Send { local } = pending {
-            let ops = self.timeline.fail(&*self.clock, &local);
-            self.sink.messages(ops);
+    /// Held sends that won't go: their rows show failed, as any failed send.
+    fn held_sends_dropped(&mut self, held: Held) {
+        for (_, pending) in held.sends {
+            if let Pending::Send { local } = pending {
+                let ops = self.timeline.fail(&*self.clock, &local);
+                self.sink.messages(ops);
+            }
         }
     }
 
@@ -350,20 +387,19 @@ impl UiHub {
         self.safety_changed();
     }
 
-    /// Copies the held send into the properties QML reads.
+    /// Copies the dialog's held chat into the properties QML reads.
     fn sync_safety(&mut self) {
-        let (held, can_accept, accepting) = match &self.safety.held {
+        let (held, names, can_accept, accepting) = match self.safety.held.front() {
             Some(h) => (
                 true,
-                !h.people.is_empty() && h.accepting.is_empty(),
-                !h.accepting.is_empty(),
+                h.names.clone(),
+                h.asking.is_none() && !h.accepted,
+                h.accepted,
             ),
-            None => (false, false, false),
+            None => (false, String::new(), false, false),
         };
-        if !held {
-            self.safety_held_names.clear();
-        }
         self.safety_held = held;
+        self.safety_held_names = names;
         self.safety_held_accept = can_accept;
         self.safety_accepting = accepting;
         self.safety_changed();
