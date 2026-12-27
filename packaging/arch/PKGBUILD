@@ -1,0 +1,86 @@
+# Maintainer: gilgamezh
+#
+# A local package of Lunfa for Arch Linux, built from git on your own machine
+# (`makepkg -si`). It is NOT published to the AUR or anywhere else: the AUR packages
+# (`lunfa-desktop`, `-bin`, `-git`) come with the first beta (SPEC.md, "Packaging").
+# It uses the AUR's future name so the two can't be installed side by side.
+#
+# How to install, update and rebuild after a Qt update: packaging/arch/README.md.
+
+pkgname=lunfa-desktop-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Unofficial native desktop client for Signal (Rust + Qt 6)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/rosarigasinos/lunfa"
+license=('AGPL-3.0-only')
+# Qt Bridges compiles against Qt's private headers: a build only runs on the Qt it was
+# built against. lunfa-qt-rebuild.hook says so when pacman updates Qt.
+depends=(
+  'qt6-base'               # QtCore, QtGui, QtWidgets and the private headers
+  'qt6-declarative'        # QtQuick, Controls (Fusion), Dialogs, Layouts, Shapes, Qt.labs.platform (tray)
+  'qt6-multimedia'         # in-app video (QtMultimedia)
+  'qt6-multimedia-ffmpeg'  # its FFmpeg backend: the one Lunfa is built and tested with
+  'qt6-svg'                # the tray icons and the app icon are SVG
+  'qt6-wayland'            # Sway and other Wayland desktops
+  'noto-fonts-emoji'       # colour emoji in messages, reactions and the emoji picker
+  'alsa-lib'               # voice notes (rodio)
+  'openssl'                # SQLCipher's crypto on Linux
+  'dbus'                   # the Secret Service keyring and desktop notifications
+  'gcc-libs'
+  'glibc'
+)
+makedepends=(
+  'git'
+  'rustup'    # rust-toolchain.toml pins the toolchain; rustup fetches it
+  'protobuf'  # presage compiles .proto files
+  'clang'     # libsignal and SQLCipher
+  'cmake'
+)
+optdepends=(
+  'keepassxc: Secret Service for the keyring (or gnome-keyring, kwallet)'
+  'gnome-keyring: Secret Service for the keyring'
+  'xdg-desktop-portal: native file pickers'
+)
+provides=('lunfa-desktop')
+conflicts=('lunfa-desktop' 'lunfa-desktop-bin')
+# To build from your own checkout instead of GitHub, use:
+#   source=("lunfa::git+file://$HOME/code/lunfa")
+source=("lunfa::git+https://github.com/rosarigasinos/lunfa.git"
+        "lunfa-qt-rebuild.hook")
+sha256sums=('SKIP'
+            'SKIP')
+# Cargo already builds with thin LTO (Cargo.toml [profile.release]); makepkg's own LTO
+# flags only slow the link. debug: line tables only, kept in the binary.
+options=('!lto' '!debug')
+
+pkgver() {
+  cd lunfa
+  printf "0.1.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd lunfa
+  export RUSTUP_TOOLCHAIN="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+  rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+}
+
+build() {
+  cd lunfa
+  export RUSTUP_TOOLCHAIN="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --package lunfa-qt --package lunfa-cli
+}
+
+package() {
+  cd lunfa
+  local id=io.github.rosarigasinos.Lunfa
+  install -Dm755 target/release/lunfa "$pkgdir/usr/bin/lunfa"
+  install -Dm755 target/release/lunfa-cli "$pkgdir/usr/bin/lunfa-cli"
+  install -Dm644 "packaging/linux/$id.desktop" "$pkgdir/usr/share/applications/$id.desktop"
+  install -Dm644 "packaging/linux/$id.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$id.svg"
+  install -Dm644 "$srcdir/lunfa-qt-rebuild.hook" "$pkgdir/usr/share/libalpm/hooks/lunfa-qt-rebuild.hook"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 NOTICE "$pkgdir/usr/share/licenses/$pkgname/NOTICE"
+}

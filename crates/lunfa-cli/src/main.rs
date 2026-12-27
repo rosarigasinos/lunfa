@@ -86,6 +86,10 @@ enum Cmd {
         /// Nothing is imported yet. Presage backend only.
         #[arg(long)]
         history: bool,
+        /// Link this account again after its phone unlinked it (#50), keeping its
+        /// history, instead of linking a new one.
+        #[arg(long, value_name = "ACCOUNT", value_parser = parse_account)]
+        relink: Option<AccountId>,
     },
     /// List every command the core accepts.
     Commands {
@@ -93,7 +97,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Print messages as they arrive, one per line: chat, sender, text. Stops on Ctrl-C,
+    /// Print messages as they arrive, one per line: account, chat, sender, text. Stops on Ctrl-C,
     /// or after --seconds.
     Receive {
         /// Stop after this many seconds instead of running until interrupted.
@@ -216,7 +220,8 @@ fn main() -> Result<()> {
             device_name,
             timeout,
             history,
-        } => link(&cli.opts, &mut out, device_name, timeout, history),
+            relink,
+        } => link(&cli.opts, &mut out, (device_name, timeout, history), relink),
         Cmd::Commands { json } => commands(&mut out, json),
         Cmd::Receive { seconds } => receive(&cli.opts, &mut out, seconds),
         Cmd::Send {
@@ -275,6 +280,7 @@ fn main() -> Result<()> {
 /// log at `info` and above only, whatever `LUNFA_LOG` says: some log message text below
 /// that ([`lunfa_core::logging`]).
 fn init_logging() {
+    lunfa_core::logging::redact_panics();
     use tracing_subscriber::Layer as _;
     use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;
@@ -287,7 +293,7 @@ fn init_logging() {
         ))
         .with(
             tracing_subscriber::fmt::layer()
-                .with_writer(io::stderr)
+                .with_writer(lunfa_core::logging::redacting_stderr)
                 .with_ansi(io::IsTerminal::is_terminal(&io::stderr()))
                 .with_filter(filter),
         )
@@ -339,14 +345,26 @@ fn diagnose(opts: &Opts, out: &mut impl Write) -> Result<()> {
             .build()
             .context("could not start a runtime for the checks")?;
         let store = lunfa_core::secrets::OsSecretStore::new();
-        checks.extend(runtime.block_on(keyring_checks(&store, opts.servers, dir)));
+        let mut keys = runtime.block_on(keyring_checks(&store, opts.servers, dir));
         // A keyring call stuck on the blocking pool must not keep us from exiting.
         runtime.shutdown_timeout(lunfa_core::engine::RUNTIME_SHUTDOWN_LIMIT);
         // The backend's own: for presage, whether each account's store is encrypted.
+        let mut own = Vec::new();
         if opts.backend == BackendChoice::Presage {
             use lunfa_core::Backend as _;
-            checks.extend(PresageBackend::new(opts.servers, dir.clone()).diagnose());
+            let backend = PresageBackend::new(opts.servers, dir.clone());
+            // A link that never finished isn't an account: its key and database lines
+            // would only confuse. The backend says what it is.
+            let unfinished: Vec<String> = backend
+                .unfinished_links()
+                .iter()
+                .map(|account| format!("account {account}"))
+                .collect();
+            keys.retain(|check| !unfinished.contains(&check.name));
+            own = backend.diagnose();
         }
+        checks.extend(keys);
+        checks.extend(own);
     }
     for check in &checks {
         writeln!(out, "{check}")?;
@@ -407,9 +425,8 @@ fn info(opts: &Opts, out: &mut impl Write) -> Result<()> {
 fn link(
     opts: &Opts,
     out: &mut impl Write,
-    device_name: String,
-    timeout_secs: u32,
-    history: bool,
+    (device_name, timeout_secs, history): (String, u32, bool),
+    account: Option<AccountId>,
 ) -> Result<()> {
     let (report_tx, report_rx) = std::sync::mpsc::channel();
     let mut client = if history {
@@ -426,15 +443,30 @@ fn link(
         device_name,
         timeout_secs,
         history,
+        account,
     };
+    // Killed mid-link, the core couldn't remove what the unfinished link made (its
+    // account folder and app database); a cancel does.
+    let watch = cancel_on_ctrl_c(client.sender.clone(), RequestId(1))?;
+    let mut codes = 0_u32;
     let answer = client.request(command, |event| {
-        if let Event::LinkUrl { url, .. } = event {
+        if let Event::LinkUrl {
+            url,
+            expires_in_secs,
+            ..
+        } = event
+        {
+            codes += 1;
+            if codes > 1 {
+                writeln!(out, "\nThat code ran out. A new one:")?;
+            }
             writeln!(out, "{}", render_qr(url)?)?;
             writeln!(out, "{url}")?;
             writeln!(
                 out,
                 "\nOn the phone: Signal > Settings > Linked devices > Link new device, then \
-                 scan this code. Waiting up to {timeout_secs} s..."
+                 scan this code. It lasts about {expires_in_secs} s; a new one follows until \
+                 {timeout_secs} s have passed (Ctrl-C stops)."
             )?;
             if history {
                 writeln!(
@@ -445,7 +477,10 @@ fn link(
             out.flush()?;
         }
         Ok(())
-    })?;
+    });
+    // The link is over: the core may stop once this lets go of its sender.
+    drop(watch);
+    let answer = answer?;
     let linked = match answer {
         Event::Linked { account, .. } => {
             writeln!(out, "linked: {}", account.id)?;
@@ -640,13 +675,16 @@ fn receive(opts: &Opts, out: &mut impl Write, seconds: Option<u64>) -> Result<()
     loop {
         let event = client.next_event()?;
         match event {
-            Event::MessageAdded { message, .. } => {
+            Event::MessageAdded {
+                account, message, ..
+            } => {
                 let from = if message.from_me {
                     "me"
                 } else {
                     message.sender_name.as_deref().unwrap_or("?")
                 };
-                writeln!(out, "{}\t{from}\t{}", message.chat, message.text)?;
+                // The account first: with two accounts linked, which one got it.
+                writeln!(out, "{account}\t{}\t{from}\t{}", message.chat, message.text)?;
                 out.flush().context("could not write to stdout")?;
             }
             Event::Pong { request_id } if request_id == STOP => break,
@@ -733,10 +771,102 @@ fn send(
     }
     client.finish()?;
     if status == Some(MessageStatus::Failed) {
-        bail!("could not send {}: the upload failed", sent.id);
+        bail!(
+            "could not send the message of {}: the upload failed",
+            sent.sent_at_ms
+        );
     }
-    writeln!(out, "sent: {}", sent.id)?;
+    // Its time only: the message id holds the recipient's service id.
+    writeln!(out, "sent: {}", sent.sent_at_ms)?;
     Ok(())
+}
+
+/// On Ctrl-C, asks the core to cancel the link `link` (it answers `cancelled` and
+/// removes what the link made); a second Ctrl-C quits at once. Once the returned guard
+/// is dropped (the link is over) it lets go of `sender`, since the core stops only once
+/// every sender is gone, and a Ctrl-C quits at once: tokio's handler stays for the rest
+/// of the process, so the default one never comes back.
+fn cancel_on_ctrl_c(sender: CommandSender, link: RequestId) -> Result<CtrlCWatch> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("can't watch for Ctrl-C")?;
+    let (over_tx, mut over_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("ctrl-c".to_owned())
+        .spawn(move || {
+            rt.block_on(async move {
+                let first = tokio::signal::ctrl_c();
+                tokio::pin!(first);
+                // Polled once so the handler is in place before the link starts.
+                let early = poll_once(first.as_mut()).await;
+                let _ready = ready_tx.send(());
+                let caught = match early {
+                    Some(result) => Some(result),
+                    None => tokio::select! {
+                        result = &mut first => Some(result),
+                        _ = &mut over_rx => None,
+                    },
+                };
+                let mut sender = Some(sender);
+                if let Some(caught) = caught {
+                    if caught.is_err() {
+                        return;
+                    }
+                    // Nowhere to report a failed write: the cancel goes on anyway.
+                    let _unreported = writeln!(
+                        io::stderr(),
+                        "\nCancelling the link… (Ctrl-C again quits at once)"
+                    );
+                    let cancel = Command::CancelLink {
+                        request_id: RequestId(link.0.saturating_add(1)),
+                        link,
+                    };
+                    if sender.take().is_none_or(|s| s.try_submit(cancel).is_err()) {
+                        std::process::exit(130);
+                    }
+                }
+                drop(sender);
+                // From here, any Ctrl-C quits: during the cancel, the history wait, or
+                // whatever the command does after the link.
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    std::process::exit(130);
+                }
+            });
+        })
+        .context("can't watch for Ctrl-C")?;
+    ready_rx
+        .recv()
+        .map_err(|_| anyhow!("can't watch for Ctrl-C"))?;
+    Ok(CtrlCWatch {
+        over: Some(over_tx),
+    })
+}
+
+/// Tells [`cancel_on_ctrl_c`]'s watch that the link is over when dropped.
+struct CtrlCWatch {
+    over: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for CtrlCWatch {
+    fn drop(&mut self) {
+        if let Some(over) = self.over.take() {
+            let _gone = over.send(());
+        }
+    }
+}
+
+/// Polls `future` once: its output if it was ready, `None` if not.
+async fn poll_once<F: std::future::Future + Unpin>(future: F) -> Option<F::Output> {
+    let mut future = future;
+    std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(match std::pin::Pin::new(&mut future).poll(cx) {
+            std::task::Poll::Ready(output) => Some(output),
+            std::task::Poll::Pending => None,
+        })
+    })
+    .await
 }
 
 /// `video`: opens the video, prints `url<TAB>type<TAB>bytes`, serves it until Ctrl-C or
@@ -979,12 +1109,17 @@ fn create_backup(
             chats,
             messages,
             skipped,
+            files,
             files_left_out,
         } => {
             writeln!(out, "made: {folder}/{snapshot}")?;
             writeln!(
                 out,
-                "  {chats} chats, {messages} messages ({skipped} left out: photo-only, disappearing, view-once and the like; {files_left_out} photos and files not in it yet)"
+                "  {chats} chats, {messages} messages ({skipped} left out: disappearing, view-once, stickers and the like)"
+            )?;
+            writeln!(
+                out,
+                "  {files} photos and files ({files_left_out} Lunfa couldn't read are only described)"
             )?;
             Ok(())
         }

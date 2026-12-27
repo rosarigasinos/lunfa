@@ -71,6 +71,11 @@ Item {
         // the chat opens where it was left (#41).
         "scroll-check": (arg) => scrollCheck.start(),
         // `--screenshot-settings`: open the settings screen, waiting for search's keys.
+        // `--screenshot-real-account`: the settings at the real-account switch.
+        "real-account": (arg) => {
+            run.settingsScreen.open()
+            realAccountShot.start()
+        },
         "settings": (arg) => {
             run.settingsScreen.open()
             run.settingsScreen.listen("search")
@@ -94,6 +99,23 @@ Item {
                 Qt.exit(1)
             }
             backupCheck.start()
+        },
+        // `--screenshot-new-chat`: open the new-chat dialog and filter it to "val"; fail
+        // unless Valentina, who has no chat yet, is the one left.
+        "new-chat": (arg) => {
+            run.grabbed = run.appWindow.contentItem.parent.parent
+            run.appWindow.openNewChat()
+            run.appWindow.hub.filterNewChat("val")
+            newChatCheck.start()
+        },
+        // `--screenshot-backup-make`: make a Signal backup in the demo's folder, and fail
+        // unless it finishes (#284; the demo takes about 5 s).
+        "backup-make": (arg) => {
+            run.grabbed = run.appWindow.contentItem.parent.parent
+            run.appWindow.openBackupMake()
+            run.appWindow.hub.chooseBackupMakeFolder("demo:backup-target")
+            run.appWindow.hub.startBackupMake()
+            backupMakeCheck.start()
         },
         // `--screenshot-find`: find in the open chat, step to the second hit, and fail
         // unless the bar counts it (#42).
@@ -139,7 +161,29 @@ Item {
             run.appWindow.hub.openVideo(parts[0], parts[1] || "")
             videoCheck.start()
         },
+        // `--screenshot-emoji`: pick 🧉 once, open the composer's emoji picker, and fail
+        // unless it opens with 🧉 in its recent tab.
+        "emoji": (arg) => {
+            run.grabbed = run.appWindow.contentItem.parent.parent
+            run.appWindow.hub.emojiUsed("🧉")
+            run.conversation.openEmoji()
+            emojiCheck.start()
+        },
     })
+
+    Timer {
+        id: emojiCheck
+        interval: 400
+        onTriggered: {
+            const tabs = JSON.parse(run.appWindow.hub.emojiSections())
+            if (!run.conversation.emojiOpen || tabs[0].id !== "recent" || tabs[0].emoji[0] !== "🧉") {
+                console.error("the emoji picker did not open with 🧉 in its recent tab")
+                Qt.exit(1)
+                return
+            }
+            run.takeScreenshot()
+        }
+    }
 
     Timer {
         interval: run.delay
@@ -162,6 +206,38 @@ Item {
         onTriggered: {
             run.settingsScreen.scrollToEnd()
             Qt.callLater(run.takeScreenshot)
+        }
+    }
+
+    // `--screenshot-real-account`: fail unless the switch shows (the demo has one).
+    Timer {
+        id: realAccountShot
+        interval: 300
+        onTriggered: {
+            if (!run.settingsScreen.showRealAccount()) {
+                console.error("the real-account switch isn't shown")
+                Qt.exit(1)
+                return
+            }
+            Qt.callLater(run.takeScreenshot)
+        }
+    }
+
+    Timer {
+        id: backupMakeCheck
+        property int tries: 0
+        interval: 100
+        repeat: true
+        onTriggered: {
+            const hub = run.appWindow.hub
+            if (hub.backupMakeState === "done") {
+                stop()
+                Qt.callLater(run.takeScreenshot)
+            } else if (++tries > 120) {
+                stop()
+                console.error("the backup was not made: " + hub.backupMakeState + " " + hub.backupMakeProblem)
+                Qt.exit(1)
+            }
         }
     }
 
@@ -220,6 +296,24 @@ Item {
         }
     }
 
+    Timer {
+        id: newChatCheck
+        property int tries: 0
+        interval: 100
+        repeat: true
+        onTriggered: {
+            const hub = run.appWindow.hub
+            const rows = JSON.parse(hub.newChatContacts)
+            if (hub.newChatState === "ready" && rows.length === 1 && rows[0].name === "Valentina" && !rows[0].hasChat) {
+                stop()
+                Qt.callLater(run.takeScreenshot)
+            } else if (++tries > 50) {
+                stop()
+                console.error("the new-chat dialog did not narrow to Valentina: " + hub.newChatState + " " + hub.newChatContacts)
+                Qt.exit(1)
+            }
+        }
+    }
     Timer {
         id: findCheck
         property int tries: 0

@@ -4,7 +4,7 @@
 //! Followed from faro's `receive` (`crates/faro-presage/src/backend.rs`, rev 80662a2,
 //! its D63 "Reconnects"): presage's stream ends when the connection does, so the loop
 //! opens a new one after 1 s, doubling to 60 s while it keeps failing. An authorisation
-//! failure means this device was unlinked: the loop stops.
+//! failure means this device was unlinked: the loop pushes `unlinked` and stops (#50).
 //!
 //! The loop reports its connection as [`Update::ConnectionState`] (#63): `connecting`
 //! before each attempt, `catching_up` once connected, `connected` when presage says the
@@ -137,19 +137,15 @@ pub(crate) async fn run(
                                 typing_changed(&live, &account, &updates, &typists, typing).await;
                                 continue;
                             }
+                            // A group changed: who may send there, or its timer, may have too.
+                            if let Some(key) = convert::changed_group(&content, me) {
+                                crate::groups::refresh_one(&live, &account, &updates, key);
+                            }
                             let delivered = match convert::text(&content, me) {
                                 // Someone else joining a call that has its row already.
                                 Some(text) if !group_calls.first(&live, &text).await => true,
                                 Some(text) => {
                                     texts += 1;
-                                    // A group changed: who may send there may have too.
-                                    if let (
-                                        lunfa_core::MessageKind::GroupUpdate,
-                                        Chat::Group(key),
-                                    ) = (text.kind, &text.chat)
-                                    {
-                                        crate::groups::refresh_one(&live, &account, &updates, *key);
-                                    }
                                     // A message ends its sender's typing.
                                     if let (Some(chat), Some(person)) =
                                         (text.chat.id(), Chat::Direct(text.author).id())
@@ -191,11 +187,18 @@ pub(crate) async fn run(
                     "Signal refused this device: it was unlinked. Link again to receive."
                 );
                 drained.send_replace(false);
-                report.set(ConnectionState::Offline).await;
+                report.set(ConnectionState::Unlinked).await;
                 return;
             }
             Err(error) => {
-                tracing::warn!(%account, %error, retry_in_s = backoff.as_secs(), "connecting to Signal failed");
+                // presage's websocket error doesn't chain to what it wraps: start there.
+                let cause = match &error {
+                    presage::Error::ServiceError(ServiceError::WsError(ws)) => {
+                        root_cause(ws.as_ref())
+                    }
+                    other => root_cause(other),
+                };
+                tracing::warn!(%account, %error, %cause, retry_in_s = backoff.as_secs(), "connecting to Signal failed");
             }
         }
         drained.send_replace(false);
@@ -317,6 +320,27 @@ fn hand_over(live: &Handle, item: mirror::Side) {
             );
         }
     }
+}
+
+/// Why a connection failed, from the bottom of `error`'s chain: "Connection refused",
+/// a DNS failure, a timeout. presage's own text often stops at "reqwest error". A
+/// cause that names a URL, a password, a login or an authorization header is skipped,
+/// since a URL can carry the login.
+pub(crate) fn root_cause(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut cause = None;
+    let mut next = error.source();
+    while let Some(err) = next {
+        let text = err.to_string();
+        let lower = text.to_ascii_lowercase();
+        let secret = ["://", "password", "login=", "authorization"]
+            .iter()
+            .any(|word| lower.contains(word));
+        if !secret && !text.is_empty() {
+            cause = Some(text);
+        }
+        next = err.source();
+    }
+    cause.unwrap_or_else(|| "not given".to_owned())
 }
 
 pub(crate) fn next_backoff(current: Duration) -> Duration {
@@ -586,6 +610,30 @@ async fn push_text(
 
 #[cfg(test)]
 mod tests {
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct Wrapped(
+        String,
+        #[source] Option<Box<dyn std::error::Error + 'static>>,
+    );
+
+    #[test]
+    fn the_root_cause_is_named_and_urls_are_left_out() {
+        let refused =
+            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "Connection refused");
+        let url = Wrapped(
+            "error sending request for url (https://example.invalid/?login=x)".into(),
+            Some(Box::new(refused)),
+        );
+        let top = Wrapped("Websocket error: reqwest error".into(), Some(Box::new(url)));
+        assert_eq!(super::root_cause(&top), "Connection refused");
+        let header = Wrapped("bad header Authorization: Basic eA==".into(), None);
+        let hidden = Wrapped("reqwest error".into(), Some(Box::new(header)));
+        assert_eq!(super::root_cause(&hidden), "not given");
+        let bare = Wrapped("Websocket error: reqwest error".into(), None);
+        assert_eq!(super::root_cause(&bare), "not given");
+    }
+
     use super::*;
 
     use presage::proto::{DataMessage, GroupContextV2, SyncMessage, sync_message};

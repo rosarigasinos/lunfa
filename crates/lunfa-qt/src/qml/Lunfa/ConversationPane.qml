@@ -120,6 +120,8 @@ Rectangle {
     // chat as they were when the person chose, whatever shows by then.
     property string account: ""
     signal acceptRequested(string account, string chat)
+    // The phone unlinked this account: link it again (#50).
+    signal relinkRequested()
     signal blockRequested(string account, string chat)
     signal unblockRequested(string account, string chat)
     signal deleteChatRequested(string account, string chat)
@@ -138,6 +140,25 @@ Rectangle {
     property var pickMention: function (recipient) { return "" }
     // Esc: closes the mention list if it shows. Returns whether it did.
     function closeMentions() { return composer.closeMentions() }
+    // The composer's emoji picker (hub/emoji.rs).
+    property var emojiSections: function () { return "[]" }
+    property var emojiMatches: function (query) { return "[]" }
+    signal emojiUsed(string emoji)
+    function closeEmoji() {
+        if (reactPicker.opened) {
+            reactPicker.close()
+            return true
+        }
+        return composer.closeEmoji()
+    }
+    // React to message `key` with any emoji: the picker, in the middle of the pane.
+    function openReactPicker(key) {
+        reactPicker.key = key
+        reactPicker.open()
+    }
+    readonly property bool reactPickerOpen: reactPicker.opened
+    function openEmoji() { if (!composer.emojiOpen) composer.toggleEmoji() }
+    readonly property bool emojiOpen: composer.emojiOpen
     signal editCancelled()
     // Esc: stops editing if it is. Returns whether it was.
     function cancelEdit() {
@@ -480,7 +501,8 @@ Rectangle {
                 Accessible.name: text
             }
             ToolButton {
-                text: "▲"
+                text: Theme.icon.chevronUp
+                font.family: Theme.iconFont
                 enabled: pane.findOlder
                 Accessible.name: qsTr("Older result")
                 ToolTip.visible: hovered
@@ -489,7 +511,8 @@ Rectangle {
                 onClicked: pane.findStepped(true)
             }
             ToolButton {
-                text: "▼"
+                text: Theme.icon.chevronDown
+                font.family: Theme.iconFont
                 enabled: pane.findNewer
                 Accessible.name: qsTr("Newer result")
                 ToolTip.visible: hovered
@@ -498,7 +521,8 @@ Rectangle {
                 onClicked: pane.findStepped(false)
             }
             ToolButton {
-                text: "✕"
+                text: Theme.icon.close
+                font.family: Theme.iconFont
                 Accessible.name: qsTr("Close find")
                 onClicked: pane.closeFind()
             }
@@ -536,12 +560,12 @@ Rectangle {
             Accessible.name: qsTr("%n scheduled message(s)", "", pane.scheduled.length)
             Accessible.onPressAction: scheduledPanel.open()
 
-            Text {
+            IconText {
                 id: chipLabel
                 anchors.centerIn: parent
-                text: "🕓 " + pane.scheduled.length
+                icon: Theme.icon.clock
+                text: String(pane.scheduled.length)
                 color: pane.scheduledAttention > 0 ? Theme.danger : Theme.text
-                font.pixelSize: Theme.fontSmall
             }
             MouseArea {
                 anchors.fill: parent
@@ -595,7 +619,8 @@ Rectangle {
             id: findButton
             anchors { right: receiptsButton.left; rightMargin: 2; verticalCenter: parent.verticalCenter }
             flat: true
-            text: "🔍"
+            text: Theme.icon.search
+            font.family: Theme.iconFont
             font.pixelSize: Theme.fontTitle
             palette.buttonText: findBar.visible ? Theme.accent : Theme.secondary
             Accessible.name: qsTr("Find in this chat")
@@ -612,7 +637,8 @@ Rectangle {
             visible: pane.receipts !== "" && pane.gate !== "imported"
             width: visible ? implicitContentWidth + 20 : 0
             flat: true
-            text: "✓✓"
+            text: Theme.icon.checkCheck
+            font.family: Theme.iconFont
             font.pixelSize: Theme.fontBody
             palette.buttonText: pane.receipts === "on" ? Theme.accent : Theme.secondary
             font.weight: pane.receipts === "on" ? Font.DemiBold : Font.Normal
@@ -641,10 +667,14 @@ Rectangle {
             visible: pane.kind !== "group" && pane.gate !== "imported"
             width: visible ? implicitWidth : 0
             flat: true
-            text: pane.timer > 0 ? "⏱ " + pane.timerText : "⏱"
-            // Off: a plain glyph, big enough to find.
-            font.pixelSize: pane.timer > 0 ? Theme.fontBody : Theme.fontTitle
-            palette.buttonText: pane.timer > 0 ? Theme.accent : Theme.secondary
+            // Off: the icon alone, big enough to find.
+            contentItem: IconText {
+                icon: Theme.icon.timer
+                text: pane.timer > 0 ? pane.timerText : ""
+                pixelSize: Theme.fontBody
+                iconPixelSize: pane.timer > 0 ? Theme.fontBody : Theme.fontTitle
+                color: pane.timer > 0 ? Theme.accent : Theme.secondary
+            }
             Accessible.name: pane.timer > 0
                 ? qsTr("Disappearing messages: %1").arg(pane.timerText)
                 : qsTr("Disappearing messages: off")
@@ -878,7 +908,8 @@ Rectangle {
 
         Text {
             anchors.centerIn: parent
-            text: "⌄"
+            text: Theme.icon.chevronDown
+            font.family: Theme.iconFont
             color: Theme.secondary
             font.pixelSize: 22
             anchors.verticalCenterOffset: -4
@@ -964,7 +995,8 @@ Rectangle {
 
                 Text {
                     anchors.centerIn: parent
-                    text: errorBar.notice ? "✓" : "!"
+                    text: errorBar.notice ? Theme.icon.check : Theme.icon.alert
+                    font.family: Theme.iconFont
                     color: Theme.dark ? Theme.backdrop : "white"
                     font.pixelSize: Theme.fontSmall
                     font.weight: Font.Bold
@@ -985,7 +1017,8 @@ Rectangle {
 
             Text {
                 id: closeText
-                text: "✕"
+                text: Theme.icon.close
+                font.family: Theme.iconFont
                 color: Theme.secondary
                 font.pixelSize: Theme.fontBody
             }
@@ -1015,6 +1048,7 @@ Rectangle {
         onBlockRequested: chatActionDialog.ask("block")
         onUnblockRequested: chatActionDialog.ask("unblock")
         onDeleteRequested: chatActionDialog.ask("delete")
+        onRelinkRequested: pane.relinkRequested()
     }
 
     // Block, Unblock and Delete ask first: each reaches our other devices, and Delete
@@ -1081,6 +1115,8 @@ Rectangle {
     Composer {
         id: composer
         visible: pane.open && pane.gate === ""
+        // A hidden field must not keep the focus or take Enter (a gate's bar stands in).
+        enabled: visible
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
         height: visible ? implicitHeight : 0
         onDraftEdited: (text, cursor) => pane.draftEdited(text, cursor)
@@ -1103,6 +1139,9 @@ Rectangle {
         mentionsAllowed: pane.kind === "group"
         mentionMatches: pane.mentionMatches
         pickMention: pane.pickMention
+        emojiSections: pane.emojiSections
+        emojiMatches: pane.emojiMatches
+        onEmojiUsed: (emoji) => pane.emojiUsed(emoji)
         onEditCancelled: pane.editCancelled()
         replyingName: pane.replyingName
         replyingText: pane.replyingText
@@ -1155,9 +1194,26 @@ Rectangle {
         }
     }
 
+    // Reacting with an emoji that isn't among the menu's six: one pick, then it closes.
+    EmojiPicker {
+        id: reactPicker
+        property string key: ""
+        x: Math.round((pane.width - width) / 2)
+        y: Math.round((pane.height - height) / 2)
+        loadSections: pane.emojiSections
+        findEmoji: pane.emojiMatches
+        onPicked: (emoji) => {
+            pane.react(reactPicker.key, emoji)
+            pane.emojiUsed(emoji)
+            reactPicker.close()
+        }
+        onClosed: composer.focusField()
+    }
+
     MessageMenu {
         id: messageMenu
         onReactRequested: (key, emoji) => pane.react(key, emoji)
+        onMoreReactionsRequested: (key) => pane.openReactPicker(key)
         onReplyRequested: (key) => pane.reply(key)
         onCopyRequested: (key) => {
             const text = pane.messageText(key)

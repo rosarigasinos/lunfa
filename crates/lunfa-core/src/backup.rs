@@ -178,7 +178,13 @@ pub enum BackupCreation {
         /// Messages left out: disappearing ones, view-once media, and kinds a backup
         /// from Lunfa doesn't hold yet (stickers, calls, group changes).
         skipped: u64,
-        /// Photos and files left out (the messages stay, with their text).
+        /// Photos and files it holds a copy of, in the shared `files` folder.
+        #[serde(default)]
+        files: u64,
+        /// Photos and files it has no copy of, because Lunfa couldn't read them (gone
+        /// from Signal's servers, or over [`crate::VIDEO_MAX_BYTES`]). Their messages
+        /// stay, and a phone shows them as files it can't get, or downloads them if
+        /// Signal still has them.
         files_left_out: u64,
     },
     /// Nothing was kept: a half-written backup is removed.
