@@ -470,3 +470,63 @@ async fn a_copied_folder_gets_its_own_entries_and_says_when_the_original_moved_o
     let err = open(&store, &late, id, None).await.unwrap_err();
     assert!(matches!(err, OpenError::CopyKeyGone), "{err:?}");
 }
+
+/// A folder that was moved leaves its key under its old scope. The lock removes that
+/// entry on consent once the old folder is gone; for a copy whose original is still
+/// there it never does, and says the original holds the key.
+#[tokio::test]
+async fn a_moved_folders_old_entry_goes_only_once_the_old_folder_is_gone() {
+    let parent = tempfile::tempdir().unwrap();
+    let before = parent.path().join("before");
+    let store = MemorySecretStore::new();
+    two_accounts(&store, &before).await;
+    let id = ids()[0].clone();
+    let old_entry = key_name(&before, &id);
+
+    // A copy first, while the original is still there.
+    let copy = parent.path().join("copy");
+    copy_dir(&before, &copy);
+    two_accounts(&store, &copy).await;
+    let lock = accounts(&store, &copy);
+    assert!(matches!(
+        lock.enable(&pass("correct horse"), false).await,
+        Err(LockError::OldKeyCopies(_))
+    ));
+    assert!(matches!(
+        lock.enable(&pass("correct horse"), true).await,
+        Err(LockError::OriginalHoldsKey(_))
+    ));
+    assert!(
+        store.get(&old_entry).await.unwrap().is_some(),
+        "the original's key stays"
+    );
+
+    // Now the original moves away for good.
+    let after = parent.path().join("after");
+    std::fs::rename(&before, &after).unwrap();
+    two_accounts(&store, &after).await;
+    let lock = accounts(&store, &after);
+    assert!(matches!(
+        lock.enable(&pass("correct horse"), false).await,
+        Err(LockError::OldKeyCopies(_))
+    ));
+    lock.enable(&pass("correct horse"), true).await.unwrap();
+    assert!(store.get(&old_entry).await.unwrap().is_none());
+}
+
+/// A scope file written before it kept the folder's path keeps its id and gains the
+/// path, so a later copy is told apart.
+#[tokio::test]
+async fn an_old_scope_file_gains_its_path() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(crate::secrets::KEYRING_SCOPE_FILE);
+    std::fs::write(&file, "0123456789abcdef0123456789abcdef\n").unwrap();
+    let scope = crate::secrets::KeyringScope::open(root.path()).unwrap();
+    assert_eq!(
+        scope,
+        crate::secrets::KeyringScope::for_tests("0123456789abcdef0123456789abcdef")
+    );
+    let text = std::fs::read_to_string(&file).unwrap();
+    let here = std::fs::canonicalize(root.path()).unwrap();
+    assert_eq!(text.lines().nth(1), here.to_str());
+}

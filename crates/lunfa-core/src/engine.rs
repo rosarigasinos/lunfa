@@ -3239,7 +3239,10 @@ impl<S: SecretStore> Startup<S> {
                 };
                 if matches!(
                     enabled,
-                    Ok(()) | Err(LockError::LeftInKeyring(..) | LockError::OldKeyCopies(..))
+                    Ok(())
+                        | Err(LockError::LeftInKeyring(..)
+                            | LockError::OldKeyCopies(..)
+                            | LockError::OriginalHoldsKey(..))
                 ) {
                     self.passphrase = Some(passphrase);
                 }
@@ -3288,6 +3291,7 @@ impl<S: SecretStore> Startup<S> {
                     }
                     LockError::Keyring(_) | LockError::LeftInKeyring(..) => ErrorCode::Keyring,
                     LockError::OldKeyCopies(_) => ErrorCode::OldKeyCopies,
+                    LockError::OriginalHoldsKey(_) => ErrorCode::Keyring,
                     LockError::Passphrase(_) | LockError::Partly(_) | LockError::Storage(_) => {
                         ErrorCode::Backend
                     }
