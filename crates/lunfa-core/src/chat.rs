@@ -523,6 +523,29 @@ pub struct Mention {
     pub recipient: Option<ChatId>,
 }
 
+/// A chat a forward went to ([`crate::Event::Forwarded`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardSent {
+    /// The chat.
+    pub chat: ChatId,
+    /// The new message there.
+    pub message: MessageId,
+    /// The comment sent after it, if one was asked and it went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<MessageId>,
+}
+
+/// A chat a forward didn't go to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardFailed {
+    /// The chat.
+    pub chat: ChatId,
+    /// Why, for code to match on.
+    pub code: crate::api::ErrorCode,
+    /// Why, for people.
+    pub message: String,
+}
+
 /// Someone we can start a one-to-one chat with, as `list_contacts` gives them: the
 /// contacts the phone synced, by name. Never a phone number.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

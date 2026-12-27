@@ -23,6 +23,7 @@ depends=(
   'qt6-multimedia-ffmpeg'  # its FFmpeg backend: the one Lunfa is built and tested with
   'qt6-svg'                # the tray icons and the app icon are SVG
   'qt6-wayland'            # Sway and other Wayland desktops
+  'noto-fonts-emoji'       # colour emoji in messages, reactions and the emoji picker
   'alsa-lib'               # voice notes (rodio)
   'openssl'                # SQLCipher's crypto on Linux
   'dbus'                   # the Secret Service keyring and desktop notifications

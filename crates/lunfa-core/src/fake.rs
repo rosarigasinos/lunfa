@@ -1225,10 +1225,11 @@ impl FakeBackend {
                 height: picture_size(&file.data).map(|(_, h)| h),
                 blurhash: None,
                 // As Signal: never for pictures, videos or voice notes.
-                file_name: (!file.content_type.starts_with("image/")
+                file_name: (!file.voice_note
+                    && !file.content_type.starts_with("image/")
                     && !file.content_type.starts_with("video/"))
                 .then_some(file.file_name),
-                voice_note: false,
+                voice_note: file.voice_note,
                 state: AttachmentState::Ready,
                 content_type: file.content_type.clone(),
             };
@@ -1571,6 +1572,36 @@ impl Backend for FakeBackend {
     async fn connection_state(&self, account: &AccountId) -> Result<ConnectionState, BackendError> {
         self.check_account(account)?;
         Ok(self.connection_of(account))
+    }
+
+    async fn reconnect(&self, account: Option<&AccountId>) -> Result<(), BackendError> {
+        if let Some(account) = account {
+            self.check_account(account)?;
+        }
+        let offline: Vec<AccountId> = self
+            .connection
+            .borrow()
+            .iter()
+            .filter(|(id, state)| {
+                account.is_none_or(|a| a == *id)
+                    && matches!(
+                        state,
+                        ConnectionState::Offline | ConnectionState::Connecting
+                    )
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        // The demo's connection comes back at once.
+        for account in offline {
+            self.schedule(
+                Duration::ZERO,
+                Pending::Connection {
+                    account,
+                    state: ConnectionState::Connected,
+                },
+            );
+        }
+        Ok(())
     }
 
     fn production_link(&self) -> Option<bool> {
@@ -3754,6 +3785,7 @@ mod tests {
             file_name: format!("notes-{n}.txt"),
             content_type: "text/plain".to_owned(),
             data: vec![b'a'; 1_000 * n],
+            voice_note: false,
         };
         let sent = rt
             .block_on(fake.send_files(&account(), &sofia, "", vec![file(1), file(2)], None))

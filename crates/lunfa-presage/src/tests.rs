@@ -457,6 +457,7 @@ fn replies_reactions_deletes_and_edits_without_a_linked_account_are_not_found() 
                 file_name: "a.png".into(),
                 content_type: "image/png".into(),
                 data: b"png".to_vec(),
+                voice_note: false,
             }],
             None,
             false,
@@ -653,6 +654,45 @@ fn a_stale_linking_marker_never_hides_an_account() {
         assert!(!marker.exists(), "the stale marker is cleared");
         assert_eq!(b.free_slot().await.unwrap(), slot(2).unwrap());
     });
+}
+
+#[test]
+fn diagnose_names_an_unfinished_link_without_checking_its_store() {
+    use lunfa_core::Backend as _;
+    let (_root, b) = backend(Server::Staging);
+    let (done, half) = (slot(1).unwrap(), slot(2).unwrap());
+    block_on(async {
+        let store = fake_link(&b, &done).await;
+        presage::store::Store::close(&store).await.unwrap();
+    });
+    // A link stopped after its store was made: marker and store, no account.
+    let path = b.store_path(&half);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"half made").unwrap();
+    std::fs::write(path.with_file_name("linking"), b"").unwrap();
+    assert_eq!(b.unfinished_links(), vec![half.clone()]);
+    // A slot with an app database but no store had an account (the keyring may have
+    // been switched under it): not an unfinished link, so its key is still checked.
+    let kept = slot(3).unwrap();
+    let dir = lunfa_core::storage::account_dir(&b.server_dir, &kept);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(lunfa_core::db::APP_DB_FILE), b"data").unwrap();
+    assert_eq!(b.unfinished_links(), vec![half.clone()]);
+    let lines: Vec<String> = b.diagnose().iter().map(ToString::to_string).collect();
+    assert!(
+        lines.iter().any(|l| l.contains("account acc-1 store")),
+        "{lines:#?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("account acc-2 store")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("account acc-2") && l.contains("never finished")),
+        "{lines:#?}"
+    );
 }
 
 #[test]
@@ -897,7 +937,7 @@ fn a_changed_safety_number_holds_sends_and_both_sides_see_the_same_number() {
     use lunfa_core::db::{APP_DB_FILE, DbKey};
     use lunfa_core::safety::Verified;
     use presage::libsignal_service::protocol::{
-        Aci, DeviceId, IdentityKeyPair, IdentityKeyStore as _, ProtocolAddress,
+        Aci, DeviceId, Direction, IdentityKeyPair, IdentityKeyStore as _, ProtocolAddress,
     };
     use presage::store::Store as _;
 
@@ -965,7 +1005,13 @@ fn a_changed_safety_number_holds_sends_and_both_sides_see_the_same_number() {
         trust.check([bea]).await.unwrap();
         assert_eq!(notice(&mut rx), 0);
 
-        // Bea reinstalls: presage saves her new key as it decrypts her next message.
+        // Bea reinstalls: presage takes her new key as it decrypts her next message.
+        assert!(
+            protocol
+                .is_trusted_identity(&address, keys[1].identity_key(), Direction::Receiving)
+                .await
+                .unwrap()
+        );
         protocol
             .save_identity(&address, keys[1].identity_key())
             .await
@@ -985,13 +1031,20 @@ fn a_changed_safety_number_holds_sends_and_both_sides_see_the_same_number() {
         assert!(db.accept_identity(&chat).await.unwrap().is_some());
         trust.check([bea]).await.unwrap();
 
-        // Her key changes during a send (libsignal-service fetched it on a 409/410 and
-        // encrypted at once): the check before passed, the one after adds the notice,
-        // and the next send is held. This is the gap a fork patch would close.
-        protocol
-            .save_identity(&address, keys[2].identity_key())
-            .await
-            .unwrap();
+        // Her key changes during a send (libsignal-service fetched it on a 409/410): the
+        // store refuses it for sending, so nothing is encrypted to it, and keeps it.
+        // The check after the send adds the notice, and the next send is held.
+        assert!(
+            !protocol
+                .is_trusted_identity(&address, keys[2].identity_key(), Direction::Sending)
+                .await
+                .unwrap(),
+            "the send stops before it is encrypted"
+        );
+        assert_eq!(
+            protocol.get_identity(&address).await.unwrap().as_ref(),
+            Some(keys[2].identity_key())
+        );
         trust.recheck([bea]).await;
         assert_eq!(notice(&mut rx), 1);
         assert!(trust.check([bea]).await.is_err());

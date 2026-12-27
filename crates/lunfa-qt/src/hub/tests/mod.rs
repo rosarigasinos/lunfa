@@ -364,6 +364,7 @@ mod messages;
 mod new_chat;
 mod notifications;
 mod receipts;
+mod recording;
 mod requests;
 mod safety;
 mod schedule;

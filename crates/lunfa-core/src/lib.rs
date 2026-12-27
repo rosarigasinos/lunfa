@@ -16,6 +16,7 @@ pub mod diagnose;
 pub mod engine;
 pub mod error;
 pub mod fake;
+mod forward;
 pub mod guard;
 pub mod ids;
 pub mod logging;
@@ -30,6 +31,7 @@ pub mod session;
 pub mod startup;
 pub mod storage;
 pub mod telegram;
+pub mod voice;
 
 // The crate root re-exports each module's public items whole, so a PR that adds a type
 // to a module doesn't also edit this list (it was a merge-conflict hotspot). `storage`

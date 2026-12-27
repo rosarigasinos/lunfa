@@ -87,6 +87,18 @@ impl UiHub {
             Event::VideoClosed { request_id } => {
                 self.pending.remove(&request_id);
             }
+            // Recording a voice note (hub/recording.rs).
+            Event::VoiceNotePath { request_id, path } => {
+                if matches!(
+                    self.pending.remove(&request_id),
+                    Some(Pending::VoiceNotePath)
+                ) {
+                    self.voice_note_path(request_id, path);
+                }
+            }
+            Event::VoiceNoteDiscarded { request_id } => {
+                self.pending.remove(&request_id);
+            }
             Event::AttachmentData {
                 request_id,
                 account,
@@ -265,6 +277,8 @@ impl UiHub {
                 }
             }
             Event::ChatAccepted { request_id, .. }
+            // The window has no forward dialog yet.
+            | Event::Forwarded { request_id, .. }
             | Event::ChatUnblocked { request_id, .. }
             | Event::ChatDeleted { request_id, .. } => {
                 self.pending.remove(&request_id);
@@ -335,6 +349,10 @@ impl UiHub {
                 size_bytes,
             } => self.video_progressed(&url, have_bytes, size_bytes),
             Event::TypingSent { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
+            // The window doesn't ask to reconnect yet; the states follow as pushes.
+            Event::ReconnectStarted { request_id } => {
                 self.pending.remove(&request_id);
             }
             // The new-chat dialog (hub/new_chat.rs).
@@ -656,7 +674,9 @@ impl UiHub {
                     let ops = self.timeline.replace(&*self.clock, &local, message);
                     self.sink.messages(ops);
                 }
-                Some(Pending::SendFiles) if self.account.as_ref() == Some(&account) => {
+                Some(Pending::SendFiles | Pending::SendVoice { .. })
+                    if self.account.as_ref() == Some(&account) =>
+                {
                     let ops = self.timeline.add_newest(&*self.clock, message);
                     self.sink.messages(ops);
                 }
@@ -845,6 +865,42 @@ impl UiHub {
                         format!("Couldn't edit the message: {message}")
                     }
                     Some(Pending::SendFiles) => send_failure_text(code, message),
+                    Some(Pending::SendVoice {
+                        account,
+                        chat,
+                        path,
+                        duration_ms,
+                    }) => {
+                        let kept = recording::Kept {
+                            account,
+                            chat,
+                            path,
+                            duration_ms,
+                        };
+                        self.voice_send_failed(code, kept);
+                        let again = if self.voice_kept_ms > 0 {
+                            " Send it again when you're ready."
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "The voice message wasn't sent. {}{again}",
+                            send_failure_text(code, message)
+                        )
+                    }
+                    Some(Pending::VoiceNotePath) => {
+                        if let Some(id) = request_id {
+                            self.voice_note_path_failed(id);
+                        }
+                        if code == ErrorCode::NotAllowed {
+                            return;
+                        }
+                        format!("Couldn't start recording: {message}")
+                    }
+                    Some(Pending::DiscardVoiceNote) => {
+                        tracing::warn!(?code, "a recording couldn't be thrown away");
+                        return;
+                    }
                     Some(Pending::React) => format!("Couldn't react: {message}"),
                     Some(Pending::SafetyNumber) => {
                         self.safety_number_failed(code, &message);

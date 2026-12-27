@@ -1,17 +1,15 @@
 //! Safety numbers on presage: Lunfa's own check on top of presage's identity store.
 //!
-//! presage trusts every new identity key (`OnNewIdentity::Trust`) and saves it as it
-//! decrypts or sends. Lunfa keeps its own record of each contact's key in the app
-//! database ([`lunfa_core::safety`], Signal Desktop's rules) and compares the two:
-//! after each message received, before each send and after it. A change puts a notice
-//! in the person's chat and in the groups we share with them; a send to someone
-//! verified whose key changed, or to anyone within seconds of a change, is refused
-//! before it leaves.
-//!
-//! The gap (no fork patch yet): a key that changes *during* a send (the server answers
-//! 409/410 and libsignal-service fetches the new key and encrypts at once) is seen only
-//! after the message went. The check after the send then adds the notice, and the next
-//! send is held.
+//! presage keeps the identity key it last saw for each contact. Lunfa opens its store
+//! with `OnNewIdentity::TrustReceivingOnly` (presage fork patch 5, `docs/forks.md`):
+//! a changed key is accepted when a message arrives, but a send that meets one (the
+//! server answers 409/410 and libsignal-service fetches the new key) saves it and
+//! stops before anything is encrypted. Lunfa keeps its own record of each contact's
+//! key in the app database ([`lunfa_core::safety`], Signal Desktop's rules) and
+//! compares the two: after each message received, before each send and after it. A
+//! change puts a notice in the person's chat and in the groups we share with them; a
+//! send to someone verified whose key changed, or to anyone within seconds of a
+//! change, is refused before it leaves, naming them.
 //!
 //! Nothing here logs a key, a service id or a phone number.
 
@@ -190,7 +188,7 @@ impl Trust<'_> {
     }
 
     /// After a send to `people`: keys presage learned on the way are recorded, and a
-    /// change seen only now gets its notice (the gap in this module's docs).
+    /// change seen only now (one that stopped the send) gets its notice.
     pub(crate) async fn recheck(&self, people: impl IntoIterator<Item = Aci>) {
         let Ok(now) = crate::now_ms() else { return };
         for person in people {

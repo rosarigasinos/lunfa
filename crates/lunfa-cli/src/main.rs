@@ -123,6 +123,10 @@ enum Cmd {
         /// empty text ("").
         #[arg(long, requires = "files")]
         view_once: bool,
+        /// Send the one .m4a (AAC) or .ogg (Opus) file as a voice note: phones show a
+        /// player, not a file. Give an empty text (""). The file is not deleted.
+        #[arg(long, requires = "files", conflicts_with = "view_once")]
+        voice: bool,
         /// The text.
         text: String,
     },
@@ -230,6 +234,7 @@ fn main() -> Result<()> {
             reply_to,
             files,
             view_once,
+            voice,
             text,
         } => send(
             &cli.opts,
@@ -240,6 +245,7 @@ fn main() -> Result<()> {
             Files {
                 paths: &files,
                 view_once,
+                voice,
             },
             text,
         ),
@@ -345,14 +351,26 @@ fn diagnose(opts: &Opts, out: &mut impl Write) -> Result<()> {
             .build()
             .context("could not start a runtime for the checks")?;
         let store = lunfa_core::secrets::OsSecretStore::new();
-        checks.extend(runtime.block_on(keyring_checks(&store, opts.servers, dir)));
+        let mut keys = runtime.block_on(keyring_checks(&store, opts.servers, dir));
         // A keyring call stuck on the blocking pool must not keep us from exiting.
         runtime.shutdown_timeout(lunfa_core::engine::RUNTIME_SHUTDOWN_LIMIT);
         // The backend's own: for presage, whether each account's store is encrypted.
+        let mut own = Vec::new();
         if opts.backend == BackendChoice::Presage {
             use lunfa_core::Backend as _;
-            checks.extend(PresageBackend::new(opts.servers, dir.clone()).diagnose());
+            let backend = PresageBackend::new(opts.servers, dir.clone());
+            // A link that never finished isn't an account: its key and database lines
+            // would only confuse. The backend says what it is.
+            let unfinished: Vec<String> = backend
+                .unfinished_links()
+                .iter()
+                .map(|account| format!("account {account}"))
+                .collect();
+            keys.retain(|check| !unfinished.contains(&check.name));
+            own = backend.diagnose();
         }
+        checks.extend(keys);
+        checks.extend(own);
     }
     for check in &checks {
         writeln!(out, "{check}")?;
@@ -433,6 +451,9 @@ fn link(
         history,
         account,
     };
+    // Killed mid-link, the core couldn't remove what the unfinished link made (its
+    // account folder and app database); a cancel does.
+    let watch = cancel_on_ctrl_c(client.sender.clone(), RequestId(1))?;
     let mut codes = 0_u32;
     let answer = client.request(command, |event| {
         if let Event::LinkUrl {
@@ -462,7 +483,10 @@ fn link(
             out.flush()?;
         }
         Ok(())
-    })?;
+    });
+    // The link is over: the core may stop once this lets go of its sender.
+    drop(watch);
+    let answer = answer?;
     let linked = match answer {
         Event::Linked { account, .. } => {
             writeln!(out, "linked: {}", account.id)?;
@@ -680,6 +704,7 @@ fn receive(opts: &Opts, out: &mut impl Write, seconds: Option<u64>) -> Result<()
 struct Files<'a> {
     paths: &'a [std::path::PathBuf],
     view_once: bool,
+    voice: bool,
 }
 
 fn send(
@@ -694,6 +719,7 @@ fn send(
     let Files {
         paths: files,
         view_once,
+        voice,
     } = attach;
     let mut client = Client::start(opts)?;
     client.drain_startup(|_| Ok(()))?;
@@ -728,6 +754,8 @@ fn send(
             text,
             quote,
             view_once,
+            voice,
+            duration_ms: None,
         }
     };
     let answer = client.request(command, |_| Ok(()))?;
@@ -761,6 +789,94 @@ fn send(
     // Its time only: the message id holds the recipient's service id.
     writeln!(out, "sent: {}", sent.sent_at_ms)?;
     Ok(())
+}
+
+/// On Ctrl-C, asks the core to cancel the link `link` (it answers `cancelled` and
+/// removes what the link made); a second Ctrl-C quits at once. Once the returned guard
+/// is dropped (the link is over) it lets go of `sender`, since the core stops only once
+/// every sender is gone, and a Ctrl-C quits at once: tokio's handler stays for the rest
+/// of the process, so the default one never comes back.
+fn cancel_on_ctrl_c(sender: CommandSender, link: RequestId) -> Result<CtrlCWatch> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("can't watch for Ctrl-C")?;
+    let (over_tx, mut over_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("ctrl-c".to_owned())
+        .spawn(move || {
+            rt.block_on(async move {
+                let first = tokio::signal::ctrl_c();
+                tokio::pin!(first);
+                // Polled once so the handler is in place before the link starts.
+                let early = poll_once(first.as_mut()).await;
+                let _ready = ready_tx.send(());
+                let caught = match early {
+                    Some(result) => Some(result),
+                    None => tokio::select! {
+                        result = &mut first => Some(result),
+                        _ = &mut over_rx => None,
+                    },
+                };
+                let mut sender = Some(sender);
+                if let Some(caught) = caught {
+                    if caught.is_err() {
+                        return;
+                    }
+                    // Nowhere to report a failed write: the cancel goes on anyway.
+                    let _unreported = writeln!(
+                        io::stderr(),
+                        "\nCancelling the link… (Ctrl-C again quits at once)"
+                    );
+                    let cancel = Command::CancelLink {
+                        request_id: RequestId(link.0.saturating_add(1)),
+                        link,
+                    };
+                    if sender.take().is_none_or(|s| s.try_submit(cancel).is_err()) {
+                        std::process::exit(130);
+                    }
+                }
+                drop(sender);
+                // From here, any Ctrl-C quits: during the cancel, the history wait, or
+                // whatever the command does after the link.
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    std::process::exit(130);
+                }
+            });
+        })
+        .context("can't watch for Ctrl-C")?;
+    ready_rx
+        .recv()
+        .map_err(|_| anyhow!("can't watch for Ctrl-C"))?;
+    Ok(CtrlCWatch {
+        over: Some(over_tx),
+    })
+}
+
+/// Tells [`cancel_on_ctrl_c`]'s watch that the link is over when dropped.
+struct CtrlCWatch {
+    over: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for CtrlCWatch {
+    fn drop(&mut self) {
+        if let Some(over) = self.over.take() {
+            let _gone = over.send(());
+        }
+    }
+}
+
+/// Polls `future` once: its output if it was ready, `None` if not.
+async fn poll_once<F: std::future::Future + Unpin>(future: F) -> Option<F::Output> {
+    let mut future = future;
+    std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(match std::pin::Pin::new(&mut future).poll(cx) {
+            std::task::Poll::Ready(output) => Some(output),
+            std::task::Poll::Pending => None,
+        })
+    })
+    .await
 }
 
 /// `video`: opens the video, prints `url<TAB>type<TAB>bytes`, serves it until Ctrl-C or

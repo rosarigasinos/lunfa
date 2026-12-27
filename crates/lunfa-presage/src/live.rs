@@ -51,6 +51,8 @@ pub(crate) struct Handle {
     /// Where updates for the core go, for what a command finds on its way (a safety
     /// number change, [`crate::identity`]).
     pub(crate) updates: mpsc::Sender<lunfa_core::Update>,
+    /// Rung to reconnect now ([`crate::wake`]).
+    pub(crate) bell: crate::wake::Bell,
 }
 
 impl std::fmt::Debug for Handle {
@@ -147,6 +149,7 @@ impl PresageBackend {
             settings_known,
             sfu: crate::calls::sfu_url(self.server),
             updates: self.updates_tx.clone(),
+            bell: crate::wake::Bell::default(),
         };
         let task = tokio::task::spawn_local(receive::run(
             handle.clone(),

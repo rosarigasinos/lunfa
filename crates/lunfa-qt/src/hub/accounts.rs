@@ -77,6 +77,7 @@ impl UiHub {
         search::drop_search_sender(self);
         self.stop_voice();
         safety::drop_all(self);
+        recording::cancel(self);
         // An unlinked account stays so (#50); the others say again when they connect.
         self.account_connection = account
             .as_ref()

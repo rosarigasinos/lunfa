@@ -38,4 +38,5 @@ TelegramImportDialog 1.0 TelegramImportDialog.qml
 singleton Theme 1.0 Theme.qml
 UploadRing 1.0 UploadRing.qml
 VideoViewer 1.0 VideoViewer.qml
+VoiceRecorder 1.0 VoiceRecorder.qml
 WelcomeScreen 1.0 WelcomeScreen.qml

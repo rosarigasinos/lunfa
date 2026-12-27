@@ -175,6 +175,18 @@ pub enum Command {
         /// Which account.
         account: AccountId,
     },
+    /// Reconnect to Signal now instead of waiting out the backoff, for example after the
+    /// network changed. Every account (or only `account`) that is offline tries at once;
+    /// one connected for more than a few seconds drops its socket and connects again.
+    /// Waking from sleep needs no command: the core notices on its own. The answer is
+    /// [`Event::ReconnectStarted`]; the states follow as [`Event::ConnectionState`].
+    Reconnect {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Only this account; `None` for all of them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<AccountId>,
+    },
     /// List the Signal accounts Lunfa has linked.
     ListAccounts {
         /// Echoed back in the answer.
@@ -345,6 +357,69 @@ pub enum Command {
         /// otherwise). The sent message reads back `view_once` and `viewed`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         view_once: bool,
+        /// A voice note: exactly one `.m4a` (AAC) or `.ogg` (Opus) file whose bytes
+        /// match its name, and no caption or view-once (`invalid_command` otherwise). It
+        /// goes as `audio/aac` or `audio/ogg` with Signal's voice-message flag, so phones
+        /// show a voice note, not a file. A file from [`Command::VoiceNotePath`] is deleted
+        /// once the answer is [`Event::MessageSent`] (the upload has its bytes); after an
+        /// error it stays, to try again or [`Command::DiscardVoiceNote`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        voice: bool,
+        /// How long the voice note lasts, as the recorder measured it: 1 ms to
+        /// [`VOICE_NOTE_MAX_MS`](crate::voice::VOICE_NOTE_MAX_MS) (`invalid_command`
+        /// otherwise), and only with `voice`. Checked, not sent: Signal's attachments carry
+        /// no duration, and players read it from the file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
+    /// A fresh, empty file for the recorder to write a voice note into, then send
+    /// with [`Command::SendFiles`] `voice`, or throw away with
+    /// [`Command::DiscardVoiceNote`]. The answer is [`Event::VoiceNotePath`]. The file is
+    /// in the core's own folder for recordings (owner-only; in `$XDG_RUNTIME_DIR` when
+    /// set, so in memory), which is emptied each time the core starts, so a recording
+    /// left behind by a crash goes too. While the app is
+    /// locked this answers `not_allowed`; an extension other than `m4a` or `ogg`
+    /// `invalid_command`.
+    VoiceNotePath {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Who will send it.
+        account: AccountId,
+        /// `m4a` (AAC, as Signal's phones record) or `ogg` (Opus).
+        extension: String,
+    },
+    /// Throw away a recording from [`Command::VoiceNotePath`]. A file already gone is
+    /// fine. Only files in the core's folder for recordings can go: any other path
+    /// answers `invalid_command`. The answer is [`Event::VoiceNoteDiscarded`].
+    DiscardVoiceNote {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The path [`Event::VoiceNotePath`] gave.
+        path: String,
+    },
+    /// Forward a message to 1 to [`FORWARD_MAX_CHATS`] chats, as Signal does: its text
+    /// (mentions become plain "@Name") and its files go as a new message of ours in
+    /// each chat, under that chat's own timer, with no quote and no "forwarded" mark.
+    /// `comment` follows as a text of its own in each chat. Each chat is checked as a
+    /// send there is (the allow-list, message requests, blocked people, admins-only
+    /// groups, safety numbers), and one chat refusing doesn't stop the others.
+    /// View-once media, stickers, notices and deleted messages can't be forwarded
+    /// (`not_allowed`). The answer is [`Event::Forwarded`]; each new message is pushed
+    /// as [`Event::MessageAdded`] first.
+    ForwardMessage {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose account.
+        account: AccountId,
+        /// The chat the message is in.
+        chat: ChatId,
+        /// The message to forward.
+        message: MessageId,
+        /// Where to: 1 to [`FORWARD_MAX_CHATS`] different chats.
+        to: Vec<ChatId>,
+        /// A text to send after it in each chat.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
     },
     /// The members of a group, not us, to pick whom to @mention (#255). The answer is
     /// [`Event::GroupMembers`]; a chat that isn't a group answers `not_allowed`.
@@ -982,6 +1057,8 @@ const CHAT_TIMER_EXAMPLE_S: u32 = 7 * 24 * 60 * 60;
 /// emoji fits, the longest family and couple sequences with skin tones included (10 to
 /// 15); a sentence doesn't.
 pub const REACTION_MAX_CHARS: usize = 32;
+/// The most chats one [`Command::ForwardMessage`] goes to: Signal's limit.
+pub const FORWARD_MAX_CHATS: usize = 5;
 /// The most files one [`Command::SendFiles`] sends: Signal's limit per message.
 pub const SEND_FILES_MAX: usize = 32;
 /// The largest file [`Command::SendFiles`] sends: 100 MiB, Signal's limit.
@@ -1063,6 +1140,7 @@ impl Command {
             | Self::UnlockApp { request_id, .. }
             | Self::GetLog { request_id, .. }
             | Self::GetConnectionState { request_id, .. }
+            | Self::Reconnect { request_id, .. }
             | Self::ListAccounts { request_id }
             | Self::LinkDevice { request_id, .. }
             | Self::CancelLink { request_id, .. }
@@ -1071,6 +1149,7 @@ impl Command {
             | Self::Search { request_id, .. }
             | Self::SendText { request_id, .. }
             | Self::SendFiles { request_id, .. }
+            | Self::ForwardMessage { request_id, .. }
             | Self::ListGroupMembers { request_id, .. }
             | Self::ListContacts { request_id, .. }
             | Self::OpenDirectChat { request_id, .. }
@@ -1100,6 +1179,8 @@ impl Command {
             | Self::LoadAttachment { request_id, .. }
             | Self::OpenVideo { request_id, .. }
             | Self::CloseVideo { request_id, .. }
+            | Self::VoiceNotePath { request_id, .. }
+            | Self::DiscardVoiceNote { request_id, .. }
             | Self::OpenViewOnce { request_id, .. }
             | Self::ImportBackup { request_id, .. }
             | Self::CancelBackupImport { request_id, .. }
@@ -1260,6 +1341,11 @@ pub enum Event {
         /// About how long this code lasts ([`LINK_CODE_SECS`]): for a countdown.
         expires_in_secs: u32,
     },
+    /// Answer to [`Command::Reconnect`]: the receive loops were told.
+    ReconnectStarted {
+        /// From the command.
+        request_id: RequestId,
+    },
     /// Answer to [`Command::CancelLink`]: the link stopped, and answered `cancelled`.
     LinkCancelled {
         /// From the command.
@@ -1319,6 +1405,22 @@ pub enum Event {
         account: AccountId,
         /// The new message.
         message: Message,
+    },
+    /// Answer to [`Command::ForwardMessage`]: where it went, and where it didn't.
+    Forwarded {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// From the command.
+        message: MessageId,
+        /// The chats it went to, in the order asked.
+        sent: Vec<crate::chat::ForwardSent>,
+        /// The chats that refused it or failed, with why; nothing went there.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        failed: Vec<crate::chat::ForwardFailed>,
     },
     /// Answer to [`Command::ListGroupMembers`], by name.
     GroupMembers {
@@ -1756,6 +1858,18 @@ pub enum Event {
         /// From the command.
         request_id: RequestId,
     },
+    /// Answer to [`Command::VoiceNotePath`]: record into this file.
+    VoiceNotePath {
+        /// From the command.
+        request_id: RequestId,
+        /// An absolute path to an empty file only this user can read.
+        path: String,
+    },
+    /// Answer to [`Command::DiscardVoiceNote`]: the recording is gone.
+    VoiceNoteDiscarded {
+        /// From the command.
+        request_id: RequestId,
+    },
     /// Answer to [`Command::OpenViewOnce`]: the photo or video, this once. Keep it in
     /// memory only while it shows.
     ViewOnceOpened {
@@ -1948,10 +2062,12 @@ impl Event {
             | Self::Accounts { request_id, .. }
             | Self::Linked { request_id, .. }
             | Self::LinkCancelled { request_id }
+            | Self::ReconnectStarted { request_id }
             | Self::Chats { request_id, .. }
             | Self::Messages { request_id, .. }
             | Self::SearchResults { request_id, .. }
             | Self::MessageSent { request_id, .. }
+            | Self::Forwarded { request_id, .. }
             | Self::GroupMembers { request_id, .. }
             | Self::Contacts { request_id, .. }
             | Self::DirectChatOpened { request_id, .. }
@@ -1978,6 +2094,8 @@ impl Event {
             | Self::AttachmentData { request_id, .. }
             | Self::VideoReady { request_id, .. }
             | Self::VideoClosed { request_id, .. }
+            | Self::VoiceNotePath { request_id, .. }
+            | Self::VoiceNoteDiscarded { request_id, .. }
             | Self::ViewOnceOpened { request_id, .. }
             | Self::BackupImportStarted { request_id, .. }
             | Self::BackupImportCancelled { request_id, .. }
@@ -2312,6 +2430,10 @@ impl CommandKind {
                 "Ask whether an account is offline, connecting, catching up or connected.",
                 EventKind::ConnectionState,
             ),
+            Self::Reconnect => (
+                "Reconnect to Signal now, after a network change, instead of waiting.",
+                EventKind::ReconnectStarted,
+            ),
             Self::ListAccounts => (
                 "List the Signal accounts Lunfa has linked.",
                 EventKind::Accounts,
@@ -2343,6 +2465,10 @@ impl CommandKind {
             Self::SendFiles => (
                 "Send files as one message with an optional caption; the upload follows as message_updated.",
                 EventKind::MessageSent,
+            ),
+            Self::ForwardMessage => (
+                "Forward a message to up to 5 chats, with an optional comment after it.",
+                EventKind::Forwarded,
             ),
             Self::ListGroupMembers => (
                 "List a group's members, to pick whom to mention.",
@@ -2457,6 +2583,14 @@ impl CommandKind {
                 "Stop serving a video opened with open_video.",
                 EventKind::VideoClosed,
             ),
+            Self::VoiceNotePath => (
+                "Make an empty file to record a voice note into, for send_files with voice.",
+                EventKind::VoiceNotePath,
+            ),
+            Self::DiscardVoiceNote => (
+                "Throw away a recording made with voice_note_path.",
+                EventKind::VoiceNoteDiscarded,
+            ),
             Self::OpenViewOnce => (
                 "Open a view-once photo or video, once (base64); then it is gone.",
                 EventKind::ViewOnceOpened,
@@ -2566,6 +2700,10 @@ impl CommandKind {
                 request_id,
                 account: example_account(),
             },
+            Self::Reconnect => Command::Reconnect {
+                request_id,
+                account: None,
+            },
             Self::ListAccounts => Command::ListAccounts { request_id },
             Self::LinkDevice => Command::LinkDevice {
                 request_id,
@@ -2619,6 +2757,16 @@ impl CommandKind {
                 text: "el asado del sábado".to_owned(),
                 quote: None,
                 view_once: false,
+                voice: false,
+                duration_ms: None,
+            },
+            Self::ForwardMessage => Command::ForwardMessage {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                message: MessageId::new_unchecked(crate::fake::DEMO_EXAMPLE_MESSAGE),
+                to: vec![ChatId::new_unchecked(crate::fake::DEMO_ATTACHMENT_CHAT)],
+                comment: Some("mirá esto".to_owned()),
             },
             Self::ListGroupMembers => Command::ListGroupMembers {
                 request_id,
@@ -2788,6 +2936,15 @@ impl CommandKind {
             Self::CloseVideo => Command::CloseVideo {
                 request_id,
                 url: "http://127.0.0.1:1/v/0".to_owned(),
+            },
+            Self::VoiceNotePath => Command::VoiceNotePath {
+                request_id,
+                account: example_account(),
+                extension: "m4a".to_owned(),
+            },
+            Self::DiscardVoiceNote => Command::DiscardVoiceNote {
+                request_id,
+                path: "/home/me/.local/share/lunfa/staging/tmp/voice/voice-0123456789abcdef0123456789abcdef.m4a".to_owned(),
             },
             Self::OpenViewOnce => Command::OpenViewOnce {
                 request_id,

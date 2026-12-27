@@ -74,7 +74,7 @@ proptest! {
         prop_assert!(
             event.kind() == expected
                 || matches!(event, Event::Error { code: ErrorCode::Backend, .. })
-                // Schedules, staged Telegram imports and videos are kept by the running
+                // Schedules, staged Telegram imports, videos and recordings are kept by the running
                 // core, not by dispatch alone.
                 || ([
                     CommandKind::ScheduleSend,
@@ -83,6 +83,8 @@ proptest! {
                     CommandKind::SendScheduledNow,
                     CommandKind::CancelScheduled,
                     CommandKind::OpenVideo,
+                    CommandKind::VoiceNotePath,
+                    CommandKind::DiscardVoiceNote,
                     CommandKind::CloseVideo,
                     CommandKind::StageTelegramImport,
                     CommandKind::GetTelegramStaged,

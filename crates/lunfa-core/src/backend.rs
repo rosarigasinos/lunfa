@@ -151,6 +151,9 @@ pub struct OutgoingFile {
     pub content_type: String,
     /// The bytes.
     pub data: Vec<u8>,
+    /// A voice note: sent with Signal's voice-message flag, so it shows as a
+    /// player. Only ever one file, alone, with no caption.
+    pub voice_note: bool,
 }
 
 impl std::fmt::Debug for OutgoingFile {
@@ -159,6 +162,7 @@ impl std::fmt::Debug for OutgoingFile {
         f.debug_struct("OutgoingFile")
             .field("content_type", &self.content_type)
             .field("len", &self.data.len())
+            .field("voice_note", &self.voice_note)
             .finish_non_exhaustive()
     }
 }
@@ -1080,6 +1084,18 @@ pub trait Backend {
             "the {} backend does not report its connection",
             self.name()
         )))
+    }
+
+    /// Tells the receive loops of `account` (or all) to reconnect now
+    /// ([`Command::Reconnect`](crate::Command::Reconnect)). Never waits for the
+    /// connection. The default does nothing, for backends with no connection.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account.
+    async fn reconnect(&self, account: Option<&AccountId>) -> Result<(), BackendError> {
+        let _ = account;
+        Ok(())
     }
 
     /// Waits for the next thing that happened on its own (a message arrived, a status
