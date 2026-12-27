@@ -223,7 +223,8 @@ Rectangle {
         ToolButton {
             id: menuButton
             anchors { right: parent.right; rightMargin: 8; verticalCenter: parent.verticalCenter }
-            text: "⋮"
+            text: Theme.icon.menu
+            font.family: Theme.iconFont
             font.pixelSize: 18
             Accessible.name: qsTr("Menu")
             ToolTip.visible: hovered

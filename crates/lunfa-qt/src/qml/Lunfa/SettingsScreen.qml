@@ -115,7 +115,8 @@ Item {
             }
             ToolButton {
                 anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
-                text: "✕"
+                text: Theme.icon.close
+                font.family: Theme.iconFont
                 Accessible.name: qsTr("Close")
                 onClicked: settings.close()
             }
