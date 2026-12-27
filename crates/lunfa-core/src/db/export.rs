@@ -5,8 +5,8 @@
 
 use sqlx::Row as _;
 
-use super::{AppDb, DbError};
-use crate::chat::{ChatId, ChatKind, MessageStatus};
+use super::{AppDb, DbError, StoredAttachment};
+use crate::chat::{ChatId, ChatKind, MessageId, MessageStatus};
 
 /// One chat a backup holds ([`AppDb::export_chats`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +36,8 @@ pub struct ExportChat {
 pub struct ExportMessage {
     /// Its row: where it is in [`AppDb::export_order`].
     pub seq: i64,
+    /// Its id, to read its attachments' bytes.
+    pub id: MessageId,
     /// Its chat.
     pub chat: ChatId,
     /// Who wrote it, as a recipient id.
@@ -64,8 +66,8 @@ pub struct ExportMessage {
     pub expires_at_ms: Option<u64>,
     /// View-once media.
     pub view_once: bool,
-    /// How many attachments it has.
-    pub attachments: u32,
+    /// Its photos and files, in order, with what the backend saved to fetch them.
+    pub files: Vec<StoredAttachment>,
     /// Read here (for messages from others).
     pub read: bool,
     /// Reactions, oldest first.
@@ -256,8 +258,7 @@ impl AppDb {
             "SELECT m.seq, m.chat, m.author, m.from_me, m.sent_at_ms, m.received_at_ms, \
                     m.body, m.status, m.kind, m.deleted, m.edited_at_ms, m.quote_author, \
                     m.quote_sent_at_ms, m.quote_text, m.quote_has_attachments, \
-                    m.expire_timer_s, m.view_once, \
-                    (SELECT count(*) FROM attachments a WHERE a.message = m.seq), \
+                    m.expire_timer_s, m.view_once, m.id, \
                     m.sent_at_ms <= c.read_up_to_ms, m.expires_at_ms \
              FROM messages m JOIN chats c ON c.id = m.chat \
              WHERE m.seq IN (SELECT value FROM json_each(?))",
@@ -269,6 +270,9 @@ impl AppDb {
         for row in rows {
             let seq: i64 = row.try_get(0)?;
             let Ok(chat) = ChatId::try_from(row.try_get::<String, _>(1)?) else {
+                continue;
+            };
+            let Ok(id) = MessageId::try_from(row.try_get::<String, _>(17)?) else {
                 continue;
             };
             let quote = match (
@@ -288,6 +292,7 @@ impl AppDb {
                 seq,
                 ExportMessage {
                     seq,
+                    id,
                     chat,
                     author: row.try_get(2)?,
                     from_me: row.try_get::<i64, _>(3)? != 0,
@@ -311,12 +316,28 @@ impl AppDb {
                         .map(|ms| as_u64(ms, "expires_at_ms"))
                         .transpose()?,
                     view_once: row.try_get::<i64, _>(16)? != 0,
-                    attachments: as_u32(row.try_get(17)?, "attachments")?,
+                    files: Vec::new(),
                     read: row.try_get::<i64, _>(18)? != 0,
                     reactions: Vec::new(),
                     mentions: Vec::new(),
                 },
             );
+        }
+        let files = sqlx::query(
+            "SELECT message, position, content_type, size_bytes, width, height, blurhash, \
+                    file_name, voice_note, state, pointer FROM attachments \
+             WHERE message IN (SELECT value FROM json_each(?)) ORDER BY message, position",
+        )
+        .bind(&wanted)
+        .fetch_all(&mut *conn)
+        .await?;
+        for row in files {
+            if let Some(message) = found.get_mut(&row.try_get::<i64, _>("message")?) {
+                message.files.push(StoredAttachment {
+                    summary: super::read::attachment(&row)?,
+                    pointer: row.try_get("pointer")?,
+                });
+            }
         }
         let reactions = sqlx::query(
             "SELECT message, author, emoji, sent_at_ms FROM reactions \

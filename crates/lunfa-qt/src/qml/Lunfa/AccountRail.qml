@@ -51,9 +51,13 @@ Rectangle {
                 required property var modelData
                 required property int index
                 readonly property bool broken: modelData.problem.length > 0
+                // The phone unlinked it (#50): it still opens, read only.
+                readonly property bool unlinked: modelData.unlinked === true && !broken
                 // What the tooltip and a screen reader say.
                 readonly property string tip: broken
                     ? qsTr("%1 didn't open: %2. Click to try again.").arg(modelData.label).arg(modelData.problem)
+                    : unlinked
+                    ? qsTr("%1 was unlinked from its phone: messages don't arrive or send.").arg(modelData.label)
                     : modelData.unread > 0
                     ? qsTr("%1: %n unread", "", modelData.unread).arg(modelData.label)
                     : modelData.label
@@ -108,6 +112,26 @@ Rectangle {
                         text: "!"
                         color: Theme.accentText
                         font.pixelSize: Theme.fontSmall - 1
+                        font.weight: Font.Bold
+                    }
+                }
+
+                // Unlinked: a broken-link mark at the bottom, so the unread count still shows.
+                Rectangle {
+                    visible: entry.unlinked
+                    anchors { right: parent.right; bottom: parent.bottom; rightMargin: -4; bottomMargin: -3 }
+                    width: 18
+                    height: 18
+                    radius: 9
+                    color: Theme.danger
+                    border.color: rail.color
+                    border.width: 2
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: "✕"
+                        color: Theme.accentText
+                        font.pixelSize: Theme.fontSmall - 3
                         font.weight: Font.Bold
                     }
                 }

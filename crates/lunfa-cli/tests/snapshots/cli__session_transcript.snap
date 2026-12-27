@@ -11,7 +11,7 @@ expression: "without_timings(&run(&[\"session\", \"--backend\", \"fake\"], input
 {"type":"error","request_id":null,"code":"invalid_command","message":"not a valid command: expected ident at line 1 column 2"}
 {"type":"error","request_id":5,"code":"invalid_command","message":"not a valid command: unknown field `extra`, expected `request_id`"}
 {"type":"startup_state","request_id":6,"state":"ready","account":null,"elapsed_ms":"[ms]","failure":null}
-{"type":"link_url","for_request":7,"url":"sgnl://linkdevice?uuid=fake&pub_key=fake"}
+{"type":"link_url","for_request":7,"url":"sgnl://linkdevice?uuid=fake&pub_key=fake","expires_in_secs":90}
 {"type":"linked","request_id":7,"account":{"id":"fake-1","name":"Fake account 1"}}
 {"type":"error","request_id":8,"code":"invalid_command","message":"device_name must be 1 to 50 printable characters"}
 {"type":"error","request_id":9,"code":"invalid_command","message":"timeout_secs must be 1 to 900"}

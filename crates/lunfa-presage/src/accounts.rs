@@ -31,6 +31,11 @@ const LINKING_MARKER: &str = "linking";
 /// ([`lunfa_core::Command::SetProductionLink`]). Off until then.
 pub(crate) const PRODUCTION_LINK_FILE: &str = "allow-production-link";
 
+/// A link that failed at least this long after its code was shown ran out unscanned
+/// (staging drops a code after about 90 s): a new code follows. One that fails sooner,
+/// or for any other reason, is a real failure, and is answered.
+const CODE_RAN_OUT_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The link under way (#213), so a cancel can tell what to remove.
 #[derive(Debug)]
 pub(crate) struct Linking {
@@ -38,6 +43,11 @@ pub(crate) struct Linking {
     pub(crate) account: AccountId,
     /// The phone has linked it: from then on it is an account, kept even if cancelled.
     pub(crate) linked: bool,
+    /// Linking an unlinked account again (#50): a cancel removes only the new store.
+    pub(crate) relink: bool,
+    /// A relink's phone proved to be the same account: a cancel from then on finishes
+    /// putting the new store in place, so the account isn't left half swapped.
+    pub(crate) same_account: bool,
 }
 
 impl PresageBackend {
@@ -162,35 +172,24 @@ impl PresageBackend {
         *self.linking_now.borrow_mut() = Some(Linking {
             account: account.clone(),
             linked: false,
+            relink: false,
+            same_account: false,
         });
-        let store = match &file.key {
-            Some(key) => Self::open_new_store(&file.path, key).await?,
-            None => {
-                self.linked_this_run.borrow_mut().insert(account.clone());
-                Self::open_store(&file.path).await?
+        if file.key.is_none() {
+            self.linked_this_run.borrow_mut().insert(account.clone());
+        }
+        let linked = loop {
+            let attempt = Box::pin(self.link_attempt(&file, device_name, history, on_url)).await;
+            match attempt {
+                (Ok(manager), _) => break Ok(manager),
+                // The phone never scanned it and Signal dropped the code: show a new one,
+                // as Signal Desktop does, until the link finishes or is stopped.
+                (Err(err), Some(shown)) if shown.elapsed() >= CODE_RAN_OUT_AFTER => {
+                    tracing::info!(%account, error = %err, "the linking code ran out; showing a new one");
+                }
+                (Err(err), _) => break Err(err),
             }
         };
-
-        let (url_tx, url_rx) = oneshot::channel();
-        let link = Manager::link_secondary_device(
-            store,
-            signal_servers(self.server),
-            device_name.to_owned(),
-            url_tx,
-        );
-        let offer_history = history;
-        let show_url = async {
-            // An Err here means linking failed before it had a URL; `link` reports why.
-            if let Ok(url) = url_rx.await {
-                let url = if offer_history {
-                    transfer::offer_history(&url)
-                } else {
-                    url
-                };
-                on_url(url.to_string());
-            }
-        };
-        let (linked, ()) = futures::join!(link, show_url);
         let result = match linked {
             Ok(manager) => {
                 if let Some(now) = self.linking_now.borrow_mut().as_mut() {
@@ -215,15 +214,74 @@ impl PresageBackend {
                     problem: None,
                 })
             }
-            Err(err) => Err(BackendError::new(format!("linking failed: {err}"))),
+            Err(err) => {
+                // Nothing linked: what this link began goes now, as for a cancel.
+                let _kept = self.forget_link().await;
+                Err(err)
+            }
         };
         self.linking_now.borrow_mut().take();
         result
     }
 
+    /// One linking code: opens the store to link into, shows the code, and waits for the
+    /// phone. When it failed because nobody scanned the code ([`code_ran_out`]), also
+    /// says when the code was shown, so a code that ran out can be told from a link that
+    /// failed. The failed attempt's store pool can't be closed first (the #139 rule):
+    /// presage's link owns it and drops it on an error. Its files are reopened by the
+    /// next attempt, or removed by `forget_link`.
+    async fn link_attempt(
+        &self,
+        file: &StoreFile,
+        device_name: &str,
+        history: bool,
+        on_url: &mut dyn FnMut(String),
+    ) -> (
+        Result<crate::Registered, BackendError>,
+        Option<std::time::Instant>,
+    ) {
+        let store = match &file.key {
+            Some(key) => Self::open_new_store(&file.path, key).await,
+            None => Self::open_store(&file.path).await,
+        };
+        let store = match store {
+            Ok(store) => store,
+            Err(err) => return (Err(err), None),
+        };
+        let (url_tx, url_rx) = oneshot::channel();
+        let link = Manager::link_secondary_device(
+            store,
+            signal_servers(self.server),
+            device_name.to_owned(),
+            url_tx,
+        );
+        let mut shown = None;
+        let show_url = async {
+            // An Err here means linking failed before it had a URL; `link` reports why.
+            if let Ok(url) = url_rx.await {
+                let url = if history {
+                    transfer::offer_history(&url)
+                } else {
+                    url
+                };
+                shown = Some(std::time::Instant::now());
+                on_url(url.to_string());
+            }
+        };
+        let (linked, ()) = futures::join!(link, show_url);
+        // Only a code the phone never answered may be replaced: Signal closed the socket
+        // while waiting for the phone's message. A failure after the phone scanned (its
+        // registration, say) is answered, however late it comes.
+        let unscanned = linked.as_ref().err().is_some_and(code_ran_out);
+        (
+            linked.map_err(|err| BackendError::new(format!("linking failed: {err}"))),
+            shown.filter(|_| unscanned),
+        )
+    }
+
     /// Removes what a cancelled or timed-out link began ([`lunfa_core::Backend::link_abandoned`]):
-    /// its store and its linking marker, so no account is left behind. Its app database
-    /// stays, empty, for the next link to reuse.
+    /// its store and its linking marker, so no account is left behind. The core then removes the
+    /// app database it opened for the slot, its key and the slot itself.
     ///
     /// If the phone had already linked the account (the cancel came while it started
     /// receiving), nothing is removed and the account is returned: it is kept, as any
@@ -235,6 +293,9 @@ impl PresageBackend {
     pub(crate) async fn forget_link(&self) -> Option<AccountSummary> {
         let now = self.linking_now.borrow_mut().take()?;
         let account = now.account;
+        if now.relink && !now.linked {
+            return self.forget_relink(&account, now.same_account).await;
+        }
         let file = self.store_file(&account);
         if now.linked || self.registered(&file).await == Some(true) {
             // `live()` may have been dropped part way: receiving for it starts at the
@@ -456,4 +517,51 @@ pub(crate) async fn own_name(store: &SqliteStore) -> Option<String> {
     let name = profile.name?.to_string();
     let name = name.trim();
     (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Whether `err` is how presage ends a link whose code nobody scanned: the provisioning
+/// socket closed (staging closes it after about 90 s with "Timeout") before the phone's
+/// message came. Read from presage's `link_secondary_device` and libsignal-service's
+/// `provisioning::link_device` (the waits for `ProvisioningStep::Message`).
+fn code_ran_out<S: std::error::Error>(err: &presage::Error<S>) -> bool {
+    use presage::libsignal_service::provisioning::ProvisioningError;
+    matches!(
+        err,
+        presage::Error::NoProvisioningMessageReceived
+            | presage::Error::ProvisioningError(
+                ProvisioningError::MissingMessage
+                    | ProvisioningError::WsClosing
+                    | ProvisioningError::WsError { .. }
+            )
+    )
+}
+
+#[cfg(test)]
+mod code_tests {
+    use super::code_ran_out;
+    use presage::libsignal_service::provisioning::ProvisioningError;
+
+    type Error = presage::Error<presage_store_sqlite::SqliteStoreError>;
+
+    #[test]
+    fn only_a_closed_wait_for_the_phone_gives_a_new_code() {
+        for ran_out in [
+            Error::NoProvisioningMessageReceived,
+            Error::ProvisioningError(ProvisioningError::MissingMessage),
+            Error::ProvisioningError(ProvisioningError::WsClosing),
+            Error::ProvisioningError(ProvisioningError::WsError {
+                reason: "closed: Timeout".to_owned(),
+            }),
+        ] {
+            assert!(code_ran_out(&ran_out), "{ran_out}");
+        }
+        // After the phone scanned: answered, not hidden behind a new code.
+        for failed in [
+            Error::ProvisioningError(ProvisioningError::MismatchedMac),
+            Error::ProvisioningError(ProvisioningError::MissingProfileKey),
+            Error::LinkingError,
+        ] {
+            assert!(!code_ran_out(&failed), "{failed}");
+        }
+    }
 }

@@ -357,6 +357,30 @@ pub trait Backend {
         on_url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError>;
 
+    /// Links `account` again after its phone unlinked it (#50), as [`Backend::link_device`]
+    /// does a new one: the URL through `on_url`, then the account once the phone accepted.
+    /// Only the Signal keys and registration are replaced; the account's app database
+    /// stays. Cancelled or timed out, it is dropped and [`Backend::link_abandoned`] is
+    /// called: the account stays unlinked, unless the phone had already linked it. The
+    /// core checks first that the account is unlinked. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// `not_allowed` when the phone is a different Signal account, or linking is refused;
+    /// others when it fails.
+    async fn relink_device(
+        &self,
+        account: &AccountId,
+        device_name: &str,
+        history: bool,
+        on_url: &mut dyn FnMut(String),
+    ) -> Result<AccountSummary, BackendError> {
+        let _ = (account, device_name, history, on_url);
+        Err(BackendError::unsupported(
+            "linking an account again is not built for this backend",
+        ))
+    }
+
     /// A [`Backend::link_device`] was cancelled or timed out and its future dropped:
     /// remove whatever it began (a half-made store), so no account is left behind.
     /// If the phone had already linked the account, it is kept and returned instead,
@@ -1022,8 +1046,8 @@ pub trait Backend {
     ///
     /// # Errors
     ///
-    /// [`BackendError`] `not_found` for an unknown chat; `unsupported` by default, and
-    /// for groups.
+    /// [`BackendError`] `not_found` for an unknown chat; `not_allowed` when a group
+    /// refuses the change; `unsupported` by default.
     async fn set_chat_timer(
         &self,
         account: &AccountId,
@@ -1076,8 +1100,8 @@ pub trait Backend {
     ///
     /// # Errors
     ///
-    /// [`BackendError`] `not_found` for an unknown chat; `unsupported` by default, and
-    /// for groups.
+    /// [`BackendError`] `not_found` for an unknown chat; `not_allowed` when a group
+    /// refuses the change; `unsupported` by default.
     async fn respond_to_chat(
         &self,
         account: &AccountId,
@@ -1093,8 +1117,8 @@ pub trait Backend {
     /// The account id the next [`Backend::link_device`] will use, if the backend knows
     /// it ahead. The core then opens that account's app database first and hands over
     /// its store key ([`Backend::attach_store_key`]), so whatever the backend keeps for
-    /// the account is encrypted from the moment of linking. A failed link leaves that
-    /// database empty, for the next link to reuse. The default is `None`: the database
+    /// the account is encrypted from the moment of linking. A link that fails or is
+    /// cancelled has that database, its key and the slot's directory removed again. The default is `None`: the database
     /// is opened after the link only.
     async fn link_slot(&self) -> Option<AccountId> {
         None

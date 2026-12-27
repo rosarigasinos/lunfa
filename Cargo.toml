@@ -17,8 +17,8 @@ lunfa-presage = { path = "crates/lunfa-presage" }
 # The Signal backend (SPEC.md, D2): presage pinned by rev, from Lunfa's fork, which carries
 # small patches on top of an upstream rev (upload progress, #35). How to carry them over
 # at each upstream bump: docs/forks.md. Bump presage and libsignal-service (below) together.
-presage = { git = "https://github.com/rosarigasinos/presage", rev = "cbc3a1e5484abef7ff3b4181f8beb690cd7cf2a8" }
-presage-store-sqlite = { git = "https://github.com/rosarigasinos/presage", rev = "cbc3a1e5484abef7ff3b4181f8beb690cd7cf2a8" }
+presage = { git = "https://github.com/rosarigasinos/presage", rev = "b54ab73de1d4daed8ea1fc52240caa248b76b53e" }
+presage-store-sqlite = { git = "https://github.com/rosarigasinos/presage", rev = "b54ab73de1d4daed8ea1fc52240caa248b76b53e" }
 
 anyhow = "1.0.105"
 cargo_metadata = "0.23.1"

@@ -61,6 +61,7 @@ mod mutes;
 mod phones;
 mod receipts;
 mod receive;
+mod relink;
 mod requests;
 mod send;
 mod send_files;
@@ -257,6 +258,16 @@ impl Backend for PresageBackend {
 
     async fn set_production_link(&self, on: bool) -> Result<(), BackendError> {
         self.set_production_link_on(on)
+    }
+
+    async fn relink_device(
+        &self,
+        account: &AccountId,
+        device_name: &str,
+        history: bool,
+        on_url: &mut dyn FnMut(String),
+    ) -> Result<AccountSummary, BackendError> {
+        Box::pin(self.relink(account, device_name, history, on_url)).await
     }
 
     async fn link_abandoned(&self) -> Option<AccountSummary> {
@@ -679,7 +690,7 @@ impl Backend for PresageBackend {
                 )];
             }
         };
-        slots
+        let mut checks: Vec<lunfa_core::diagnose::Check> = slots
             .iter()
             .filter_map(|account| {
                 store_file::check(
@@ -687,7 +698,19 @@ impl Backend for PresageBackend {
                     &self.store_path(account),
                 )
             })
-            .collect()
+            .collect();
+        // Left by a link that stopped without cleaning up (Lunfa quit halfway, or a
+        // failed link's files could not be removed): not an account, and the next link
+        // reuses the slot.
+        for account in &slots {
+            if self.linking_marker(account).exists() || !self.store_path(account).exists() {
+                checks.push(lunfa_core::diagnose::Check::ok(
+                    format!("account {account}"),
+                    "a link that never finished, not an account: the next link reuses it",
+                ));
+            }
+        }
+        checks
     }
 
     fn attach_app_db(&self, account: &AccountId, db: AppDb) {

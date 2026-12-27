@@ -1,5 +1,5 @@
 // The message menu: right click on a bubble, or the Menu key on the message the keyboard
-// is on. A strip of quick reactions on top (Signal's six), then Reply, Copy text, Edit and
+// is on. A strip of quick reactions on top (Signal's six, and + for any other emoji), then Reply, Copy text, Edit and
 // Delete. What it offers comes from the hub (hub.rs, messageActions); it only draws.
 import QtQuick
 import QtQuick.Controls.Fusion
@@ -15,9 +15,11 @@ Menu {
     readonly property var quickReactions: ["❤️", "👍", "👎", "😂", "😮", "😢"]
 
     // Wide enough for the whole strip of reactions.
-    width: Math.max(implicitWidth, 6 * 34 + 5 * 2 + 24)
+    width: Math.max(implicitWidth, 7 * 34 + 6 * 2 + 24)
 
     signal reactRequested(string key, string emoji)
+    // + on the strip: react with an emoji from the picker.
+    signal moreReactionsRequested(string key)
     signal replyRequested(string key)
     signal copyRequested(string key)
     signal editRequested(string key)
@@ -84,6 +86,42 @@ Menu {
                         cursorShape: Qt.PointingHandCursor
                         onClicked: chip.pick()
                     }
+                }
+            }
+            // Any other emoji: the picker. Ringed when ours is not one of the six.
+            Rectangle {
+                id: more
+                readonly property string ours: menu.actions.reaction || ""
+                readonly property bool oursElsewhere: ours.length > 0 && menu.quickReactions.indexOf(ours) < 0
+                width: 34
+                height: 34
+                radius: 17
+                color: moreMouse.containsMouse ? Theme.field : "transparent"
+                border.color: oursElsewhere ? Theme.accent : "transparent"
+                border.width: 2
+                Accessible.role: Accessible.Button
+                Accessible.name: oursElsewhere ? qsTr("Your reaction %1; pick another").arg(ours) : qsTr("More reactions")
+                Accessible.onPressAction: more.pick()
+
+                function pick() {
+                    menu.moreReactionsRequested(menu.key)
+                    menu.close()
+                }
+
+                Text {
+                    anchors.centerIn: parent
+                    text: more.oursElsewhere ? more.ours : "+"
+                    textFormat: Text.PlainText
+                    color: Theme.secondary
+                    font.pixelSize: more.oursElsewhere ? 20 : 22
+                }
+
+                MouseArea {
+                    id: moreMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: more.pick()
                 }
             }
         }

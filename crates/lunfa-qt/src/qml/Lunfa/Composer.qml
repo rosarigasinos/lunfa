@@ -128,7 +128,25 @@ Rectangle {
         field.cursorPosition = at + name.length + 2
     }
 
-    function focusField() { field.forceActiveFocus() }
+    // The emoji picker (☺ beside the field). function() -> JSON tabs; function(query) ->
+    // JSON list; emojiUsed(emoji) tells the hub one went in (it keeps the recent ones).
+    property var emojiSections: function () { return "[]" }
+    property var emojiMatches: function (query) { return "[]" }
+    signal emojiUsed(string emoji)
+    function insertEmoji(emoji) {
+        field.remove(field.selectionStart, field.selectionEnd)
+        field.insert(field.cursorPosition, emoji)
+        composer.emojiUsed(emoji)
+    }
+    // Esc: closes the picker if it shows. Returns whether it did.
+    function closeEmoji() {
+        const was = emojiPicker.opened
+        emojiPicker.close()
+        return was
+    }
+
+    // Not while a gate's bar stands in (the parent hides and disables the composer).
+    function focusField() { if (composer.visible && composer.enabled) field.forceActiveFocus() }
     readonly property alias text: field.text
     readonly property bool fieldFocused: field.activeFocus
 
@@ -368,7 +386,7 @@ Rectangle {
         id: scroll
         anchors {
             left: attachButton.right; leftMargin: attachButton.visible ? 10 : 12
-            right: sendButton.left; rightMargin: 8
+            right: emojiButton.left; rightMargin: 6
             top: filesBar.bottom; topMargin: 10
             bottom: parent.bottom; bottomMargin: 10
         }
@@ -446,6 +464,46 @@ Rectangle {
                 }
             }
         }
+    }
+
+    // ☺: the emoji picker, above the composer at its right.
+    Text {
+        id: emojiButton
+        anchors { right: sendButton.left; rightMargin: 8; bottom: parent.bottom; bottomMargin: 17 }
+        width: 24
+        horizontalAlignment: Text.AlignHCenter
+        text: "☺"
+        color: emojiPicker.opened || emojiMouse.containsMouse ? Theme.accent : Theme.secondary
+        font.pixelSize: 22
+        Accessible.role: Accessible.Button
+        Accessible.name: qsTr("Emoji")
+        Accessible.onPressAction: composer.toggleEmoji()
+        MouseArea {
+            id: emojiMouse
+            anchors.fill: parent
+            anchors.margins: -6
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: composer.toggleEmoji()
+        }
+    }
+    readonly property bool emojiOpen: emojiPicker.opened
+    function toggleEmoji() {
+        if (emojiPicker.opened)
+            emojiPicker.close()
+        else
+            emojiPicker.open()
+    }
+
+    EmojiPicker {
+        id: emojiPicker
+        x: composer.width - width - 8
+        y: -height - 6
+        loadSections: composer.emojiSections
+        findEmoji: composer.emojiMatches
+        onPicked: (emoji) => composer.insertEmoji(emoji)
+        // Typing goes on in the field.
+        onClosed: field.forceActiveFocus()
     }
 
     // Round send button; shows only when there is something to send.

@@ -18,7 +18,9 @@ use crate::ids::AccountId;
 use crate::passphrase::{
     Passphrase, PassphraseError, WRAPPED_KEY_FILE, read_wrapped_key, write_wrapped_key,
 };
-use crate::secrets::{KeyError, SecretName, SecretStore, app_db_key};
+use crate::secrets::{
+    KeyError, KeyringScope, SecretName, SecretStore, app_db_key, put_app_db_key, read_app_db_key,
+};
 use crate::server::Server;
 use crate::storage::{ACCOUNT_LOCK_WAIT, AccountLock, StorageError, account_dir};
 
@@ -62,6 +64,14 @@ pub enum OpenError {
     /// Shutdown began before the database opened.
     #[error("cancelled: Lunfa is shutting down")]
     Cancelled,
+    /// This data folder is a copy (or was moved), and the original's keyring entry no
+    /// longer opens this database: the original turned the app lock on, or linked the
+    /// account again, after the copy was made.
+    #[error(
+        "this data folder is a copy of another one, and the original has since turned the \
+         app lock on or linked this account again: its key no longer opens this copy"
+    )]
+    CopyKeyGone,
 }
 
 /// Opens `account`'s app database, creating it and its key if this is a new account.
@@ -138,7 +148,29 @@ pub async fn open_app_db(
         drop(lock);
         return Ok((db, key.presage_store_key()));
     }
-    let name = SecretName::app_db(server, account);
+    let scope = KeyringScope::open(server_dir)?;
+    let name = SecretName::app_db(server, &scope, account);
+    if exists {
+        // A database whose key is under another name: the folder's name before it was
+        // copied or moved, or the old name shared by every data folder (before #306).
+        // Copy the key to this folder's own name.
+        let moved = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(OpenError::Cancelled),
+            moved = move_old_key(store, server, &scope, account, &name, &path) => moved,
+        };
+        match moved? {
+            Moved::Opened(opened) => {
+                on_step(StartupState::OpenDatabase);
+                drop(lock);
+                return Ok(opened);
+            }
+            Moved::CopyKeyGone => return Err(OpenError::CopyKeyGone),
+            Moved::NotNeeded => {}
+        }
+    }
+    // A new database gets a new key under this folder's own name: an old-style entry
+    // of the same account, which another data folder may use, is never reused.
     let key = tokio::select! {
         biased;
         () = cancel.cancelled() => Err(OpenError::Cancelled),
@@ -166,6 +198,69 @@ pub async fn open_app_db(
     // The file exists now: a second process will find it and read the same key.
     drop(lock);
     Ok((db, key.presage_store_key()))
+}
+
+/// What [`move_old_key`] did.
+enum Moved {
+    /// The key was under another name, opened the database, and was copied.
+    Opened((AppDb, DbKey)),
+    /// The folder is a copy, and no old name's key opens its database any more.
+    CopyKeyGone,
+    /// Nothing to move: the folder's own name holds a key, or no old one opens it.
+    NotNeeded,
+}
+
+/// For a database that exists but has no key under this folder's name `name`: its key
+/// under the folder's previous scope (before it was copied or moved), else under the
+/// old name shared by every data folder ([`SecretName::legacy_app_db`]), whichever
+/// opens the database. That key is then also stored under `name` (and read back), so
+/// the next start uses it. Neither old entry is ever removed or changed: the original
+/// folder, or another data folder, may still be using it.
+async fn move_old_key(
+    store: &impl SecretStore,
+    server: Server,
+    scope: &KeyringScope,
+    account: &AccountId,
+    name: &SecretName,
+    path: &Path,
+) -> Result<Moved, OpenError> {
+    if read_app_db_key(store, name).await?.is_some() {
+        return Ok(Moved::NotNeeded);
+    }
+    let previous = scope.previous();
+    let mut old = Vec::new();
+    if let Some(previous) = &previous {
+        old.push(SecretName::app_db(server, previous, account));
+    }
+    old.push(SecretName::legacy_app_db(server, account));
+    for old in old {
+        let Some(key) = read_app_db_key(store, &old).await? else {
+            continue;
+        };
+        let db = match AppDb::open(path, &key).await {
+            Ok(db) => db,
+            Err(err) => {
+                // Another folder's key, or the original's newer one: not this database's.
+                tracing::warn!(%account, error = %err, "an older keyring entry doesn't open this database");
+                continue;
+            }
+        };
+        match put_app_db_key(store, name, &key).await {
+            Ok(()) => {
+                tracing::info!(%account, "copied the key to this data folder's own keyring entry")
+            }
+            // Opens all the same; the copy is tried again at the next start.
+            Err(err) => {
+                tracing::warn!(%account, error = %err, "could not copy the key to this data folder's own entry")
+            }
+        }
+        return Ok(Moved::Opened((db, key.presage_store_key())));
+    }
+    Ok(if previous.is_some() {
+        Moved::CopyKeyGone
+    } else {
+        Moved::NotNeeded
+    })
 }
 
 #[cfg(test)]
@@ -213,7 +308,11 @@ mod tests {
         again.close().await;
         // The presage store's key comes from the same keyring entry, every time.
         let key = store
-            .get(&SecretName::app_db(Server::Staging, &account()))
+            .get(&SecretName::app_db(
+                Server::Staging,
+                &KeyringScope::open(root.path()).unwrap(),
+                &account(),
+            ))
             .await
             .unwrap()
             .unwrap();
@@ -278,7 +377,11 @@ mod tests {
             matches!(err, OpenError::Storage(StorageError::Busy(_))),
             "{err:?}"
         );
-        let name = SecretName::app_db(Server::Staging, &account());
+        let name = SecretName::app_db(
+            Server::Staging,
+            &KeyringScope::open(root.path()).unwrap(),
+            &account(),
+        );
         assert!(store.get(&name).await.unwrap().is_none(), "no key made");
         assert!(!dir.join(APP_DB_FILE).exists(), "no database made");
     }
@@ -396,6 +499,118 @@ mod tests {
         assert!(
             !still_locked(root.path()),
             "nothing is written for an existing database"
+        );
+    }
+
+    /// A database from before keyring scopes opens with its old shared key, which is
+    /// copied to the folder's own entry and left in place for any other folder (#298).
+    #[tokio::test]
+    async fn an_old_style_key_moves_to_the_folders_own_entry_and_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MemorySecretStore::new();
+        let dir = account_dir(root.path(), &account());
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = DbKey::random().unwrap();
+        let db = AppDb::open(&dir.join(APP_DB_FILE), &key).await.unwrap();
+        db.close().await;
+        let legacy = SecretName::legacy_app_db(Server::Staging, &account());
+        store.set(&legacy, key.as_bytes()).await.unwrap();
+
+        let (db, _) = open_app_db(
+            &store,
+            Server::Staging,
+            root.path(),
+            &account(),
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        db.close().await;
+        let scope = KeyringScope::read(root.path()).unwrap().unwrap();
+        let own = SecretName::app_db(Server::Staging, &scope, &account());
+        assert_eq!(
+            store.get(&own).await.unwrap().unwrap().as_slice(),
+            key.as_bytes()
+        );
+        assert_eq!(
+            store.get(&legacy).await.unwrap().unwrap().as_slice(),
+            key.as_bytes()
+        );
+    }
+
+    /// A new database never takes over an old-style entry (another folder's, maybe): it
+    /// gets a key of its own, and the old entry stays as it was.
+    #[tokio::test]
+    async fn a_new_database_never_reuses_an_old_style_key() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MemorySecretStore::new();
+        let legacy = SecretName::legacy_app_db(Server::Staging, &account());
+        store.set(&legacy, &[9; 32]).await.unwrap();
+        let (db, key) = open_app_db(
+            &store,
+            Server::Staging,
+            root.path(),
+            &account(),
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        db.close().await;
+        assert_ne!(
+            key.as_bytes(),
+            DbKey::from_slice(&[9; 32])
+                .unwrap()
+                .presage_store_key()
+                .as_bytes()
+        );
+        let scope = KeyringScope::read(root.path()).unwrap().unwrap();
+        let own = SecretName::app_db(Server::Staging, &scope, &account());
+        assert_ne!(store.get(&own).await.unwrap().unwrap().as_slice(), [9; 32]);
+        assert_eq!(
+            store.get(&legacy).await.unwrap().unwrap().as_slice(),
+            [9; 32]
+        );
+    }
+
+    /// An old-style entry that doesn't open the database (another folder's key) is not
+    /// copied: the account reports its key missing, and nothing is written.
+    #[tokio::test]
+    async fn an_old_style_key_that_does_not_open_the_database_is_left_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MemorySecretStore::new();
+        let dir = account_dir(root.path(), &account());
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = AppDb::open(&dir.join(APP_DB_FILE), &DbKey::random().unwrap())
+            .await
+            .unwrap();
+        db.close().await;
+        let legacy = SecretName::legacy_app_db(Server::Staging, &account());
+        store.set(&legacy, &[9; 32]).await.unwrap();
+        let err = open_app_db(
+            &store,
+            Server::Staging,
+            root.path(),
+            &account(),
+            None,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, OpenError::Key(KeyError::Missing(_))),
+            "{err:?}"
+        );
+        let scope = KeyringScope::read(root.path()).unwrap().unwrap();
+        let own = SecretName::app_db(Server::Staging, &scope, &account());
+        assert!(store.get(&own).await.unwrap().is_none());
+        assert_eq!(
+            store.get(&legacy).await.unwrap().unwrap().as_slice(),
+            [9; 32]
         );
     }
 }
