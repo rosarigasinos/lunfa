@@ -128,6 +128,7 @@ impl UiHub {
             Some(ConnectionState::Connecting) => connection::CONNECTING,
             Some(ConnectionState::CatchingUp) => connection::CATCHING_UP,
             Some(ConnectionState::Connected) => connection::NONE,
+            Some(ConnectionState::Unlinked) => connection::UNLINKED,
             // Until the core says, startup's steps tell.
             None => self.startup.connection(),
         };

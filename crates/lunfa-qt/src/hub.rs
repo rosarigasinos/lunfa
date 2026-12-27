@@ -52,6 +52,8 @@ enum Pending {
     Contacts,
     /// Opening a contact's chat from the new-chat dialog.
     OpenDirect,
+    /// Turning the real-account switch on or off.
+    ProductionLink,
     ListChats,
     /// Changing the open chat's disappearing-message timer (#38).
     ChatTimer,
@@ -126,7 +128,9 @@ enum Pending {
     /// The lock screen's passphrase, being checked (#44).
     Unlock,
     /// Turning the app lock on or off, or a new passphrase (#44).
-    LockSetting,
+    /// A change to the app lock; true when it turns the lock on (only that can answer
+    /// `old_key_copies`).
+    LockSetting(bool),
     /// Locking the window (#44).
     LockNow,
     /// Linking a new account from the window (#213).
@@ -145,6 +149,8 @@ enum Pending {
     BackupInspect,
     /// Stopping a backup import.
     BackupCancel,
+    /// Making a Signal backup (#284).
+    BackupMake,
     /// Where one staged Telegram chat goes.
     TelegramMatch,
     /// Dropping the staged Telegram import.
@@ -179,8 +185,11 @@ macro_rules! update {
 // and the helpers live in plain `impl UiHub` blocks next to them.
 mod accounts;
 mod attachments;
+mod background;
 mod backup;
+mod backup_make;
 mod chats;
+mod emoji;
 mod events;
 mod files;
 mod find;
@@ -222,6 +231,8 @@ pub(crate) struct UiHub {
     account_names: HashMap<AccountId, String>,
     /// Why an account didn't open (startup went on without it), for the rail.
     account_problems: HashMap<AccountId, String>,
+    /// The accounts Signal unlinked (#50): final for the run, until linked again.
+    unlinked: std::collections::HashSet<AccountId>,
     /// The shown account's chats.
     chats: ChatList,
     /// The other accounts' chats, kept current for their unread counts and notifications.
@@ -343,6 +354,9 @@ pub(crate) struct UiHub {
     shortcut_defaults: Vec<String>,
     shortcut_note: String,
     server: String,
+    /// The real-account link switch (release builds on production only): shown, and on.
+    production_link_shown: bool,
+    production_link: bool,
     startup_state: String,
     startup: StartupView,
     /// The shown account's connection, once the core has said (#63).
@@ -410,6 +424,19 @@ pub(crate) struct UiHub {
     backup_progress: String,
     /// Why it can't go on, for the screen.
     backup_problem: String,
+    /// The screen for making a Signal backup (#284).
+    backup_make: backup_make::BackupMake,
+    /// "" (folder step), "starting", "waiting" (for the phone), "writing", "checking",
+    /// "done" or "failed".
+    backup_make_state: String,
+    /// The folder picked, then the `SignalBackups` folder it went in.
+    backup_make_folder: String,
+    /// Where it is, or what it holds once done.
+    backup_make_text: String,
+    /// How far the writing is, 0..1; below 0 while there's nothing to measure.
+    backup_make_fraction: f64,
+    /// Why it couldn't start or was not kept.
+    backup_make_problem: String,
     telegram_state: String,
     telegram_progress: f64,
     telegram_problem: String,
@@ -488,16 +515,27 @@ pub(crate) struct UiHub {
     lock_problem: String,
     lock_setting_busy: bool,
     lock_setting_problem: String,
+    /// The lock is on, but the keyring still holds an old shared copy of a key: the
+    /// settings ask whether to remove it, with the passphrase typed again.
+    lock_old_copies: bool,
     /// Locking after a while without use (#44).
     auto_lock: crate::lock::AutoLock,
     /// Its minutes for QML; 0 is off.
     auto_lock_minutes: i32,
+    /// The emoji picker's recently used emoji, newest first (saved in the settings).
+    recent_emoji: Vec<String>,
+    /// Closing the window keeps Lunfa running (hub/background.rs).
+    keep_running: bool,
     /// Linking an account from the window (#213), and its state for QML.
     link: crate::linking::LinkView,
     link_state: String,
     link_qr: String,
     link_problem: String,
     link_countdown: String,
+    /// The unlinked account the link dialog links again (#50); None for a new account.
+    relink: Option<AccountId>,
+    /// Its name for the dialog's heading; "" for a new account.
+    relink_name: String,
 
     /// The voice note in `voice`, as `message\nattachment`; "" for none.
     voice_key: String,
@@ -546,6 +584,7 @@ impl UiHub {
             account_ids: Vec::new(),
             account_names: HashMap::new(),
             account_problems: HashMap::new(),
+            unlinked: std::collections::HashSet::new(),
             chats: ChatList::default(),
             others: HashMap::new(),
             timeline: Timeline::default(),
@@ -612,6 +651,8 @@ impl UiHub {
             shortcut_note: String::new(),
             backend: waiting.clone(),
             server: String::new(),
+            production_link_shown: false,
+            production_link: false,
             startup_state: waiting.clone(),
             startup: StartupView::default(),
             account_connection: None,
@@ -660,6 +701,12 @@ impl UiHub {
             backup_folder: String::new(),
             backup_progress: String::new(),
             backup_problem: String::new(),
+            backup_make: backup_make::BackupMake::default(),
+            backup_make_state: String::new(),
+            backup_make_folder: String::new(),
+            backup_make_text: String::new(),
+            backup_make_fraction: -1.0,
+            backup_make_problem: String::new(),
             telegram_state: String::new(),
             telegram_progress: -1.0,
             telegram_problem: String::new(),
@@ -716,13 +763,18 @@ impl UiHub {
             lock_problem: String::new(),
             lock_setting_busy: false,
             lock_setting_problem: String::new(),
+            lock_old_copies: false,
             auto_lock: crate::lock::AutoLock::default(),
             auto_lock_minutes: 0,
+            recent_emoji: Vec::new(),
+            keep_running: true,
             link: crate::linking::LinkView::default(),
             link_state: String::new(),
             link_qr: String::new(),
             link_problem: String::new(),
             link_countdown: String::new(),
+            relink: None,
+            relink_name: String::new(),
             voice_key: String::new(),
             voice_state: String::new(),
             voice_progress: 0.0,
@@ -785,6 +837,18 @@ impl UiHub {
     qproperty!("backend", Member = backend, Notify = backend_changed);
     // "staging", "production", or "" when the backend talks to no servers.
     qproperty!("server", Member = server, Notify = server_changed);
+    // The switch that lets a real Signal account link (off by default). Shown only where
+    // it exists: release builds on Signal's production servers.
+    qproperty!(
+        "productionLinkShown",
+        Member = production_link_shown,
+        Notify = server_changed
+    );
+    qproperty!(
+        "productionLink",
+        Member = production_link,
+        Notify = server_changed
+    );
     qproperty!(
         "startupState",
         Member = startup_state,
@@ -831,7 +895,7 @@ impl UiHub {
         Member = startup_log,
         Notify = startup_log_changed
     );
-    // "", "offline", "connecting", "catching_up" or "failed": the line in the chat list's header.
+    // "", "offline", "connecting", "catching_up", "unlinked" or "failed": the line in the chat list's header.
     qproperty!(
         "connection",
         Member = connection,
@@ -948,7 +1012,8 @@ impl UiHub {
         Notify = current_chat_changed
     );
     // A message request ("request") or a blocked chat ("blocked"): a bar with what to do
-    // stands in for the composer (#208). "" otherwise.
+    // stands in for the composer (#208); "unlinked" when the phone unlinked this
+    // account (#50). "" otherwise.
     qproperty!(
         "currentChatGate",
         Member = current_chat_gate,
@@ -1010,6 +1075,32 @@ impl UiHub {
         "backupFraction",
         Member = backup_fraction,
         Notify = backup_changed
+    );
+    // Making a Signal backup (#284).
+    qproperty!(
+        "backupMakeState",
+        Member = backup_make_state,
+        Notify = backup_make_changed
+    );
+    qproperty!(
+        "backupMakeFolder",
+        Member = backup_make_folder,
+        Notify = backup_make_changed
+    );
+    qproperty!(
+        "backupMakeText",
+        Member = backup_make_text,
+        Notify = backup_make_changed
+    );
+    qproperty!(
+        "backupMakeFraction",
+        Member = backup_make_fraction,
+        Notify = backup_make_changed
+    );
+    qproperty!(
+        "backupMakeProblem",
+        Member = backup_make_problem,
+        Notify = backup_make_changed
     );
     qproperty!(
         "telegramChats",
@@ -1288,6 +1379,8 @@ impl UiHub {
     // `linkQr` is the code as a `data:` URL; `linkCountdown` the time left, as `4:05`.
     qproperty!("linkState", Member = link_state, Notify = link_changed);
     qproperty!("linkQr", Member = link_qr, Notify = link_changed);
+    // The account the link dialog links again (#50), by name; "" when it links a new one.
+    qproperty!("relinkName", Member = relink_name, Notify = link_changed);
     qproperty!("linkProblem", Member = link_problem, Notify = link_changed);
     qproperty!(
         "linkCountdown",
@@ -1312,10 +1405,21 @@ impl UiHub {
         Member = lock_setting_problem,
         Notify = lock_changed
     );
+    // The settings ask to remove an old keyring copy of a key (`old_key_copies`).
+    qproperty!(
+        "lockOldCopies",
+        Member = lock_old_copies,
+        Notify = lock_changed
+    );
     qproperty!(
         "autoLockMinutes",
         Member = auto_lock_minutes,
         Notify = lock_changed
+    );
+    qproperty!(
+        "keepRunning",
+        Member = keep_running,
+        Notify = window_changed
     );
     qproperty!("voiceKey", Member = voice_key, Notify = voice_changed);
     qproperty!("voiceState", Member = voice_state, Notify = voice_changed);
@@ -1392,6 +1496,10 @@ impl UiHub {
     fn telegram_changed(&mut self);
     #[qsignal]
     fn backup_changed(&mut self);
+    #[qsignal]
+    fn backup_make_changed(&mut self);
+    #[qsignal]
+    fn window_changed(&mut self);
     #[qsignal]
     fn telegram_imports_changed(&mut self);
     #[qsignal]
@@ -1542,6 +1650,24 @@ impl UiHub {
         self.pending
             .insert(request_id, Pending::Ping(Instant::now()));
         self.submit(Command::Ping { request_id });
+    }
+
+    /// The emoji picker's tabs, recent ones first, as JSON `[{id, icon, title, emoji}]`.
+    #[qslot]
+    fn emoji_sections(&mut self) -> String {
+        emoji::sections(self)
+    }
+
+    /// The emoji whose words start with those of `query`, as a JSON list of strings.
+    #[qslot]
+    fn emoji_matches(&mut self, query: String) -> String {
+        emoji::matches(&query)
+    }
+
+    /// The picker put `emoji` in the composer: it goes first in the recent ones.
+    #[qslot]
+    fn emoji_used(&mut self, emoji: String) {
+        emoji::used(self, &emoji);
     }
 
     /// The open group's members matching `query` (typed after @), as JSON
@@ -1767,6 +1893,30 @@ impl UiHub {
     #[qslot]
     fn close_backup(&mut self) {
         backup::close_backup(self);
+    }
+
+    /// Opens the screen for making a Signal backup (#284).
+    #[qslot]
+    fn open_backup_make(&mut self) {
+        backup_make::open_backup_make(self);
+    }
+
+    /// The folder picker chose where the backup goes (a `file:` URL).
+    #[qslot]
+    fn choose_backup_make_folder(&mut self, folder: String) {
+        backup_make::choose_backup_make_folder(self, &folder);
+    }
+
+    /// Makes the backup in the picked folder.
+    #[qslot]
+    fn start_backup_make(&mut self) {
+        backup_make::start_backup_make(self);
+    }
+
+    /// Closes the screen; a backup being made goes on.
+    #[qslot]
+    fn close_backup_make(&mut self) {
+        backup_make::close_backup_make(self);
     }
 
     /// Copy the backup's photos and files into Lunfa (`true`), or leave them in its folder.
@@ -2235,7 +2385,16 @@ impl UiHub {
         voice::voice_duration(self, message, attachment)
     }
 
-    /// Links a new account (#213): asks the core for a QR code for the phone to scan.
+    /// Before the link dialog opens: `again` links the shown account again, if the phone
+    /// unlinked it (#50), else a new account. Returns false when there's nothing to link
+    /// again.
+    #[qslot]
+    fn prepare_link(&mut self, again: bool) -> bool {
+        link::prepare_link(self, again)
+    }
+
+    /// Links a new account (#213), or the one `prepareLink(true)` chose again: asks the
+    /// core for a QR code for the phone to scan.
     /// `history`: bring the phone's message history.
     #[qslot]
     fn start_link(&mut self, device_name: String, history: bool) {
@@ -2280,6 +2439,19 @@ impl UiHub {
         lock::change_app_lock(self, old, new, repeat);
     }
 
+    /// Remove the old keyring copies of the keys: the passphrase, typed again, opens the
+    /// lock so the core can finish it.
+    #[qslot]
+    fn remove_old_key_copies(&mut self, passphrase: String) {
+        lock::remove_old_key_copies(self, passphrase);
+    }
+
+    /// "Not now": the old copies stay, and the question goes.
+    #[qslot]
+    fn dismiss_old_key_copies(&mut self) {
+        lock::dismiss_old_key_copies(self);
+    }
+
     /// Turns the app lock off; the keys go back to the keyring.
     #[qslot]
     fn disable_app_lock(&mut self, passphrase: String) {
@@ -2290,6 +2462,18 @@ impl UiHub {
     #[qslot]
     fn clear_lock_problem(&mut self) {
         lock::clear_lock_problem(self);
+    }
+
+    /// Settings: let a real Signal account link, or not (release builds on production).
+    #[qslot]
+    fn set_production_link(&mut self, on: bool) {
+        link::set_production_link(self, on);
+    }
+
+    /// Closing the window keeps Lunfa running (`on`), or quits it; saved.
+    #[qslot]
+    fn set_keep_running(&mut self, on: bool) {
+        background::set_keep_running(self, on);
     }
 
     /// Lock after `minutes` without use (one of the choices; 0 is off), and save it.

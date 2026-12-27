@@ -8,6 +8,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 |---|---|---|
 | `ping` | `pong` | Check that the core is alive and answering. |
 | `get_info` | `info` | Ask for the core's version, protocol version and backend. |
+| `set_production_link` | `production_link_set` | Let a real (production) account link, or stop letting it; release builds only. |
 | `get_startup_state` | `startup_state` | Ask where startup is (keyring, database, connection, ...). |
 | `retry_startup` | `startup_state` | Run the startup step that failed again; progress follows as startup_state. |
 | `use_passphrase` | `startup_state` | Open the databases with a passphrase instead of the keyring; progress follows as startup_state. |
@@ -20,7 +21,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `get_log` | `log` | Read this run's newest log lines (no message text, numbers or keys). |
 | `get_connection_state` | `connection_state` | Ask whether an account is offline, connecting, catching up or connected. |
 | `list_accounts` | `accounts` | List the Signal accounts Lunfa has linked. |
-| `link_device` | `linked` | Link to a Signal account as a secondary device (sends link_url first). |
+| `link_device` | `linked` | Link to a Signal account as a secondary device (sends link_url first); with account, link an unlinked one again. |
 | `cancel_link` | `link_cancelled` | Stop a running link; it answers cancelled and leaves nothing behind. |
 | `list_chats` | `chats` | List an account's chats, most recent activity first. |
 | `load_messages` | `messages` | Load a window of a chat's messages, oldest first (`before`/`after` scroll, `around` jumps). |
@@ -73,11 +74,12 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 ```text
 {"type":"ping","request_id":1}
 {"type":"get_info","request_id":1}
+{"type":"set_production_link","request_id":1,"on":false}
 {"type":"get_startup_state","request_id":1}
 {"type":"retry_startup","request_id":1}
 {"type":"use_passphrase","request_id":1,"passphrase":"correct horse battery"}
 {"type":"get_app_lock","request_id":1}
-{"type":"enable_app_lock","request_id":1,"passphrase":"correct horse battery"}
+{"type":"enable_app_lock","request_id":1,"passphrase":"correct horse battery","remove_old_key_copies":false}
 {"type":"lock_app","request_id":1}
 {"type":"unlock_app","request_id":1,"passphrase":"correct horse battery"}
 {"type":"change_app_lock","request_id":1,"old_passphrase":"correct horse battery","new_passphrase":"battery staple horse"}

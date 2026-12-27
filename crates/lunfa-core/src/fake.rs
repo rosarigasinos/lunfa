@@ -256,6 +256,8 @@ pub struct FakeBackend {
     catch_up_started: Cell<bool>,
     /// Whether the next startup connection fails (the demo's failed connection).
     connect_fails: Cell<bool>,
+    /// The demo's production-link switch, in memory, so the UI can show it.
+    production_link: Cell<bool>,
     /// The bytes of files we sent, by attachment id, so they load like received ones.
     sent_files: RefCell<BTreeMap<AttachmentId, AttachmentBytes>>,
     /// How many file sends there were, to fail every [`DEMO_UPLOAD_FAILS_EVERY`]th.
@@ -412,7 +414,7 @@ impl FakeBackend {
         let stage = |state: &ConnectionState| match state {
             ConnectionState::Offline | ConnectionState::Connecting => CatchUp::Connecting,
             ConnectionState::CatchingUp => CatchUp::Draining,
-            ConnectionState::Connected => CatchUp::Drained,
+            ConnectionState::Connected | ConnectionState::Unlinked => CatchUp::Drained,
         };
         if connection.values().any(|s| stage(s) == CatchUp::Connecting) {
             CatchUp::Connecting
@@ -518,6 +520,34 @@ impl FakeBackend {
     #[must_use]
     pub fn demo_two_accounts() -> Self {
         Self::demo().with_second_demo_account(wall_clock_ms())
+    }
+
+    /// [`FakeBackend::demo_two_accounts`] with the second account unlinked (#50): its
+    /// chats read, its sends refused, `unlinked` pushed at start.
+    #[must_use]
+    pub fn demo_unlinked() -> Self {
+        Self::demo_two_accounts().with_second_account_unlinked()
+    }
+
+    /// [`FakeBackend::demo_static_two_accounts`] with the second account unlinked.
+    #[must_use]
+    pub fn demo_static_unlinked() -> Self {
+        Self::demo_static_two_accounts().with_second_account_unlinked()
+    }
+
+    fn with_second_account_unlinked(self) -> Self {
+        let account = AccountId::new_unchecked(DEMO_SECOND_ACCOUNT);
+        self.connection
+            .borrow_mut()
+            .insert(account.clone(), ConnectionState::Unlinked);
+        self.schedule(
+            Duration::ZERO,
+            Pending::Connection {
+                account,
+                state: ConnectionState::Unlinked,
+            },
+        );
+        self
     }
 
     /// [`FakeBackend::demo_static`] with the second account.
@@ -1378,6 +1408,15 @@ impl Backend for FakeBackend {
         Ok(self.connection_of(account))
     }
 
+    fn production_link(&self) -> Option<bool> {
+        Some(self.production_link.get())
+    }
+
+    async fn set_production_link(&self, on: bool) -> Result<(), BackendError> {
+        self.production_link.set(on);
+        Ok(())
+    }
+
     async fn link_slot(&self) -> Option<AccountId> {
         let next = self.accounts.borrow().len().saturating_add(1);
         AccountId::try_from(format!("fake-{next}")).ok()
@@ -1404,6 +1443,43 @@ impl Backend for FakeBackend {
             self.schedule_history_import(&account.id);
         }
         Ok(account)
+    }
+
+    async fn relink_device(
+        &self,
+        account: &AccountId,
+        _device_name: &str,
+        history: bool,
+        on_url: &mut dyn FnMut(String),
+    ) -> Result<AccountSummary, BackendError> {
+        self.check_account(account)?;
+        on_url(FAKE_LINK_URL.to_owned());
+        if self.link != LinkBehaviour::Succeed {
+            std::future::pending::<()>().await;
+        }
+        if self.live {
+            tokio::time::sleep(DEMO_LINK_DELAY).await;
+        }
+        // The same account, linked again: its chats and history stay as they were.
+        self.connection
+            .borrow_mut()
+            .insert(account.clone(), ConnectionState::Connected);
+        self.schedule(
+            Duration::ZERO,
+            Pending::Connection {
+                account: account.clone(),
+                state: ConnectionState::Connected,
+            },
+        );
+        if self.live && history {
+            self.schedule_history_import(account);
+        }
+        self.accounts
+            .borrow()
+            .iter()
+            .find(|a| &a.id == account)
+            .cloned()
+            .ok_or_else(|| BackendError::not_found(format!("no account {account}")))
     }
 
     async fn link_abandoned(&self) -> Option<AccountSummary> {
@@ -1665,13 +1741,19 @@ impl Backend for FakeBackend {
                 "the demo writes no backups: pick the demo's folder",
             ));
         }
-        let (chats, messages) = {
+        let (chats, messages, files) = {
             let chats = self.chats.borrow();
             let mine = chats.iter().filter(|c| &c.account == account);
-            mine.fold((0_u64, 0_u64), |(n, m), c| {
+            let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+            mine.fold((0_u64, 0_u64, 0_u64), |(n, m, f), c| {
                 (
                     n + 1,
-                    m + u64::try_from(c.messages.len()).unwrap_or(u64::MAX),
+                    m + count(c.messages.len()),
+                    f + c
+                        .messages
+                        .iter()
+                        .map(|m| count(m.attachments.len()))
+                        .sum::<u64>(),
                 )
             })
         };
@@ -1695,6 +1777,7 @@ impl Backend for FakeBackend {
                 chats,
                 messages,
                 skipped: 0,
+                files,
                 files_left_out: 0,
             },
         ];
@@ -1891,11 +1974,6 @@ impl Backend for FakeBackend {
             .iter_mut()
             .find(|c| &c.account == account && &c.summary.id == chat)
             .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
-        if c.summary.kind == ChatKind::Group {
-            return Err(BackendError::unsupported(
-                "setting a group's timer is not built yet",
-            ));
-        }
         c.summary.expire_timer_s = seconds;
         c.messages.push(notice.clone());
         touch(&mut c.summary, &notice);

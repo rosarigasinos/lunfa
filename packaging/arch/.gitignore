@@ -1,0 +1,5 @@
+src/
+pkg/
+lunfa/
+*.pkg.tar*
+*.log

@@ -104,8 +104,20 @@ fn bad_timers_and_closed_chats_are_refused() {
         code(&set(&backend, DEMO_REQUEST_CHAT, Some(60))),
         Some(ErrorCode::NotAllowed)
     );
-    assert_eq!(
-        code(&set(&backend, "group-asado", Some(60))),
-        Some(ErrorCode::Unsupported)
+}
+
+#[test]
+fn a_groups_timer_is_set_too() {
+    let backend = FakeBackend::demo_static();
+    let answer = set(&backend, "group-asado", Some(3600));
+    assert!(
+        matches!(
+            answer,
+            Event::ChatTimerSet {
+                seconds: Some(3600),
+                ..
+            }
+        ),
+        "{answer:?}"
     );
 }

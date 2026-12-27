@@ -576,10 +576,14 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     // Pictures, a file and a voice note (#33). The demo answers one load at a time, 400 ms each the first time.
     ("attachments", DEMO_ATTACHMENT_CHAT, "3000", &[]),
     ("backup", DEMO_SMOKE_CHAT, "1500", &["--screenshot-backup"]),
+    // Making a Signal backup in the demo's folder (#284).
+    ("backup-make", DEMO_SMOKE_CHAT, "1500", &["--screenshot-backup-make"]),
     // The message menu opens; a reply and a reaction show (#36).
     ("compose", DEMO_SMOKE_CHAT, "1500", &["--screenshot-compose"]),
     // Click a reply's quote: its message lights up; Up edits our last message (#41).
     ("edit-jump", DEMO_KINDS_CHAT, "1500", &["--screenshot-edit-jump"]),
+    // The composer's emoji picker, with a recent emoji.
+    ("emoji", DEMO_SMOKE_CHAT, "1500", &["--screenshot-emoji"]),
     // A send that fails: the error shows and covers no message, at the smallest and a large window size (#60).
     ("failed-send", DEMO_SMOKE_CHAT, "1500", &["--demo-fail-sends", "--screenshot-failed-send", FAILED_SEND_TEXT]),
     // Find in this chat: the bar counts the hits and steps to the second (#42).
@@ -591,6 +595,8 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("message-kinds", DEMO_KINDS_CHAT, "1500", &[]),
     // The new-chat dialog, filtered to a contact who has no chat yet.
     ("new-chat", DEMO_SMOKE_CHAT, "1500", &["--screenshot-new-chat"]),
+    // Settings at the switch that lets a real Signal account link.
+    ("real-account", DEMO_SMOKE_CHAT, "1500", &["--screenshot-real-account"]),
     // A chat opens where it was left: the app fails if the place isn't restored (#41).
     ("scroll", DEMO_SMOKE_CHAT, "1500", &["--screenshot-scroll-check"]),
     // Type-to-search in the chat list (#41).
@@ -616,6 +622,8 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("startup-keyring-failed", DEMO_SMOKE_CHAT, "1500", &["--preview-startup", "keyring-failed"]),
     ("telegram", DEMO_SMOKE_CHAT, "1500", &["--screenshot-telegram"]),
     // The demo's clip in the video viewer: the app fails unless it plays past 1 s, so
+    // The phone unlinked the second account: the header, the rail mark and the bar instead of the composer (#50).
+    ("unlinked", "two-lucas", "1500", &["--demo-unlinked"]),
     // this proves Qt Multimedia decodes H.264 and AAC on each OS (#237).
     ("video", DEMO_ATTACHMENT_CHAT, "3000", &["--screenshot-video", DEMO_VIDEO]),
     // One picture in the viewer: the app fails unless the whole picture shows (#33).

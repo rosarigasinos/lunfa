@@ -16,6 +16,7 @@ fn link(request_id: u64, timeout_secs: u32) -> Command {
         device_name: "Lunfa".into(),
         timeout_secs,
         history: true,
+        account: None,
     }
 }
 
@@ -29,7 +30,8 @@ fn link_sends_the_url_first_then_the_answer_and_the_account_is_listed() {
         events.blocking_recv(),
         Some(Event::LinkUrl {
             for_request: RequestId(1),
-            url: FAKE_LINK_URL.into()
+            url: FAKE_LINK_URL.into(),
+            expires_in_secs: lunfa_core::LINK_CODE_SECS,
         })
     );
     let Some(Event::Linked {
@@ -880,7 +882,8 @@ mod startup {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let first = SecretName::app_db(Server::Staging, &two_accounts()[0].id);
+        let scope = lunfa_core::secrets::KeyringScope::open(dir.path()).unwrap();
+        let first = SecretName::app_db(Server::Staging, &scope, &two_accounts()[0].id);
         let db_file = dir.path().join("acc-1").join(APP_DB_FILE);
         let before = std::fs::read(&db_file).unwrap();
         // acc-1's key is gone from the keyring; acc-2's is there.
@@ -1145,6 +1148,7 @@ mod startup {
                 device_name: "test".into(),
                 timeout_secs: 5,
                 history: true,
+                account: None,
             })
             .unwrap();
         let account = loop {
@@ -1499,6 +1503,7 @@ mod startup {
         let short = Command::EnableAppLock {
             request_id: RequestId(3),
             passphrase: pass("short"),
+            remove_old_key_copies: false,
         };
         assert_eq!(
             error_code(&ask(&core, &mut rx, short, &mut pushed)),
@@ -1507,6 +1512,7 @@ mod startup {
         let enable = Command::EnableAppLock {
             request_id: RequestId(4),
             passphrase: pass("correct horse"),
+            remove_old_key_copies: false,
         };
         assert_eq!(
             lock_state(&ask(&core, &mut rx, enable, &mut pushed)),

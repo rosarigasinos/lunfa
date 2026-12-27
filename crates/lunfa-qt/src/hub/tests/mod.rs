@@ -354,6 +354,7 @@ mod backup;
 mod basics;
 mod chats;
 mod compose;
+mod emoji;
 mod files;
 mod find;
 mod groups;
