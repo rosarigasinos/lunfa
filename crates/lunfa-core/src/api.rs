@@ -325,6 +325,30 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         view_once: bool,
     },
+    /// Forward a message to 1 to [`FORWARD_MAX_CHATS`] chats, as Signal does: its text
+    /// (mentions become plain "@Name") and its files go as a new message of ours in
+    /// each chat, under that chat's own timer, with no quote and no "forwarded" mark.
+    /// `comment` follows as a text of its own in each chat. Each chat is checked as a
+    /// send there is (the allow-list, message requests, blocked people, admins-only
+    /// groups, safety numbers), and one chat refusing doesn't stop the others.
+    /// View-once media, stickers, notices and deleted messages can't be forwarded
+    /// (`not_allowed`). The answer is [`Event::Forwarded`]; each new message is pushed
+    /// as [`Event::MessageAdded`] first.
+    ForwardMessage {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose account.
+        account: AccountId,
+        /// The chat the message is in.
+        chat: ChatId,
+        /// The message to forward.
+        message: MessageId,
+        /// Where to: 1 to [`FORWARD_MAX_CHATS`] different chats.
+        to: Vec<ChatId>,
+        /// A text to send after it in each chat.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+    },
     /// The members of a group, not us, to pick whom to @mention (#255). The answer is
     /// [`Event::GroupMembers`]; a chat that isn't a group answers `not_allowed`.
     ListGroupMembers {
@@ -899,6 +923,8 @@ const CHAT_TIMER_EXAMPLE_S: u32 = 7 * 24 * 60 * 60;
 /// emoji fits, the longest family and couple sequences with skin tones included (10 to
 /// 15); a sentence doesn't.
 pub const REACTION_MAX_CHARS: usize = 32;
+/// The most chats one [`Command::ForwardMessage`] goes to: Signal's limit.
+pub const FORWARD_MAX_CHATS: usize = 5;
 /// The most files one [`Command::SendFiles`] sends: Signal's limit per message.
 pub const SEND_FILES_MAX: usize = 32;
 /// The largest file [`Command::SendFiles`] sends: 100 MiB, Signal's limit.
@@ -983,6 +1009,7 @@ impl Command {
             | Self::Search { request_id, .. }
             | Self::SendText { request_id, .. }
             | Self::SendFiles { request_id, .. }
+            | Self::ForwardMessage { request_id, .. }
             | Self::ListGroupMembers { request_id, .. }
             | Self::RetrySend { request_id, .. }
             | Self::EditText { request_id, .. }
@@ -1206,6 +1233,22 @@ pub enum Event {
         account: AccountId,
         /// The new message.
         message: Message,
+    },
+    /// Answer to [`Command::ForwardMessage`]: where it went, and where it didn't.
+    Forwarded {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// From the command.
+        message: MessageId,
+        /// The chats it went to, in the order asked.
+        sent: Vec<crate::chat::ForwardSent>,
+        /// The chats that refused it or failed, with why; nothing went there.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        failed: Vec<crate::chat::ForwardFailed>,
     },
     /// Answer to [`Command::ListGroupMembers`], by name.
     GroupMembers {
@@ -1782,6 +1825,7 @@ impl Event {
             | Self::Messages { request_id, .. }
             | Self::SearchResults { request_id, .. }
             | Self::MessageSent { request_id, .. }
+            | Self::Forwarded { request_id, .. }
             | Self::GroupMembers { request_id, .. }
             | Self::SendRetried { request_id, .. }
             | Self::MessageEdited { request_id, .. }
@@ -2158,6 +2202,10 @@ impl CommandKind {
                 "Send files as one message with an optional caption; the upload follows as message_updated.",
                 EventKind::MessageSent,
             ),
+            Self::ForwardMessage => (
+                "Forward a message to up to 5 chats, with an optional comment after it.",
+                EventKind::Forwarded,
+            ),
             Self::ListGroupMembers => (
                 "List a group's members, to pick whom to mention.",
                 EventKind::GroupMembers,
@@ -2408,6 +2456,14 @@ impl CommandKind {
                 text: "el asado del sábado".to_owned(),
                 quote: None,
                 view_once: false,
+            },
+            Self::ForwardMessage => Command::ForwardMessage {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+                message: MessageId::new_unchecked(crate::fake::DEMO_EXAMPLE_MESSAGE),
+                to: vec![ChatId::new_unchecked(crate::fake::DEMO_ATTACHMENT_CHAT)],
+                comment: Some("mirá esto".to_owned()),
             },
             Self::ListGroupMembers => Command::ListGroupMembers {
                 request_id,

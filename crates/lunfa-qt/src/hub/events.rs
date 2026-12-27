@@ -203,6 +203,8 @@ impl UiHub {
                 self.forget_receipts(&account);
             }
             Event::ChatAccepted { request_id, .. }
+            // The window has no forward dialog yet.
+            | Event::Forwarded { request_id, .. }
             | Event::ChatUnblocked { request_id, .. }
             | Event::ChatDeleted { request_id, .. } => {
                 self.pending.remove(&request_id);

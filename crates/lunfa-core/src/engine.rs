@@ -341,6 +341,24 @@ pub async fn dispatch<B: Backend>(
                 send_read_files(backend, allow, request_id, account, chat, text, read, quote).await
             }
         }
+        Command::ForwardMessage {
+            request_id,
+            account,
+            chat,
+            message,
+            to,
+            comment,
+        } => {
+            let ask = crate::forward::Forward {
+                request_id,
+                account,
+                chat,
+                message,
+                to,
+                comment,
+            };
+            crate::forward::forward(backend, allow, ask, progress).await
+        }
         Command::ListGroupMembers {
             request_id,
             account,
@@ -1221,7 +1239,7 @@ fn is_view_once_media(files: &[String], text: &str) -> bool {
     text.is_empty() && (kind.starts_with("image/") || kind.starts_with("video/"))
 }
 
-fn backend_error(request_id: RequestId, err: BackendError) -> Event {
+pub(crate) fn backend_error(request_id: RequestId, err: BackendError) -> Event {
     let code = match err.kind {
         BackendErrorKind::Failed => ErrorCode::Backend,
         BackendErrorKind::NotFound => ErrorCode::NotFound,
