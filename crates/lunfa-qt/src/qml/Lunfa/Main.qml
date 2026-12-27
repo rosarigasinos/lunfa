@@ -258,6 +258,7 @@ ApplicationWindow {
                 stepReplyTo: function (older) { return window.hub.stepReply(older) }
                 onReactRequested: (key, emoji) => window.hub.react(key, emoji)
                 onDeleteRequested: (key, forEveryone) => window.hub.deleteMessage(key, forEveryone)
+                onSafetyNumberRequested: window.hub.showSafetyNumber()
                 thumbnail: function (message, attachment) { return window.hub.attachmentThumbnail(message, attachment) }
                 problem: function (message, attachment) { return window.hub.attachmentProblem(message, attachment) }
                 onRetryRequested: (message, attachment) => window.hub.retryAttachment(message, attachment)
@@ -514,6 +515,30 @@ ApplicationWindow {
                 onFilterEdited: (query) => window.hub.filterNewChat(query)
                 onStartRequested: (recipient) => window.hub.startChat(recipient)
                 onCloseRequested: window.hub.closeNewChat()
+            }
+
+            HeldSendDialog {
+                id: heldSendDialog
+                held: window.hub.safetyHeld
+                names: window.hub.safetyHeldNames
+                canAccept: window.hub.safetyHeldAccept
+                accepting: window.hub.safetyAccepting
+                direct: conversation.kind === "direct"
+                onSendAnywayRequested: window.hub.sendAnyway()
+                onCancelRequested: window.hub.cancelHeldSend()
+                onViewRequested: window.hub.showSafetyNumber()
+            }
+
+            SafetyNumberDialog {
+                id: safetyNumberDialog
+                phase: window.hub.safetyState
+                name: conversation.title
+                digits: window.hub.safetyDigits
+                qr: window.hub.safetyQr
+                verified: window.hub.safetyVerified
+                changed: window.hub.safetyChanged
+                problem: window.hub.safetyProblem
+                onCloseRequested: window.hub.closeSafetyNumber()
             }
 
             LinkDialog {

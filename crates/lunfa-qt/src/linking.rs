@@ -165,10 +165,13 @@ pub(crate) fn countdown(seconds: i32) -> String {
 /// Pixels per QR module in the bitmap. QML scales it up without smoothing, so a few are
 /// enough for sharp edges.
 const MODULE_PX: usize = 4;
+/// The dark modules' grey: near black, which phones read as well, but not the pure
+/// black that `cargo smoke` takes for a control the style didn't draw (#113).
+const QR_DARK: u8 = 0x14;
 /// The quiet zone around the code, in modules (the QR standard's 4).
 const QUIET_MODULES: usize = 4;
 
-/// The QR code for `url`, black on white with its quiet zone, as a `data:image/bmp` URL.
+/// The QR code for `url`, near black on white with its quiet zone, as a `data:image/bmp` URL.
 /// `None` if the URL doesn't fit in a QR code.
 pub(crate) fn qr_data_url(url: &str) -> Option<String> {
     qr_bytes_data_url(url.as_bytes())
@@ -190,7 +193,7 @@ pub(crate) fn qr_bytes_data_url(bytes: &[u8]) -> Option<String> {
         let (row, col) = (i / modules + QUIET_MODULES, i % modules + QUIET_MODULES);
         for y in row * MODULE_PX..(row + 1) * MODULE_PX {
             let start = (y * side + col * MODULE_PX) * 3;
-            pixels.get_mut(start..start + MODULE_PX * 3)?.fill(0);
+            pixels.get_mut(start..start + MODULE_PX * 3)?.fill(QR_DARK);
         }
     }
     let side = u32::try_from(side).ok()?;

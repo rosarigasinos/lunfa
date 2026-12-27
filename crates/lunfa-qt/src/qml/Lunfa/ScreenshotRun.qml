@@ -117,6 +117,25 @@ Item {
             run.appWindow.hub.startBackupMake()
             backupMakeCheck.start()
         },
+        // `--screenshot-safety-held`: with Ana's safety number changed, send to her, and
+        // fail unless the send is held and the dialog names her.
+        "safety-held": (arg) => {
+            run.grabbed = run.appWindow.contentItem.parent.parent
+            if (!run.appWindow.hub.sendText("hola")) {
+                console.error("the send did not start")
+                Qt.exit(1)
+                return
+            }
+            safetyCheck.held = true
+            safetyCheck.start()
+        },
+        // `--screenshot-safety-number`: the shield's view of Ana's (changed) number.
+        "safety-number": (arg) => {
+            run.grabbed = run.appWindow.contentItem.parent.parent
+            run.appWindow.hub.showSafetyNumber()
+            safetyCheck.held = false
+            safetyCheck.start()
+        },
         // `--screenshot-find`: find in the open chat, step to the second hit, and fail
         // unless the bar counts it (#42).
         "find": (arg) => {
@@ -310,6 +329,27 @@ Item {
             } else if (++tries > 50) {
                 stop()
                 console.error("the new-chat dialog did not narrow to Valentina: " + hub.newChatState + " " + hub.newChatContacts)
+                Qt.exit(1)
+            }
+        }
+    }
+    Timer {
+        id: safetyCheck
+        property bool held: false
+        property int tries: 0
+        interval: 100
+        repeat: true
+        onTriggered: {
+            const hub = run.appWindow.hub
+            const ok = held ? hub.safetyHeld && hub.safetyHeldNames === "Ana" && hub.safetyHeldAccept
+                : hub.safetyState === "shown" && hub.safetyQr.length > 0
+            if (ok) {
+                stop()
+                // The popup's open animation first.
+                Qt.callLater(run.takeScreenshot)
+            } else if (++tries > 50) {
+                stop()
+                console.error("the safety number did not show: held " + hub.safetyHeld + " " + hub.safetyHeldNames + ", view " + hub.safetyState + " " + hub.safetyProblem)
                 Qt.exit(1)
             }
         }

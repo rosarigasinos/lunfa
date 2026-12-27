@@ -98,6 +98,14 @@ struct Args {
     /// unless the bar counts it (`cargo smoke`, #42).
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_find: bool,
+    /// With --screenshot, --open-chat chat-ana and --demo-changed-safety-number: send to
+    /// Ana, and fail unless the send is held and the dialog names her (`cargo smoke`).
+    #[arg(long, requires_all = ["screenshot", "open_chat"], hide = true)]
+    screenshot_safety_held: bool,
+    /// With --screenshot and --open-chat (a direct chat): show its safety number, and fail
+    /// unless it shows (`cargo smoke`).
+    #[arg(long, requires_all = ["screenshot", "open_chat"], hide = true)]
+    screenshot_safety_number: bool,
     /// With --screenshot: open the new-chat dialog, filter it to "val", and fail unless
     /// Valentina (no chat yet) is the one left (`cargo smoke`).
     #[arg(long, requires = "screenshot", hide = true)]
@@ -621,6 +629,8 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
         .or_else(|| flag(args.screenshot_telegram, "telegram"))
         .or_else(|| flag(args.screenshot_find, "find"))
         .or_else(|| flag(args.screenshot_new_chat, "new-chat"))
+        .or_else(|| flag(args.screenshot_safety_held, "safety-held"))
+        .or_else(|| flag(args.screenshot_safety_number, "safety-number"))
         .or_else(|| flag(args.screenshot_emoji, "emoji"))
         .or_else(|| flag(args.screenshot_backup, "backup"))
         .or_else(|| flag(args.screenshot_backup_make, "backup-make"))
@@ -743,6 +753,11 @@ mod tests {
         assert_eq!(mode(&["--screenshot-telegram"]), m("telegram", ""));
         assert_eq!(mode(&["--screenshot-find"]), m("find", ""));
         assert_eq!(mode(&["--screenshot-new-chat"]), m("new-chat", ""));
+        assert_eq!(mode(&["--screenshot-safety-held"]), m("safety-held", ""));
+        assert_eq!(
+            mode(&["--screenshot-safety-number"]),
+            m("safety-number", "")
+        );
         assert_eq!(mode(&["--screenshot-emoji"]), m("emoji", ""));
         assert_eq!(mode(&["--screenshot-backup"]), m("backup", ""));
         assert_eq!(mode(&["--screenshot-backup-make"]), m("backup-make", ""));
