@@ -599,6 +599,10 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("new-chat", DEMO_SMOKE_CHAT, "1500", &["--screenshot-new-chat"]),
     // Settings at the switch that lets a real Signal account link.
     ("real-account", DEMO_SMOKE_CHAT, "1500", &["--screenshot-real-account"]),
+    // Ana's safety number changed: a send to her is held and the dialog asks.
+    ("safety-held", DEMO_SMOKE_CHAT, "1500", &["--demo-changed-safety-number", "--screenshot-safety-held"]),
+    // The shield's view of Ana's changed safety number.
+    ("safety-number", DEMO_SMOKE_CHAT, "1500", &["--demo-changed-safety-number", "--screenshot-safety-number"]),
     // A chat opens where it was left: the app fails if the place isn't restored (#41).
     ("scroll", DEMO_SMOKE_CHAT, "1500", &["--screenshot-scroll-check"]),
     // Type-to-search in the chat list (#41).

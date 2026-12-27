@@ -175,6 +175,18 @@ pub enum Command {
         /// Which account.
         account: AccountId,
     },
+    /// Reconnect to Signal now instead of waiting out the backoff, for example after the
+    /// network changed. Every account (or only `account`) that is offline tries at once;
+    /// one connected for more than a few seconds drops its socket and connects again.
+    /// Waking from sleep needs no command: the core notices on its own. The answer is
+    /// [`Event::ReconnectStarted`]; the states follow as [`Event::ConnectionState`].
+    Reconnect {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Only this account; `None` for all of them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<AccountId>,
+    },
     /// List the Signal accounts Lunfa has linked.
     ListAccounts {
         /// Echoed back in the answer.
@@ -345,6 +357,45 @@ pub enum Command {
         /// otherwise). The sent message reads back `view_once` and `viewed`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         view_once: bool,
+        /// A voice note: exactly one `.m4a` (AAC) or `.ogg` (Opus) file whose bytes
+        /// match its name, and no caption or view-once (`invalid_command` otherwise). It
+        /// goes as `audio/aac` or `audio/ogg` with Signal's voice-message flag, so phones
+        /// show a voice note, not a file. A file from [`Command::VoiceNotePath`] is deleted
+        /// once the answer is [`Event::MessageSent`] (the upload has its bytes); after an
+        /// error it stays, to try again or [`Command::DiscardVoiceNote`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        voice: bool,
+        /// How long the voice note lasts, as the recorder measured it: 1 ms to
+        /// [`VOICE_NOTE_MAX_MS`](crate::voice::VOICE_NOTE_MAX_MS) (`invalid_command`
+        /// otherwise), and only with `voice`. Checked, not sent: Signal's attachments carry
+        /// no duration, and players read it from the file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
+    /// A fresh, empty file for the recorder to write a voice note into, then send
+    /// with [`Command::SendFiles`] `voice`, or throw away with
+    /// [`Command::DiscardVoiceNote`]. The answer is [`Event::VoiceNotePath`]. The file is
+    /// in the core's own folder for recordings (owner-only; in `$XDG_RUNTIME_DIR` when
+    /// set, so in memory), which is emptied each time the core starts, so a recording
+    /// left behind by a crash goes too. While the app is
+    /// locked this answers `not_allowed`; an extension other than `m4a` or `ogg`
+    /// `invalid_command`.
+    VoiceNotePath {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Who will send it.
+        account: AccountId,
+        /// `m4a` (AAC, as Signal's phones record) or `ogg` (Opus).
+        extension: String,
+    },
+    /// Throw away a recording from [`Command::VoiceNotePath`]. A file already gone is
+    /// fine. Only files in the core's folder for recordings can go: any other path
+    /// answers `invalid_command`. The answer is [`Event::VoiceNoteDiscarded`].
+    DiscardVoiceNote {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// The path [`Event::VoiceNotePath`] gave.
+        path: String,
     },
     /// Forward a message to 1 to [`FORWARD_MAX_CHATS`] chats, as Signal does: its text
     /// (mentions become plain "@Name") and its files go as a new message of ours in
@@ -584,6 +635,43 @@ pub enum Command {
         chat: ChatId,
         /// On the list or off it.
         on: bool,
+    },
+    /// Show the safety number with the person in a direct chat: 60 digits to compare
+    /// aloud, and the bytes a QR code carries. The answer is [`Event::SafetyNumber`].
+    /// `not_found` until a key is known for them (nothing was sent or received yet);
+    /// a group or Note to Self answers `not_allowed`.
+    GetSafetyNumber {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose safety number: ours.
+        account: AccountId,
+        /// The person, by their direct chat.
+        chat: ChatId,
+    },
+    /// Accept that a person's safety number changed: Signal's "Send anyway". Sends to
+    /// them, refused with `untrusted_identity` while the change was new or they were
+    /// verified, go again; someone verified is unverified from then on (verify again on
+    /// the phone). The answer is [`Event::SafetyNumberAccepted`]; accepting when
+    /// nothing changed changes nothing.
+    AcceptSafetyNumber {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose contact.
+        account: AccountId,
+        /// The person, by their direct chat.
+        chat: ChatId,
+    },
+    /// Who in a chat has a changed safety number that holds sends there right now: the
+    /// person of a direct chat, or group members. Ask it after a send answers
+    /// `untrusted_identity`, to accept each ([`Command::AcceptSafetyNumber`]) and send
+    /// again. The answer is [`Event::HeldPeople`]; empty when nothing holds.
+    ListHeldPeople {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Which chat.
+        chat: ChatId,
     },
     /// Schedule a text for later (#39). Lunfa sends it itself at `send_at_ms`, while it
     /// runs: Signal's servers can't hold it. The answer is [`Event::Scheduled`]; when it
@@ -1052,6 +1140,7 @@ impl Command {
             | Self::UnlockApp { request_id, .. }
             | Self::GetLog { request_id, .. }
             | Self::GetConnectionState { request_id, .. }
+            | Self::Reconnect { request_id, .. }
             | Self::ListAccounts { request_id }
             | Self::LinkDevice { request_id, .. }
             | Self::CancelLink { request_id, .. }
@@ -1076,6 +1165,9 @@ impl Command {
             | Self::SetChatTimer { request_id, .. }
             | Self::GetReadReceipts { request_id, .. }
             | Self::SetReadReceipts { request_id, .. }
+            | Self::GetSafetyNumber { request_id, .. }
+            | Self::AcceptSafetyNumber { request_id, .. }
+            | Self::ListHeldPeople { request_id, .. }
             | Self::ScheduleSend { request_id, .. }
             | Self::ListScheduled { request_id, .. }
             | Self::EditScheduled { request_id, .. }
@@ -1087,6 +1179,8 @@ impl Command {
             | Self::LoadAttachment { request_id, .. }
             | Self::OpenVideo { request_id, .. }
             | Self::CloseVideo { request_id, .. }
+            | Self::VoiceNotePath { request_id, .. }
+            | Self::DiscardVoiceNote { request_id, .. }
             | Self::OpenViewOnce { request_id, .. }
             | Self::ImportBackup { request_id, .. }
             | Self::CancelBackupImport { request_id, .. }
@@ -1246,6 +1340,11 @@ pub enum Event {
         url: String,
         /// About how long this code lasts ([`LINK_CODE_SECS`]): for a countdown.
         expires_in_secs: u32,
+    },
+    /// Answer to [`Command::Reconnect`]: the receive loops were told.
+    ReconnectStarted {
+        /// From the command.
+        request_id: RequestId,
     },
     /// Answer to [`Command::CancelLink`]: the link stopped, and answered `cancelled`.
     LinkCancelled {
@@ -1465,6 +1564,44 @@ pub enum Event {
         chat: ChatId,
         /// From the command.
         on: bool,
+    },
+    /// Answer to [`Command::GetSafetyNumber`].
+    SafetyNumber {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// The safety number: 60 digits, shown in 12 groups of 5. The same on both
+        /// phones when nobody is in between.
+        digits: String,
+        /// What the QR code carries, in standard base64 with padding: the phone scans it.
+        scannable: String,
+        /// Whether it was verified on the phone.
+        verified: crate::safety::Verified,
+        /// It changed since the first key we saw for them.
+        changed: bool,
+    },
+    /// Answer to [`Command::AcceptSafetyNumber`].
+    SafetyNumberAccepted {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+    },
+    /// Answer to [`Command::ListHeldPeople`].
+    HeldPeople {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// From the command.
+        chat: ChatId,
+        /// Whose changed safety number holds sends there, by name and direct chat.
+        people: Vec<crate::safety::HeldPerson>,
     },
     /// Answer to [`Command::SetTyping`].
     TypingSent {
@@ -1721,6 +1858,18 @@ pub enum Event {
         /// From the command.
         request_id: RequestId,
     },
+    /// Answer to [`Command::VoiceNotePath`]: record into this file.
+    VoiceNotePath {
+        /// From the command.
+        request_id: RequestId,
+        /// An absolute path to an empty file only this user can read.
+        path: String,
+    },
+    /// Answer to [`Command::DiscardVoiceNote`]: the recording is gone.
+    VoiceNoteDiscarded {
+        /// From the command.
+        request_id: RequestId,
+    },
     /// Answer to [`Command::OpenViewOnce`]: the photo or video, this once. Keep it in
     /// memory only while it shows.
     ViewOnceOpened {
@@ -1913,6 +2062,7 @@ impl Event {
             | Self::Accounts { request_id, .. }
             | Self::Linked { request_id, .. }
             | Self::LinkCancelled { request_id }
+            | Self::ReconnectStarted { request_id }
             | Self::Chats { request_id, .. }
             | Self::Messages { request_id, .. }
             | Self::SearchResults { request_id, .. }
@@ -1933,6 +2083,9 @@ impl Event {
             | Self::ChatTimerSet { request_id, .. }
             | Self::ReadReceipts { request_id, .. }
             | Self::ReadReceiptsSet { request_id, .. }
+            | Self::SafetyNumber { request_id, .. }
+            | Self::SafetyNumberAccepted { request_id, .. }
+            | Self::HeldPeople { request_id, .. }
             | Self::Scheduled { request_id, .. }
             | Self::ScheduledSends { request_id, .. }
             | Self::ScheduleCancelled { request_id, .. }
@@ -1941,6 +2094,8 @@ impl Event {
             | Self::AttachmentData { request_id, .. }
             | Self::VideoReady { request_id, .. }
             | Self::VideoClosed { request_id, .. }
+            | Self::VoiceNotePath { request_id, .. }
+            | Self::VoiceNoteDiscarded { request_id, .. }
             | Self::ViewOnceOpened { request_id, .. }
             | Self::BackupImportStarted { request_id, .. }
             | Self::BackupImportCancelled { request_id, .. }
@@ -2197,6 +2352,10 @@ pub enum ErrorCode {
     AlreadyRunning,
     /// Stopped on request: a link stopped by [`Command::CancelLink`].
     Cancelled,
+    /// Nothing was sent: the safety number with someone in the chat changed, and the
+    /// message waits until it is accepted ([`Command::AcceptSafetyNumber`]). The message
+    /// names who.
+    UntrustedIdentity,
 }
 
 /// What the registry says about one command.
@@ -2270,6 +2429,10 @@ impl CommandKind {
             Self::GetConnectionState => (
                 "Ask whether an account is offline, connecting, catching up or connected.",
                 EventKind::ConnectionState,
+            ),
+            Self::Reconnect => (
+                "Reconnect to Signal now, after a network change, instead of waiting.",
+                EventKind::ReconnectStarted,
             ),
             Self::ListAccounts => (
                 "List the Signal accounts Lunfa has linked.",
@@ -2363,6 +2526,18 @@ impl CommandKind {
                 "Ask an account's read-receipt list and its Signal read-receipt setting.",
                 EventKind::ReadReceipts,
             ),
+            Self::GetSafetyNumber => (
+                "Show the safety number with a person: 60 digits and a QR code's bytes.",
+                EventKind::SafetyNumber,
+            ),
+            Self::AcceptSafetyNumber => (
+                "Accept that a person's safety number changed, so sends to them go again.",
+                EventKind::SafetyNumberAccepted,
+            ),
+            Self::ListHeldPeople => (
+                "List who in a chat has a changed safety number that holds sends there.",
+                EventKind::HeldPeople,
+            ),
             Self::SetReadReceipts => (
                 "Put a person on the read-receipt list (they get receipts with Signal's setting off), or take them off.",
                 EventKind::ReadReceiptsSet,
@@ -2407,6 +2582,14 @@ impl CommandKind {
             Self::CloseVideo => (
                 "Stop serving a video opened with open_video.",
                 EventKind::VideoClosed,
+            ),
+            Self::VoiceNotePath => (
+                "Make an empty file to record a voice note into, for send_files with voice.",
+                EventKind::VoiceNotePath,
+            ),
+            Self::DiscardVoiceNote => (
+                "Throw away a recording made with voice_note_path.",
+                EventKind::VoiceNoteDiscarded,
             ),
             Self::OpenViewOnce => (
                 "Open a view-once photo or video, once (base64); then it is gone.",
@@ -2517,6 +2700,10 @@ impl CommandKind {
                 request_id,
                 account: example_account(),
             },
+            Self::Reconnect => Command::Reconnect {
+                request_id,
+                account: None,
+            },
             Self::ListAccounts => Command::ListAccounts { request_id },
             Self::LinkDevice => Command::LinkDevice {
                 request_id,
@@ -2570,6 +2757,8 @@ impl CommandKind {
                 text: "el asado del sábado".to_owned(),
                 quote: None,
                 view_once: false,
+                voice: false,
+                duration_ms: None,
             },
             Self::ForwardMessage => Command::ForwardMessage {
                 request_id,
@@ -2665,6 +2854,21 @@ impl CommandKind {
                 chat: example_chat(),
                 on: true,
             },
+            Self::GetSafetyNumber => Command::GetSafetyNumber {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+            },
+            Self::AcceptSafetyNumber => Command::AcceptSafetyNumber {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+            },
+            Self::ListHeldPeople => Command::ListHeldPeople {
+                request_id,
+                account: example_account(),
+                chat: example_chat(),
+            },
             Self::ScheduleSend => Command::ScheduleSend {
                 request_id,
                 account: example_account(),
@@ -2732,6 +2936,15 @@ impl CommandKind {
             Self::CloseVideo => Command::CloseVideo {
                 request_id,
                 url: "http://127.0.0.1:1/v/0".to_owned(),
+            },
+            Self::VoiceNotePath => Command::VoiceNotePath {
+                request_id,
+                account: example_account(),
+                extension: "m4a".to_owned(),
+            },
+            Self::DiscardVoiceNote => Command::DiscardVoiceNote {
+                request_id,
+                path: "/home/me/.local/share/lunfa/staging/tmp/voice/voice-0123456789abcdef0123456789abcdef.m4a".to_owned(),
             },
             Self::OpenViewOnce => Command::OpenViewOnce {
                 request_id,

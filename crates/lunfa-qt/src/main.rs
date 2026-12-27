@@ -102,6 +102,14 @@ struct Args {
     /// pick two chats, and fail unless the dialog counts them (`cargo smoke`).
     #[arg(long, requires_all = ["screenshot", "open_chat"], hide = true)]
     screenshot_forward: bool,
+    /// With --screenshot, --open-chat chat-ana and --demo-changed-safety-number: send to
+    /// Ana, and fail unless the send is held and the dialog names her (`cargo smoke`).
+    #[arg(long, requires_all = ["screenshot", "open_chat"], hide = true)]
+    screenshot_safety_held: bool,
+    /// With --screenshot and --open-chat (a direct chat): show its safety number, and fail
+    /// unless it shows (`cargo smoke`).
+    #[arg(long, requires_all = ["screenshot", "open_chat"], hide = true)]
+    screenshot_safety_number: bool,
     /// With --screenshot: open the new-chat dialog, filter it to "val", and fail unless
     /// Valentina (no chat yet) is the one left (`cargo smoke`).
     #[arg(long, requires = "screenshot", hide = true)]
@@ -198,6 +206,10 @@ struct Args {
     /// for a few people (#85).
     #[arg(long, hide = true)]
     demo_receipts_off: bool,
+    /// With the demo backend: Ana, verified, has a new safety number from the start, so
+    /// her chat shows the notice and sends to her (and the group) are held.
+    #[arg(long, hide = true)]
+    demo_changed_safety_number: bool,
 }
 
 /// The history import states `--preview-history` can show. Made up, like the demo's.
@@ -432,7 +444,13 @@ fn run(args: &Args) -> Result<ExitCode> {
         BackendChoice::Demo if args.demo_receipts_off => {
             Core::spawn(|| FakeBackend::demo().with_read_receipts_off())
         }
+        BackendChoice::Demo if args.demo_changed_safety_number => {
+            Core::spawn(FakeBackend::demo_changed_safety_number)
+        }
         BackendChoice::Demo => Core::spawn(FakeBackend::demo),
+        BackendChoice::Presage if args.demo_changed_safety_number => {
+            anyhow::bail!("--demo-changed-safety-number needs the demo backend (--backend demo)")
+        }
         BackendChoice::Presage if args.demo_receipts_off => {
             anyhow::bail!("--demo-receipts-off needs the demo backend (--backend demo)")
         }
@@ -616,6 +634,8 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
         .or_else(|| flag(args.screenshot_find, "find"))
         .or_else(|| flag(args.screenshot_new_chat, "new-chat"))
         .or_else(|| flag(args.screenshot_forward, "forward"))
+        .or_else(|| flag(args.screenshot_safety_held, "safety-held"))
+        .or_else(|| flag(args.screenshot_safety_number, "safety-number"))
         .or_else(|| flag(args.screenshot_emoji, "emoji"))
         .or_else(|| flag(args.screenshot_backup, "backup"))
         .or_else(|| flag(args.screenshot_backup_make, "backup-make"))
@@ -739,6 +759,11 @@ mod tests {
         assert_eq!(mode(&["--screenshot-find"]), m("find", ""));
         assert_eq!(mode(&["--screenshot-new-chat"]), m("new-chat", ""));
         assert_eq!(mode(&["--screenshot-forward"]), m("forward", ""));
+        assert_eq!(mode(&["--screenshot-safety-held"]), m("safety-held", ""));
+        assert_eq!(
+            mode(&["--screenshot-safety-number"]),
+            m("safety-number", "")
+        );
         assert_eq!(mode(&["--screenshot-emoji"]), m("emoji", ""));
         assert_eq!(mode(&["--screenshot-backup"]), m("backup", ""));
         assert_eq!(mode(&["--screenshot-backup-make"]), m("backup-make", ""));

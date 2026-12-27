@@ -247,7 +247,15 @@ pub fn redact_panics() {
             .unwrap_or_else(|| "(no message)".to_owned());
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("unnamed");
-        let line = format!("thread '{name}' panicked{place}:\n{message}\n");
+        // As the default hook: a backtrace only when RUST_BACKTRACE asks for one, and
+        // redacted like the message.
+        let backtrace = std::backtrace::Backtrace::capture();
+        let backtrace = match backtrace.status() {
+            std::backtrace::BacktraceStatus::Captured => format!("stack backtrace:\n{backtrace}\n"),
+            _ => "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+                .to_owned(),
+        };
+        let line = format!("thread '{name}' panicked{place}:\n{message}\n{backtrace}");
         let mut err = std::io::stderr();
         // Nowhere to report a failed write while panicking.
         let _unreported = std::io::Write::write_all(&mut err, redact(&line).as_bytes());

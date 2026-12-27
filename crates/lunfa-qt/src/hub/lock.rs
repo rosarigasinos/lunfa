@@ -179,6 +179,8 @@ impl UiHub {
         video::close_video(self);
         self.stop_voice();
         forward::close(self);
+        safety::drop_all(self);
+        recording::cancel(self);
         let ops = self.notifications.set_locked(true);
         self.notifier.apply(ops);
     }

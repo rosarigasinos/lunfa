@@ -44,6 +44,7 @@ use crate::startup::{OpenError, StartupPlan, open_app_db};
 use crate::storage::InstanceLock;
 use crate::telegram::commit::{self, ImportStore, TelegramMemory};
 use crate::telegram::stage::{self, StagingStore};
+use crate::voice::VoiceNotes;
 
 /// How many commands may wait for the core before senders get [`ErrorCode::Busy`].
 pub const COMMAND_QUEUE: usize = 64;
@@ -167,6 +168,13 @@ pub async fn dispatch<B: Backend>(
                 lines: crate::logging::recent_lines(usize::try_from(limit).unwrap_or(usize::MAX)),
             }
         }
+        Command::Reconnect {
+            request_id,
+            account,
+        } => match backend.reconnect(account.as_ref()).await {
+            Ok(()) => Event::ReconnectStarted { request_id },
+            Err(err) => backend_error(request_id, err),
+        },
         Command::GetConnectionState {
             request_id,
             account,
@@ -280,8 +288,15 @@ pub async fn dispatch<B: Backend>(
             text,
             quote,
             view_once,
+            voice,
+            duration_ms,
         } => {
             if let Some(refused) = quote.as_ref().and_then(|q| imported_stays(request_id, q)) {
+                return refused;
+            }
+            if let Some(refused) =
+                check_voice(request_id, &files, &text, view_once, voice, duration_ms)
+            {
                 return refused;
             }
             if files.is_empty() || files.len() > SEND_FILES_MAX {
@@ -313,7 +328,12 @@ pub async fn dispatch<B: Backend>(
                 return refused;
             }
             let read = match tokio::task::spawn_blocking(move || read_files(&files)).await {
-                Ok(Ok(read)) => read,
+                Ok(Ok(mut read)) => {
+                    if voice && let Some(refused) = mark_voice_note(request_id, &mut read) {
+                        return refused;
+                    }
+                    read
+                }
                 Ok(Err((code, message))) => {
                     return Event::Error {
                         request_id: Some(request_id),
@@ -590,6 +610,48 @@ pub async fn dispatch<B: Backend>(
             },
             Err(err) => backend_error(request_id, err),
         },
+        Command::GetSafetyNumber {
+            request_id,
+            account,
+            chat,
+        } => match backend.safety_number(&account, &chat).await {
+            Ok(number) => Event::SafetyNumber {
+                request_id,
+                account,
+                chat,
+                digits: number.digits,
+                scannable: number.scannable,
+                verified: number.verified,
+                changed: number.changed,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
+        // Local: allowed while unlinked too.
+        Command::AcceptSafetyNumber {
+            request_id,
+            account,
+            chat,
+        } => match backend.accept_safety_number(&account, &chat).await {
+            Ok(()) => Event::SafetyNumberAccepted {
+                request_id,
+                account,
+                chat,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
+        Command::ListHeldPeople {
+            request_id,
+            account,
+            chat,
+        } => match backend.held_people(&account, &chat).await {
+            Ok(people) => Event::HeldPeople {
+                request_id,
+                account,
+                chat,
+                people,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
         Command::AcceptChat {
             request_id,
             account,
@@ -724,6 +786,13 @@ pub async fn dispatch<B: Backend>(
             request_id: Some(request_id),
             code: ErrorCode::NotFound,
             message: format!("no link {link} is running"),
+        },
+        // A running core keeps the recordings folder; alone, dispatch has none.
+        Command::VoiceNotePath { request_id, .. }
+        | Command::DiscardVoiceNote { request_id, .. } => Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::Unavailable,
+            message: "voice notes are recorded through the running core".to_owned(),
         },
         // A running core serves videos (it owns the media server); alone, dispatch has
         // none.
@@ -1265,9 +1334,76 @@ pub(crate) fn read_files(paths: &[String]) -> Result<Vec<OutgoingFile>, (ErrorCo
             content_type: content_type_for(&file_name).to_owned(),
             file_name,
             data,
+            voice_note: false,
         });
     }
     Ok(read)
+}
+
+/// [`Command::SendFiles`]'s voice-note rules, before any file is read: one file named
+/// `.m4a` or `.ogg`, no caption, not view-once, and a duration only with `voice`.
+fn check_voice(
+    request_id: RequestId,
+    files: &[String],
+    text: &str,
+    view_once: bool,
+    voice: bool,
+    duration_ms: Option<u64>,
+) -> Option<Event> {
+    if !voice {
+        return duration_ms.is_some().then(|| {
+            invalid(
+                request_id,
+                "duration_ms is only for a voice note".to_owned(),
+            )
+        });
+    }
+    let [file] = files else {
+        return Some(invalid(request_id, "a voice note is one file".to_owned()));
+    };
+    let extension = file
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !crate::voice::VOICE_NOTE_EXTENSIONS.contains(&extension.as_str()) {
+        return Some(invalid(
+            request_id,
+            "a voice note is .m4a or .ogg".to_owned(),
+        ));
+    }
+    if !text.trim().is_empty() || view_once {
+        return Some(invalid(
+            request_id,
+            "a voice note goes alone: no caption, not view-once".to_owned(),
+        ));
+    }
+    if duration_ms.is_some_and(|ms| ms == 0 || ms > crate::voice::VOICE_NOTE_MAX_MS) {
+        return Some(invalid(
+            request_id,
+            format!(
+                "a voice note lasts 1 ms to {} minutes",
+                crate::voice::VOICE_NOTE_MAX_MS / 60_000
+            ),
+        ));
+    }
+    None
+}
+
+/// Marks the one file read as a voice note, under the type its bytes show; a file that
+/// isn't what its name says is refused.
+fn mark_voice_note(request_id: RequestId, read: &mut [OutgoingFile]) -> Option<Event> {
+    let [file] = read else {
+        return Some(invalid(request_id, "a voice note is one file".to_owned()));
+    };
+    let Some(content_type) = crate::voice::voice_content_type(&file.file_name, &file.data) else {
+        return Some(invalid(
+            request_id,
+            "the voice note isn't AAC in .m4a or Opus in .ogg".to_owned(),
+        ));
+    };
+    content_type.clone_into(&mut file.content_type);
+    file.voice_note = true;
+    None
 }
 
 /// Whether a [`Command::SendFiles`] may go as view-once media: one photo or video, by its
@@ -1287,6 +1423,7 @@ pub(crate) fn backend_error(request_id: RequestId, err: BackendError) -> Event {
         BackendErrorKind::Unsupported => ErrorCode::Unsupported,
         BackendErrorKind::TooLarge => ErrorCode::TooLarge,
         BackendErrorKind::NotAllowed => ErrorCode::NotAllowed,
+        BackendErrorKind::UntrustedIdentity => ErrorCode::UntrustedIdentity,
     };
     Event::Error {
         request_id: Some(request_id),
@@ -2086,6 +2223,59 @@ fn push_now(events: &mpsc::Sender<Event>, event: Event) {
     }
 }
 
+/// An attachment load or a video to open, running beside the command loop.
+type Load<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Event> + 'a>>;
+
+/// What a [`Load`] is, so its answer goes the right way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    /// An attachment load or a video to open: at most [`ATTACHMENTS_AT_ONCE`].
+    Load,
+    /// Saving a Telegram import (#81).
+    Import,
+}
+
+/// The work running beside the command loop: started through `start`, answered
+/// through `done`.
+struct Loads<'a> {
+    start: mpsc::UnboundedSender<(Beside, Load<'a>)>,
+    done: mpsc::UnboundedReceiver<(Beside, Event)>,
+    /// Attachment loads and video opens running.
+    running: usize,
+}
+
+impl<'a> Loads<'a> {
+    fn start(&mut self, kind: Beside, load: Load<'a>) {
+        if self.start.send((kind, load)).is_ok() && kind == Beside::Load {
+            self.running += 1;
+        }
+    }
+}
+
+/// Runs every load it is handed until it answers, whatever the command loop is waiting
+/// on. A load can hold the app database's only connection across a wait; if it moved
+/// only when the loop polled it, a command waiting for that connection would wait for
+/// ever (the stall of 27/12/2026).
+async fn run_loads(
+    mut started: mpsc::UnboundedReceiver<(Beside, Load<'_>)>,
+    done: mpsc::UnboundedSender<(Beside, Event)>,
+) {
+    let mut running = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            load = started.recv() => match load {
+                Some((kind, load)) => running.push(async move { (kind, load.await) }),
+                None => break,
+            },
+            Some(event) = running.next(), if !running.is_empty() => {
+                if done.send(event).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Answers commands, pushes updates and follows the backend's catch-up until shutdown.
 async fn run_commands<B: Backend, S: SecretStore>(
     backend: &B,
@@ -2097,8 +2287,33 @@ async fn run_commands<B: Backend, S: SecretStore>(
     drain: &CancellationToken,
 ) {
     // Attachment loads run beside the other commands, a few at a time: a download (400 ms
-    // in the demo, a CDN round trip on Signal) must not hold up opening a chat.
-    let mut loading = FuturesUnordered::new();
+    // in the demo, a CDN round trip on Signal) must not hold up opening a chat. They run
+    // in their own future, polled whatever the loop waits on.
+    let (start, started) = mpsc::unbounded_channel();
+    let (finished, done) = mpsc::unbounded_channel();
+    let loads = Loads {
+        start,
+        done,
+        running: 0,
+    };
+    tokio::select! {
+        () = command_loop(backend, allow, startup, commands, events, cancel, drain, loads) => {}
+        () = run_loads(started, finished) => {}
+    }
+}
+
+/// [`run_commands`]'s loop, with the loads running beside it.
+#[allow(clippy::too_many_arguments)]
+async fn command_loop<'a, B: Backend, S: SecretStore>(
+    backend: &'a B,
+    allow: &'a SendAllowList,
+    startup: &mut Startup<S>,
+    commands: &mut mpsc::Receiver<Command>,
+    events: &'a mpsc::Sender<Event>,
+    cancel: &CancellationToken,
+    drain: &CancellationToken,
+    mut loads: Loads<'a>,
+) {
     let mut waiting: VecDeque<(Command, Option<VideoSlot>)> = VecDeque::new();
     // Videos being played (#237), served from memory on loopback; started the first time
     // one opens. Dropping it at the end of the loop stops it and frees every video.
@@ -2107,7 +2322,21 @@ async fn run_commands<B: Backend, S: SecretStore>(
     let mut linking: Option<Linking<'_>> = None;
     // Saving a Telegram import runs beside the other commands as well (#81): a large
     // one takes minutes.
-    let mut importing: Option<Importing<'_>> = None;
+    let mut importing: Option<Importing> = None;
+    // Recordings for voice notes: one owner-only folder, emptied now, so a
+    // recording left by a crash or a failed send doesn't stay on disk. The instance lock
+    // is held, so no other Lunfa is recording there.
+    let voice = match &startup.plan {
+        Some(plan) => VoiceNotes::new(crate::voice::voice_dir(&plan.server_dir)),
+        None => VoiceNotes::temporary(),
+    };
+    let swept = voice.sweep();
+    if swept > 0 {
+        tracing::info!(
+            recordings = swept,
+            "removed voice recordings left from before"
+        );
+    }
     loop {
         let waits = startup.progress.waits_on_backend();
         let seen = startup.progress.seen;
@@ -2170,7 +2399,7 @@ async fn run_commands<B: Backend, S: SecretStore>(
             None => (SCHEDULE_TICK, false),
         };
         // `recv`, `cancelled`, `next_update` and `catch_up` are all cancellation safe
-        // (the last two by the Backend contract), and so is polling `loading` and the
+        // (the last two by the Backend contract), and so is `loads.done` and the
         // schedule's sleep. Commands come first, then updates, so the backlog is pushed
         // before `ready`.
         let command = tokio::select! {
@@ -2188,13 +2417,6 @@ async fn run_commands<B: Backend, S: SecretStore>(
                     push_now(events, startup.progress.event(None));
                     // Not raced against `cancel`: it watches it itself (see above).
                     startup.open_databases(backend, events, cancel).await;
-                }
-                continue;
-            }
-            event = poll_import(&mut importing), if importing.is_some() => {
-                importing = None;
-                if !send(events, cancel, event).await {
-                    break;
                 }
                 continue;
             }
@@ -2219,9 +2441,16 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
                 continue;
             }
-            Some(event) = loading.next(), if !loading.is_empty() => {
-                if let Some((next, slot)) = waiting.pop_front() {
-                    loading.push(Box::pin(beside(backend, allow, slot, next, events)));
+            Some((kind, event)) = loads.done.recv() => {
+                match kind {
+                    Beside::Import => importing = None,
+                    Beside::Load => {
+                        loads.running -= 1;
+                        if let Some((next, slot)) = waiting.pop_front() {
+                            let next = beside(backend, allow, slot, next, events);
+                            loads.start(Beside::Load, Box::pin(next));
+                        }
+                    }
                 }
                 if !send(events, cancel, event).await {
                     break;
@@ -2301,10 +2530,33 @@ async fn run_commands<B: Backend, S: SecretStore>(
         }
         if matches!(
             command,
+            Command::VoiceNotePath { .. } | Command::DiscardVoiceNote { .. }
+        ) {
+            let event = voice_command(&voice, startup.is_locked(), command);
+            if !send(events, cancel, event).await {
+                break;
+            }
+            continue;
+        }
+        // A recording is deleted once its voice note is sent: the upload has its bytes.
+        let recording = match &command {
+            Command::SendFiles {
+                files, voice: true, ..
+            } => files
+                .first()
+                .map(std::path::PathBuf::from)
+                .filter(|path| voice.owns(path)),
+            _ => None,
+        };
+        if matches!(
+            command,
             Command::LoadAttachment { .. } | Command::OpenVideo { .. }
         ) {
-            if loading.len() < ATTACHMENTS_AT_ONCE {
-                loading.push(Box::pin(beside(backend, allow, slot, command, events)));
+            if loads.running < ATTACHMENTS_AT_ONCE {
+                loads.start(
+                    Beside::Load,
+                    Box::pin(beside(backend, allow, slot, command, events)),
+                );
             } else {
                 waiting.push_back((command, slot));
             }
@@ -2372,7 +2624,10 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 account: running_account,
                 batch: running_batch,
                 stop: running_stop,
-                run: Box::pin(async move {
+            });
+            loads.start(
+                Beside::Import,
+                Box::pin(async move {
                     // Progress is rare and must not wait on a slow reader; the rows that
                     // follow must all arrive, so they are sent after, waiting.
                     let mut rows = Vec::new();
@@ -2406,7 +2661,7 @@ async fn run_commands<B: Backend, S: SecretStore>(
                     }
                     answer
                 }),
-            });
+            );
             continue;
         }
         if let Command::CancelLink { request_id, link } = command {
@@ -2482,6 +2737,29 @@ async fn run_commands<B: Backend, S: SecretStore>(
                     message: "a link is already running: cancel it first".to_owned(),
                 };
                 if !send(events, cancel, busy).await {
+                    break;
+                }
+                continue;
+            }
+            // A relink keeps the account's app database, so it needs one that opens; the
+            // backend would only say its store's key isn't read.
+            if let Some(account) = relinked
+                && let Some(broken) = startup.broken.iter().find(|b| &b.id == account)
+            {
+                let why = broken
+                    .problem
+                    .as_ref()
+                    .map(|problem| format!(" ({problem})"))
+                    .unwrap_or_default();
+                let refused = Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::NotAllowed,
+                    message: format!(
+                        "{account} can't be linked again: its database doesn't open{why}. \
+                         Link it as a new account instead"
+                    ),
+                };
+                if !send(events, cancel, refused).await {
                     break;
                 }
                 continue;
@@ -2708,6 +2986,12 @@ async fn run_commands<B: Backend, S: SecretStore>(
             }
         };
         let mut event = event;
+        if let (Some(path), Event::MessageSent { .. }) = (&recording, &event)
+            && let Err(err) = voice.discard(path)
+        {
+            // The next start sweeps it.
+            tracing::warn!(error = %err.kind(), "could not delete a sent voice recording");
+        }
         // The backend lists every linked account; the core knows which didn't open.
         if let Event::Accounts { accounts, .. } = &mut event {
             for account in accounts {
@@ -2735,22 +3019,13 @@ struct Linking<'a> {
 }
 
 /// A [`Command::CommitTelegramImport`] running beside the other commands.
-struct Importing<'a> {
+struct Importing {
     /// Whose import.
     account: AccountId,
     /// Which one.
     batch: String,
     /// [`Command::CancelTelegramImport`] trips it; the commit stops and undoes itself.
     stop: CancellationToken,
-    run: std::pin::Pin<Box<dyn std::future::Future<Output = Event> + 'a>>,
-}
-
-/// The running import's answer; pending while there is none.
-async fn poll_import(importing: &mut Option<Importing<'_>>) -> Event {
-    match importing {
-        Some(import) => import.run.as_mut().await,
-        None => std::future::pending().await,
-    }
 }
 
 /// The files opening a new account's app database makes in its slot, and nothing else:
@@ -2905,6 +3180,64 @@ async fn answer_while_draining<B: Backend>(
         }
     };
     send(events, cancel, event).await
+}
+
+/// Answers [`Command::VoiceNotePath`] and [`Command::DiscardVoiceNote`].
+fn voice_command(voice: &VoiceNotes, locked: bool, command: Command) -> Event {
+    let failed = |request_id, err: std::io::Error| {
+        let code = if err.kind() == std::io::ErrorKind::InvalidInput {
+            ErrorCode::InvalidCommand
+        } else {
+            ErrorCode::Backend
+        };
+        Event::Error {
+            request_id: Some(request_id),
+            code,
+            message: err.to_string(),
+        }
+    };
+    match command {
+        Command::VoiceNotePath {
+            request_id,
+            extension,
+            ..
+        } => {
+            if locked {
+                // The lock covers what the window does too.
+                return Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::NotAllowed,
+                    message: "Lunfa is locked".to_owned(),
+                };
+            }
+            match voice.new_path(&extension) {
+                Ok(path) => match path.to_str() {
+                    Some(path) => Event::VoiceNotePath {
+                        request_id,
+                        path: path.to_owned(),
+                    },
+                    None => {
+                        let _ = voice.discard(&path);
+                        Event::Error {
+                            request_id: Some(request_id),
+                            code: ErrorCode::Unavailable,
+                            message: "the data folder's path isn't UTF-8, so it can't \
+                                      be passed to the recorder"
+                                .to_owned(),
+                        }
+                    }
+                },
+                Err(err) => failed(request_id, err),
+            }
+        }
+        Command::DiscardVoiceNote { request_id, path } => {
+            match voice.discard(std::path::Path::new(&path)) {
+                Ok(()) => Event::VoiceNoteDiscarded { request_id },
+                Err(err) => failed(request_id, err),
+            }
+        }
+        other => invalid(other.request_id(), "not a voice-note command".to_owned()),
+    }
 }
 
 /// How many attachment loads run at once; more wait their turn, in order.
@@ -3624,6 +3957,7 @@ mod imported_tests {
             file_name: "a.txt".to_owned(),
             content_type: "text/plain".to_owned(),
             data: b"hola".to_vec(),
+            voice_note: false,
         };
         let answer = rt.block_on(send_read_files(
             &FakeBackend::demo_static(),

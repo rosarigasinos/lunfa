@@ -144,6 +144,16 @@ Rectangle {
     property var emojiSections: function () { return "[]" }
     property var emojiMatches: function (query) { return "[]" }
     signal emojiUsed(string emoji)
+    // Voice notes (hub/voice_note.rs): see Composer.qml.
+    property bool voiceAllowed: false
+    property string voiceUrl: ""
+    property int voiceKeptMs: 0
+    property var startVoice: function (extension) {}
+    signal voiceSent(int durationMs)
+    signal voiceCancelled()
+    signal voiceFailed(string message)
+    // Esc: stops and throws away a recording. Returns whether there was one.
+    function cancelVoice() { return composer.cancelVoice() }
     function closeEmoji() {
         if (reactPicker.opened) {
             reactPicker.close()
@@ -223,6 +233,8 @@ Rectangle {
     signal deleteRequested(string key, bool forEveryone)
     // The message menu's Forward…: Main opens the forward dialog.
     signal forwardRequested(string key)
+    // The shield, or a click on a "safety number changed" line: Main shows the number.
+    signal safetyNumberRequested()
     // Bubbles call these through their `media` property.
     function openMenu(key, item, x, y) {
         messageMenu.openFor(key, pane.actions(key), item, x, y)
@@ -631,7 +643,7 @@ Rectangle {
         // 🔍: find in this chat (#42).
         Button {
             id: findButton
-            anchors { right: receiptsButton.left; rightMargin: 2; verticalCenter: parent.verticalCenter }
+            anchors { right: safetyButton.left; rightMargin: 2; verticalCenter: parent.verticalCenter }
             flat: true
             text: Theme.icon.search
             font.family: Theme.iconFont
@@ -642,6 +654,24 @@ Rectangle {
             ToolTip.delay: 600
             ToolTip.text: qsTr("Find in this chat (%1)").arg(pane.findKeys)
             onClicked: findBar.visible ? pane.closeFind() : pane.openFind()
+        }
+
+        // The shield: this person's safety number, to compare or scan.
+        Button {
+            id: safetyButton
+            anchors { right: receiptsButton.left; rightMargin: 2; verticalCenter: parent.verticalCenter }
+            visible: pane.kind === "direct" && pane.gate !== "imported"
+            width: visible ? implicitWidth : 0
+            flat: true
+            text: Theme.icon.shield
+            font.family: Theme.iconFont
+            font.pixelSize: Theme.fontTitle
+            palette.buttonText: Theme.secondary
+            Accessible.name: qsTr("Safety number with %1").arg(pane.title)
+            ToolTip.visible: hovered
+            ToolTip.delay: 600
+            ToolTip.text: Accessible.name
+            onClicked: pane.safetyNumberRequested()
         }
 
         // ✓✓: send this person read receipts though Signal's setting is off (#85).
@@ -1156,6 +1186,13 @@ Rectangle {
         emojiSections: pane.emojiSections
         emojiMatches: pane.emojiMatches
         onEmojiUsed: (emoji) => pane.emojiUsed(emoji)
+        voiceAllowed: pane.voiceAllowed
+        voiceUrl: pane.voiceUrl
+        voiceKeptMs: pane.voiceKeptMs
+        startVoice: pane.startVoice
+        onVoiceSent: (durationMs) => pane.voiceSent(durationMs)
+        onVoiceCancelled: pane.voiceCancelled()
+        onVoiceFailed: (message) => pane.voiceFailed(message)
         onEditCancelled: pane.editCancelled()
         replyingName: pane.replyingName
         replyingText: pane.replyingText

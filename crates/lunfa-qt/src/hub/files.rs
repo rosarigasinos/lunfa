@@ -191,6 +191,8 @@ impl UiHub {
             text: text.to_owned(),
             quote,
             view_once,
+            voice: false,
+            duration_ms: None,
         });
         true
     }

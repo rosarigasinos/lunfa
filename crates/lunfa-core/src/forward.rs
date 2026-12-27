@@ -89,6 +89,8 @@ pub(crate) async fn forward<B: Backend>(
                     .unwrap_or_else(|| "attachment".to_owned()),
                 content_type: bytes.content_type,
                 data: bytes.data,
+                // A forwarded voice note stays a voice note, as on the phones.
+                voice_note: attachment.voice_note,
             }),
             // Nothing went anywhere yet: say why once.
             Err(err) => return backend_error(request_id, err),
