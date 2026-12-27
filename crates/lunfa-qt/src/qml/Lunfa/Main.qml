@@ -313,6 +313,16 @@ ApplicationWindow {
                 active: window.hub.videoOpen
                 source: "VideoViewer.qml"
                 onLoaded: item.forceActiveFocus()
+                // Why it didn't load, in Qt's words: a missing package often shows only
+                // as a library a plugin couldn't open (libpulse.so.0, say).
+                property string problem: ""
+                onStatusChanged: {
+                    if (status !== Loader.Error)
+                        return
+                    const component = Qt.createComponent(source)
+                    problem = component.errorString().trim()
+                    console.warn("the video viewer didn't load: " + problem)
+                }
             }
             Binding {
                 target: videoLoader.item
@@ -351,14 +361,30 @@ ApplicationWindow {
                 focus: visible
                 Keys.onEscapePressed: window.hub.closeVideo()
 
-                Text {
+                Column {
                     anchors.centerIn: parent
-                    width: Math.min(parent.width - 80, implicitWidth)
-                    text: qsTr("Playing videos needs Qt Multimedia with its FFmpeg backend, and this Qt has none. On Arch Linux that's the qt6-multimedia-ffmpeg package.")
-                    color: "white"
-                    wrapMode: Text.Wrap
-                    horizontalAlignment: Text.AlignHCenter
-                    font.pixelSize: Theme.fontBody
+                    width: Math.min(parent.width - 80, 640)
+                    spacing: 14
+                    Text {
+                        width: parent.width
+                        text: qsTr("Lunfa couldn't load Qt Multimedia, which plays videos. On Arch Linux it needs qt6-multimedia, qt6-multimedia-ffmpeg and libpulse; anything Qt names below is missing too.")
+                        color: "white"
+                        wrapMode: Text.Wrap
+                        horizontalAlignment: Text.AlignHCenter
+                        font.pixelSize: Theme.fontBody
+                    }
+                    // Qt's own words: the plugin and the library it couldn't open.
+                    Text {
+                        width: parent.width
+                        visible: videoLoader.problem.length > 0
+                        text: videoLoader.problem
+                        textFormat: Text.PlainText
+                        color: "#d0d0d0"
+                        wrapMode: Text.WrapAnywhere
+                        horizontalAlignment: Text.AlignHCenter
+                        font.pixelSize: Theme.fontSmall
+                        font.family: "monospace"
+                    }
                 }
                 // a11y: backdrop (Esc closes it)
                 MouseArea {
