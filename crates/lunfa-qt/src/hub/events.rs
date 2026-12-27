@@ -39,8 +39,10 @@ impl UiHub {
                 update!(self.server = server, server_changed);
             }
             Event::LinkUrl {
-                for_request, url, ..
-            } => self.link_url(for_request, &url),
+                for_request,
+                url,
+                expires_in_secs,
+            } => self.link_url(for_request, &url, expires_in_secs),
             Event::Linked {
                 request_id,
                 account,

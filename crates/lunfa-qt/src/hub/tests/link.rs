@@ -31,7 +31,7 @@ fn the_first_link_shows_a_code_then_opens_the_new_account() {
     rig.hub.apply_events(vec![url]);
     assert_eq!(rig.hub.link_state, "showing");
     assert!(rig.hub.link_qr.starts_with("data:image/bmp;base64,"));
-    assert_eq!(rig.hub.link_countdown, "15:00");
+    assert_eq!(rig.hub.link_countdown, "1:30", "the code's own time");
 
     rig.settle();
     assert_eq!(rig.hub.link_state, "", "the dialog closes onto the account");
@@ -132,5 +132,30 @@ fn a_device_name_that_is_too_long_is_refused_before_asking() {
         rig.hub.link_problem
     );
     assert!(rig.hub.pending.is_empty());
+    rig.finish();
+}
+
+#[test]
+fn a_fresh_code_replaces_the_one_that_ran_out() {
+    let mut rig = rig(FakeBackend::hanging_link, None);
+    rig.hub.refresh();
+    rig.settle();
+    rig.hub.start_link(String::new(), true);
+    let first = next_event(&mut rig);
+    let Event::LinkUrl { for_request, .. } = first else {
+        panic!("{first:?}");
+    };
+    rig.hub.apply_events(vec![first]);
+    let old = rig.hub.link_qr.clone();
+    rig.hub.apply_events(vec![Event::LinkUrl {
+        for_request,
+        url: "sgnl://linkdevice?uuid=fresh&pub_key=BQ%2Bnew".to_owned(),
+        expires_in_secs: 90,
+    }]);
+    assert_eq!(rig.hub.link_state, "showing");
+    assert_ne!(rig.hub.link_qr, old, "the new code shows");
+    assert_eq!(rig.hub.link_countdown, "1:30");
+    rig.hub.cancel_link();
+    rig.settle();
     rig.finish();
 }

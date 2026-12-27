@@ -45,6 +45,9 @@ pub(crate) struct LinkView {
     problem: String,
     /// When the core gives up waiting, in the hub clock's ms.
     deadline_ms: Option<u64>,
+    /// When the code shown runs out (Signal drops it after about 90 s and the core sends
+    /// a fresh one), in the hub clock's ms.
+    code_deadline_ms: Option<u64>,
 }
 
 impl LinkView {
@@ -70,12 +73,14 @@ impl LinkView {
         self.qr.clear();
         self.problem.clear();
         self.deadline_ms = Some(now_ms.saturating_add(u64::from(timeout_secs) * 1000));
+        self.code_deadline_ms = None;
         true
     }
 
-    /// The core sent the URL to show. A new one (the server rotated it) replaces the
-    /// old. False if no link is running, or the code can't be drawn.
-    pub(crate) fn show(&mut self, url: &str) -> bool {
+    /// The core sent the URL to show at `now_ms`, good for about `code_secs`. A new one
+    /// (the last ran out) replaces the old and restarts the countdown. False if no link
+    /// is running, or the code can't be drawn.
+    pub(crate) fn show(&mut self, url: &str, now_ms: u64, code_secs: u32) -> bool {
         if !matches!(self.phase, Phase::Waiting | Phase::Showing) {
             return false;
         }
@@ -83,6 +88,7 @@ impl LinkView {
             Some(qr) => {
                 self.qr = qr;
                 self.phase = Phase::Showing;
+                self.code_deadline_ms = Some(now_ms.saturating_add(u64::from(code_secs) * 1000));
                 true
             }
             None => {
@@ -108,12 +114,18 @@ impl LinkView {
         self.phase = Phase::Failed;
         self.qr.clear();
         self.deadline_ms = None;
+        self.code_deadline_ms = None;
         self.problem = problem;
     }
 
-    /// Whole seconds left before the code expires, while it is shown; else 0.
+    /// Whole seconds left before the code shown expires (or, before one shows, the whole
+    /// link), while the link runs; else 0.
     pub(crate) fn seconds_left(&self, now_ms: u64) -> i32 {
-        match (self.phase, self.deadline_ms) {
+        let deadline = match (self.deadline_ms, self.code_deadline_ms) {
+            (Some(link), Some(code)) => Some(link.min(code)),
+            (link, code) => code.or(link),
+        };
+        match (self.phase, deadline) {
             (Phase::Waiting | Phase::Showing, Some(deadline)) => {
                 let left = deadline.saturating_sub(now_ms).div_ceil(1000);
                 i32::try_from(left).unwrap_or(i32::MAX)
@@ -127,7 +139,7 @@ impl LinkView {
 pub(crate) fn problem_text(code: ErrorCode, message: &str) -> String {
     match code {
         ErrorCode::Timeout => {
-            String::from("The code expired before your phone scanned it. Try again for a new one.")
+            String::from("No phone scanned a code in time. Try again when your phone is at hand.")
         }
         ErrorCode::NotAllowed => String::from(
             "This build of Lunfa can't link to Signal's production servers yet. It links test \
@@ -185,6 +197,7 @@ mod tests {
     use super::*;
 
     const URL: &str = "sgnl://linkdevice?uuid=abc&pub_key=BQ%2Bkey";
+    const URL2: &str = "sgnl://linkdevice?uuid=def&pub_key=BQ%2Bother";
 
     #[test]
     fn the_qr_code_is_a_square_bitmap_with_its_quiet_zone() {
@@ -206,27 +219,39 @@ mod tests {
         assert_eq!(link.phase(), Phase::Waiting);
         assert!(!link.start(10_000, 300), "one link at a time");
         assert_eq!(link.seconds_left(10_000), 300);
-        assert!(link.show(URL));
+        assert!(link.show(URL, 10_000, 90));
         assert_eq!(link.phase(), Phase::Showing);
         assert!(!link.qr().is_empty());
-        assert_eq!(link.seconds_left(10_000 + 54_500), 246);
-        assert_eq!(countdown(246), "4:06");
+        assert_eq!(
+            link.seconds_left(10_000 + 54_500),
+            36,
+            "this code's own time"
+        );
+        assert_eq!(countdown(36), "0:36");
+        // The code ran out and the core sent a fresh one: the countdown starts again.
+        let old = link.qr().to_owned();
+        assert!(link.show(URL2, 100_000, 90));
+        assert_ne!(link.qr(), old);
+        assert_eq!(link.seconds_left(100_000), 90);
+        // Never past the whole link's wait.
+        assert!(link.show(URL, 250_000, 90));
+        assert_eq!(link.seconds_left(250_000), 60);
         assert_eq!(link.seconds_left(10_000 + 400_000), 0);
         link.reset();
         assert_eq!(link.phase(), Phase::Idle);
         assert!(link.qr().is_empty());
-        assert!(!link.show(URL), "no code after the link ended");
+        assert!(!link.show(URL, 0, 90), "no code after the link ended");
     }
 
     #[test]
     fn a_failed_link_says_why_and_can_start_again() {
         let mut link = LinkView::default();
         link.start(0, 60);
-        link.show(URL);
+        link.show(URL, 0, 90);
         link.failed(ErrorCode::Timeout, "link timed out");
         assert_eq!(link.phase(), Phase::Failed);
         assert!(link.qr().is_empty(), "the code goes with the link");
-        assert!(link.problem().contains("expired"), "{}", link.problem());
+        assert!(link.problem().contains("in time"), "{}", link.problem());
         assert_eq!(link.seconds_left(0), 0);
         assert!(link.start(1_000, 60), "Try again");
         assert!(link.problem().is_empty());

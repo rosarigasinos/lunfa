@@ -86,8 +86,11 @@ impl UiHub {
     }
 
     /// The core sent the QR code's URL for our link.
-    pub(super) fn link_url(&mut self, for_request: RequestId, url: &str) {
-        if matches!(self.pending.get(&for_request), Some(Pending::Link)) && self.link.show(url) {
+    pub(super) fn link_url(&mut self, for_request: RequestId, url: &str, code_secs: u32) {
+        let now = self.clock.now_ms();
+        if matches!(self.pending.get(&for_request), Some(Pending::Link))
+            && self.link.show(url, now, code_secs)
+        {
             self.sync_link();
         }
     }
