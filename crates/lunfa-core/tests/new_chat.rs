@@ -46,6 +46,8 @@ fn a_contact_without_a_chat_gets_one_that_is_accepted_and_sends() {
         .unwrap()
         .clone();
     assert!(!new.has_chat);
+    // Diego's chat is a message request: answered there, not offered here.
+    assert!(!names.contains(&"Diego"), "{names:?}");
 
     // The filter ignores case.
     let Event::Contacts { contacts, .. } = run(

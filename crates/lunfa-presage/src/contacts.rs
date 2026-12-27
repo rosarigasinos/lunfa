@@ -14,19 +14,23 @@ use crate::convert::{self, Chat, Target};
 use crate::mirror::db_failed;
 
 impl PresageBackend {
-    /// [`lunfa_core::Backend::contacts`]: the phone's synced contacts that have a name,
-    /// not us.
+    /// [`lunfa_core::Backend::contacts`]: the phone's own contacts that have a name, not
+    /// us. presage also saves as a contact anyone who writes to us, under the name they
+    /// chose themselves (it could be "Mom"); those have no phone number, so only people
+    /// the phone knows by number are listed. A message request or a blocked chat is
+    /// never offered either: its own bar answers it.
     pub(crate) async fn contact_list(
         &self,
         account: &AccountId,
     ) -> Result<Vec<Contact>, BackendError> {
         let live = self.linked(account).await?;
-        let chats: HashSet<ChatId> = self
-            .chat_list(account)
-            .await?
-            .into_iter()
-            .map(|row| row.id)
+        let rows = self.chat_list(account).await?;
+        let closed: HashSet<ChatId> = rows
+            .iter()
+            .filter(|row| row.request || row.blocked)
+            .map(|row| row.id.clone())
             .collect();
+        let chats: HashSet<ChatId> = rows.into_iter().map(|row| row.id).collect();
         let contacts = live.store().contacts().await.map_err(|err| {
             tracing::warn!(%account, error = %err, "could not read contacts");
             BackendError::new("could not read contacts")
@@ -34,9 +38,14 @@ impl PresageBackend {
         Ok(contacts
             .filter_map(Result::ok)
             .filter(|contact| Aci::from(contact.uuid) != live.me)
+            // The number itself is never read: only whether the phone knows one.
+            .filter(|contact| contact.phone_number.is_some())
             .filter_map(|contact| {
                 let name = convert::display_name(&contact.name)?;
                 let recipient = Chat::Direct(ServiceId::from(Aci::from(contact.uuid))).id()?;
+                if closed.contains(&recipient) {
+                    return None;
+                }
                 let has_chat = chats.contains(&recipient);
                 Some(Contact {
                     recipient,

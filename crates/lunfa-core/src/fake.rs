@@ -2243,10 +2243,16 @@ impl Backend for FakeBackend {
         names.extend(DEMO_NEW_CONTACTS);
         names.sort_unstable();
         names.dedup();
+        // Requests and blocked people are answered in their own chat, as in presage.
+        let closed = |id: &ChatId| {
+            mine.iter()
+                .any(|c| &c.summary.id == id && (c.summary.request || c.summary.blocked))
+        };
         Ok(names
             .into_iter()
-            .map(|name| {
-                let recipient = demo_person_chat(name);
+            .map(|name| (name, person_chat(&mine, name)))
+            .filter(|(_, recipient)| !closed(recipient))
+            .map(|(name, recipient)| {
                 let has_chat = mine.iter().any(|c| c.summary.id == recipient);
                 crate::chat::Contact {
                     recipient,
@@ -2270,7 +2276,11 @@ impl Backend for FakeBackend {
             .filter(|c| &c.account == account)
             .flat_map(|c| c.people.iter().copied())
             .chain(DEMO_NEW_CONTACTS)
-            .find(|n| &demo_person_chat(n) == recipient);
+            .find(|n| {
+                let chats = self.chats.borrow();
+                let mine: Vec<&FakeChat> = chats.iter().filter(|c| &c.account == account).collect();
+                &person_chat(&mine, n) == recipient
+            });
         let Some(name) = name else {
             return Err(BackendError::not_found(format!("no contact {recipient}")));
         };
@@ -2764,6 +2774,14 @@ const REPLY_LINES: &[&str] = &["Dale 👍", "jaja sí", "Ahí te contesto", "Bue
 
 /// The demo's one-to-one chat id for a person: `chat-` and their name in plain lower-case
 /// letters ("Martín" is `chat-martin`), whether or not that chat exists.
+/// A demo person's one-to-one chat: the one they have, else the id a new one gets.
+fn person_chat(chats: &[&FakeChat], name: &str) -> ChatId {
+    chats
+        .iter()
+        .find(|c| c.summary.kind == ChatKind::Direct && c.people == [name])
+        .map_or_else(|| demo_person_chat(name), |c| c.summary.id.clone())
+}
+
 fn demo_person_chat(name: &str) -> ChatId {
     let plain: String = name
         .chars()
