@@ -124,10 +124,12 @@ impl UiHub {
             }
             // Only the account count shows yet; the account rail (#112) draws names.
             Event::AccountUpdated { account } => self.account_updated(account),
+            // `old_key_copies` is UI's to draw (#307).
             Event::AppLock {
                 request_id,
                 enabled,
                 locked,
+                ..
             } => self.app_lock_reported(request_id, enabled, locked),
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}

@@ -132,6 +132,12 @@ async fn account_check(
         Ok(scope) => scope,
         Err(err) => return Check::fail(name, err.to_string()),
     };
+    if account_dir(server_dir, account)
+        .join(crate::passphrase::WRAPPED_KEY_FILE)
+        .exists()
+    {
+        return locked_check(store, server, scope.as_ref(), account, name).await;
+    }
     let scoped = match &scope {
         Some(scope) => has_app_db_key(store, &SecretName::app_db(server, scope, account)).await,
         None => Ok(false),
@@ -178,6 +184,42 @@ async fn account_check(
         }
         (false, Ok(true)) => Check::ok(name, "key there; the database is made at next start"),
         (false, Ok(false)) => Check::ok(name, "no app database yet; made at next start"),
+    }
+}
+
+/// An account whose key is in its passphrase-protected file (the app lock is on): the
+/// lock is complete only if no older keyring entry is left that may hold the same key.
+/// The entries are named, never read out.
+async fn locked_check(
+    store: &impl SecretStore,
+    server: Server,
+    scope: Option<&KeyringScope>,
+    account: &AccountId,
+    name: String,
+) -> Check {
+    let mut names = vec![SecretName::legacy_app_db(server, account)];
+    if let Some(previous) = scope.and_then(KeyringScope::previous) {
+        names.push(SecretName::app_db(server, &previous, account));
+    }
+    let mut left = Vec::new();
+    for entry in names {
+        match has_app_db_key(store, &entry).await {
+            Ok(true) => left.push(entry.to_string()),
+            Ok(false) => {}
+            Err(err) => return Check::fail(name, err.to_string()),
+        }
+    }
+    if left.is_empty() {
+        Check::ok(name, "key protected by the app lock's passphrase")
+    } else {
+        Check::fail(
+            name,
+            format!(
+                "the app lock is on, but the keyring still holds {}, which may be a copy of \
+                 this account's key: turn the lock on again and remove old key copies",
+                left.join(" and ")
+            ),
+        )
     }
 }
 

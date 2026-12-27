@@ -123,6 +123,7 @@ pub async fn dispatch<B: Backend>(
             request_id: Some(request_id),
             enabled: false,
             locked: false,
+            old_key_copies: false,
         },
         // A running core keeps staged Telegram imports (with the accounts' databases or
         // in memory); alone, dispatch has neither.
@@ -1555,6 +1556,9 @@ struct Startup<S> {
     databases: Vec<(AccountId, AppDb)>,
     /// Whether the window is locked ([`Command::LockApp`]).
     locked: bool,
+    /// Whether an older keyring entry still holds a key while the lock is on, as last
+    /// found with the passphrase ([`Event::AppLock`]'s `old_key_copies`).
+    old_key_copies: bool,
     /// The app lock without a plan (the demo and fake backends).
     memory_lock: MemoryLock,
     /// Startup stopped at the keyring step because the keyring is locked: the core
@@ -1788,6 +1792,7 @@ impl<S: SecretStore> Startup<S> {
             progress: Progress::new(),
             databases: Vec::new(),
             locked: false,
+            old_key_copies: false,
             memory_lock: MemoryLock::default(),
             keyring_locked: false,
             schedules: Scheduler::default(),
@@ -2383,6 +2388,11 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 if retried {
                     // Not raced against `cancel`: it watches it itself (see above).
                     startup.open_databases(backend, events, cancel).await;
+                    if startup.look_for_old_key_copies().await
+                        && !send(events, cancel, startup.lock_state(None)).await
+                    {
+                        break;
+                    }
                 }
                 continue;
             }
@@ -3181,12 +3191,25 @@ impl<S: SecretStore> Startup<S> {
         self.lock_enabled() && self.locked
     }
 
+    /// Looks, with the passphrase startup was given, for older keyring entries that
+    /// still hold a key while the lock is on. Returns whether that changed.
+    async fn look_for_old_key_copies(&mut self) -> bool {
+        let found = match (self.lock_accounts(), &self.passphrase) {
+            (Some(accounts), Some(passphrase)) => accounts.has_old_key_copies(passphrase).await,
+            _ => false,
+        };
+        let changed = found != self.old_key_copies;
+        self.old_key_copies = found;
+        changed
+    }
+
     fn lock_state(&self, request_id: Option<RequestId>) -> Event {
         let enabled = self.lock_enabled();
         Event::AppLock {
             request_id,
             enabled,
             locked: enabled && self.locked,
+            old_key_copies: enabled && self.old_key_copies,
         }
     }
 
@@ -3237,9 +3260,16 @@ impl<S: SecretStore> Startup<S> {
                     Some(accounts) => accounts.enable(&passphrase, remove_old_key_copies).await,
                     None => self.memory_lock.enable(&passphrase),
                 };
+                self.old_key_copies = matches!(
+                    enabled,
+                    Err(LockError::OldKeyCopies(..) | LockError::OriginalHoldsKey(..))
+                );
                 if matches!(
                     enabled,
-                    Ok(()) | Err(LockError::LeftInKeyring(..) | LockError::OldKeyCopies(..))
+                    Ok(())
+                        | Err(LockError::LeftInKeyring(..)
+                            | LockError::OldKeyCopies(..)
+                            | LockError::OriginalHoldsKey(..))
                 ) {
                     self.passphrase = Some(passphrase);
                 }
@@ -3288,6 +3318,7 @@ impl<S: SecretStore> Startup<S> {
                     }
                     LockError::Keyring(_) | LockError::LeftInKeyring(..) => ErrorCode::Keyring,
                     LockError::OldKeyCopies(_) => ErrorCode::OldKeyCopies,
+                    LockError::OriginalHoldsKey(_) => ErrorCode::Keyring,
                     LockError::Passphrase(_) | LockError::Partly(_) | LockError::Storage(_) => {
                         ErrorCode::Backend
                     }
