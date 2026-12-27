@@ -98,6 +98,10 @@ struct Args {
     /// unless the bar counts it (`cargo smoke`, #42).
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_find: bool,
+    /// With --screenshot: open the new-chat dialog, filter it to "val", and fail unless
+    /// Valentina (no chat yet) is the one left (`cargo smoke`).
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_new_chat: bool,
     /// With --screenshot: open the composer's emoji picker with one recent emoji, and
     /// fail unless it shows (`cargo smoke`).
     #[arg(long, requires = "screenshot", hide = true)]
@@ -114,6 +118,10 @@ struct Args {
     /// (`cargo smoke`). Changes nothing.
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_settings: bool,
+    /// With --screenshot: open the settings screen at the real-account switch, and fail
+    /// unless it shows (`cargo smoke`). Changes nothing.
+    #[arg(long, requires = "screenshot", hide = true)]
+    screenshot_real_account: bool,
     /// With --screenshot and --open-chat: scroll up, switch chats and back, and fail
     /// unless the chat opens where it was left (`cargo smoke`, #41).
     #[arg(long, requires_all = ["screenshot", "open_chat"], hide = true)]
@@ -593,6 +601,7 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
     text(&args.screenshot_search, "search")
         .or_else(|| flag(args.screenshot_scroll_check, "scroll-check"))
         .or_else(|| flag(args.screenshot_settings, "settings"))
+        .or_else(|| flag(args.screenshot_real_account, "real-account"))
         .or_else(|| flag(args.screenshot_edit_jump, "edit-jump"))
         .or_else(|| flag(args.screenshot_compose, "compose"))
         .or_else(|| flag(args.screenshot_shortcuts, "shortcuts"))
@@ -601,6 +610,7 @@ fn screenshot_mode(args: &Args) -> (&'static str, &str) {
         .or_else(|| text(&args.screenshot_video, "video"))
         .or_else(|| flag(args.screenshot_telegram, "telegram"))
         .or_else(|| flag(args.screenshot_find, "find"))
+        .or_else(|| flag(args.screenshot_new_chat, "new-chat"))
         .or_else(|| flag(args.screenshot_emoji, "emoji"))
         .or_else(|| flag(args.screenshot_backup, "backup"))
         .or_else(|| flag(args.screenshot_backup_make, "backup-make"))
@@ -716,11 +726,13 @@ mod tests {
         assert_eq!(mode(&["--screenshot-search", "mar"]), m("search", "mar"));
         assert_eq!(mode(&["--screenshot-scroll-check"]), m("scroll-check", ""));
         assert_eq!(mode(&["--screenshot-settings"]), m("settings", ""));
+        assert_eq!(mode(&["--screenshot-real-account"]), m("real-account", ""));
         assert_eq!(mode(&["--screenshot-edit-jump"]), m("edit-jump", ""));
         assert_eq!(mode(&["--screenshot-compose"]), m("compose", ""));
         assert_eq!(mode(&["--screenshot-shortcuts"]), m("shortcuts", ""));
         assert_eq!(mode(&["--screenshot-telegram"]), m("telegram", ""));
         assert_eq!(mode(&["--screenshot-find"]), m("find", ""));
+        assert_eq!(mode(&["--screenshot-new-chat"]), m("new-chat", ""));
         assert_eq!(mode(&["--screenshot-emoji"]), m("emoji", ""));
         assert_eq!(mode(&["--screenshot-backup"]), m("backup", ""));
         assert_eq!(mode(&["--screenshot-backup-make"]), m("backup-make", ""));

@@ -60,7 +60,8 @@ Item {
             visible: row.playState !== "playing"
             anchors.centerIn: parent
             anchors.horizontalCenterOffset: row.playState === "loading" ? 0 : (row.voice ? 2 : 0)
-            text: row.playState === "loading" ? "…" : (row.voice || row.info.kind === "video" ? "▶" : "")
+            text: row.playState === "loading" ? "…" : (row.voice || row.info.kind === "video" ? Theme.icon.play : "")
+            font.family: Theme.iconFont
             color: Theme.accentText
             font.pixelSize: 16
         }
@@ -166,7 +167,8 @@ Item {
         anchors { right: parent.right; verticalCenter: parent.verticalCenter }
         width: 32
         height: 32
-        text: "⤓"
+        text: Theme.icon.download
+        font.family: Theme.iconFont
         font.pixelSize: 16
         Accessible.name: qsTr("Save as…")
         ToolTip.visible: hovered

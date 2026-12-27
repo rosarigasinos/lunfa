@@ -37,7 +37,16 @@ Item {
         listeningId = ""
         hub.clearShortcutNote()
         lockForm.reset()
+        oldCopiesPassphrase.clear()
         visible = false
+    }
+    // A half-typed passphrase never outlives a lock of the window.
+    Connections {
+        target: settings.hub
+        function onLockChanged() {
+            if (settings.hub.lockCover !== "")
+                oldCopiesPassphrase.clear()
+        }
     }
     function listen(id) {
         hub.clearShortcutNote()
@@ -45,6 +54,13 @@ Item {
         keyCatcher.forceActiveFocus()
     }
     // Shows the end: the shortcuts.
+    // The real-account switch at the top, for `--screenshot-real-account`; false if hidden.
+    function showRealAccount() {
+        if (!realAccountTitle.visible)
+            return false
+        flick.contentY = Math.min(realAccountTitle.y, Math.max(0, flick.contentHeight - flick.height))
+        return true
+    }
     function scrollToEnd() {
         flick.contentY = Math.max(0, flick.contentHeight - flick.height)
     }
@@ -115,7 +131,8 @@ Item {
             }
             ToolButton {
                 anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
-                text: "✕"
+                text: Theme.icon.close
+                font.family: Theme.iconFont
                 Accessible.name: qsTr("Close")
                 onClicked: settings.close()
             }
@@ -348,6 +365,27 @@ Item {
                     }
                 }
 
+                // ---------------------------------------------------- real account
+                // Only release builds on Signal's production servers have this switch
+                // (off by default): the core refuses a real account's link until it's on.
+                SectionTitle {
+                    id: realAccountTitle
+                    visible: settings.hub.productionLinkShown
+                    text: qsTr("Real Signal account")
+                    topPadding: 18
+                }
+                SwitchRow {
+                    objectName: "productionLinkSwitch"
+                    visible: settings.hub.productionLinkShown
+                    text: qsTr("Allow linking a real Signal account")
+                    checked: settings.hub.productionLink
+                    onToggled: (on) => settings.hub.setProductionLink(on)
+                }
+                Hint {
+                    visible: settings.hub.productionLinkShown
+                    text: qsTr("Lunfa is unofficial and still young. Turn this on only after it has worked for you with a test account on Signal's staging servers. Keep Signal Desktop linked too, so you can go back to it. To stop, unlink Lunfa from your phone.")
+                }
+
                 // ---------------------------------------------------- app lock
                 SectionTitle { text: qsTr("App lock"); topPadding: 18 }
 
@@ -413,6 +451,50 @@ Item {
                 }
 
                 // The form for the change picked above.
+
+                // The lock is on, but an old keyring copy of a key is left (core's
+                // `old_key_copies`): ask before removing it, as it breaks old copies.
+                Column {
+                    visible: settings.hub.lockOldCopies
+                    width: body.width
+                    spacing: 8
+                    Hint {
+                        color: Theme.danger
+                        text: qsTr("The system keyring still holds an older copy of this account's key. Until it's removed, anyone who can read your keyring can open your messages without the passphrase. Removing it also stops any backup copy of this data folder that you haven't opened since from opening.")
+                    }
+                    TextField {
+                        id: oldCopiesPassphrase
+                        width: Math.min(body.width, 320)
+                        echoMode: TextInput.Password
+                        placeholderText: qsTr("Your passphrase")
+                        onAccepted: removeOldButton.clicked()
+                    }
+                    Hint {
+                        visible: settings.hub.lockSettingProblem !== "" && lockForm.mode === ""
+                        color: Theme.danger
+                        text: settings.hub.lockSettingProblem
+                    }
+                    Row {
+                        spacing: 8
+                        Button {
+                            id: removeOldButton
+                            text: qsTr("Remove the old copy")
+                            highlighted: true
+                            enabled: !settings.hub.lockSettingBusy
+                            onClicked: {
+                                settings.hub.removeOldKeyCopies(oldCopiesPassphrase.text)
+                                oldCopiesPassphrase.clear()
+                            }
+                        }
+                        Button {
+                            text: qsTr("Not now")
+                            onClicked: {
+                                oldCopiesPassphrase.clear()
+                                settings.hub.dismissOldKeyCopies()
+                            }
+                        }
+                    }
+                }
                 Column {
                     id: lockForm
                     // "", "enable", "change" or "disable".

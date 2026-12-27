@@ -71,4 +71,43 @@ QtObject {
     readonly property int fontTitle: 14
     readonly property int fontBody: 13
     readonly property int fontSmall: 12
+
+    // Icons: Lucide's icon font (ISC, icons/LICENSE-lucide.txt), cut down to the icons
+    // below, shipped inside the app so they never depend on the fonts installed (a
+    // machine with only DejaVu drew the old Unicode glyphs as empty boxes). Use them as
+    // `font.family: Theme.iconFont` and `text: Theme.icon.search`. A Text that mixes an
+    // icon and words still draws the words: Qt falls back to the normal font for them.
+    readonly property FontLoader iconLoader: FontLoader { source: "icons/lucide.ttf" }
+    readonly property string iconFont: iconLoader.name
+    readonly property var icon: ({
+        "alert": "\ue077",
+        "bellOff": "\ue05a",
+        "check": "\ue06c",
+        "checkCheck": "\ue38e",
+        "chevronDown": "\ue06d",
+        "chevronUp": "\ue070",
+        "clock": "\ue087",
+        "close": "\ue1b2",
+        "download": "\ue0b2",
+        "edit": "\ue1f9",
+        "emoji": "\ue164",
+        "fullScreen": "\ue113",
+        "leaveFullScreen": "\ue11b",
+        "menu": "\ue0b7",
+        "newChat": "\ue172",
+        "pause": "\ue12e",
+        "paperclip": "\ue12d",
+        "phone": "\ue133",
+        "play": "\ue13c",
+        "plus": "\ue13d",
+        "reply": "\ue22a",
+        "retry": "\ue149",
+        "search": "\ue151",
+        "send": "\ue4f2",
+        "timer": "\ue1e0",
+        "video": "\ue1a5",
+        "volume": "\ue1ab",
+        "volumeOff": "\ue1ac",
+        "warning": "\ue193"
+    })
 }
