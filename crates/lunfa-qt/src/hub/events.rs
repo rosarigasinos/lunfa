@@ -250,9 +250,24 @@ impl UiHub {
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
-            // Starting a new chat: the window doesn't ask for these yet.
-            Event::Contacts { request_id, .. } | Event::DirectChatOpened { request_id, .. } => {
-                self.pending.remove(&request_id);
+            // The new-chat dialog (hub/new_chat.rs).
+            Event::Contacts {
+                request_id,
+                account,
+                contacts,
+            } => {
+                if matches!(self.pending.remove(&request_id), Some(Pending::Contacts)) {
+                    self.contacts_listed(request_id, &account, contacts);
+                }
+            }
+            Event::DirectChatOpened {
+                request_id,
+                account,
+                chat,
+            } => {
+                if matches!(self.pending.remove(&request_id), Some(Pending::OpenDirect)) {
+                    self.direct_chat_opened(&account, chat);
+                }
             }
             // The Telegram import screen (#87).
             Event::TelegramStaged {
@@ -781,6 +796,10 @@ impl UiHub {
                     Some(Pending::Search) => {
                         tracing::debug!(?code, "search failed");
                         self.search_failed(request_id);
+                        return;
+                    }
+                    Some(Pending::Contacts | Pending::OpenDirect) => {
+                        self.new_chat_failed(code, &message);
                         return;
                     }
                     Some(Pending::Find) => {

@@ -95,6 +95,14 @@ Item {
             }
             backupCheck.start()
         },
+        // `--screenshot-new-chat`: open the new-chat dialog and filter it to "val"; fail
+        // unless Valentina, who has no chat yet, is the one left.
+        "new-chat": (arg) => {
+            run.grabbed = run.appWindow.contentItem.parent.parent
+            run.appWindow.openNewChat()
+            run.appWindow.hub.filterNewChat("val")
+            newChatCheck.start()
+        },
         // `--screenshot-find`: find in the open chat, step to the second hit, and fail
         // unless the bar counts it (#42).
         "find": (arg) => {
@@ -220,6 +228,24 @@ Item {
         }
     }
 
+    Timer {
+        id: newChatCheck
+        property int tries: 0
+        interval: 100
+        repeat: true
+        onTriggered: {
+            const hub = run.appWindow.hub
+            const rows = JSON.parse(hub.newChatContacts)
+            if (hub.newChatState === "ready" && rows.length === 1 && rows[0].name === "Valentina" && !rows[0].hasChat) {
+                stop()
+                Qt.callLater(run.takeScreenshot)
+            } else if (++tries > 50) {
+                stop()
+                console.error("the new-chat dialog did not narrow to Valentina: " + hub.newChatState + " " + hub.newChatContacts)
+                Qt.exit(1)
+            }
+        }
+    }
     Timer {
         id: findCheck
         property int tries: 0

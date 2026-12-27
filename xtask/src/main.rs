@@ -589,6 +589,8 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("history-failed", DEMO_SMOKE_CHAT, "1500", &["--preview-history", "failed"]),
     // The group chat that has every kind of message (#32).
     ("message-kinds", DEMO_KINDS_CHAT, "1500", &[]),
+    // The new-chat dialog, filtered to a contact who has no chat yet.
+    ("new-chat", DEMO_SMOKE_CHAT, "1500", &["--screenshot-new-chat"]),
     // A chat opens where it was left: the app fails if the place isn't restored (#41).
     ("scroll", DEMO_SMOKE_CHAT, "1500", &["--screenshot-scroll-check"]),
     // Type-to-search in the chat list (#41).

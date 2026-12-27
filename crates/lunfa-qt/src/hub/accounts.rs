@@ -72,6 +72,7 @@ impl UiHub {
         self.close_viewer();
         video::close_video(self);
         find::close_find(self);
+        new_chat::close(self);
         // A "From" person is a chat of the account that was shown.
         search::drop_search_sender(self);
         self.stop_voice();

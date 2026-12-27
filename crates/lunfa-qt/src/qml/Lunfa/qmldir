@@ -17,6 +17,7 @@ Main 1.0 Main.qml
 MessageDelegate 1.0 MessageDelegate.qml
 MessageMenu 1.0 MessageMenu.qml
 MessageMeta 1.0 MessageMeta.qml
+NewChatDialog 1.0 NewChatDialog.qml
 PictureViewer 1.0 PictureViewer.qml
 QuoteBlock 1.0 QuoteBlock.qml
 ReactionRow 1.0 ReactionRow.qml

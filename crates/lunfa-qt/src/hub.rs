@@ -48,6 +48,10 @@ enum Pending {
     Search,
     /// Find in the open chat (#42); only the latest one's answer counts.
     Find,
+    /// The new-chat dialog's contacts; only the latest one's answer counts.
+    Contacts,
+    /// Opening a contact's chat from the new-chat dialog.
+    OpenDirect,
     ListChats,
     /// Changing the open chat's disappearing-message timer (#38).
     ChatTimer,
@@ -184,6 +188,7 @@ mod link;
 mod lock;
 mod mentions;
 mod messages;
+mod new_chat;
 mod notifications;
 mod receipts;
 mod requests;
@@ -297,6 +302,11 @@ pub(crate) struct UiHub {
     search_dates: String,
     /// The account filter's id, "" when off.
     search_account: String,
+    /// The new-chat dialog (hub/new_chat.rs) and its state for QML.
+    new_chat: new_chat::NewChat,
+    new_chat_state: String,
+    new_chat_contacts: String,
+    new_chat_problem: String,
     find: find::Find,
     find_state: String,
     find_position: String,
@@ -575,6 +585,10 @@ impl UiHub {
             search_dates: String::new(),
             search_account: String::new(),
             find: find::Find::default(),
+            new_chat: new_chat::NewChat::default(),
+            new_chat_state: String::new(),
+            new_chat_contacts: String::from("[]"),
+            new_chat_problem: String::new(),
             find_state: String::new(),
             find_position: String::new(),
             find_older: false,
@@ -1076,6 +1090,25 @@ impl UiHub {
         Notify = search_changed
     );
 
+    // Starting a chat (new-chat dialog): the state ("", "loading", "ready", "opening",
+    // "failed"), the contacts matching the filter as JSON [{recipient, name, initials,
+    // tint, hasChat}], and what went wrong.
+    qproperty!(
+        "newChatState",
+        Member = new_chat_state,
+        Notify = new_chat_changed
+    );
+    qproperty!(
+        "newChatContacts",
+        Member = new_chat_contacts,
+        Notify = new_chat_changed
+    );
+    qproperty!(
+        "newChatProblem",
+        Member = new_chat_problem,
+        Notify = new_chat_changed
+    );
+
     // Find in this chat (#42): the state ("", "searching", "none", "found"), "3 of 12",
     // and whether there's an older and a newer hit to step to.
     qproperty!("findState", Member = find_state, Notify = find_changed);
@@ -1367,6 +1400,8 @@ impl UiHub {
     fn search_changed(&mut self);
     #[qsignal]
     fn find_changed(&mut self);
+    #[qsignal]
+    fn new_chat_changed(&mut self);
     #[qsignal]
     fn receipts_changed(&mut self);
     #[qsignal]
@@ -1932,6 +1967,30 @@ impl UiHub {
     #[qslot]
     fn find_styled(&self, key: String) -> String {
         find::find_styled(self, &key)
+    }
+
+    /// The new-chat dialog opened: asks the core for the shown account's contacts.
+    #[qslot]
+    fn open_new_chat(&mut self) {
+        new_chat::open(self);
+    }
+
+    /// The new-chat dialog's filter: only contacts whose name contains it.
+    #[qslot]
+    fn filter_new_chat(&mut self, query: String) {
+        new_chat::filter(self, query);
+    }
+
+    /// Opens the chat with `recipient` (a contact's), making it if they have none yet.
+    #[qslot]
+    fn start_chat(&mut self, recipient: String) {
+        new_chat::start(self, &recipient);
+    }
+
+    /// The new-chat dialog closed.
+    #[qslot]
+    fn close_new_chat(&mut self) {
+        new_chat::close(self);
     }
 
     /// The find bar closed.
