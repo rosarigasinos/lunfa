@@ -369,14 +369,21 @@ Item {
                     // (timeline.rs, styled_with_mentions; links.rs).
                     Text {
                         id: body
+                        // The find hit (#42): its whole text, escaped in Rust, with the
+                        // matching words on a marker. Links come back when the find moves on.
+                        readonly property string found: message.media !== null
+                            && message.media.findKey === message.key && !message.isDeleted
+                            ? message.media.findStyled(message.key) : ""
                         visible: message.hasText
                         x: Theme.bubblePadding
                         width: bubble.width - 2 * Theme.bubblePadding
                         text: message.isDeleted ? qsTr("This message was deleted")
+                            : found.length > 0 ? found
                             : message.more.styled !== undefined
                                 ? message.more.styled.replace(/color="mention"/g, 'color="' + Theme.accent + '"')
                                 : message.text
-                        textFormat: message.more.styled !== undefined && !message.isDeleted
+                        textFormat: found.length > 0 ? Text.RichText
+                            : message.more.styled !== undefined && !message.isDeleted
                             ? Text.StyledText : Text.PlainText
                         // A long link breaks anywhere rather than running out of the bubble.
                         wrapMode: Text.WrapAtWordBoundaryOrAnywhere

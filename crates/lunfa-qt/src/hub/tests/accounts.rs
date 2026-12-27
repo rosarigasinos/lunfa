@@ -305,3 +305,99 @@ fn an_unlinked_account_is_marked_and_its_chats_cannot_send() {
     assert_eq!(account_list(&rig)[1]["unlinked"], false);
     rig.finish();
 }
+
+#[test]
+fn another_account_drops_the_search_s_person_but_keeps_its_dates() {
+    let mut rig = two_accounts();
+    rig.hub.set_search_dates(String::from("year"));
+    rig.hub.set_search_sender(String::from("chat-ana"));
+    assert_eq!(rig.hub.search_sender, "Ana");
+    rig.settle();
+    rig.hub.switch_account(String::from(DEMO_SECOND_ACCOUNT));
+    rig.settle();
+    assert_eq!(
+        rig.hub.search_sender, "",
+        "Ana is a chat of the other account"
+    );
+    assert_eq!(rig.hub.search_dates, "year");
+    rig.finish();
+}
+
+#[test]
+fn the_search_s_account_chip_keeps_one_account_s_messages() {
+    let mut rig = two_accounts();
+    rig.hub.search_messages(String::from("voy"), String::new());
+    rig.settle();
+    assert!(
+        rig.hub.search.hits.iter().any(|h| h.account == second()),
+        "the demo's second account has a hit too"
+    );
+    rig.hub
+        .set_search_account(String::from(DEMO_SECOND_ACCOUNT));
+    assert_eq!(rig.hub.search_account, DEMO_SECOND_ACCOUNT);
+    rig.settle();
+    assert!(!rig.hub.search.hits.is_empty());
+    assert!(
+        rig.hub.search.hits.iter().all(|h| h.account == second()),
+        "{:?}",
+        rig.hub.search.hits
+    );
+    rig.hub.set_search_account(String::from("acc-nobody"));
+    assert_eq!(
+        rig.hub.search_account, DEMO_SECOND_ACCOUNT,
+        "an unknown account changes nothing"
+    );
+    rig.hub.set_search_account(String::new());
+    rig.settle();
+    assert!(rig.hub.search.hits.iter().any(|h| h.account != second()));
+    rig.finish();
+}
+
+#[test]
+fn with_an_account_picked_from_lists_and_finds_that_account_s_people() {
+    let mut rig = two_accounts();
+    rig.hub
+        .set_search_account(String::from(DEMO_SECOND_ACCOUNT));
+    let people = rig.hub.search_people(String::new());
+    assert!(people.contains("two-lucas"), "{people}");
+    assert!(
+        !people.contains("chat-ana"),
+        "Ana is the shown account's: {people}"
+    );
+    rig.hub.set_search_sender(String::from("chat-ana"));
+    assert_eq!(
+        rig.hub.search_sender, "",
+        "not a chat of the account searched"
+    );
+    rig.hub.set_search_sender(String::from("two-lucas"));
+    assert_eq!(rig.hub.search_sender, "Lucas");
+    assert_eq!(
+        rig.hub.search_account, DEMO_SECOND_ACCOUNT,
+        "the chip stays"
+    );
+    rig.settle();
+    assert_eq!(rig.hub.search_state, "found");
+    assert!(
+        rig.hub
+            .search
+            .hits
+            .iter()
+            .all(|h| h.account == second() && h.chat.as_str() == "two-lucas"),
+        "{:?}",
+        rig.hub.search.hits
+    );
+    rig.hub.switch_account(String::from(DEMO_SECOND_ACCOUNT));
+    rig.settle();
+    assert_eq!(
+        rig.hub.search_sender, "Lucas",
+        "the person was the picked account's, not the shown one's"
+    );
+    rig.hub.set_search_account(String::from(DEMO_ACCOUNT));
+    assert_eq!(
+        rig.hub.search_sender, "",
+        "Lucas isn't in the first account"
+    );
+    rig.hub.clear_search_filters();
+    rig.settle();
+    rig.finish();
+}

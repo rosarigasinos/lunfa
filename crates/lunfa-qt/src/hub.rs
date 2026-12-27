@@ -298,11 +298,19 @@ pub(crate) struct UiHub {
     search_hits: String,
     search_state: String,
     search_more: bool,
+    /// The "From" filter's name, "" when off.
+    search_sender: String,
+    /// The date filter's range id, "" when off.
+    search_dates: String,
+    /// The account filter's id, "" when off.
+    search_account: String,
     find: find::Find,
     find_state: String,
     find_position: String,
     find_older: bool,
     find_newer: bool,
+    /// The shown hit's message key, so its bubble marks the match.
+    find_key: String,
     /// A search hit was opened in another chat: jump to it once the chat has loaded.
     open_at: Option<(ChatId, MessageId)>,
     /// The picked photo or video goes as view-once media (#38).
@@ -592,11 +600,15 @@ impl UiHub {
             search_hits: String::from("[]"),
             search_state: String::new(),
             search_more: false,
+            search_sender: String::new(),
+            search_dates: String::new(),
+            search_account: String::new(),
             find: find::Find::default(),
             find_state: String::new(),
             find_position: String::new(),
             find_older: false,
             find_newer: false,
+            find_key: String::new(),
             open_at: None,
             picked_once: false,
             mentions: mentions::Mentions::default(),
@@ -1113,6 +1125,22 @@ impl UiHub {
         Notify = search_changed
     );
     qproperty!("searchMore", Member = search_more, Notify = search_changed);
+    // Its filters: the person's name and the range id ("" when off).
+    qproperty!(
+        "searchSender",
+        Member = search_sender,
+        Notify = search_changed
+    );
+    qproperty!(
+        "searchDates",
+        Member = search_dates,
+        Notify = search_changed
+    );
+    qproperty!(
+        "searchAccount",
+        Member = search_account,
+        Notify = search_changed
+    );
 
     // Find in this chat (#42): the state ("", "searching", "none", "found"), "3 of 12",
     // and whether there's an older and a newer hit to step to.
@@ -1124,6 +1152,7 @@ impl UiHub {
     );
     qproperty!("findOlder", Member = find_older, Notify = find_changed);
     qproperty!("findNewer", Member = find_newer, Notify = find_changed);
+    qproperty!("findKey", Member = find_key, Notify = find_changed);
 
     // The files picked for the next send, as JSON: [{name, size}] (#35).
     qproperty!(
@@ -1974,6 +2003,37 @@ impl UiHub {
         search::open_search_hit(self, index);
     }
 
+    /// Only messages from the person of direct chat `chat` ("" for anyone).
+    #[qslot]
+    fn set_search_sender(&mut self, chat: String) {
+        search::set_search_sender(self, &chat);
+    }
+
+    /// Only messages in date range `range` (week, month, year or older; "" for any time).
+    #[qslot]
+    fn set_search_dates(&mut self, range: String) {
+        search::set_search_dates(self, &range);
+    }
+
+    /// Only messages of account `account` (an id of accountList, "" for every account).
+    #[qslot]
+    fn set_search_account(&mut self, account: String) {
+        search::set_search_account(self, &account);
+    }
+
+    /// Every search filter off.
+    #[qslot]
+    fn clear_search_filters(&mut self) {
+        search::clear_search_filters(self);
+    }
+
+    /// The people the "From…" picker lists for `text`, as JSON [{chat, title, initials,
+    /// tint}], at most 8.
+    #[qslot]
+    fn search_people(&self, text: String) -> String {
+        search::search_people(self, &text)
+    }
+
     /// Finds `query` in the open chat (debounced in QML) and shows the newest hit (#42).
     #[qslot]
     fn find_in_chat(&mut self, query: String) {
@@ -1984,6 +2044,13 @@ impl UiHub {
     #[qslot]
     fn find_step(&mut self, older: bool) {
         find::find_step(self, older);
+    }
+
+    /// The shown find hit's text with its matches marked, as rich text; "" for any
+    /// other message.
+    #[qslot]
+    fn find_styled(&self, key: String) -> String {
+        find::find_styled(self, &key)
     }
 
     /// The find bar closed.

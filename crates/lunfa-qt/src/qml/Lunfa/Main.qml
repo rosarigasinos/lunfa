@@ -157,6 +157,15 @@ ApplicationWindow {
                 onSearchRequested: (text, kind) => window.hub.searchMessages(text, kind)
                 onSearchMoreRequested: window.hub.searchMoreHits()
                 onSearchHitOpened: (index) => window.hub.openSearchHit(index)
+                searchSender: window.hub.searchSender
+                searchDates: window.hub.searchDates
+                searchPeople: (text) => JSON.parse(window.hub.searchPeople(text))
+                onSearchSenderPicked: (chat) => window.hub.setSearchSender(chat)
+                onSearchDatesPicked: (range) => window.hub.setSearchDates(range)
+                onSearchFiltersCleared: window.hub.clearSearchFilters()
+                searchAccounts: accountRail.parsed
+                searchAccount: window.hub.searchAccount
+                onSearchAccountPicked: (account) => window.hub.setSearchAccount(account)
                 onSettingsRequested: settingsScreen.open()
                 onTelegramImportRequested: window.openTelegramImport()
                 onBackupImportRequested: window.openBackupImport()
@@ -183,6 +192,8 @@ ApplicationWindow {
                 findPosition: window.hub.findPosition
                 findOlder: window.hub.findOlder
                 findNewer: window.hub.findNewer
+                findKey: window.hub.findKey
+                findStyled: function (key) { return window.hub.findStyled(key) }
                 onFindRequested: (query) => window.hub.findInChat(query)
                 onFindStepped: (older) => window.hub.findStep(older)
                 onFindClosed: window.hub.closeFind()

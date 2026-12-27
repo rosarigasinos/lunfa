@@ -35,6 +35,38 @@ Item {
             run.chatList.startSearch(arg)
             Qt.callLater(run.takeScreenshot)
         },
+        // `--screenshot-search-from <text>`: search for it from the first person called
+        // "ana", in the last 12 months, and fail unless both chips show and it finds some
+        // (#42).
+        "search-from": (arg) => {
+            run.chatList.startSearch(arg)
+            // Now, not after the field's typing pause, so the filters join these words.
+            run.appWindow.hub.searchMessages(arg, "")
+            const people = run.chatList.searchPeople("ana")
+            if (people.length === 0) {
+                console.error("no one called ana to search from")
+                Qt.exit(1)
+                return
+            }
+            run.appWindow.hub.setSearchSender(people[0].chat)
+            run.appWindow.hub.setSearchDates("year")
+            searchFromCheck.start()
+        },
+        // `--screenshot-search-account <text>`: search for it in the second account only,
+        // and fail unless the account chip shows and it finds some (#42).
+        "search-account": (arg) => {
+            run.chatList.startSearch(arg)
+            run.appWindow.hub.searchMessages(arg, "")
+            const accounts = run.chatList.searchAccounts
+            if (accounts.length < 2) {
+                console.error("the account chip needs two accounts (--demo-two-accounts)")
+                Qt.exit(1)
+                return
+            }
+            searchAccountCheck.want = accounts[1].id
+            run.appWindow.hub.setSearchAccount(accounts[1].id)
+            searchAccountCheck.start()
+        },
         // `--screenshot-scroll-check`: scroll up, switch chats and back, and fail unless
         // the chat opens where it was left (#41).
         "scroll-check": (arg) => scrollCheck.start(),
@@ -198,6 +230,45 @@ Item {
             }
         }
     }
+    Timer {
+        id: searchFromCheck
+        property int tries: 0
+        interval: 100
+        repeat: true
+        onTriggered: {
+            const pane = run.chatList
+            if (pane.searchState === "found" && pane.searchSender !== "" && pane.searchDates === "year") {
+                stop()
+                Qt.callLater(run.takeScreenshot)
+            } else if (++tries > 50) {
+                stop()
+                console.error("search from a person: state " + pane.searchState + ", from \""
+                              + pane.searchSender + "\", dates \"" + pane.searchDates + "\"")
+                Qt.exit(1)
+            }
+        }
+    }
+
+    Timer {
+        id: searchAccountCheck
+        property string want: ""
+        property int tries: 0
+        interval: 100
+        repeat: true
+        onTriggered: {
+            const pane = run.chatList
+            if (pane.searchState === "found" && pane.searchAccount === want) {
+                stop()
+                Qt.callLater(run.takeScreenshot)
+            } else if (++tries > 50) {
+                stop()
+                console.error("search in one account: state " + pane.searchState + ", account \""
+                              + pane.searchAccount + "\"")
+                Qt.exit(1)
+            }
+        }
+    }
+
     Timer {
         id: findCheck
         property int tries: 0

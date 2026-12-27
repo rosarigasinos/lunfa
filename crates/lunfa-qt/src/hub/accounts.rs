@@ -23,6 +23,7 @@ impl UiHub {
             }
             self.others.retain(|a, _| ids.contains(a));
             self.account_ids = ids;
+            search::drop_gone_search_account(self);
         }
         let keep = self
             .account
@@ -71,6 +72,8 @@ impl UiHub {
         self.close_viewer();
         video::close_video(self);
         find::close_find(self);
+        // A "From" person is a chat of the account that was shown.
+        search::drop_search_sender(self);
         self.stop_voice();
         // An unlinked account stays so (#50); the others say again when they connect.
         self.account_connection = account

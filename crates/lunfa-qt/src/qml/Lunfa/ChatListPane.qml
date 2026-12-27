@@ -61,6 +61,16 @@ Rectangle {
     signal searchRequested(string text, string kind)
     signal searchMoreRequested()
     signal searchHitOpened(int index)
+    // Its filters (SearchResults.qml): the hub keeps them, the pane draws and asks.
+    property string searchSender: ""
+    property string searchDates: ""
+    property var searchPeople: function (text) { return [] }
+    signal searchSenderPicked(string chat)
+    signal searchDatesPicked(string range)
+    signal searchFiltersCleared()
+    property var searchAccounts: []
+    property string searchAccount: ""
+    signal searchAccountPicked(string account)
     onFilterTextChanged: searchDelay.restart()
     Timer {
         id: searchDelay
@@ -79,11 +89,13 @@ Rectangle {
     }
     // Esc: clears the search if there is one. Returns whether it did.
     function clearSearch() {
-        if (search.text.length === 0 && !search.activeFocus)
+        if (search.text.length === 0 && !search.activeFocus && pane.searchKind === ""
+                && pane.searchSender === "" && pane.searchDates === "" && pane.searchAccount === "")
             return false
         search.clear()
         search.focus = false
         pane.searchKind = ""
+        pane.searchFiltersCleared()
         pane.filterEdited("")
         return true
     }
@@ -344,6 +356,14 @@ Rectangle {
             more: pane.searchMore
             kind: pane.searchKind
             onKindPicked: (kind) => pane.searchKind = kind
+            sender: pane.searchSender
+            dates: pane.searchDates
+            peopleFor: pane.searchPeople
+            onSenderPicked: (chat) => pane.searchSenderPicked(chat)
+            onDatesPicked: (range) => pane.searchDatesPicked(range)
+            accounts: pane.searchAccounts
+            account: pane.searchAccount
+            onAccountPicked: (account) => pane.searchAccountPicked(account)
             onHitOpened: (index) => pane.searchHitOpened(index)
         }
         // With a filter every change resets the model (chats.rs), and a reset puts the

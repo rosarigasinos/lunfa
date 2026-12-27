@@ -72,6 +72,72 @@ pub(super) fn find_step(hub: &mut UiHub, older: bool) {
     }
 }
 
+/// The shown hit's whole text as rich text, escaped, with the words that match marked:
+/// "" for any other message (QML then draws it as usual).
+pub(super) fn find_styled(hub: &UiHub, key: &str) -> String {
+    if key.is_empty() || key != hub.find_key {
+        return String::new();
+    }
+    let Some(message) = MessageId::try_from(key.to_owned())
+        .ok()
+        .and_then(|id| hub.timeline.find(&id))
+    else {
+        return String::new();
+    };
+    if message.extras.deleted || message.extras.kind != lunfa_core::MessageKind::Text {
+        return String::new();
+    }
+    let text = crate::timeline::plain_text(message);
+    let spans = lunfa_core::match_spans(&text, &hub.find.query);
+    if spans.is_empty() {
+        return String::new();
+    }
+    marked(&text, &spans)
+}
+
+/// `text` as rich text: everything escaped, line breaks kept, each `[start, length]`
+/// (chars) on the find highlight. Rich rather than styled text, for the background.
+fn marked(text: &str, spans: &[[u32; 2]]) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut on = vec![false; chars.len()];
+    for [start, len] in spans {
+        let (Ok(start), Ok(len)) = (usize::try_from(*start), usize::try_from(*len)) else {
+            continue;
+        };
+        let end = start.saturating_add(len).min(chars.len());
+        for b in on.iter_mut().take(end).skip(start) {
+            *b = true;
+        }
+    }
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut run = String::new();
+    let mut lit = false;
+    let flush = |out: &mut String, run: &mut String, lit: bool| {
+        if run.is_empty() {
+            return;
+        }
+        let body = crate::timeline::escape(run).replace('\n', "<br>");
+        if lit {
+            out.push_str(&format!("<span style=\"{FIND_MARK}\">{body}</span>"));
+        } else {
+            out.push_str(&body);
+        }
+        run.clear();
+    };
+    for (c, b) in chars.iter().zip(on) {
+        if b != lit {
+            flush(&mut out, &mut run, lit);
+            lit = b;
+        }
+        run.push(*c);
+    }
+    flush(&mut out, &mut run, lit);
+    out
+}
+
+/// The find highlight: a yellow marker under dark text, readable in both themes.
+const FIND_MARK: &str = "background-color:#ffd54f; color:#1b1b1b;";
+
 /// The bar closed (Esc, ✕, or another chat opened).
 pub(super) fn close_find(hub: &mut UiHub) {
     hub.find = Find::default();
@@ -178,16 +244,41 @@ impl UiHub {
             .current
             .is_some_and(|i| i + 1 < find.hits.len() || find.next.is_some());
         let newer = find.current.is_some_and(|i| i > 0);
+        let key = find
+            .current
+            .and_then(|i| find.hits.get(i))
+            .map(|h| h.message.as_str().to_owned())
+            .unwrap_or_default();
         if self.find_state != state
             || self.find_position != position
             || self.find_older != older
             || self.find_newer != newer
+            || self.find_key != key
         {
+            self.find_key = key;
             state.clone_into(&mut self.find_state);
             self.find_position = position;
             self.find_older = older;
             self.find_newer = newer;
             self.find_changed();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_match_is_marked_and_everything_else_escaped() {
+        assert_eq!(
+            marked("<b>Lago</b>\nok", &[[3, 4]]),
+            format!("&lt;b&gt;<span style=\"{FIND_MARK}\">Lago</span>&lt;/b&gt;<br>ok")
+        );
+        assert_eq!(
+            marked("hola", &[[2, 99]]),
+            format!("ho<span style=\"{FIND_MARK}\">la</span>")
+        );
+        assert_eq!(marked("hola", &[[9, 1]]), "hola");
     }
 }
