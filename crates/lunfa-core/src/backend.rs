@@ -1068,8 +1068,8 @@ pub trait Backend {
     /// The account id the next [`Backend::link_device`] will use, if the backend knows
     /// it ahead. The core then opens that account's app database first and hands over
     /// its store key ([`Backend::attach_store_key`]), so whatever the backend keeps for
-    /// the account is encrypted from the moment of linking. A failed link leaves that
-    /// database empty, for the next link to reuse. The default is `None`: the database
+    /// the account is encrypted from the moment of linking. A link that fails or is
+    /// cancelled has that database, its key and the slot's directory removed again. The default is `None`: the database
     /// is opened after the link only.
     async fn link_slot(&self) -> Option<AccountId> {
         None

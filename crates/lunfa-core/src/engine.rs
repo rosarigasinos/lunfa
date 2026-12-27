@@ -2078,10 +2078,12 @@ async fn run_commands<B: Backend, S: SecretStore>(
                     break;
                 }
                 // Not again if it was tried before the link and failed: that was said once.
-                if let Some(account) = linked
-                    && tried_first.as_ref() != Some(&account)
-                {
-                    startup.open_linked(backend, &account, events, cancel).await;
+                match (linked, tried_first) {
+                    (Some(account), tried_first) if tried_first.as_ref() != Some(&account) => {
+                        startup.open_linked(backend, &account, events, cancel).await;
+                    }
+                    (None, Some(account)) => startup.forget_unlinked(&account).await,
+                    _ => {}
                 }
                 continue;
             }
@@ -2306,6 +2308,9 @@ async fn run_commands<B: Backend, S: SecretStore>(
                         not_running(format!("link {link} had already finished"))
                     } else {
                         tracing::info!("the link was cancelled");
+                        if let Some(account) = &tried_first {
+                            startup.forget_unlinked(account).await;
+                        }
                         let stopped = Event::Error {
                             request_id: Some(link),
                             code: ErrorCode::Cancelled,
@@ -2588,6 +2593,20 @@ async fn poll_import(importing: &mut Option<Importing<'_>>) -> Event {
         Some(import) => import.run.as_mut().await,
         None => std::future::pending().await,
     }
+}
+
+/// The files opening a new account's app database makes in its slot, and nothing else:
+/// what [`Startup::forget_unlinked`] may remove.
+fn unlinked_files() -> [String; 6] {
+    let db = crate::db::APP_DB_FILE;
+    [
+        db.to_owned(),
+        format!("{db}-wal"),
+        format!("{db}-shm"),
+        format!("{db}-journal"),
+        crate::storage::ACCOUNT_LOCK.to_owned(),
+        crate::passphrase::WRAPPED_KEY_FILE.to_owned(),
+    ]
 }
 
 /// The running link's answer; pending while there is none.
@@ -2998,6 +3017,68 @@ async fn beside<B: Backend>(
 }
 
 impl<S: SecretStore> Startup<S> {
+    /// Removes what [`Self::open_linked`] made for a new account before its link, once
+    /// that link failed or was cancelled: the app database, its key and the slot's
+    /// directory. Without this a failed link left a slot that looked like an account
+    /// (#298). Nothing goes unless the directory holds only what opening the app
+    /// database makes: a slot with a backend store, or anything else, is kept.
+    async fn forget_unlinked(&mut self, account: &AccountId) {
+        let Some(plan) = &self.plan else {
+            return;
+        };
+        let dir = crate::storage::account_dir(&plan.server_dir, account);
+        let ours = unlinked_files();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => {
+                tracing::warn!(%account, error = %err, "could not read a failed link's slot: kept");
+                return;
+            }
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                tracing::warn!(%account, "could not read a failed link's slot: kept");
+                return;
+            };
+            let name = entry.file_name();
+            if !ours.iter().any(|ours| name == std::ffi::OsStr::new(ours)) {
+                tracing::info!(%account, "a failed link's slot holds more than its app database: kept");
+                return;
+            }
+            found.push(entry.path());
+        }
+        if let Some(at) = self.databases.iter().position(|(open, _)| open == account) {
+            let (_, db) = self.databases.remove(at);
+            db.close().await;
+        }
+        // A key wrapped by the passphrase lives in the directory and goes with it.
+        if !found
+            .iter()
+            .any(|path| path.ends_with(crate::passphrase::WRAPPED_KEY_FILE))
+        {
+            let name = crate::secrets::SecretName::app_db(plan.server, account);
+            if let Err(err) = plan.store.delete(&name).await {
+                // Harmless: the next link to this slot uses the key again.
+                tracing::warn!(%account, error = %err, "could not remove a failed link's key");
+            }
+        }
+        for path in &found {
+            if let Err(err) = std::fs::remove_file(path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%account, error = %err, "could not remove a failed link's file");
+            }
+        }
+        match std::fs::remove_dir(&dir) {
+            Ok(()) => tracing::info!(%account, "removed the app database a failed link made"),
+            Err(err) => {
+                tracing::warn!(%account, error = %err, "could not remove a failed link's slot")
+            }
+        }
+    }
+
     /// Opens a new account's app database and hands it and its store key to the backend:
     /// before the link when the backend names the slot ([`Backend::link_slot`]), so its
     /// store is encrypted from the start, and again right after (a no-op then), so

@@ -165,3 +165,111 @@ fn a_cancel_that_comes_after_the_phone_linked_keeps_the_account() {
     assert_eq!(accounts.len(), 1);
     core.shutdown().unwrap();
 }
+
+/// One keyring shared by the test and the core.
+#[derive(Debug, Clone, Default)]
+struct Shared(std::sync::Arc<lunfa_core::secrets::MemorySecretStore>);
+
+impl lunfa_core::secrets::SecretStore for Shared {
+    fn prompts_on_access(&self) -> bool {
+        false
+    }
+    async fn unlock(&self) -> Result<(), lunfa_core::secrets::StoreError> {
+        self.0.unlock().await
+    }
+    async fn get(
+        &self,
+        name: &lunfa_core::secrets::SecretName,
+    ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, lunfa_core::secrets::StoreError> {
+        self.0.get(name).await
+    }
+    async fn set(
+        &self,
+        name: &lunfa_core::secrets::SecretName,
+        secret: &[u8],
+    ) -> Result<(), lunfa_core::secrets::StoreError> {
+        self.0.set(name, secret).await
+    }
+    async fn delete(
+        &self,
+        name: &lunfa_core::secrets::SecretName,
+    ) -> Result<(), lunfa_core::secrets::StoreError> {
+        self.0.delete(name).await
+    }
+}
+
+/// A link that doesn't finish takes away the app database it opened for the new
+/// account, with its key and its directory: the slot must not look like an account
+/// (#298, live staging test).
+#[test]
+fn a_link_that_does_not_finish_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Shared::default();
+    let plan = lunfa_core::startup::StartupPlan {
+        server: lunfa_core::Server::Staging,
+        server_dir: dir.path().to_owned(),
+        store: store.clone(),
+    };
+    let (core, mut events) = Core::spawn_with_startup(
+        lunfa_core::SendAllowList::default(),
+        Some(plan),
+        FakeBackend::hanging_link,
+    )
+    .unwrap();
+    until_ready(&mut events);
+    let account = lunfa_core::AccountId::try_from("fake-1").unwrap();
+    let slot = dir.path().join("fake-1");
+    let key = lunfa_core::secrets::SecretName::app_db(lunfa_core::Server::Staging, &account);
+    let key_kept = || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(lunfa_core::secrets::SecretStore::get(&store, &key))
+            .unwrap()
+            .is_some()
+    };
+
+    // Opened before the link, so the store is encrypted from its first write.
+    let sender = core.sender();
+    sender.submit_blocking(link(1)).unwrap();
+    assert!(matches!(
+        events.blocking_recv(),
+        Some(Event::LinkUrl { .. })
+    ));
+    assert!(slot.join(lunfa_core::db::APP_DB_FILE).exists());
+    assert!(key_kept());
+
+    sender
+        .submit_blocking(Command::CancelLink {
+            request_id: RequestId(2),
+            link: RequestId(1),
+        })
+        .unwrap();
+    assert_eq!(code(&answer(&mut events)), ErrorCode::Cancelled);
+    assert!(matches!(answer(&mut events), Event::LinkCancelled { .. }));
+    assert!(
+        !slot.exists(),
+        "the slot stays: {:?}",
+        std::fs::read_dir(&slot).map(|d| d.count())
+    );
+    assert!(!key_kept());
+
+    // A slot holding anything else is not touched.
+    sender.submit_blocking(link(3)).unwrap();
+    assert!(matches!(
+        events.blocking_recv(),
+        Some(Event::LinkUrl { .. })
+    ));
+    std::fs::write(slot.join("presage.sqlite"), b"").unwrap();
+    sender
+        .submit_blocking(Command::CancelLink {
+            request_id: RequestId(4),
+            link: RequestId(3),
+        })
+        .unwrap();
+    assert_eq!(code(&answer(&mut events)), ErrorCode::Cancelled);
+    assert!(matches!(answer(&mut events), Event::LinkCancelled { .. }));
+    assert!(slot.join(lunfa_core::db::APP_DB_FILE).exists());
+    assert!(key_kept());
+    core.shutdown().unwrap();
+}
