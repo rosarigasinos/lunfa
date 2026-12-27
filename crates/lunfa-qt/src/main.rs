@@ -128,6 +128,10 @@ struct Args {
     /// release builds.
     #[arg(long, value_name = "staging|production", default_value_t = Server::default_for_build())]
     servers: Server,
+    /// Start with the window hidden, for autostart: in the tray, or (Linux) until Lunfa is
+    /// started again. Ignored where neither can bring the window back.
+    #[arg(long)]
+    hidden: bool,
     /// Where Lunfa keeps its data. Defaults to LUNFA_DATA_DIR, then the platform's data
     /// directory. Each server gets its own subdirectory.
     #[arg(long, value_name = "PATH")]
@@ -306,8 +310,9 @@ fn init_logging() {
     use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;
 
-    let filter = tracing_subscriber::EnvFilter::try_from_env("LUNFA_LOG")
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,lunfa=info,lunfa_core=info"));
+    let filter = tracing_subscriber::EnvFilter::try_from_env("LUNFA_LOG").unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new("warn,lunfa=info,lunfa_core=info,zbus::connection=error")
+    });
     tracing_subscriber::registry()
         .with(tracing_subscriber::filter::filter_fn(
             lunfa_core::logging::may_log,
@@ -356,6 +361,28 @@ fn allow_list_from(value: Option<&str>) -> SendAllowList {
 }
 
 fn run(args: &Args) -> Result<ExitCode> {
+    // One Lunfa per desktop session (Linux): a second start shows the first one's window,
+    // which is how a window closed to the background comes back without a tray.
+    #[cfg(target_os = "linux")]
+    let activation = match activation_name(args) {
+        Some(name) => match desktop::activation::claim(name) {
+            Ok(desktop::activation::Claim::Raised) => {
+                tracing::info!("Lunfa is already running: asked it to show its window");
+                return Ok(ExitCode::SUCCESS);
+            }
+            Ok(desktop::activation::Claim::Ours(activation)) => Some(activation),
+            Err(err) => {
+                tracing::info!("starting again won't bring this window back: {err:#}");
+                None
+            }
+        },
+        None => None,
+    };
+    #[cfg(target_os = "linux")]
+    let reopenable = activation.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let reopenable = false;
+
     let (core, events) = match backend_choice(args.backend) {
         // The demo talks to no server: nobody to protect, so no allow-list.
         BackendChoice::Demo if args.demo_fail_sends => {
@@ -454,6 +481,14 @@ fn run(args: &Args) -> Result<ExitCode> {
         hub.borrow_mut().preview_history(preview.state());
     }
     let handle = hub.borrow().get_thread_handle();
+    #[cfg(target_os = "linux")]
+    if let Some(activation) = &activation {
+        activation.attach(hub.borrow().get_thread_handle());
+    }
+    let keep_running = settings_path_for_shortcuts
+        .as_deref()
+        .is_none_or(settings::load_keep_running);
+    hub.borrow_mut().set_keep_running_saved(keep_running);
     let notifier = desktop_notifier(&hub);
     hub.borrow_mut().set_notifier(notifier);
     if let Some(path) = settings_path {
@@ -493,6 +528,8 @@ fn run(args: &Args) -> Result<ExitCode> {
     };
     app.set_initial_property("colorScheme", &QString::from(scheme));
     app.set_initial_property("trayAvailable", &tray_available());
+    app.set_initial_property("reopenable", &reopenable);
+    app.set_initial_property("startHidden", &args.hidden);
     load_main_qml(&mut app)?;
 
     let code = app.run();
@@ -545,6 +582,29 @@ fn desktop_notifier(hub: &Rc<RefCell<UiHub>>) -> Box<dyn notify::Notifier> {
     }
     Box::new(TrayNotifier::new(hub.borrow().get_thread_handle()))
 }
+
+/// The session-bus name this run answers to (desktop.rs, `activation`), or none: only a
+/// real run in the usual data directory claims one, so demo and screenshot runs (which
+/// `cargo smoke` starts several of) and test data directories never stand in for it.
+#[cfg(target_os = "linux")]
+fn activation_name(args: &Args) -> Option<&'static str> {
+    let custom_dir = args.data_dir.is_some() || std::env::var_os("LUNFA_DATA_DIR").is_some();
+    if backend_choice(args.backend) != BackendChoice::Presage
+        || args.screenshot.is_some()
+        || custom_dir
+    {
+        return None;
+    }
+    Some(match args.servers {
+        Server::Production => identity::APP_ID,
+        Server::Staging => STAGING_BUS_NAME,
+    })
+}
+
+/// A staging run's bus name: the app id with a part after it, so a staging and a
+/// production Lunfa can run side by side.
+#[cfg(target_os = "linux")]
+const STAGING_BUS_NAME: &str = "io.github.rosarigasinos.Lunfa.Staging";
 
 /// Whether the platform can show a tray icon without Qt Widgets: Windows and macOS always
 /// can; Linux needs a StatusNotifierItem host. QML also skips it offscreen.

@@ -175,6 +175,7 @@ macro_rules! update {
 // and the helpers live in plain `impl UiHub` blocks next to them.
 mod accounts;
 mod attachments;
+mod background;
 mod backup;
 mod chats;
 mod events;
@@ -474,6 +475,8 @@ pub(crate) struct UiHub {
     auto_lock: crate::lock::AutoLock,
     /// Its minutes for QML; 0 is off.
     auto_lock_minutes: i32,
+    /// Closing the window keeps Lunfa running (hub/background.rs).
+    keep_running: bool,
     /// Linking an account from the window (#213), and its state for QML.
     link: crate::linking::LinkView,
     link_state: String,
@@ -692,6 +695,7 @@ impl UiHub {
             lock_setting_problem: String::new(),
             auto_lock: crate::lock::AutoLock::default(),
             auto_lock_minutes: 0,
+            keep_running: true,
             link: crate::linking::LinkView::default(),
             link_state: String::new(),
             link_qr: String::new(),
@@ -1255,6 +1259,11 @@ impl UiHub {
         Member = auto_lock_minutes,
         Notify = lock_changed
     );
+    qproperty!(
+        "keepRunning",
+        Member = keep_running,
+        Notify = window_changed
+    );
     qproperty!("voiceKey", Member = voice_key, Notify = voice_changed);
     qproperty!("voiceState", Member = voice_state, Notify = voice_changed);
     qproperty!(
@@ -1330,6 +1339,8 @@ impl UiHub {
     fn telegram_changed(&mut self);
     #[qsignal]
     fn backup_changed(&mut self);
+    #[qsignal]
+    fn window_changed(&mut self);
     #[qsignal]
     fn telegram_imports_changed(&mut self);
     #[qsignal]
@@ -2164,6 +2175,12 @@ impl UiHub {
     #[qslot]
     fn clear_lock_problem(&mut self) {
         lock::clear_lock_problem(self);
+    }
+
+    /// Closing the window keeps Lunfa running (`on`), or quits it; saved.
+    #[qslot]
+    fn set_keep_running(&mut self, on: bool) {
+        background::set_keep_running(self, on);
     }
 
     /// Lock after `minutes` without use (one of the choices; 0 is off), and save it.

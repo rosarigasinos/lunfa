@@ -48,6 +48,9 @@ struct UiSettings {
     /// none is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_lock_minutes: Option<u32>,
+    /// Closing the window keeps Lunfa running (and notifying); none is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_running: Option<bool>,
     /// Shortcut overrides: action id → keys ("" turns one off).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     shortcuts: BTreeMap<String, String>,
@@ -70,6 +73,16 @@ pub(crate) fn load_auto_lock(path: &Path) -> u32 {
         .and_then(|text| serde_json::from_str::<UiSettings>(&text).ok())
         .and_then(|settings| settings.auto_lock_minutes)
         .unwrap_or(0)
+}
+
+/// Whether closing the window keeps Lunfa running, as saved in `path`; on when missing
+/// or invalid.
+pub(crate) fn load_keep_running(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<UiSettings>(&text).ok())
+        .and_then(|settings| settings.keep_running)
+        .unwrap_or(true)
 }
 
 /// The notification settings saved in `path`; what's missing takes its default. A file
@@ -137,6 +150,8 @@ pub(crate) enum Change {
     Shortcuts(BTreeMap<String, String>),
     /// The auto-lock minutes (0 is off).
     AutoLock(u32),
+    /// Closing the window keeps Lunfa running.
+    KeepRunning(bool),
 }
 
 /// The newest of each kind of change in a burst: only those need writing.
@@ -145,6 +160,7 @@ struct Pending {
     prefs: Option<Prefs>,
     shortcuts: Option<BTreeMap<String, String>>,
     auto_lock: Option<u32>,
+    keep_running: Option<bool>,
 }
 
 impl Pending {
@@ -153,6 +169,7 @@ impl Pending {
             Change::Prefs(prefs) => self.prefs = Some(prefs),
             Change::Shortcuts(shortcuts) => self.shortcuts = Some(shortcuts),
             Change::AutoLock(minutes) => self.auto_lock = Some(minutes),
+            Change::KeepRunning(on) => self.keep_running = Some(on),
         }
     }
 }
@@ -181,6 +198,9 @@ fn save(path: &Path, pending: Pending) -> Result<()> {
     }
     if let Some(minutes) = pending.auto_lock {
         settings.auto_lock_minutes = Some(minutes);
+    }
+    if let Some(on) = pending.keep_running {
+        settings.keep_running = Some(on);
     }
     let text = serde_json::to_string_pretty(&settings).context("encoding the settings")?;
     if let Some(dir) = path.parent() {
@@ -243,6 +263,7 @@ mod tests {
             prefs: Some(prefs),
             shortcuts: None,
             auto_lock: None,
+            keep_running: None,
         }
     }
 
@@ -355,6 +376,19 @@ mod tests {
         pending.add(Change::AutoLock(5));
         save(&path, pending).unwrap();
         assert_eq!(load_auto_lock(&path), 5);
+        assert_eq!(load(&path), NAME_ONLY, "the notification settings stay");
+    }
+
+    #[test]
+    fn keeping_running_is_on_until_turned_off_and_keeps_the_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        assert!(load_keep_running(&path), "no file: on");
+        save(&path, prefs(NAME_ONLY)).unwrap();
+        let mut pending = Pending::default();
+        pending.add(Change::KeepRunning(false));
+        save(&path, pending).unwrap();
+        assert!(!load_keep_running(&path));
         assert_eq!(load(&path), NAME_ONLY, "the notification settings stay");
     }
 
