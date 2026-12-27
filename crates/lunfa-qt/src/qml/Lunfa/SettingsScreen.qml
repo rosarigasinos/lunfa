@@ -20,6 +20,9 @@ Item {
     id: settings
 
     required property var hub
+    // Whether closing can hide the window, and whether a tray icon shows (Main.qml).
+    property bool canHide: false
+    property bool trayShown: false
 
     // The action waiting for its new keys, or "".
     property string listeningId: ""
@@ -34,7 +37,16 @@ Item {
         listeningId = ""
         hub.clearShortcutNote()
         lockForm.reset()
+        oldCopiesPassphrase.clear()
         visible = false
+    }
+    // A half-typed passphrase never outlives a lock of the window.
+    Connections {
+        target: settings.hub
+        function onLockChanged() {
+            if (settings.hub.lockCover !== "")
+                oldCopiesPassphrase.clear()
+        }
     }
     function listen(id) {
         hub.clearShortcutNote()
@@ -218,6 +230,24 @@ Item {
                     onToggled: (on) => settings.hub.setMutedPref("badge", on)
                 }
 
+                // ---------------------------------------------------- window
+                // Closing the window (hub/background.rs): Telegram Desktop keeps running.
+                SectionTitle { text: qsTr("Window"); topPadding: 18 }
+                SwitchRow {
+                    text: qsTr("Keep running when the window is closed")
+                    checked: settings.hub.keepRunning
+                    onToggled: (on) => settings.hub.setKeepRunning(on)
+                }
+                Hint {
+                    text: !settings.canHide
+                        ? qsTr("There's no tray here and no other way to bring the window back, so closing it quits Lunfa.")
+                        : settings.hub.keepRunning
+                        ? (settings.trayShown
+                           ? qsTr("Lunfa stays in the tray and keeps notifying. Quit from the tray, from ⋮ › Quit or with Ctrl+Q.")
+                           : qsTr("Lunfa keeps running and notifying. Start it again to bring the window back; quit from ⋮ › Quit or with Ctrl+Q."))
+                        : qsTr("Closing the window quits Lunfa: no notifications until you start it again.")
+                }
+
                 // ---------------------------------------------------- read receipts
                 // #85: who gets read receipts from Lunfa; the hub writes the words.
                 SectionTitle {
@@ -392,6 +422,50 @@ Item {
                 }
 
                 // The form for the change picked above.
+
+                // The lock is on, but an old keyring copy of a key is left (core's
+                // `old_key_copies`): ask before removing it, as it breaks old copies.
+                Column {
+                    visible: settings.hub.lockOldCopies
+                    width: body.width
+                    spacing: 8
+                    Hint {
+                        color: Theme.danger
+                        text: qsTr("The system keyring still holds an older copy of this account's key. Until it's removed, anyone who can read your keyring can open your messages without the passphrase. Removing it also stops any backup copy of this data folder that you haven't opened since from opening.")
+                    }
+                    TextField {
+                        id: oldCopiesPassphrase
+                        width: Math.min(body.width, 320)
+                        echoMode: TextInput.Password
+                        placeholderText: qsTr("Your passphrase")
+                        onAccepted: removeOldButton.clicked()
+                    }
+                    Hint {
+                        visible: settings.hub.lockSettingProblem !== "" && lockForm.mode === ""
+                        color: Theme.danger
+                        text: settings.hub.lockSettingProblem
+                    }
+                    Row {
+                        spacing: 8
+                        Button {
+                            id: removeOldButton
+                            text: qsTr("Remove the old copy")
+                            highlighted: true
+                            enabled: !settings.hub.lockSettingBusy
+                            onClicked: {
+                                settings.hub.removeOldKeyCopies(oldCopiesPassphrase.text)
+                                oldCopiesPassphrase.clear()
+                            }
+                        }
+                        Button {
+                            text: qsTr("Not now")
+                            onClicked: {
+                                oldCopiesPassphrase.clear()
+                                settings.hub.dismissOldKeyCopies()
+                            }
+                        }
+                    }
+                }
                 Column {
                     id: lockForm
                     // "", "enable", "change" or "disable".

@@ -59,6 +59,17 @@ pub enum Command {
         /// Echoed back in the answer.
         request_id: RequestId,
     },
+    /// Turn the switch that lets a real (production) Signal account link on or off. It is
+    /// off until turned on, and kept across runs. Only release builds on production
+    /// servers have it: anything else answers `not_allowed`, so tests and agents stay on
+    /// staging. The answer is [`Event::ProductionLinkSet`]; [`Event::Info`] says whether
+    /// it is on.
+    SetProductionLink {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// On lets [`Command::LinkDevice`] link a production account.
+        on: bool,
+    },
     /// Ask where startup is (keyring, database, connection, ...).
     GetStartupState {
         /// Echoed back in the answer.
@@ -177,6 +188,13 @@ pub enum Command {
     /// [`Command::CancelLink`]. The answer is [`Event::Linked`], or `timeout`,
     /// `cancelled`, `not_allowed` (production servers, for now) or `backend`. A link that
     /// did not finish leaves no account behind.
+    ///
+    /// With `account`, it links that account again after its phone unlinked it (#50,
+    /// [`ConnectionState::Unlinked`]): the same events, and [`Event::Linked`] names the same
+    /// account. Only the Signal keys are replaced; its history, read marks, drafts and
+    /// schedules stay. `not_allowed` if the account isn't unlinked, or if the phone that
+    /// scans is a different Signal account (nothing changes then). A cancelled relink
+    /// leaves the account unlinked, as it was.
     LinkDevice {
         /// Echoed back in the answer.
         request_id: RequestId,
@@ -190,6 +208,9 @@ pub enum Command {
         /// history.
         #[serde(default = "default_true")]
         history: bool,
+        /// The unlinked account to link again; `None` links a new account.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<AccountId>,
     },
     /// Stop a running [`Command::LinkDevice`]: it answers `cancelled`, and nothing of it
     /// is kept. The answer is [`Event::LinkCancelled`]; `not_found` if that link is not
@@ -334,6 +355,31 @@ pub enum Command {
         account: AccountId,
         /// Which group.
         chat: ChatId,
+    },
+    /// The people the account can start a chat with: the phone's contacts, by name,
+    /// sorted. Message requests and blocked people are left out. The answer is
+    /// [`Event::Contacts`]. Needs no network.
+    ListContacts {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose contacts.
+        account: AccountId,
+        /// Only names containing this, ignoring case. Absent or empty lists everyone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+    },
+    /// Opens the one-to-one chat with a contact, making it if it doesn't exist yet. The
+    /// answer is [`Event::DirectChatOpened`] with its row; a new row is also pushed as
+    /// [`Event::ChatUpdated`]. A new chat is accepted, since we write first; one that
+    /// exists is opened as it is (a message request stays one until its Accept). Nothing
+    /// is sent until the first message.
+    OpenDirectChat {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Who: a [`Contact::recipient`](crate::Contact::recipient).
+        recipient: ChatId,
     },
     /// Send our group message again to the members it missed (#255), as
     /// [`MessageExtras::group_delivery`](crate::MessageExtras::group_delivery) lists them.
@@ -968,6 +1014,7 @@ impl Command {
         match self {
             Self::Ping { request_id }
             | Self::GetInfo { request_id }
+            | Self::SetProductionLink { request_id, .. }
             | Self::GetStartupState { request_id }
             | Self::RetryStartup { request_id }
             | Self::UsePassphrase { request_id, .. }
@@ -988,6 +1035,8 @@ impl Command {
             | Self::SendText { request_id, .. }
             | Self::SendFiles { request_id, .. }
             | Self::ListGroupMembers { request_id, .. }
+            | Self::ListContacts { request_id, .. }
+            | Self::OpenDirectChat { request_id, .. }
             | Self::RetrySend { request_id, .. }
             | Self::EditText { request_id, .. }
             | Self::React { request_id, .. }
@@ -1062,6 +1111,17 @@ pub enum Event {
         backend: String,
         /// The Signal servers the backend talks to; `None` when it talks to none.
         server: Option<Server>,
+        /// Whether a production account may link ([`Command::SetProductionLink`]).
+        /// Absent where there is no such switch: staging, debug builds, the demo.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        production_link: Option<bool>,
+    },
+    /// Answer to [`Command::SetProductionLink`].
+    ProductionLinkSet {
+        /// From the command.
+        request_id: RequestId,
+        /// The switch as it is now.
+        on: bool,
     },
     /// Where startup is. Answers [`Command::GetStartupState`] and
     /// [`Command::RetryStartup`], and is also pushed with no request id whenever the state
@@ -1230,6 +1290,24 @@ pub enum Event {
         chat: ChatId,
         /// Everyone in the group but us.
         members: Vec<crate::chat::GroupMember>,
+    },
+    /// Answer to [`Command::ListContacts`].
+    Contacts {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// By name.
+        contacts: Vec<crate::chat::Contact>,
+    },
+    /// Answer to [`Command::OpenDirectChat`]: the chat's row, to select it.
+    DirectChatOpened {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// The chat.
+        chat: ChatSummary,
     },
     /// Answer to [`Command::RetrySend`]: the message with its delivery as it is now.
     SendRetried {
@@ -1788,6 +1866,7 @@ impl Event {
         match self {
             Self::Pong { request_id }
             | Self::Info { request_id, .. }
+            | Self::ProductionLinkSet { request_id, .. }
             | Self::Accounts { request_id, .. }
             | Self::Linked { request_id, .. }
             | Self::LinkCancelled { request_id }
@@ -1796,6 +1875,8 @@ impl Event {
             | Self::SearchResults { request_id, .. }
             | Self::MessageSent { request_id, .. }
             | Self::GroupMembers { request_id, .. }
+            | Self::Contacts { request_id, .. }
+            | Self::DirectChatOpened { request_id, .. }
             | Self::SendRetried { request_id, .. }
             | Self::MessageEdited { request_id, .. }
             | Self::Reacted { request_id, .. }
@@ -1914,8 +1995,7 @@ pub struct StartupFailure {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum ConnectionState {
-    /// Not connected, and not trying right now (the network dropped and a retry waits,
-    /// or Signal refused this device).
+    /// Not connected, and not trying right now: the network dropped and a retry waits.
     Offline,
     /// Opening a connection.
     Connecting,
@@ -1923,6 +2003,11 @@ pub enum ConnectionState {
     CatchingUp,
     /// Connected and caught up: new messages are live.
     Connected,
+    /// Signal refused this device: it was unlinked, from the phone or by Signal (#50).
+    /// Nothing arrives and every send answers `not_allowed` until the account is linked
+    /// again ([`Command::LinkDevice`] with its `account`); its history stays readable.
+    /// Lunfa doesn't retry, and pushes this again at each start until then.
+    Unlinked,
 }
 
 impl ConnectionState {
@@ -2097,6 +2182,10 @@ impl CommandKind {
                 "Ask for the core's version, protocol version and backend.",
                 EventKind::Info,
             ),
+            Self::SetProductionLink => (
+                "Let a real (production) account link, or stop letting it; release builds only.",
+                EventKind::ProductionLinkSet,
+            ),
             Self::GetStartupState => (
                 "Ask where startup is (keyring, database, connection, ...).",
                 EventKind::StartupState,
@@ -2143,7 +2232,7 @@ impl CommandKind {
                 EventKind::Accounts,
             ),
             Self::LinkDevice => (
-                "Link to a Signal account as a secondary device (sends link_url first).",
+                "Link to a Signal account as a secondary device (sends link_url first); with account, link an unlinked one again.",
                 EventKind::Linked,
             ),
             Self::CancelLink => (
@@ -2173,6 +2262,14 @@ impl CommandKind {
             Self::ListGroupMembers => (
                 "List a group's members, to pick whom to mention.",
                 EventKind::GroupMembers,
+            ),
+            Self::ListContacts => (
+                "List the contacts the account can start a chat with, by name.",
+                EventKind::Contacts,
+            ),
+            Self::OpenDirectChat => (
+                "Open the one-to-one chat with a contact, making it if needed.",
+                EventKind::DirectChatOpened,
             ),
             Self::RetrySend => (
                 "Send our group message again to the members it missed.",
@@ -2334,6 +2431,10 @@ impl CommandKind {
         match self {
             Self::Ping => Command::Ping { request_id },
             Self::GetInfo => Command::GetInfo { request_id },
+            Self::SetProductionLink => Command::SetProductionLink {
+                request_id,
+                on: false,
+            },
             Self::GetStartupState => Command::GetStartupState { request_id },
             Self::RetryStartup => Command::RetryStartup { request_id },
             Self::UsePassphrase => Command::UsePassphrase {
@@ -2374,6 +2475,7 @@ impl CommandKind {
                 device_name: "Lunfa".to_owned(),
                 timeout_secs: 60,
                 history: true,
+                account: None,
             },
             Self::CancelLink => Command::CancelLink {
                 request_id,
@@ -2425,6 +2527,16 @@ impl CommandKind {
                 request_id,
                 account: example_account(),
                 chat: ChatId::new_unchecked("group-asado"),
+            },
+            Self::ListContacts => Command::ListContacts {
+                request_id,
+                account: example_account(),
+                query: Some("ana".to_owned()),
+            },
+            Self::OpenDirectChat => Command::OpenDirectChat {
+                request_id,
+                account: example_account(),
+                recipient: ChatId::new_unchecked("chat-ana"),
             },
             Self::RetrySend => Command::RetrySend {
                 request_id,

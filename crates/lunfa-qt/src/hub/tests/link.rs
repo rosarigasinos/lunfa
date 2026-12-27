@@ -159,3 +159,35 @@ fn a_fresh_code_replaces_the_one_that_ran_out() {
     rig.settle();
     rig.finish();
 }
+
+#[test]
+fn an_unlinked_account_links_again_and_carries_on() {
+    let mut rig = rig(FakeBackend::demo_static_unlinked, None);
+    rig.hub.refresh();
+    rig.settle();
+    assert!(
+        !rig.hub.prepare_link(true),
+        "the shown account is fine: nothing to link again"
+    );
+    assert_eq!(rig.hub.relink_name, "");
+
+    rig.hub.switch_account(DEMO_SECOND_ACCOUNT.to_owned());
+    rig.settle();
+    assert_eq!(rig.hub.connection, "unlinked");
+    assert!(rig.hub.prepare_link(true));
+    assert_eq!(rig.hub.relink_name, "Club", "the dialog names it (#50)");
+    rig.hub.start_link(String::new(), false);
+    rig.settle();
+    assert_eq!(rig.hub.link_state, "", "linked: the dialog closes");
+    assert_eq!(rig.hub.relink_name, "");
+    assert_eq!(rig.hub.current_account, DEMO_SECOND_ACCOUNT);
+    assert_ne!(rig.hub.connection, "unlinked");
+    let list: Vec<serde_json::Value> = serde_json::from_str(&rig.hub.account_list).unwrap();
+    assert_eq!(list.len(), 2, "the same account, not a new one");
+    assert_eq!(list[1]["unlinked"], false);
+
+    // A new account's link names none.
+    assert!(rig.hub.prepare_link(false));
+    assert_eq!(rig.hub.relink_name, "");
+    rig.finish();
+}

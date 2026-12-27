@@ -47,6 +47,7 @@ mod attachments;
 mod backup;
 mod calls;
 mod changes;
+mod contacts;
 mod convert;
 mod expire;
 mod groups;
@@ -61,6 +62,7 @@ mod mutes;
 mod phones;
 mod receipts;
 mod receive;
+mod relink;
 mod requests;
 mod send;
 mod send_files;
@@ -251,6 +253,24 @@ impl Backend for PresageBackend {
         Box::pin(self.link(device_name, history, on_url)).await
     }
 
+    fn production_link(&self) -> Option<bool> {
+        self.production_link_on()
+    }
+
+    async fn set_production_link(&self, on: bool) -> Result<(), BackendError> {
+        self.set_production_link_on(on)
+    }
+
+    async fn relink_device(
+        &self,
+        account: &AccountId,
+        device_name: &str,
+        history: bool,
+        on_url: &mut dyn FnMut(String),
+    ) -> Result<AccountSummary, BackendError> {
+        Box::pin(self.relink(account, device_name, history, on_url)).await
+    }
+
     async fn link_abandoned(&self) -> Option<AccountSummary> {
         Box::pin(self.forget_link()).await
     }
@@ -312,6 +332,21 @@ impl Backend for PresageBackend {
         chat: &ChatId,
     ) -> Result<Vec<lunfa_core::GroupMember>, BackendError> {
         Box::pin(self.list_group_members(account, chat)).await
+    }
+
+    async fn contacts(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<lunfa_core::Contact>, BackendError> {
+        Box::pin(self.contact_list(account)).await
+    }
+
+    async fn open_direct_chat(
+        &self,
+        account: &AccountId,
+        recipient: &ChatId,
+    ) -> Result<ChatSummary, BackendError> {
+        Box::pin(self.open_chat(account, recipient)).await
     }
 
     async fn send_with_mentions(
