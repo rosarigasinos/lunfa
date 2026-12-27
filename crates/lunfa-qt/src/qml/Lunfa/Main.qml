@@ -102,7 +102,7 @@ ApplicationWindow {
                 accounts: parsed
                 onAccountPicked: (accountId) => window.hub.switchAccount(accountId)
                 onRetryRequested: window.hub.retryStartup()
-                onAddRequested: linkDialog.begin()
+                onAddRequested: window.beginLink(false)
             }
 
             ChatListPane {
@@ -123,6 +123,7 @@ ApplicationWindow {
                 onHistoryDismissed: window.hub.dismissHistory()
                 connectionDetail: window.hub.startupErrors.length > 0 ? window.hub.startupErrors[0] : ""
                 onRetryRequested: window.hub.retryStartup()
+                onRelinkRequested: window.beginLink(true)
                 onChatActivated: (chatId) => window.hub.openChat(chatId)
                 filterText: window.hub.chatFilter
                 onFilterEdited: (text) => window.hub.setChatFilter(text)
@@ -137,7 +138,7 @@ ApplicationWindow {
                 onSettingsRequested: settingsScreen.open()
                 onTelegramImportRequested: window.openTelegramImport()
                 onBackupImportRequested: window.openBackupImport()
-                onAddAccountRequested: linkDialog.begin()
+                onAddAccountRequested: window.beginLink(false)
             }
 
             ConversationPane {
@@ -170,6 +171,7 @@ ApplicationWindow {
                 gate: window.hub.currentChatGate
                 account: window.hub.currentAccount
                 onAcceptRequested: (account, chat) => window.hub.acceptChat(account, chat)
+                onRelinkRequested: window.beginLink(true)
                 onBlockRequested: (account, chat) => window.hub.blockChat(account, chat)
                 onUnblockRequested: (account, chat) => window.hub.unblockChat(account, chat)
                 onDeleteChatRequested: (account, chat) => window.hub.deleteChat(account, chat)
@@ -435,7 +437,7 @@ ApplicationWindow {
                 anchors.fill: parent
                 visible: window.hub.accounts === "none linked" && !window.hub.startupBlocking
                 staging: window.hub.server === "staging"
-                onLinkRequested: linkDialog.begin()
+                onLinkRequested: window.beginLink(false)
             }
 
             LinkDialog {
@@ -444,6 +446,7 @@ ApplicationWindow {
                 qr: window.hub.linkQr
                 problem: window.hub.linkProblem
                 countdown: window.hub.linkCountdown
+                relinkName: window.hub.relinkName
                 onStartRequested: (deviceName, history) => window.hub.startLink(deviceName, history)
                 onCancelRequested: window.hub.cancelLink()
                 onTicked: window.hub.linkTick()
@@ -749,6 +752,13 @@ ApplicationWindow {
 
     // Screenshot runs (`cargo smoke`): the mode's steps, then the picture.
     // Import a Signal backup (#45).
+    // Opens the link dialog: for a new account, or (`again`) for the shown one the
+    // phone unlinked (#50).
+    function beginLink(again) {
+        if (window.hub.prepareLink(again))
+            linkDialog.begin()
+    }
+
     function openBackupImport() {
         window.hub.openBackup()
         backupDialog.open()

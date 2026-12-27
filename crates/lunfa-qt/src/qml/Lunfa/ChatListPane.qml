@@ -25,6 +25,8 @@ Rectangle {
     // Why the connection line says "failed".
     property string connectionDetail: ""
     signal retryRequested()
+    // "unlinked": the header's Link again (#50).
+    signal relinkRequested()
     // Shown only once it has lasted a moment, so a quick connect stays calm (SPEC.md,
     // The Telegram feel).
     property string shownConnection: ""
@@ -122,7 +124,7 @@ Rectangle {
                     : pane.shownConnection === "catching_up" ? qsTr("Updating…")
                     : pane.shownConnection === "offline" ? qsTr("Waiting for network…")
                     : pane.shownConnection === "failed" ? qsTr("Not connected")
-                    : pane.shownConnection === "unlinked" ? qsTr("Unlinked from phone")
+                    : pane.shownConnection === "unlinked" ? qsTr("Unlinked")
                     : "Lunfa"
                 color: pane.shownConnection === "failed" || pane.shownConnection === "unlinked" ? Theme.danger
                     : pane.shownConnection.length > 0 ? Theme.secondary : Theme.text
@@ -160,6 +162,28 @@ Rectangle {
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     onClicked: pane.retryRequested()
+                }
+            }
+
+            // Unlinked from the phone: link again (#50).
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                visible: pane.shownConnection === "unlinked"
+                text: qsTr("Link again")
+                color: Theme.accent
+                font.pixelSize: Theme.fontBody
+                font.underline: relinkArea.containsMouse
+                Accessible.role: Accessible.Button
+                Accessible.name: text
+                Accessible.onPressAction: pane.relinkRequested()
+
+                MouseArea {
+                    id: relinkArea
+                    anchors.fill: parent
+                    anchors.margins: -4
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: pane.relinkRequested()
                 }
             }
 

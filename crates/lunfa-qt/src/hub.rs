@@ -482,6 +482,10 @@ pub(crate) struct UiHub {
     link_qr: String,
     link_problem: String,
     link_countdown: String,
+    /// The unlinked account the link dialog links again (#50); None for a new account.
+    relink: Option<AccountId>,
+    /// Its name for the dialog's heading; "" for a new account.
+    relink_name: String,
 
     /// The voice note in `voice`, as `message\nattachment`; "" for none.
     voice_key: String,
@@ -700,6 +704,8 @@ impl UiHub {
             link_qr: String::new(),
             link_problem: String::new(),
             link_countdown: String::new(),
+            relink: None,
+            relink_name: String::new(),
             voice_key: String::new(),
             voice_state: String::new(),
             voice_progress: 0.0,
@@ -1230,6 +1236,8 @@ impl UiHub {
     // `linkQr` is the code as a `data:` URL; `linkCountdown` the time left, as `4:05`.
     qproperty!("linkState", Member = link_state, Notify = link_changed);
     qproperty!("linkQr", Member = link_qr, Notify = link_changed);
+    // The account the link dialog links again (#50), by name; "" when it links a new one.
+    qproperty!("relinkName", Member = relink_name, Notify = link_changed);
     qproperty!("linkProblem", Member = link_problem, Notify = link_changed);
     qproperty!(
         "linkCountdown",
@@ -2113,7 +2121,16 @@ impl UiHub {
         voice::voice_duration(self, message, attachment)
     }
 
-    /// Links a new account (#213): asks the core for a QR code for the phone to scan.
+    /// Before the link dialog opens: `again` links the shown account again, if the phone
+    /// unlinked it (#50), else a new account. Returns false when there's nothing to link
+    /// again.
+    #[qslot]
+    fn prepare_link(&mut self, again: bool) -> bool {
+        link::prepare_link(self, again)
+    }
+
+    /// Links a new account (#213), or the one `prepareLink(true)` chose again: asks the
+    /// core for a QR code for the phone to scan.
     /// `history`: bring the phone's message history.
     #[qslot]
     fn start_link(&mut self, device_name: String, history: bool) {

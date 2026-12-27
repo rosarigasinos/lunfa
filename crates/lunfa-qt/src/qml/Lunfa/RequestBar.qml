@@ -15,6 +15,8 @@ Rectangle {
     signal blockRequested()
     signal unblockRequested()
     signal deleteRequested()
+    // "unlinked": Link again (#50).
+    signal relinkRequested()
 
     color: Theme.header
     implicitHeight: column.implicitHeight + 24
@@ -56,9 +58,16 @@ Rectangle {
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: 8
             // Only a request or a blocked chat has choices; the other gates are a line.
-            visible: bar.gate === "request" || bar.gate === "blocked"
+            visible: bar.gate === "request" || bar.gate === "blocked" || bar.gate === "unlinked"
 
             Button {
+                visible: bar.gate === "unlinked"
+                text: qsTr("Link again")
+                highlighted: true
+                onClicked: bar.relinkRequested()
+            }
+            Button {
+                visible: bar.gate !== "unlinked"
                 text: qsTr("Delete")
                 onClicked: bar.deleteRequested()
             }

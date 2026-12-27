@@ -116,6 +116,8 @@ Rectangle {
     // chat as they were when the person chose, whatever shows by then.
     property string account: ""
     signal acceptRequested(string account, string chat)
+    // The phone unlinked this account: link it again (#50).
+    signal relinkRequested()
     signal blockRequested(string account, string chat)
     signal unblockRequested(string account, string chat)
     signal deleteChatRequested(string account, string chat)
@@ -1011,6 +1013,7 @@ Rectangle {
         onBlockRequested: chatActionDialog.ask("block")
         onUnblockRequested: chatActionDialog.ask("unblock")
         onDeleteRequested: chatActionDialog.ask("delete")
+        onRelinkRequested: pane.relinkRequested()
     }
 
     // Block, Unblock and Delete ask first: each reaches our other devices, and Delete

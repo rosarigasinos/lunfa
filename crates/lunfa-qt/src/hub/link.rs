@@ -7,6 +7,31 @@ use lunfa_core::{AccountSummary, DEVICE_NAME_MAX_CHARS, LINK_TIMEOUT_DEFAULT_SEC
 use super::*;
 use crate::linking::{DEFAULT_DEVICE_NAME, Phase, countdown};
 
+pub(super) fn prepare_link(hub: &mut UiHub, again: bool) -> bool {
+    if hub.link.phase() != Phase::Idle {
+        // A link runs: the dialog shows it, whichever it is.
+        return true;
+    }
+    let account = hub
+        .account
+        .clone()
+        .filter(|a| again && hub.unlinked.contains(a));
+    let ok = account.is_some() || !again;
+    let name = account
+        .as_ref()
+        .map(|a| {
+            hub.account_label(a)
+                .unwrap_or_else(|| String::from("your account"))
+        })
+        .unwrap_or_default();
+    hub.relink = account;
+    if hub.relink_name != name {
+        hub.relink_name = name;
+        hub.link_changed();
+    }
+    ok
+}
+
 pub(super) fn start_link(hub: &mut UiHub, device_name: String, history: bool) {
     let name = device_name.trim();
     let name = if name.is_empty() {
@@ -33,7 +58,7 @@ pub(super) fn start_link(hub: &mut UiHub, device_name: String, history: bool) {
         device_name: name.to_owned(),
         timeout_secs: LINK_TIMEOUT_DEFAULT_SECS,
         history,
-        account: None,
+        account: hub.relink.clone(),
     });
     hub.sync_link();
 }
@@ -112,6 +137,8 @@ impl UiHub {
         update!(self.accounts = ids.len().to_string(), accounts_changed);
         self.accounts_listed(ids);
         if ours || self.account.is_none() {
+            self.relink = None;
+            self.relink_name.clear();
             self.link.reset();
             self.sync_link();
             self.use_account(Some(account.id));
