@@ -217,6 +217,10 @@ impl AppDb {
             .filename(path)
             .create_if_missing(true)
             .pragma("key", String::clone(&key.pragma_value()))
+            // SQLCipher prints its own errors straight to stderr, past the log and its
+            // redaction ("hmac check failed" three times for a wrong key). Lunfa says what
+            // went wrong itself. The level is SQLCipher's, for the whole process.
+            .pragma("cipher_log_level", "NONE")
             .foreign_keys(true)
             .disable_statement_logging();
 
@@ -270,7 +274,34 @@ impl AppDb {
 
 /// Fails unless SQLCipher is present and the key decrypts the file, then turns on WAL
 /// (stored in the file, so every later connection uses it).
-async fn check_and_set_up(conn: &mut SqliteConnection) -> Result<(), DbError> {
+/// Whether `key` opens the app database at `path`, which must exist: reads it and
+/// changes nothing (no schema update, journal mode as it is). For `--diagnose`, which
+/// must not touch a database it only looks at.
+///
+/// # Errors
+///
+/// [`DbError::NotEncrypted`] without SQLCipher; [`DbError::Sql`] if the file can't be
+/// opened (missing, unreadable).
+pub async fn key_opens(path: &Path, key: &DbKey) -> Result<bool, DbError> {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .pragma("key", String::clone(&key.pragma_value()))
+        .pragma("cipher_log_level", "NONE")
+        .disable_statement_logging();
+    let mut conn = SqliteConnection::connect_with(&options).await?;
+    let checked = check_key(&mut conn).await;
+    let closed = conn.close().await;
+    match checked {
+        Ok(()) => closed.map(|()| true).map_err(DbError::from),
+        Err(DbError::WrongKey) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Fails with [`DbError::NotEncrypted`] without SQLCipher, and with
+/// [`DbError::WrongKey`] if the connection's key doesn't decrypt the file.
+async fn check_key(conn: &mut SqliteConnection) -> Result<(), DbError> {
     // Plain SQLite ignores `PRAGMA key` silently; only SQLCipher answers this.
     let version: Option<String> = sqlx::query_scalar("PRAGMA cipher_version")
         .fetch_optional(&mut *conn)
@@ -282,6 +313,11 @@ async fn check_and_set_up(conn: &mut SqliteConnection) -> Result<(), DbError> {
     sqlx::query("SELECT count(*) FROM sqlite_master")
         .execute(&mut *conn)
         .await?;
+    Ok(())
+}
+
+async fn check_and_set_up(conn: &mut SqliteConnection) -> Result<(), DbError> {
+    check_key(conn).await?;
     let mode: String = sqlx::query_scalar("PRAGMA journal_mode = WAL")
         .fetch_one(&mut *conn)
         .await?;
