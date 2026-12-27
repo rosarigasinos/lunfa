@@ -1,4 +1,4 @@
-//! The screen for making a Signal backup (#45, on the core's #281 and #282): pick a
+//! The screen for making a Signal backup (#284, on the core's #281 and #282): pick a
 //! folder, read what a restore does and what the backup leaves out, and watch it being
 //! written and checked. The backup opens with the account's own recovery key; Lunfa
 //! never asks for it.

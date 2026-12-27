@@ -576,7 +576,7 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     // Pictures, a file and a voice note (#33). The demo answers one load at a time, 400 ms each the first time.
     ("attachments", DEMO_ATTACHMENT_CHAT, "3000", &[]),
     ("backup", DEMO_SMOKE_CHAT, "1500", &["--screenshot-backup"]),
-    // Making a Signal backup in the demo's folder (#45).
+    // Making a Signal backup in the demo's folder (#284).
     ("backup-make", DEMO_SMOKE_CHAT, "1500", &["--screenshot-backup-make"]),
     // The message menu opens; a reply and a reaction show (#36).
     ("compose", DEMO_SMOKE_CHAT, "1500", &["--screenshot-compose"]),

@@ -1,4 +1,4 @@
-// Make a Signal backup (#45, on the core's #281 and #282): a folder, what restoring it
+// Make a Signal backup (#284, on the core's #281 and #282): a folder, what restoring it
 // does and what it leaves out, then the backup's progress and what it holds. Signal for
 // Android or iOS restores it when installed again, with the account's recovery key.
 import QtQuick

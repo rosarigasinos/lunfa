@@ -152,7 +152,7 @@ fn stopping_an_import_keeps_what_it_saved_and_can_start_again() {
     rig.finish();
 }
 
-// Making a Signal backup (#45, on the core's #281 and #282).
+// Making a Signal backup (#284, on the core's #281 and #282).
 
 #[test]
 fn the_demo_makes_a_backup_and_says_what_it_holds() {

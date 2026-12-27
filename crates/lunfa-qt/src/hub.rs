@@ -141,7 +141,7 @@ enum Pending {
     BackupInspect,
     /// Stopping a backup import.
     BackupCancel,
-    /// Making a Signal backup (#45).
+    /// Making a Signal backup (#284).
     BackupMake,
     /// Where one staged Telegram chat goes.
     TelegramMatch,
@@ -395,7 +395,7 @@ pub(crate) struct UiHub {
     backup_progress: String,
     /// Why it can't go on, for the screen.
     backup_problem: String,
-    /// The screen for making a Signal backup (#45).
+    /// The screen for making a Signal backup (#284).
     backup_make: backup_make::BackupMake,
     /// "" (folder step), "starting", "waiting" (for the phone), "writing", "checking",
     /// "done" or "failed".
@@ -1007,7 +1007,7 @@ impl UiHub {
         Member = backup_fraction,
         Notify = backup_changed
     );
-    // Making a Signal backup (#45).
+    // Making a Signal backup (#284).
     qproperty!(
         "backupMakeState",
         Member = backup_make_state,
@@ -1755,7 +1755,7 @@ impl UiHub {
         backup::close_backup(self);
     }
 
-    /// Opens the screen for making a Signal backup (#45).
+    /// Opens the screen for making a Signal backup (#284).
     #[qslot]
     fn open_backup_make(&mut self) {
         backup_make::open_backup_make(self);

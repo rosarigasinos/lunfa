@@ -98,11 +98,11 @@ struct Args {
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_find: bool,
     /// With --screenshot: import the demo's made-up Signal backup, and fail unless it
-    /// finishes (`cargo smoke`, #45).
+    /// finishes (`cargo smoke`, #284).
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_backup: bool,
     /// With --screenshot: make a Signal backup in the demo's folder, and fail unless it
-    /// finishes (`cargo smoke`, #45).
+    /// finishes (`cargo smoke`, #284).
     #[arg(long, requires = "screenshot", hide = true)]
     screenshot_backup_make: bool,
     /// With --screenshot: open the settings screen, waiting for new keys for search

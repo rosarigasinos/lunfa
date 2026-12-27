@@ -393,7 +393,7 @@ ApplicationWindow {
                 onClosed_: window.hub.closeBackup()
             }
 
-            // Make a Signal backup (#45): a folder, the restore warning, the progress.
+            // Make a Signal backup (#284): a folder, the restore warning, the progress.
             FolderDialog {
                 id: backupMakeFolder
                 title: qsTr("Where the backup goes")
@@ -779,7 +779,7 @@ ApplicationWindow {
         backupDialog.open()
     }
 
-    // Make a Signal backup (#45).
+    // Make a Signal backup (#284).
     function openBackupMake() {
         window.hub.openBackupMake()
         backupMakeDialog.open()

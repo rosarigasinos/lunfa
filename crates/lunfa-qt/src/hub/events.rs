@@ -153,7 +153,7 @@ impl UiHub {
                 self.pending.remove(&request_id);
                 self.backup_inspected(request_id, media_files, media_bytes, missing_files);
             }
-            // Making a Signal backup (#45).
+            // Making a Signal backup (#284).
             Event::BackupCreateStarted {
                 request_id,
                 account,

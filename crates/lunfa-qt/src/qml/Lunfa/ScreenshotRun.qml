@@ -64,7 +64,7 @@ Item {
             backupCheck.start()
         },
         // `--screenshot-backup-make`: make a Signal backup in the demo's folder, and fail
-        // unless it finishes (#45; the demo takes about 5 s).
+        // unless it finishes (#284; the demo takes about 5 s).
         "backup-make": (arg) => {
             run.grabbed = run.appWindow.contentItem.parent.parent
             run.appWindow.openBackupMake()
