@@ -154,6 +154,18 @@ pub enum Command {
         /// Which account.
         account: AccountId,
     },
+    /// Reconnect to Signal now instead of waiting out the backoff, for example after the
+    /// network changed. Every account (or only `account`) that is offline tries at once;
+    /// one connected for more than a few seconds drops its socket and connects again.
+    /// Waking from sleep needs no command: the core notices on its own. The answer is
+    /// [`Event::ReconnectStarted`]; the states follow as [`Event::ConnectionState`].
+    Reconnect {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Only this account; `None` for all of them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<AccountId>,
+    },
     /// List the Signal accounts Lunfa has linked.
     ListAccounts {
         /// Echoed back in the answer.
@@ -964,6 +976,7 @@ impl Command {
             | Self::UnlockApp { request_id, .. }
             | Self::GetLog { request_id, .. }
             | Self::GetConnectionState { request_id, .. }
+            | Self::Reconnect { request_id, .. }
             | Self::ListAccounts { request_id }
             | Self::LinkDevice { request_id, .. }
             | Self::CancelLink { request_id, .. }
@@ -1135,6 +1148,11 @@ pub enum Event {
         for_request: RequestId,
         /// A `sgnl://linkdevice` URL. It holds a one-time public key, no secret.
         url: String,
+    },
+    /// Answer to [`Command::Reconnect`]: the receive loops were told.
+    ReconnectStarted {
+        /// From the command.
+        request_id: RequestId,
     },
     /// Answer to [`Command::CancelLink`]: the link stopped, and answered `cancelled`.
     LinkCancelled {
@@ -1767,6 +1785,7 @@ impl Event {
             | Self::Accounts { request_id, .. }
             | Self::Linked { request_id, .. }
             | Self::LinkCancelled { request_id }
+            | Self::ReconnectStarted { request_id }
             | Self::Chats { request_id, .. }
             | Self::Messages { request_id, .. }
             | Self::SearchResults { request_id, .. }
@@ -2111,6 +2130,10 @@ impl CommandKind {
                 "Ask whether an account is offline, connecting, catching up or connected.",
                 EventKind::ConnectionState,
             ),
+            Self::Reconnect => (
+                "Reconnect to Signal now, after a network change, instead of waiting.",
+                EventKind::ReconnectStarted,
+            ),
             Self::ListAccounts => (
                 "List the Signal accounts Lunfa has linked.",
                 EventKind::Accounts,
@@ -2339,6 +2362,10 @@ impl CommandKind {
             Self::GetConnectionState => Command::GetConnectionState {
                 request_id,
                 account: example_account(),
+            },
+            Self::Reconnect => Command::Reconnect {
+                request_id,
+                account: None,
             },
             Self::ListAccounts => Command::ListAccounts { request_id },
             Self::LinkDevice => Command::LinkDevice {

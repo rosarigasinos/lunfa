@@ -250,6 +250,10 @@ impl UiHub {
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
+            // The window doesn't ask to reconnect yet; the states follow as pushes.
+            Event::ReconnectStarted { request_id } => {
+                self.pending.remove(&request_id);
+            }
             // The Telegram import screen (#87).
             Event::TelegramStaged {
                 request_id,

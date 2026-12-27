@@ -78,7 +78,23 @@ pub(crate) async fn run(
                 let mut stream = Box::pin(stream);
                 let mut texts = 0_u64;
                 let mut mutes_read = false;
-                while let Some(received) = stream.next().await {
+                let connected_at = std::time::Instant::now();
+                loop {
+                    let received = tokio::select! {
+                        received = stream.next() => received,
+                        woken = crate::wake::woken(&live.bell) => {
+                            // A socket from before a sleep is likely dead: keepalives
+                            // would take up to a minute to say so.
+                            if woken == crate::wake::Woken::Asked
+                                && connected_at.elapsed() < crate::wake::KEEP_FRESH
+                            {
+                                continue;
+                            }
+                            tracing::info!(%account, ?woken, "reconnecting now");
+                            break;
+                        }
+                    };
+                    let Some(received) = received else { break };
                     match received {
                         Received::QueueEmpty => {
                             tracing::info!(%account, texts, "caught up with queued messages");
@@ -188,8 +204,15 @@ pub(crate) async fn run(
         if updates.is_closed() {
             return;
         }
-        tokio::time::sleep(backoff).await;
-        backoff = next_backoff(backoff);
+        tokio::select! {
+            () = tokio::time::sleep(backoff) => backoff = next_backoff(backoff),
+            woken = crate::wake::woken(&live.bell) => {
+                // Woken from sleep, or the network changed: try now, and start the
+                // backoff over.
+                tracing::info!(%account, ?woken, "reconnecting now");
+                backoff = BACKOFF.0;
+            }
+        }
     }
 }
 

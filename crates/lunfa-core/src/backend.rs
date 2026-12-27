@@ -971,6 +971,18 @@ pub trait Backend {
         )))
     }
 
+    /// Tells the receive loops of `account` (or all) to reconnect now
+    /// ([`Command::Reconnect`](crate::Command::Reconnect)). Never waits for the
+    /// connection. The default does nothing, for backends with no connection.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account.
+    async fn reconnect(&self, account: Option<&AccountId>) -> Result<(), BackendError> {
+        let _ = account;
+        Ok(())
+    }
+
     /// Waits for the next thing that happened on its own (a message arrived, a status
     /// changed). The core pushes each one to the UI as an event.
     ///

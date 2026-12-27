@@ -73,6 +73,7 @@ mod transfer;
 mod typing;
 mod video_stream;
 mod view_once;
+mod wake;
 
 pub use accounts::{ACCOUNT_SLOT, MAX_ACCOUNTS, STORE_FILE};
 pub use archive::{ArchiveError, ArchiveSummary};
@@ -575,6 +576,25 @@ impl Backend for PresageBackend {
         let live = self.linked(account).await?;
         let state = *live.connection.borrow();
         Ok(state)
+    }
+
+    async fn reconnect(&self, account: Option<&AccountId>) -> Result<(), BackendError> {
+        let live = self.live.borrow();
+        match account {
+            Some(account) => {
+                let one = live.get(account).ok_or_else(|| {
+                    BackendError::not_found(format!("{account} is not receiving"))
+                })?;
+                one.handle.bell.notify_one();
+            }
+            None => {
+                for one in live.values() {
+                    one.handle.bell.notify_one();
+                }
+            }
+        }
+        tracing::info!(accounts = live.len(), "asked to reconnect");
+        Ok(())
     }
 
     async fn next_update(&self) -> Update {

@@ -159,6 +159,13 @@ pub async fn dispatch<B: Backend>(
                 lines: crate::logging::recent_lines(usize::try_from(limit).unwrap_or(usize::MAX)),
             }
         }
+        Command::Reconnect {
+            request_id,
+            account,
+        } => match backend.reconnect(account.as_ref()).await {
+            Ok(()) => Event::ReconnectStarted { request_id },
+            Err(err) => backend_error(request_id, err),
+        },
         Command::GetConnectionState {
             request_id,
             account,

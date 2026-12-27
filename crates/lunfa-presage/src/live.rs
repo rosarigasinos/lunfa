@@ -48,6 +48,8 @@ pub(crate) struct Handle {
     ///
     /// [`calls`]: crate::calls
     pub(crate) sfu: &'static str,
+    /// Rung to reconnect now ([`crate::wake`]).
+    pub(crate) bell: crate::wake::Bell,
 }
 
 impl std::fmt::Debug for Handle {
@@ -143,6 +145,7 @@ impl PresageBackend {
             app_db: self.app_db_watch(&account).subscribe(),
             settings_known,
             sfu: crate::calls::sfu_url(self.server),
+            bell: crate::wake::Bell::default(),
         };
         let task = tokio::task::spawn_local(receive::run(
             handle.clone(),

@@ -1374,6 +1374,36 @@ impl Backend for FakeBackend {
         Ok(self.connection_of(account))
     }
 
+    async fn reconnect(&self, account: Option<&AccountId>) -> Result<(), BackendError> {
+        if let Some(account) = account {
+            self.check_account(account)?;
+        }
+        let offline: Vec<AccountId> = self
+            .connection
+            .borrow()
+            .iter()
+            .filter(|(id, state)| {
+                account.is_none_or(|a| a == *id)
+                    && matches!(
+                        state,
+                        ConnectionState::Offline | ConnectionState::Connecting
+                    )
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        // The demo's connection comes back at once.
+        for account in offline {
+            self.schedule(
+                Duration::ZERO,
+                Pending::Connection {
+                    account,
+                    state: ConnectionState::Connected,
+                },
+            );
+        }
+        Ok(())
+    }
+
     async fn link_slot(&self) -> Option<AccountId> {
         let next = self.accounts.borrow().len().saturating_add(1);
         AccountId::try_from(format!("fake-{next}")).ok()
