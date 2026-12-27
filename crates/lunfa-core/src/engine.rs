@@ -2468,6 +2468,29 @@ async fn run_commands<B: Backend, S: SecretStore>(
                 }
                 continue;
             }
+            // A relink keeps the account's app database, so it needs one that opens; the
+            // backend would only say its store's key isn't read.
+            if let Some(account) = relinked
+                && let Some(broken) = startup.broken.iter().find(|b| &b.id == account)
+            {
+                let why = broken
+                    .problem
+                    .as_ref()
+                    .map(|problem| format!(" ({problem})"))
+                    .unwrap_or_default();
+                let refused = Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::NotAllowed,
+                    message: format!(
+                        "{account} can't be linked again: its database doesn't open{why}. \
+                         Link it as a new account instead"
+                    ),
+                };
+                if !send(events, cancel, refused).await {
+                    break;
+                }
+                continue;
+            }
             // A new account's database (and so its key) comes before the link, so the
             // backend's own store is encrypted from its first write (#28).
             // A relink keeps its account's database, already open: marked as tried, so

@@ -926,6 +926,20 @@ mod startup {
         };
         assert_eq!(accounts[0].problem, missing);
         assert_eq!(accounts[1].problem, None);
+        // A relink keeps the database it can't open: refused, in plain words.
+        let relink = Command::LinkDevice {
+            request_id: RequestId(12),
+            device_name: "Lunfa".into(),
+            timeout_secs: 5,
+            history: false,
+            account: Some(two_accounts()[0].id.clone()),
+        };
+        let refused = ask(&core, &mut rx, relink, &mut pushed);
+        assert!(
+            matches!(&refused, Event::Error { code: ErrorCode::NotAllowed, message, .. }
+                if message.contains("doesn't open") && message.contains("as a new account")),
+            "{refused:?}"
+        );
         // Nothing of acc-1's was made anew or written over.
         assert!(
             rt.block_on(store.get(&first)).unwrap().is_none(),
