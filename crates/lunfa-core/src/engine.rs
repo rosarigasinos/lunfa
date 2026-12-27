@@ -523,6 +523,7 @@ pub async fn dispatch<B: Backend>(
             chat,
             on,
         } => match backend.set_read_receipts(&account, &chat, on).await {
+            // Lunfa's own list (#85), kept locally: allowed while unlinked too (#50).
             Ok(()) => Event::ReadReceiptsSet {
                 request_id,
                 account,
@@ -571,6 +572,9 @@ pub async fn dispatch<B: Backend>(
             let allowed = backend.server().is_none() || allow.allows(&chat);
             let sent = if !allowed {
                 tracing::debug!(%account, %chat, "typing not sent: not on the send allow-list");
+                Ok(())
+            } else if is_unlinked(backend, &account).await {
+                tracing::debug!(%account, %chat, "typing not sent: unlinked");
                 Ok(())
             } else if let Some(why) = backend.closed_to_sends(&account, &chat).await {
                 // A message request or a blocked chat (#208).
@@ -645,12 +649,14 @@ pub async fn dispatch<B: Backend>(
             device_name,
             timeout_secs,
             history,
+            account,
         } => {
             let link = LinkRequest {
                 request_id,
                 device_name: &device_name,
                 timeout_secs,
                 history,
+                account,
             };
             link_device(backend, link, progress).await
         }
@@ -784,6 +790,8 @@ struct LinkRequest<'a> {
     device_name: &'a str,
     timeout_secs: u32,
     history: bool,
+    /// An unlinked account to link again (#50).
+    account: Option<AccountId>,
 }
 
 async fn link_device<B: Backend>(
@@ -796,6 +804,7 @@ async fn link_device<B: Backend>(
         device_name,
         timeout_secs,
         history,
+        account,
     } = link;
     let name_chars = device_name.chars().count();
     if device_name.trim().is_empty()
@@ -819,12 +828,38 @@ async fn link_device<B: Backend>(
             url,
         });
     };
+    if let Some(account) = &account {
+        match backend.connection_state(account).await {
+            Ok(crate::api::ConnectionState::Unlinked) => {}
+            Ok(_) => {
+                return Event::Error {
+                    request_id: Some(request_id),
+                    code: ErrorCode::NotAllowed,
+                    message: format!(
+                        "{account} is still linked: only an unlinked account is linked again"
+                    ),
+                };
+            }
+            Err(err) => return backend_error(request_id, err),
+        }
+    }
     let limit = Duration::from_secs(u64::from(timeout_secs));
-    let linked = tokio::time::timeout(
-        limit,
-        backend.link_device(device_name, history, &mut on_url),
-    )
-    .await;
+    let linked = match &account {
+        Some(account) => {
+            tokio::time::timeout(
+                limit,
+                backend.relink_device(account, device_name, history, &mut on_url),
+            )
+            .await
+        }
+        None => {
+            tokio::time::timeout(
+                limit,
+                backend.link_device(device_name, history, &mut on_url),
+            )
+            .await
+        }
+    };
     match linked {
         Ok(Ok(account)) => Event::Linked {
             request_id,
@@ -933,6 +968,11 @@ async fn respond<B: Backend>(
     chat: ChatId,
     response: ChatResponse,
 ) -> Event {
+    // Accepting, blocking or deleting tells the phone and the sender: refused before the
+    // local consent changes, so the two can't drift apart (#50).
+    if let Some(refused) = refuse_unlinked(backend, request_id, &account).await {
+        return refused;
+    }
     if let Err(err) = backend.respond_to_chat(&account, &chat, response).await {
         return backend_error(request_id, err);
     }
@@ -990,11 +1030,32 @@ pub(crate) fn imported_stays(request_id: RequestId, message: &MessageId) -> Opti
     })
 }
 
-/// Refuses an outgoing change to a chat the send allow-list (the testing guard) doesn't
-/// name. Only real servers are guarded: the fake sends nothing anywhere.
 /// Why a send from an unlinked account (#50) is refused.
 pub const UNLINKED: &str = "this device was unlinked from the phone: link it again to send";
 
+/// Whether the phone unlinked `account` (#50): it can't send anything then.
+async fn is_unlinked<B: Backend>(backend: &B, account: &AccountId) -> bool {
+    matches!(
+        backend.connection_state(account).await,
+        Ok(crate::api::ConnectionState::Unlinked)
+    )
+}
+
+/// Refuses anything an unlinked account (#50) would have to send, before any local write.
+async fn refuse_unlinked<B: Backend>(
+    backend: &B,
+    request_id: RequestId,
+    account: &AccountId,
+) -> Option<Event> {
+    is_unlinked(backend, account).await.then(|| Event::Error {
+        request_id: Some(request_id),
+        code: ErrorCode::NotAllowed,
+        message: UNLINKED.to_owned(),
+    })
+}
+
+/// Refuses an outgoing change to a chat the send allow-list (the testing guard) doesn't
+/// name. Only real servers are guarded: the fake sends nothing anywhere.
 pub(crate) async fn check_allowed<B: Backend>(
     backend: &B,
     allow: &SendAllowList,
@@ -1003,15 +1064,8 @@ pub(crate) async fn check_allowed<B: Backend>(
     chat: &ChatId,
 ) -> Option<Event> {
     // An unlinked device can't send at all (#50), scheduled sends included.
-    if matches!(
-        backend.connection_state(account).await,
-        Ok(crate::api::ConnectionState::Unlinked)
-    ) {
-        return Some(Event::Error {
-            request_id: Some(request_id),
-            code: ErrorCode::NotAllowed,
-            message: UNLINKED.to_owned(),
-        });
+    if let Some(refused) = refuse_unlinked(backend, request_id, account).await {
+        return Some(refused);
     }
     // A message request or a blocked chat takes nothing from us (#208).
     if let Some(why) = backend.closed_to_sends(account, chat).await {
@@ -2321,8 +2375,14 @@ async fn run_commands<B: Backend, S: SecretStore>(
             }
             continue;
         }
-        if let Command::LinkDevice { request_id, .. } = &command {
+        if let Command::LinkDevice {
+            request_id,
+            account: relinked,
+            ..
+        } = &command
+        {
             let request_id = *request_id;
+            let relink = relinked.is_some();
             if linking.is_some() {
                 let busy = Event::Error {
                     request_id: Some(request_id),
@@ -2336,8 +2396,10 @@ async fn run_commands<B: Backend, S: SecretStore>(
             }
             // A new account's database (and so its key) comes before the link, so the
             // backend's own store is encrypted from its first write (#28).
-            let mut tried_first = None;
-            if let Some(account) = backend.link_slot().await {
+            // A relink keeps its account's database, already open: marked as tried, so
+            // it isn't opened a second time once linked.
+            let mut tried_first = relinked.clone();
+            if !relink && let Some(account) = backend.link_slot().await {
                 startup.open_linked(backend, &account, events, cancel).await;
                 tried_first = Some(account);
             }

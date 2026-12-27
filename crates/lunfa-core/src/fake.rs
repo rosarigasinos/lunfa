@@ -1413,6 +1413,43 @@ impl Backend for FakeBackend {
         Ok(account)
     }
 
+    async fn relink_device(
+        &self,
+        account: &AccountId,
+        _device_name: &str,
+        history: bool,
+        on_url: &mut dyn FnMut(String),
+    ) -> Result<AccountSummary, BackendError> {
+        self.check_account(account)?;
+        on_url(FAKE_LINK_URL.to_owned());
+        if self.link != LinkBehaviour::Succeed {
+            std::future::pending::<()>().await;
+        }
+        if self.live {
+            tokio::time::sleep(DEMO_LINK_DELAY).await;
+        }
+        // The same account, linked again: its chats and history stay as they were.
+        self.connection
+            .borrow_mut()
+            .insert(account.clone(), ConnectionState::Connected);
+        self.schedule(
+            Duration::ZERO,
+            Pending::Connection {
+                account: account.clone(),
+                state: ConnectionState::Connected,
+            },
+        );
+        if self.live && history {
+            self.schedule_history_import(account);
+        }
+        self.accounts
+            .borrow()
+            .iter()
+            .find(|a| &a.id == account)
+            .cloned()
+            .ok_or_else(|| BackendError::not_found(format!("no account {account}")))
+    }
+
     async fn link_abandoned(&self) -> Option<AccountSummary> {
         if self.link == LinkBehaviour::LinkedAsCancelled {
             self.add_linked_account().ok()

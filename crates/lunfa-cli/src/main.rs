@@ -86,6 +86,10 @@ enum Cmd {
         /// Nothing is imported yet. Presage backend only.
         #[arg(long)]
         history: bool,
+        /// Link this account again after its phone unlinked it (#50), keeping its
+        /// history, instead of linking a new one.
+        #[arg(long, value_name = "ACCOUNT", value_parser = parse_account)]
+        relink: Option<AccountId>,
     },
     /// List every command the core accepts.
     Commands {
@@ -202,7 +206,8 @@ fn main() -> Result<()> {
             device_name,
             timeout,
             history,
-        } => link(&cli.opts, &mut out, device_name, timeout, history),
+            relink,
+        } => link(&cli.opts, &mut out, (device_name, timeout, history), relink),
         Cmd::Commands { json } => commands(&mut out, json),
         Cmd::Receive { seconds } => receive(&cli.opts, &mut out, seconds),
         Cmd::Send {
@@ -392,9 +397,8 @@ fn info(opts: &Opts, out: &mut impl Write) -> Result<()> {
 fn link(
     opts: &Opts,
     out: &mut impl Write,
-    device_name: String,
-    timeout_secs: u32,
-    history: bool,
+    (device_name, timeout_secs, history): (String, u32, bool),
+    account: Option<AccountId>,
 ) -> Result<()> {
     let (report_tx, report_rx) = std::sync::mpsc::channel();
     let mut client = if history {
@@ -411,6 +415,7 @@ fn link(
         device_name,
         timeout_secs,
         history,
+        account,
     };
     let answer = client.request(command, |event| {
         if let Event::LinkUrl { url, .. } = event {

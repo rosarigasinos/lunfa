@@ -33,6 +33,7 @@ pub(super) fn start_link(hub: &mut UiHub, device_name: String, history: bool) {
         device_name: name.to_owned(),
         timeout_secs: LINK_TIMEOUT_DEFAULT_SECS,
         history,
+        account: None,
     });
     hub.sync_link();
 }
