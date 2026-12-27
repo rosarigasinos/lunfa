@@ -762,7 +762,7 @@ fn a_changed_safety_number_holds_sends_and_both_sides_see_the_same_number() {
     use lunfa_core::db::{APP_DB_FILE, DbKey};
     use lunfa_core::safety::Verified;
     use presage::libsignal_service::protocol::{
-        Aci, DeviceId, IdentityKeyPair, IdentityKeyStore as _, ProtocolAddress,
+        Aci, DeviceId, Direction, IdentityKeyPair, IdentityKeyStore as _, ProtocolAddress,
     };
     use presage::store::Store as _;
 
@@ -830,7 +830,13 @@ fn a_changed_safety_number_holds_sends_and_both_sides_see_the_same_number() {
         trust.check([bea]).await.unwrap();
         assert_eq!(notice(&mut rx), 0);
 
-        // Bea reinstalls: presage saves her new key as it decrypts her next message.
+        // Bea reinstalls: presage takes her new key as it decrypts her next message.
+        assert!(
+            protocol
+                .is_trusted_identity(&address, keys[1].identity_key(), Direction::Receiving)
+                .await
+                .unwrap()
+        );
         protocol
             .save_identity(&address, keys[1].identity_key())
             .await
@@ -850,13 +856,20 @@ fn a_changed_safety_number_holds_sends_and_both_sides_see_the_same_number() {
         assert!(db.accept_identity(&chat).await.unwrap().is_some());
         trust.check([bea]).await.unwrap();
 
-        // Her key changes during a send (libsignal-service fetched it on a 409/410 and
-        // encrypted at once): the check before passed, the one after adds the notice,
-        // and the next send is held. This is the gap a fork patch would close.
-        protocol
-            .save_identity(&address, keys[2].identity_key())
-            .await
-            .unwrap();
+        // Her key changes during a send (libsignal-service fetched it on a 409/410): the
+        // store refuses it for sending, so nothing is encrypted to it, and keeps it.
+        // The check after the send adds the notice, and the next send is held.
+        assert!(
+            !protocol
+                .is_trusted_identity(&address, keys[2].identity_key(), Direction::Sending)
+                .await
+                .unwrap(),
+            "the send stops before it is encrypted"
+        );
+        assert_eq!(
+            protocol.get_identity(&address).await.unwrap().as_ref(),
+            Some(keys[2].identity_key())
+        );
         trust.recheck([bea]).await;
         assert_eq!(notice(&mut rx), 1);
         assert!(trust.check([bea]).await.is_err());

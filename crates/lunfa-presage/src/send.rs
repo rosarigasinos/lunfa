@@ -178,6 +178,8 @@ impl Handle {
         if let Some(error) = first_error
             && !reached.iter().any(|(_, got)| *got)
         {
+            // As in deliver: a changed safety number is the reason to give.
+            Box::pin(self.check_trust(account, people.iter().copied())).await?;
             return Err(BackendError::new(format!("sending failed: {error}")));
         }
         Ok(reached)
@@ -269,6 +271,11 @@ impl Handle {
             .await
             .map_err(|err| BackendError::new(format!("sending failed: {err}")));
         Box::pin(self.recheck_trust(account, person)).await;
+        if sent.is_err() {
+            // A key that changed during the send stopped it before it was encrypted
+            // (crate::identity): say whose safety number changed, not just "failed".
+            Box::pin(self.check_trust(account, person)).await?;
+        }
         sent.map(|_| ())
     }
 }
