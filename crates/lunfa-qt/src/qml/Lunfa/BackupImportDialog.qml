@@ -144,14 +144,24 @@ Dialog {
                 onClicked: dialog.copyChosen(false)
             }
         }
-        Label {
+        RowLayout {
             Layout.fillWidth: true
             visible: dialog.state_ === "" && dialog.missing.length > 0
-            wrapMode: Text.Wrap
-            color: Theme.secondary
-            font.pixelSize: Theme.fontSmall
-            text: Theme.icon.warning + " " + dialog.missing
-            font.family: Theme.iconFont
+            spacing: 6
+            Label {
+                Layout.alignment: Qt.AlignTop
+                color: Theme.secondary
+                font.pixelSize: Theme.fontSmall
+                text: Theme.icon.warning
+                font.family: Theme.iconFont
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                color: Theme.secondary
+                font.pixelSize: Theme.fontSmall
+                text: dialog.missing
+            }
         }
         RowLayout {
             Layout.fillWidth: true

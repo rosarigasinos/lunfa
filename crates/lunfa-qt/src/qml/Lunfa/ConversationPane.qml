@@ -574,13 +574,12 @@ Rectangle {
             Accessible.name: qsTr("%n scheduled message(s)", "", pane.scheduled.length)
             Accessible.onPressAction: scheduledPanel.open()
 
-            Text {
+            IconText {
                 id: chipLabel
                 anchors.centerIn: parent
-                text: Theme.icon.clock + " " + pane.scheduled.length
-                font.family: Theme.iconFont
+                icon: Theme.icon.clock
+                text: String(pane.scheduled.length)
                 color: pane.scheduledAttention > 0 ? Theme.danger : Theme.text
-                font.pixelSize: Theme.fontSmall
             }
             MouseArea {
                 anchors.fill: parent
@@ -682,11 +681,14 @@ Rectangle {
             visible: pane.kind !== "group" && pane.gate !== "imported"
             width: visible ? implicitWidth : 0
             flat: true
-            text: pane.timer > 0 ? Theme.icon.timer + " " + pane.timerText : Theme.icon.timer
-            font.family: Theme.iconFont
-            // Off: a plain glyph, big enough to find.
-            font.pixelSize: pane.timer > 0 ? Theme.fontBody : Theme.fontTitle
-            palette.buttonText: pane.timer > 0 ? Theme.accent : Theme.secondary
+            // Off: the icon alone, big enough to find.
+            contentItem: IconText {
+                icon: Theme.icon.timer
+                text: pane.timer > 0 ? pane.timerText : ""
+                pixelSize: Theme.fontBody
+                iconPixelSize: pane.timer > 0 ? Theme.fontBody : Theme.fontTitle
+                color: pane.timer > 0 ? Theme.accent : Theme.secondary
+            }
             Accessible.name: pane.timer > 0
                 ? qsTr("Disappearing messages: %1").arg(pane.timerText)
                 : qsTr("Disappearing messages: off")

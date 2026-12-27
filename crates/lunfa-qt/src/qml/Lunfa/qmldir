@@ -14,6 +14,7 @@ EmojiPicker 1.0 EmojiPicker.qml
 FocusRing 1.0 FocusRing.qml
 ForwardDialog 1.0 ForwardDialog.qml
 HistoryBanner 1.0 HistoryBanner.qml
+IconText 1.0 IconText.qml
 LinkDialog 1.0 LinkDialog.qml
 LockScreen 1.0 LockScreen.qml
 Main 1.0 Main.qml
