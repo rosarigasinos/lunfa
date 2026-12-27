@@ -616,6 +616,42 @@ pub trait Backend {
         ))
     }
 
+    /// The account's contacts, by name, for starting a chat ([`Command::ListContacts`]
+    /// without its filter, which the core applies). No phone numbers, no network. The
+    /// default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account; others on failure.
+    async fn contacts(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<crate::chat::Contact>, BackendError> {
+        let _ = account;
+        Err(BackendError::unsupported(
+            "this backend can't list contacts yet",
+        ))
+    }
+
+    /// Opens the one-to-one chat with `recipient` ([`Command::OpenDirectChat`]): its row,
+    /// made (accepted, with nothing in it) if missing and then pushed as
+    /// [`Update::ChatUpdated`]. Sends nothing. The default answers `unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account or someone who isn't a
+    /// contact; [`BackendErrorKind::NotAllowed`] for a chat that isn't a one-to-one one.
+    async fn open_direct_chat(
+        &self,
+        account: &AccountId,
+        recipient: &ChatId,
+    ) -> Result<ChatSummary, BackendError> {
+        let _ = (account, recipient);
+        Err(BackendError::unsupported(
+            "this backend can't start chats yet",
+        ))
+    }
+
     /// Sends a text with @mentions (#255), replying to `quote` if given. The core has
     /// checked the ranges ([`check_mentions`](crate::chat::check_mentions)) and the send
     /// allow-list. The default answers `unsupported`.

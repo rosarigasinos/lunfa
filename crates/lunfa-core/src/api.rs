@@ -325,6 +325,29 @@ pub enum Command {
         /// Which group.
         chat: ChatId,
     },
+    /// The people the account can start a chat with: its contacts, by name, sorted. The
+    /// answer is [`Event::Contacts`]. Needs no network.
+    ListContacts {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose contacts.
+        account: AccountId,
+        /// Only names containing this, ignoring case. Absent or empty lists everyone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+    },
+    /// Opens the one-to-one chat with a contact, making it if it doesn't exist yet. The
+    /// answer is [`Event::DirectChatOpened`] with its row; a new row is also pushed as
+    /// [`Event::ChatUpdated`]. A chat we start is accepted, never a message request.
+    /// Nothing is sent until the first message.
+    OpenDirectChat {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// Whose chat.
+        account: AccountId,
+        /// Who: a [`Contact::recipient`](crate::Contact::recipient).
+        recipient: ChatId,
+    },
     /// Send our group message again to the members it missed (#255), as
     /// [`MessageExtras::group_delivery`](crate::MessageExtras::group_delivery) lists them.
     /// The answer is [`Event::SendRetried`] with the message as it is now; it is also
@@ -973,6 +996,8 @@ impl Command {
             | Self::SendText { request_id, .. }
             | Self::SendFiles { request_id, .. }
             | Self::ListGroupMembers { request_id, .. }
+            | Self::ListContacts { request_id, .. }
+            | Self::OpenDirectChat { request_id, .. }
             | Self::RetrySend { request_id, .. }
             | Self::EditText { request_id, .. }
             | Self::React { request_id, .. }
@@ -1206,6 +1231,24 @@ pub enum Event {
         chat: ChatId,
         /// Everyone in the group but us.
         members: Vec<crate::chat::GroupMember>,
+    },
+    /// Answer to [`Command::ListContacts`].
+    Contacts {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// By name.
+        contacts: Vec<crate::chat::Contact>,
+    },
+    /// Answer to [`Command::OpenDirectChat`]: the chat's row, to select it.
+    DirectChatOpened {
+        /// From the command.
+        request_id: RequestId,
+        /// From the command.
+        account: AccountId,
+        /// The chat.
+        chat: ChatSummary,
     },
     /// Answer to [`Command::RetrySend`]: the message with its delivery as it is now.
     SendRetried {
@@ -1772,6 +1815,8 @@ impl Event {
             | Self::SearchResults { request_id, .. }
             | Self::MessageSent { request_id, .. }
             | Self::GroupMembers { request_id, .. }
+            | Self::Contacts { request_id, .. }
+            | Self::DirectChatOpened { request_id, .. }
             | Self::SendRetried { request_id, .. }
             | Self::MessageEdited { request_id, .. }
             | Self::Reacted { request_id, .. }
@@ -2147,6 +2192,14 @@ impl CommandKind {
                 "List a group's members, to pick whom to mention.",
                 EventKind::GroupMembers,
             ),
+            Self::ListContacts => (
+                "List the contacts the account can start a chat with, by name.",
+                EventKind::Contacts,
+            ),
+            Self::OpenDirectChat => (
+                "Open the one-to-one chat with a contact, making it if needed.",
+                EventKind::DirectChatOpened,
+            ),
             Self::RetrySend => (
                 "Send our group message again to the members it missed.",
                 EventKind::SendRetried,
@@ -2397,6 +2450,16 @@ impl CommandKind {
                 request_id,
                 account: example_account(),
                 chat: ChatId::new_unchecked("group-asado"),
+            },
+            Self::ListContacts => Command::ListContacts {
+                request_id,
+                account: example_account(),
+                query: Some("ana".to_owned()),
+            },
+            Self::OpenDirectChat => Command::OpenDirectChat {
+                request_id,
+                account: example_account(),
+                recipient: ChatId::new_unchecked("chat-ana"),
             },
             Self::RetrySend => Command::RetrySend {
                 request_id,

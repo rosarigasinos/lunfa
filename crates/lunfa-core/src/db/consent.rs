@@ -60,6 +60,49 @@ impl AppDb {
         set_consent(&mut *self.pool.acquire().await?, chat, consent).await
     }
 
+    /// Starts a one-to-one chat we open ourselves (`open_direct_chat`): saves it if it
+    /// isn't there yet, with its activity at `now_ms` so it comes first, and accepts it,
+    /// since we started it. Blocking is kept as it was. Returns whether it was new.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written.
+    pub async fn start_chat(
+        &self,
+        chat: &crate::db::NewChat,
+        now_ms: u64,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO chats (id, kind, title, last_activity_ms) VALUES (?, ?, ?, ?) \
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(chat.id.as_str())
+        .bind(super::write::kind_str(chat.kind))
+        .bind(&chat.title)
+        .bind(i64::try_from(now_ms).unwrap_or(i64::MAX))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        let blocked: Option<bool> =
+            sqlx::query_scalar("SELECT blocked FROM chat_consent WHERE chat = ?")
+                .bind(chat.id.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
+        set_consent(
+            &mut tx,
+            &chat.id,
+            Consent {
+                accepted: true,
+                blocked: blocked.unwrap_or(false),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(inserted)
+    }
+
     /// Makes `blocked` the whole block list, as our phone's block list sync does:
     /// everyone in it is blocked, everyone else unblocked. Returns the chats that
     /// changed.

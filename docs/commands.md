@@ -28,6 +28,8 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `send_text` | `message_sent` | Send a text message, optionally replying to one; progress follows as message_updated. |
 | `send_files` | `message_sent` | Send files as one message with an optional caption; the upload follows as message_updated. |
 | `list_group_members` | `group_members` | List a group's members, to pick whom to mention. |
+| `list_contacts` | `contacts` | List the contacts the account can start a chat with, by name. |
+| `open_direct_chat` | `direct_chat_opened` | Open the one-to-one chat with a contact, making it if needed. |
 | `retry_send` | `send_retried` | Send our group message again to the members it missed. |
 | `edit_text` | `message_edited` | Edit one of our sent text messages (within 24 hours of sending). |
 | `react` | `reacted` | React to a message with an emoji, or take our reaction off. |
@@ -91,6 +93,8 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"send_text","request_id":1,"account":"demo-1","chat":"chat-ana","text":"hola","quote":"chat-ana-0000"}
 {"type":"send_files","request_id":1,"account":"demo-1","chat":"chat-ana","files":["/home/ana/Pictures/asado.jpg"],"text":"el asado del sábado"}
 {"type":"list_group_members","request_id":1,"account":"demo-1","chat":"group-asado"}
+{"type":"list_contacts","request_id":1,"account":"demo-1","query":"ana"}
+{"type":"open_direct_chat","request_id":1,"account":"demo-1","recipient":"chat-ana"}
 {"type":"retry_send","request_id":1,"account":"demo-1","chat":"group-asado","message":"group-asado-0003"}
 {"type":"edit_text","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0299","text":"hola de nuevo"}
 {"type":"react","request_id":1,"account":"demo-1","chat":"chat-ana","message":"chat-ana-0000","emoji":"👍"}

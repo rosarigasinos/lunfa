@@ -64,6 +64,10 @@ pub const DEMO_SECOND_ACCOUNT: &str = "demo-2";
 pub const DEMO_SECOND_ACCOUNT_NAME: &str = "Club";
 /// The demo chat the command examples use (300 messages, for scrolling).
 pub const DEMO_EXAMPLE_CHAT: &str = "chat-ana";
+/// Demo contacts with no chat yet, to start one with ([`Command::OpenDirectChat`]).
+///
+/// [`Command::OpenDirectChat`]: crate::Command::OpenDirectChat
+pub const DEMO_NEW_CONTACTS: [&str; 2] = ["Valentina", "Tomás"];
 /// The demo's message request (#208): someone we never wrote to. Its bots stay quiet
 /// there, and nothing can be sent to it until it is accepted.
 pub const DEMO_REQUEST_CHAT: &str = "chat-request-diego";
@@ -2226,6 +2230,79 @@ impl Backend for FakeBackend {
         text: &str,
     ) -> Result<Message, BackendError> {
         self.edit(account, chat, message, text, Vec::new())
+    }
+
+    async fn contacts(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<crate::chat::Contact>, BackendError> {
+        self.check_account(account)?;
+        let chats = self.chats.borrow();
+        let mine: Vec<&FakeChat> = chats.iter().filter(|c| &c.account == account).collect();
+        let mut names: Vec<&str> = mine.iter().flat_map(|c| c.people.iter().copied()).collect();
+        names.extend(DEMO_NEW_CONTACTS);
+        names.sort_unstable();
+        names.dedup();
+        Ok(names
+            .into_iter()
+            .map(|name| {
+                let recipient = demo_person_chat(name);
+                let has_chat = mine.iter().any(|c| c.summary.id == recipient);
+                crate::chat::Contact {
+                    recipient,
+                    name: name.to_owned(),
+                    has_chat,
+                }
+            })
+            .collect())
+    }
+
+    async fn open_direct_chat(
+        &self,
+        account: &AccountId,
+        recipient: &ChatId,
+    ) -> Result<ChatSummary, BackendError> {
+        self.check_account(account)?;
+        let name: Option<&'static str> = self
+            .chats
+            .borrow()
+            .iter()
+            .filter(|c| &c.account == account)
+            .flat_map(|c| c.people.iter().copied())
+            .chain(DEMO_NEW_CONTACTS)
+            .find(|n| &demo_person_chat(n) == recipient);
+        let Some(name) = name else {
+            return Err(BackendError::not_found(format!("no contact {recipient}")));
+        };
+        let mut chats = self.chats.borrow_mut();
+        if let Some(c) = chats
+            .iter()
+            .find(|c| &c.account == account && &c.summary.id == recipient)
+        {
+            if c.summary.kind != ChatKind::Direct {
+                return Err(BackendError::not_allowed(
+                    "only one-to-one chats are opened by contact",
+                ));
+            }
+            return Ok(c.summary.clone());
+        }
+        let mut row = summary(recipient.as_str(), ChatKind::Direct, name);
+        row.last_activity_ms = self.now_ms();
+        chats.push(FakeChat {
+            account: account.clone(),
+            summary: row.clone(),
+            messages: Vec::new(),
+            people: vec![name],
+        });
+        drop(chats);
+        self.schedule(
+            Duration::ZERO,
+            Pending::Ready(Box::new(Update::ChatUpdated {
+                account: account.clone(),
+                chat: row.clone(),
+            })),
+        );
+        Ok(row)
     }
 
     async fn group_members(

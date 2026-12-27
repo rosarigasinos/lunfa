@@ -354,6 +354,38 @@ pub async fn dispatch<B: Backend>(
             },
             Err(err) => backend_error(request_id, err),
         },
+        Command::ListContacts {
+            request_id,
+            account,
+            query,
+        } => match backend.contacts(&account).await {
+            Ok(mut contacts) => {
+                if let Some(query) = query.map(|q| q.trim().to_lowercase())
+                    && !query.is_empty()
+                {
+                    contacts.retain(|c| c.name.to_lowercase().contains(&query));
+                }
+                contacts.sort_by_cached_key(|c| (c.name.to_lowercase(), c.recipient.clone()));
+                Event::Contacts {
+                    request_id,
+                    account,
+                    contacts,
+                }
+            }
+            Err(err) => backend_error(request_id, err),
+        },
+        Command::OpenDirectChat {
+            request_id,
+            account,
+            recipient,
+        } => match backend.open_direct_chat(&account, &recipient).await {
+            Ok(chat) => Event::DirectChatOpened {
+                request_id,
+                account,
+                chat,
+            },
+            Err(err) => backend_error(request_id, err),
+        },
         Command::RetrySend {
             request_id,
             account,

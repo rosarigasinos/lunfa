@@ -250,6 +250,10 @@ impl UiHub {
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
+            // Starting a new chat: the window doesn't ask for these yet.
+            Event::Contacts { request_id, .. } | Event::DirectChatOpened { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
             // The Telegram import screen (#87).
             Event::TelegramStaged {
                 request_id,

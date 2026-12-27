@@ -652,3 +652,83 @@ fn a_stale_linking_marker_never_hides_an_account() {
         assert_eq!(b.free_slot().await.unwrap(), slot(2).unwrap());
     });
 }
+
+#[test]
+fn a_contact_without_a_chat_gets_an_accepted_empty_one() {
+    use lunfa_core::db::{APP_DB_FILE, DbKey};
+    use presage::libsignal_service::prelude::Uuid;
+    use presage::model::contacts::Contact;
+    use presage::store::ContentsStore as _;
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        let account = slot(1).unwrap();
+        let mut store = fake_link(&b, &account).await;
+        let valentina = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0042);
+        for (uuid, name) in [
+            (valentina, "Valentina"),
+            // No usable name: left out, never shown as a number.
+            (Uuid::from_u128(0x43), "+31 6 1234 5678"),
+            // Ourselves: left out.
+            (
+                Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0001),
+                "Me",
+            ),
+        ] {
+            store
+                .save_contact(&Contact {
+                    uuid,
+                    phone_number: None,
+                    name: name.to_owned(),
+                    verified: presage::proto::Verified::default(),
+                    profile_key: Vec::new(),
+                    expire_timer: 0,
+                    expire_timer_version: 1,
+                    inbox_position: 0,
+                    avatar: None,
+                })
+                .await
+                .unwrap();
+        }
+        presage::store::Store::close(&store).await.unwrap();
+        let dir = lunfa_core::storage::account_dir(&b.server_dir, &account);
+        let db = AppDb::open(&dir.join(APP_DB_FILE), &DbKey::from_bytes([6; 32]))
+            .await
+            .unwrap();
+        b.attach_app_db(&account, db.clone());
+        std::fs::write(dir.join(BACKFILL_MARKER), b"").unwrap();
+
+        let contacts = Box::pin(b.contacts(&account)).await.unwrap();
+        assert_eq!(contacts.len(), 1, "{contacts:?}");
+        assert_eq!(contacts[0].name, "Valentina");
+        assert!(!contacts[0].has_chat);
+        let recipient = contacts[0].recipient.clone();
+
+        let row = Box::pin(b.open_direct_chat(&account, &recipient))
+            .await
+            .unwrap();
+        assert_eq!(row.id, recipient);
+        assert_eq!(row.title, "Valentina");
+        assert!(!row.request, "a chat we start is accepted");
+        assert!(row.last_activity_ms > 0, "comes first in the list");
+        let contacts = Box::pin(b.contacts(&account)).await.unwrap();
+        assert!(contacts[0].has_chat);
+        // Again: the same row, nothing new.
+        let again = Box::pin(b.open_direct_chat(&account, &recipient))
+            .await
+            .unwrap();
+        assert_eq!(again.id, row.id);
+
+        let stranger = ChatId::try_from("aci:00000000-0000-4000-8000-000000000099").unwrap();
+        let err = Box::pin(b.open_direct_chat(&account, &stranger))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotFound);
+        let group = ChatId::try_from("note-to-self").unwrap();
+        let err = Box::pin(b.open_direct_chat(&account, &group))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
+        b.close().await;
+        db.close().await;
+    });
+}

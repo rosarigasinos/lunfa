@@ -47,6 +47,7 @@ mod attachments;
 mod backup;
 mod calls;
 mod changes;
+mod contacts;
 mod convert;
 mod expire;
 mod groups;
@@ -312,6 +313,21 @@ impl Backend for PresageBackend {
         chat: &ChatId,
     ) -> Result<Vec<lunfa_core::GroupMember>, BackendError> {
         Box::pin(self.list_group_members(account, chat)).await
+    }
+
+    async fn contacts(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<lunfa_core::Contact>, BackendError> {
+        Box::pin(self.contact_list(account)).await
+    }
+
+    async fn open_direct_chat(
+        &self,
+        account: &AccountId,
+        recipient: &ChatId,
+    ) -> Result<ChatSummary, BackendError> {
+        Box::pin(self.open_chat(account, recipient)).await
     }
 
     async fn send_with_mentions(
