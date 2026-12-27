@@ -138,7 +138,19 @@ Rectangle {
     property var emojiSections: function () { return "[]" }
     property var emojiMatches: function (query) { return "[]" }
     signal emojiUsed(string emoji)
-    function closeEmoji() { return composer.closeEmoji() }
+    function closeEmoji() {
+        if (reactPicker.opened) {
+            reactPicker.close()
+            return true
+        }
+        return composer.closeEmoji()
+    }
+    // React to message `key` with any emoji: the picker, in the middle of the pane.
+    function openReactPicker(key) {
+        reactPicker.key = key
+        reactPicker.open()
+    }
+    readonly property bool reactPickerOpen: reactPicker.opened
     function openEmoji() { if (!composer.emojiOpen) composer.toggleEmoji() }
     readonly property bool emojiOpen: composer.emojiOpen
     signal editCancelled()
@@ -1161,9 +1173,26 @@ Rectangle {
         }
     }
 
+    // Reacting with an emoji that isn't among the menu's six: one pick, then it closes.
+    EmojiPicker {
+        id: reactPicker
+        property string key: ""
+        x: Math.round((pane.width - width) / 2)
+        y: Math.round((pane.height - height) / 2)
+        loadSections: pane.emojiSections
+        findEmoji: pane.emojiMatches
+        onPicked: (emoji) => {
+            pane.react(reactPicker.key, emoji)
+            pane.emojiUsed(emoji)
+            reactPicker.close()
+        }
+        onClosed: composer.focusField()
+    }
+
     MessageMenu {
         id: messageMenu
         onReactRequested: (key, emoji) => pane.react(key, emoji)
+        onMoreReactionsRequested: (key) => pane.openReactPicker(key)
         onReplyRequested: (key) => pane.reply(key)
         onCopyRequested: (key) => {
             const text = pane.messageText(key)
