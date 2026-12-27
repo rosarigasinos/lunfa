@@ -292,15 +292,11 @@ impl UiHub {
         self.sync_safety();
     }
 
-    /// A held send that won't go: its row shows failed, as any failed send, and a voice
-    /// note's file goes.
+    /// A held send that won't go: its row shows failed, as any failed send.
     fn held_send_dropped(&mut self, pending: Pending) {
-        match pending {
-            Pending::Send { local } => {
-                let ops = self.timeline.fail(&*self.clock, &local);
-                self.sink.messages(ops);
-            }
-            _ => {}
+        if let Pending::Send { local } = pending {
+            let ops = self.timeline.fail(&*self.clock, &local);
+            self.sink.messages(ops);
         }
     }
 
