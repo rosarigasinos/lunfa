@@ -69,8 +69,9 @@ this file adds the Claude-specific parts.
     `docs/forks.md` says. Vendor into `vendor/` only on the triggers in `SPEC.md` (D2).
 - **Servers:** debug builds use Signal's **staging** servers by default; release builds
   use production. Each server has its own data directory, guarded by a marker file.
-  Until the keyring lands (M1) the account store is unencrypted, so `lunfa-presage`
-  refuses to link a production account.
+  A production account links only in a release build, after its owner turns on
+  `set_production_link` (off by default; Nico, 27/12/2026). Debug builds, tests and
+  agents stay on staging.
 - **License: AGPL-3.0-only** (libsignal requires AGPL; `-only` matches presage, decided
   05/12/2026).
   - No CLA or copyright assignment, ever, so the project can't be closed later.
