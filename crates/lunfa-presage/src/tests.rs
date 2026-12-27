@@ -729,3 +729,29 @@ fn a_relink_stopped_after_the_phone_said_same_account_finishes_the_swap() {
     assert!(!new.parent().unwrap().exists());
     assert!(b.linking_now.borrow().is_none());
 }
+
+#[test]
+fn a_relink_store_left_with_its_wal_is_not_moved() {
+    let (_root, b) = backend(Server::Staging);
+    let account = slot(1).unwrap();
+    let path = b.store_path(&account);
+    let new = path
+        .parent()
+        .unwrap()
+        .join("relink")
+        .join(crate::accounts::STORE_FILE);
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"the unlinked account").unwrap();
+    std::fs::write(&new, b"the new link").unwrap();
+    let mut wal = new.as_os_str().to_owned();
+    wal.push("-wal");
+    std::fs::write(&wal, b"its registration").unwrap();
+    *b.linking_now.borrow_mut() = Some(crate::accounts::Linking {
+        account: account.clone(),
+        linked: false,
+        relink: true,
+        same_account: true,
+    });
+    assert_eq!(block_on(b.link_abandoned()), None);
+    assert_eq!(std::fs::read(&path).unwrap(), b"the unlinked account");
+}
