@@ -147,6 +147,8 @@ pub const KEYRING_SCOPE_FILE: &str = "keyring-scope";
 pub struct KeyringScope {
     id: String,
     previous: Option<String>,
+    /// Where the folder was when it had `previous`, if known.
+    previous_path: Option<String>,
 }
 
 impl KeyringScope {
@@ -160,16 +162,26 @@ impl KeyringScope {
     pub fn open(server_dir: &std::path::Path) -> Result<Self, crate::storage::StorageError> {
         let here = canonical(server_dir);
         let found = read_scope_file(server_dir)?;
-        if let Some((scope, path)) = &found
-            && (path.is_none() || here.is_none() || *path == here)
-        {
-            return Ok(scope.clone());
+        match (&found, &here) {
+            (Some((scope, Some(path))), Some(here)) if path == here => return Ok(scope.clone()),
+            // Written before the path was kept (or where it can't be known): the same
+            // folder, now with its path, so a later copy is told apart.
+            (Some((scope, None)), here) => {
+                if here.is_some() {
+                    write_scope_file(server_dir, scope, here.as_deref(), true)?;
+                }
+                return Ok(scope.clone());
+            }
+            (Some((scope, Some(_))), None) => return Ok(scope.clone()),
+            _ => {}
         }
         let scope = Self {
             id: random_id(server_dir)?,
+            previous_path: found.as_ref().and_then(|(_, path)| path.clone()),
             previous: found.map(|(scope, _)| scope.id),
         };
-        write_scope_file(server_dir, &scope, here.as_deref())?;
+        let replace = scope.previous.is_some();
+        write_scope_file(server_dir, &scope, here.as_deref(), replace)?;
         Ok(read_scope_file(server_dir)?.map_or(scope, |(kept, _)| kept))
     }
 
@@ -189,7 +201,26 @@ impl KeyringScope {
     /// its keys until they are copied to this scope.
     #[must_use]
     pub fn previous(&self) -> Option<Self> {
-        self.previous.clone().map(|id| Self { id, previous: None })
+        self.previous.clone().map(|id| Self {
+            id,
+            previous: None,
+            previous_path: None,
+        })
+    }
+
+    /// Whether the folder this one was copied or moved from is gone: its old path no
+    /// longer holds a scope file with the previous id. Then the previous scope's entries
+    /// belong to nobody else. `false` when that can't be told.
+    #[must_use]
+    pub fn previous_is_gone(&self) -> bool {
+        let (Some(id), Some(path)) = (&self.previous, &self.previous_path) else {
+            return false;
+        };
+        match read_scope_file(std::path::Path::new(path)) {
+            Ok(Some((there, _))) => there.id != *id,
+            Ok(None) => true,
+            Err(_) => false,
+        }
     }
 
     /// A fixed scope, for tests.
@@ -199,14 +230,18 @@ impl KeyringScope {
         Self {
             id: id.to_owned(),
             previous: None,
+            previous_path: None,
         }
     }
 }
 
+/// The folder's canonical path, as one line of text. `None` when it can't be known or
+/// written as one line (a newline in it): such a folder isn't told apart from copies.
 fn canonical(dir: &std::path::Path) -> Option<String> {
     std::fs::canonicalize(dir)
         .ok()
         .and_then(|path| path.to_str().map(str::to_owned))
+        .filter(|path| !path.contains(['\n', '\r']))
 }
 
 fn is_scope_id(text: &str) -> bool {
@@ -242,6 +277,10 @@ fn read_scope_file(
         .map(str::to_owned)
         .filter(|dir| !dir.is_empty());
     let previous = lines.next().map(str::trim).filter(|id| !id.is_empty());
+    let previous_path = lines
+        .next()
+        .map(str::to_owned)
+        .filter(|path| !path.is_empty());
     if !is_scope_id(id) || previous.is_some_and(|id| !is_scope_id(id)) {
         return Err(crate::storage::StorageError::Io {
             path,
@@ -251,18 +290,20 @@ fn read_scope_file(
     let scope = KeyringScope {
         id: id.to_owned(),
         previous: previous.map(str::to_owned),
+        previous_path,
     };
     Ok(Some((scope, dir)))
 }
 
 /// Writes the scope file: to a temporary file first, so a crash never leaves half of
-/// one. A new folder's file is put in place without replacing one another process
-/// wrote meanwhile; a copied folder's file replaces the original's (its id stays in
-/// `previous`).
+/// one. A new folder's file (`replace` false) is put in place without replacing one
+/// another process wrote meanwhile; a copied folder's file, or one gaining its path,
+/// replaces the one there (a copy's old id stays in `previous`).
 fn write_scope_file(
     server_dir: &std::path::Path,
     scope: &KeyringScope,
     here: Option<&str>,
+    replace: bool,
 ) -> Result<(), crate::storage::StorageError> {
     use std::io::Write as _;
     let path = server_dir.join(KEYRING_SCOPE_FILE);
@@ -271,10 +312,11 @@ fn write_scope_file(
         source,
     };
     let text = format!(
-        "{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n",
         scope.id,
         here.unwrap_or_default(),
-        scope.previous.as_deref().unwrap_or_default()
+        scope.previous.as_deref().unwrap_or_default(),
+        scope.previous_path.as_deref().unwrap_or_default()
     );
     let partial = server_dir.join(format!("{KEYRING_SCOPE_FILE}.new"));
     let _stale = std::fs::remove_file(&partial);
@@ -287,7 +329,7 @@ fn write_scope_file(
         file.write_all(text.as_bytes()).map_err(io)?;
         file.sync_all().map_err(io)?;
     }
-    let placed = if scope.previous.is_some() {
+    let placed = if replace {
         std::fs::rename(&partial, &path)
     } else {
         match std::fs::hard_link(&partial, &path) {

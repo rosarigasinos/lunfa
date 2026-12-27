@@ -1095,6 +1095,11 @@ pub enum Event {
         enabled: bool,
         /// Whether the window is locked. Never true while `enabled` is false.
         locked: bool,
+        /// The lock is on but not complete: an older keyring entry still holds a key
+        /// (see [`Command::EnableAppLock`]'s `remove_old_key_copies`). Known once the
+        /// passphrase was given in this run; `false` before.
+        #[serde(default)]
+        old_key_copies: bool,
     },
     /// Answer to [`Command::GetLog`].
     Log {
