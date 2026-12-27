@@ -59,6 +59,17 @@ pub enum Command {
         /// Echoed back in the answer.
         request_id: RequestId,
     },
+    /// Turn the switch that lets a real (production) Signal account link on or off. It is
+    /// off until turned on, and kept across runs. Only release builds on production
+    /// servers have it: anything else answers `not_allowed`, so tests and agents stay on
+    /// staging. The answer is [`Event::ProductionLinkSet`]; [`Event::Info`] says whether
+    /// it is on.
+    SetProductionLink {
+        /// Echoed back in the answer.
+        request_id: RequestId,
+        /// On lets [`Command::LinkDevice`] link a production account.
+        on: bool,
+    },
     /// Ask where startup is (keyring, database, connection, ...).
     GetStartupState {
         /// Echoed back in the answer.
@@ -953,6 +964,7 @@ impl Command {
         match self {
             Self::Ping { request_id }
             | Self::GetInfo { request_id }
+            | Self::SetProductionLink { request_id, .. }
             | Self::GetStartupState { request_id }
             | Self::RetryStartup { request_id }
             | Self::UsePassphrase { request_id, .. }
@@ -1047,6 +1059,17 @@ pub enum Event {
         backend: String,
         /// The Signal servers the backend talks to; `None` when it talks to none.
         server: Option<Server>,
+        /// Whether a production account may link ([`Command::SetProductionLink`]).
+        /// Absent where there is no such switch: staging, debug builds, the demo.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        production_link: Option<bool>,
+    },
+    /// Answer to [`Command::SetProductionLink`].
+    ProductionLinkSet {
+        /// From the command.
+        request_id: RequestId,
+        /// The switch as it is now.
+        on: bool,
     },
     /// Where startup is. Answers [`Command::GetStartupState`] and
     /// [`Command::RetryStartup`], and is also pushed with no request id whenever the state
@@ -1764,6 +1787,7 @@ impl Event {
         match self {
             Self::Pong { request_id }
             | Self::Info { request_id, .. }
+            | Self::ProductionLinkSet { request_id, .. }
             | Self::Accounts { request_id, .. }
             | Self::Linked { request_id, .. }
             | Self::LinkCancelled { request_id }
@@ -2070,6 +2094,10 @@ impl CommandKind {
                 "Ask for the core's version, protocol version and backend.",
                 EventKind::Info,
             ),
+            Self::SetProductionLink => (
+                "Let a real (production) account link, or stop letting it; release builds only.",
+                EventKind::ProductionLinkSet,
+            ),
             Self::GetStartupState => (
                 "Ask where startup is (keyring, database, connection, ...).",
                 EventKind::StartupState,
@@ -2307,6 +2335,10 @@ impl CommandKind {
         match self {
             Self::Ping => Command::Ping { request_id },
             Self::GetInfo => Command::GetInfo { request_id },
+            Self::SetProductionLink => Command::SetProductionLink {
+                request_id,
+                on: false,
+            },
             Self::GetStartupState => Command::GetStartupState { request_id },
             Self::RetryStartup => Command::RetryStartup { request_id },
             Self::UsePassphrase => Command::UsePassphrase {

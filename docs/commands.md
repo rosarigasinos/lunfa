@@ -8,6 +8,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 |---|---|---|
 | `ping` | `pong` | Check that the core is alive and answering. |
 | `get_info` | `info` | Ask for the core's version, protocol version and backend. |
+| `set_production_link` | `production_link_set` | Let a real (production) account link, or stop letting it; release builds only. |
 | `get_startup_state` | `startup_state` | Ask where startup is (keyring, database, connection, ...). |
 | `retry_startup` | `startup_state` | Run the startup step that failed again; progress follows as startup_state. |
 | `use_passphrase` | `startup_state` | Open the databases with a passphrase instead of the keyring; progress follows as startup_state. |
@@ -71,6 +72,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 ```text
 {"type":"ping","request_id":1}
 {"type":"get_info","request_id":1}
+{"type":"set_production_link","request_id":1,"on":false}
 {"type":"get_startup_state","request_id":1}
 {"type":"retry_startup","request_id":1}
 {"type":"use_passphrase","request_id":1,"passphrase":"correct horse battery"}

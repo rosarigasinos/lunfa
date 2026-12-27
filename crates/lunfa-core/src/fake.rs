@@ -252,6 +252,8 @@ pub struct FakeBackend {
     catch_up_started: Cell<bool>,
     /// Whether the next startup connection fails (the demo's failed connection).
     connect_fails: Cell<bool>,
+    /// The demo's production-link switch, in memory, so the UI can show it.
+    production_link: Cell<bool>,
     /// The bytes of files we sent, by attachment id, so they load like received ones.
     sent_files: RefCell<BTreeMap<AttachmentId, AttachmentBytes>>,
     /// How many file sends there were, to fail every [`DEMO_UPLOAD_FAILS_EVERY`]th.
@@ -1372,6 +1374,15 @@ impl Backend for FakeBackend {
     async fn connection_state(&self, account: &AccountId) -> Result<ConnectionState, BackendError> {
         self.check_account(account)?;
         Ok(self.connection_of(account))
+    }
+
+    fn production_link(&self) -> Option<bool> {
+        Some(self.production_link.get())
+    }
+
+    async fn set_production_link(&self, on: bool) -> Result<(), BackendError> {
+        self.production_link.set(on);
+        Ok(())
     }
 
     async fn link_slot(&self) -> Option<AccountId> {

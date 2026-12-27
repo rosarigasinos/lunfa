@@ -250,6 +250,10 @@ impl UiHub {
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
             }
+            // The window has no production-link switch yet.
+            Event::ProductionLinkSet { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
             // The Telegram import screen (#87).
             Event::TelegramStaged {
                 request_id,

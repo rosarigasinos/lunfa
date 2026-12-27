@@ -387,8 +387,7 @@ fn production_linking_is_refused_before_touching_the_network_or_disk() {
     let err = block_on(b.link_device("Lunfa", true, &mut |url| urls.push(url))).unwrap_err();
     assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
     assert!(
-        err.message
-            .contains("linking to production is not allowed yet"),
+        err.message.contains("linking a real Signal account is off"),
         "{err}"
     );
     assert!(urls.is_empty());
@@ -404,8 +403,7 @@ fn production_linking_with_history_is_refused_and_reports_nothing() {
     let mut urls = Vec::new();
     let err = block_on(b.link_device("Lunfa", true, &mut |url| urls.push(url))).unwrap_err();
     assert!(
-        err.message
-            .contains("linking to production is not allowed yet"),
+        err.message.contains("linking a real Signal account is off"),
         "{err}"
     );
     assert!(urls.is_empty());
@@ -651,4 +649,22 @@ fn a_stale_linking_marker_never_hides_an_account() {
         assert!(!marker.exists(), "the stale marker is cleared");
         assert_eq!(b.free_slot().await.unwrap(), slot(2).unwrap());
     });
+}
+
+#[test]
+fn a_debug_build_has_no_production_switch_and_never_links_production() {
+    let (_root, b) = backend(Server::Production);
+    // Test and agent runs are debug builds: they stay on staging whatever is on disk.
+    std::fs::write(
+        b.server_dir.join(crate::accounts::PRODUCTION_LINK_FILE),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(lunfa_core::Backend::production_link(&b), None);
+    let err = block_on(lunfa_core::Backend::set_production_link(&b, true)).unwrap_err();
+    assert_eq!(err.kind, lunfa_core::BackendErrorKind::NotAllowed);
+    let err = block_on(b.link_device("Lunfa", false, &mut |_| panic!("no code"))).unwrap_err();
+    assert_eq!(err.message, lunfa_core::PRODUCTION_LINK_OFF);
+    let (_root, staging) = backend(Server::Staging);
+    assert_eq!(lunfa_core::Backend::production_link(&staging), None);
 }

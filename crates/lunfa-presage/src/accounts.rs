@@ -27,6 +27,9 @@ pub const STORE_FILE: &str = "presage.sqlite";
 /// before the phone answered, isn't an account until the link finishes. A store found
 /// with it is left over from a link that never finished, and goes at the next link.
 const LINKING_MARKER: &str = "linking";
+/// In the production server directory once its owner turned on linking a real account
+/// ([`lunfa_core::Command::SetProductionLink`]). Off until then.
+pub(crate) const PRODUCTION_LINK_FILE: &str = "allow-production-link";
 
 /// The link under way (#213), so a cancel can tell what to remove.
 #[derive(Debug)]
@@ -38,6 +41,52 @@ pub(crate) struct Linking {
 }
 
 impl PresageBackend {
+    /// Whether a production account may link: a release build whose owner turned the
+    /// switch on. `None` off production and in debug builds, which have no switch.
+    pub(crate) fn production_link_on(&self) -> Option<bool> {
+        (self.server == Server::Production && !cfg!(debug_assertions))
+            .then(|| self.server_dir.join(PRODUCTION_LINK_FILE).exists())
+    }
+
+    /// [`lunfa_core::Backend::set_production_link`].
+    pub(crate) fn set_production_link_on(&self, on: bool) -> Result<(), BackendError> {
+        if self.production_link_on().is_none() {
+            return Err(BackendError::not_allowed(
+                "only release builds on Signal's production servers link real accounts; \
+                 test and agent runs stay on staging",
+            ));
+        }
+        let file = self.server_dir.join(PRODUCTION_LINK_FILE);
+        let done = if on {
+            std::fs::write(&file, b"")
+        } else {
+            match std::fs::remove_file(&file) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            }
+        };
+        done.map_err(|err| BackendError::new(format!("could not save the switch: {err}")))?;
+        tracing::info!(on, "production linking switched");
+        Ok(())
+    }
+
+    /// Refuses a link on production unless the switch is on, and unless its store will be
+    /// encrypted from the first write (the core handed its key over first).
+    pub(crate) fn check_production_link(&self, file: &StoreFile) -> Result<(), BackendError> {
+        if self.server != Server::Production {
+            return Ok(());
+        }
+        if self.production_link_on() != Some(true) {
+            return Err(BackendError::not_allowed(lunfa_core::PRODUCTION_LINK_OFF));
+        }
+        if file.key.is_none() {
+            return Err(BackendError::not_allowed(
+                "a real account links only into an encrypted store, and its key isn't ready",
+            ));
+        }
+        Ok(())
+    }
+
     /// Every linked account, in slot order ([`lunfa_core::Backend::accounts`]).
     pub(crate) async fn list_accounts(&self) -> Result<Vec<AccountSummary>, BackendError> {
         let mut accounts = Vec::new();
@@ -87,19 +136,13 @@ impl PresageBackend {
         history: bool,
         on_url: &mut dyn FnMut(String),
     ) -> Result<AccountSummary, BackendError> {
-        if self.server == Server::Production {
-            return Err(BackendError::not_allowed(
-                "linking to production is not allowed yet: the account store stays \
-                 unencrypted for the run it was linked in, and Lunfa is still in testing. \
-                 Use --servers staging.",
-            ));
-        }
         // presage's link_secondary_device starts by wiping the store's registration, so
         // a new link always takes a slot with no linked account.
         let account = self.free_slot().await?;
         // With the key handed over first (Backend::link_slot), the store is encrypted
         // from its first write. Without it, it stays plain until the next start.
         let file = self.store_file(&account);
+        self.check_production_link(&file)?;
         let marker = self.linking_marker(&account);
         // A link that never finished: its store holds no account (`free_slot` cleared
         // the marker of one that did), unless it can't be read, and then it stays.

@@ -99,7 +99,14 @@ pub async fn dispatch<B: Backend>(
             api_version: API_VERSION,
             backend: backend.name().to_owned(),
             server: backend.server(),
+            production_link: backend.production_link(),
         },
+        Command::SetProductionLink { request_id, on } => {
+            match backend.set_production_link(on).await {
+                Ok(()) => Event::ProductionLinkSet { request_id, on },
+                Err(err) => backend_error(request_id, err),
+            }
+        }
         // A running core answers these itself, from the startup it runs (keyring and
         // database included). Alone, dispatch can only say where the backend is.
         Command::GetStartupState { request_id }

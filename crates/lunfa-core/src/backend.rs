@@ -293,6 +293,11 @@ pub struct ReadReceipts {
     pub people: Vec<ChatId>,
 }
 
+/// Why linking a production account was refused while its switch is off
+/// ([`Command::SetProductionLink`](crate::Command::SetProductionLink)): the UI can match
+/// it to point at the switch.
+pub const PRODUCTION_LINK_OFF: &str = "linking a real Signal account is off: turn it on in Settings, after the staging test has passed";
+
 /// Everything the core needs from a Signal implementation.
 ///
 /// Implementations may be `!Send`: presage's store is. The core owns its backend on one
@@ -307,6 +312,26 @@ pub trait Backend {
 
     /// The Signal servers this backend talks to, or `None` if it talks to none.
     fn server(&self) -> Option<Server>;
+
+    /// Whether a production account may link ([`Command::SetProductionLink`]); `None`
+    /// where there is no such switch. The default has none.
+    ///
+    /// [`Command::SetProductionLink`]: crate::Command::SetProductionLink
+    fn production_link(&self) -> Option<bool> {
+        None
+    }
+
+    /// Turns the production-link switch on or off, kept across runs.
+    ///
+    /// # Errors
+    ///
+    /// `not_allowed` where there is no switch (the default).
+    async fn set_production_link(&self, on: bool) -> Result<(), BackendError> {
+        let _ = on;
+        Err(BackendError::not_allowed(
+            "only release builds on Signal's production servers link real accounts",
+        ))
+    }
 
     /// Every linked account, in a stable order.
     ///

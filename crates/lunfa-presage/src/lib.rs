@@ -251,6 +251,14 @@ impl Backend for PresageBackend {
         Box::pin(self.link(device_name, history, on_url)).await
     }
 
+    fn production_link(&self) -> Option<bool> {
+        self.production_link_on()
+    }
+
+    async fn set_production_link(&self, on: bool) -> Result<(), BackendError> {
+        self.set_production_link_on(on)
+    }
+
     async fn link_abandoned(&self) -> Option<AccountSummary> {
         Box::pin(self.forget_link()).await
     }
