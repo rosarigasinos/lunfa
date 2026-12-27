@@ -135,11 +135,26 @@ pub(crate) mod dbus {
                 .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
                 && std::fs::write(&file, ICON_SVG).is_ok();
         if written {
-            format!("file://{}", file.display())
+            file_url(&file)
         } else {
             tracing::debug!("no place for the notification icon");
             String::new()
         }
+    }
+
+    /// A `file://` URL for an absolute path, percent-encoding every byte but the
+    /// unreserved ones and `/` (a HOME with spaces, say).
+    fn file_url(path: &Path) -> String {
+        use std::os::unix::ffi::OsStrExt;
+        let mut url = String::from("file://");
+        for &b in path.as_os_str().as_bytes() {
+            if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+                url.push(char::from(b));
+            } else {
+                url.push_str(&format!("%{b:02X}"));
+            }
+        }
+        url
     }
 
     /// Sends notifications to the desktop's notification service.
@@ -469,7 +484,8 @@ pub(crate) mod dbus {
             // Run from the source tree: a copy in the cache, written once.
             let url = find_app_icon(std::slice::from_ref(&share), Some(&cache));
             let copy = cache.join("lunfa").join(format!("{id}.svg"));
-            assert_eq!(url, format!("file://{}", copy.display()));
+            assert_eq!(url, file_url(&copy));
+            assert!(url.starts_with("file:///"), "{url}");
             assert_eq!(std::fs::read(&copy).unwrap(), ICON_SVG);
             assert_eq!(
                 find_app_icon(std::slice::from_ref(&share), Some(&cache)),
@@ -481,6 +497,10 @@ pub(crate) mod dbus {
             std::fs::write(apps.join(format!("{id}.svg")), ICON_SVG).unwrap();
             assert_eq!(find_app_icon(&[share], Some(&cache)), id);
             assert_eq!(find_app_icon(&[], None), "", "nowhere to look or write");
+            assert_eq!(
+                file_url(Path::new("/home/a b/ñ.svg")),
+                "file:///home/a%20b/%C3%B1.svg"
+            );
         }
 
         fn chat(id: &str) -> Group {
