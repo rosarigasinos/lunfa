@@ -143,6 +143,72 @@ pub struct BackupFound {
     pub snapshot: String,
 }
 
+/// Where the demo backend "writes" a backup ([`crate::Command::CreateBackup`]): it
+/// writes nothing.
+pub const DEMO_BACKUP_TARGET: &str = "/demo/Backups";
+
+/// Where making a backup is ([`crate::Event::BackupCreate`]). On the wire an object whose
+/// `state` says which, with the state's fields beside it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum BackupCreation {
+    /// Asking the phone for the key a backup must carry (its media key). Keep Signal
+    /// open on the phone; this waits up to [`MEDIA_KEY_WAIT_SECS`].
+    WaitingForPhone,
+    /// Writing the chats and messages.
+    Writing {
+        /// Messages written so far.
+        done_messages: u64,
+        /// Messages to write.
+        total_messages: u64,
+    },
+    /// Reading the backup back with Signal's own checker before keeping it.
+    Checking,
+    /// The backup is written and checked, and Signal on a phone can restore it.
+    Done {
+        /// Its folder's name, such as `signal-backup-2026-12-26-10-00-00`, in the
+        /// `SignalBackups` folder.
+        snapshot: String,
+        /// The `SignalBackups` folder it is in.
+        folder: String,
+        /// Chats in it.
+        chats: u64,
+        /// Messages in it.
+        messages: u64,
+        /// Messages left out: disappearing ones, view-once media, and kinds a backup
+        /// from Lunfa doesn't hold yet (stickers, calls, group changes).
+        skipped: u64,
+        /// Photos and files left out (the messages stay, with their text).
+        files_left_out: u64,
+    },
+    /// Nothing was kept: a half-written backup is removed.
+    Failed {
+        /// Why.
+        reason: BackupCreateFailure,
+    },
+}
+
+/// Why making a backup stopped, in [`BackupCreation::Failed`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, strum::IntoStaticStr,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum BackupCreateFailure {
+    /// The phone didn't send its media key in time: open Signal on it and try again.
+    NoMediaKey,
+    /// The account's history could not be read.
+    NotRead,
+    /// The folder could not be written: full, read-only or gone.
+    NotWritten,
+    /// Signal's checker refused what Lunfa wrote. A bug in Lunfa: please report it.
+    CheckFailed,
+}
+
+/// How long making a backup waits for the phone's media key
+/// ([`BackupCreation::WaitingForPhone`]).
+pub const MEDIA_KEY_WAIT_SECS: u64 = 120;
+
 #[cfg(test)]
 mod tests {
     use super::*;

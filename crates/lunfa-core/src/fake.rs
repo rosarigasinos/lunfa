@@ -201,6 +201,11 @@ enum Pending {
         account: AccountId,
         progress: HistoryImport,
     },
+    /// A step of a demo backup being made (#45).
+    BackupMade {
+        account: AccountId,
+        progress: crate::backup::BackupCreation,
+    },
     /// An account's connection moves on.
     Connection {
         account: AccountId,
@@ -253,6 +258,8 @@ pub struct FakeBackend {
     uploads: Cell<u64>,
     /// Accounts whose demo backup import is running.
     backups: RefCell<std::collections::BTreeSet<AccountId>>,
+    /// Accounts whose demo backup is being made.
+    making_backups: RefCell<std::collections::BTreeSet<AccountId>>,
     /// The demo account's starting scheduled sends, in place of the demo's two
     /// ([`FakeBackend::with_scheduled`]).
     scheduled: Option<Vec<ScheduledSend>>,
@@ -777,6 +784,16 @@ impl FakeBackend {
                     running.remove(&account);
                 }
                 vec![Update::BackupImport { account, progress }]
+            }
+            Pending::BackupMade { account, progress } => {
+                if matches!(
+                    progress,
+                    crate::backup::BackupCreation::Done { .. }
+                        | crate::backup::BackupCreation::Failed { .. }
+                ) {
+                    self.making_backups.borrow_mut().remove(&account);
+                }
+                vec![Update::BackupCreate { account, progress }]
             }
             Pending::Imported { chats } => {
                 let updates = chats
@@ -1629,6 +1646,64 @@ impl Backend for FakeBackend {
     async fn cancel_backup_import(&self, account: &AccountId) -> Result<bool, BackendError> {
         self.check_account(account)?;
         Ok(self.backups.borrow_mut().remove(account))
+    }
+
+    /// Pretends to write a backup of the demo account's chats: nothing is written.
+    async fn create_backup(
+        &self,
+        account: &AccountId,
+        folder: &std::path::Path,
+    ) -> Result<(), BackendError> {
+        use crate::backup::BackupCreation;
+        self.check_account(account)?;
+        if folder != std::path::Path::new(crate::backup::DEMO_BACKUP_TARGET) {
+            return Err(BackendError::not_allowed(
+                "the demo writes no backups: pick the demo's folder",
+            ));
+        }
+        let (chats, messages) = {
+            let chats = self.chats.borrow();
+            let mine = chats.iter().filter(|c| &c.account == account);
+            mine.fold((0_u64, 0_u64), |(n, m), c| {
+                (
+                    n + 1,
+                    m + u64::try_from(c.messages.len()).unwrap_or(u64::MAX),
+                )
+            })
+        };
+        if !self.making_backups.borrow_mut().insert(account.clone()) {
+            return Err(BackendError::not_allowed(
+                "a backup is already being made for this account",
+            ));
+        }
+        let writing = |done_messages| BackupCreation::Writing {
+            done_messages,
+            total_messages: messages,
+        };
+        let steps = [
+            writing(0),
+            writing(messages / 2),
+            writing(messages),
+            BackupCreation::Checking,
+            BackupCreation::Done {
+                snapshot: crate::backup::DEMO_BACKUP_SNAPSHOT.to_owned(),
+                folder: format!("{}/SignalBackups", crate::backup::DEMO_BACKUP_TARGET),
+                chats,
+                messages,
+                skipped: 0,
+                files_left_out: 0,
+            },
+        ];
+        for (n, progress) in (1_u32..).zip(steps) {
+            self.schedule(
+                HISTORY_STEP * n,
+                Pending::BackupMade {
+                    account: account.clone(),
+                    progress,
+                },
+            );
+        }
+        Ok(())
     }
 
     async fn open_view_once(
@@ -3461,6 +3536,7 @@ mod tests {
                 Update::ConnectionState { .. } => "connection".to_owned(),
                 Update::HistoryImport { .. } => "history".to_owned(),
                 Update::BackupImport { .. } => "backup".to_owned(),
+                Update::BackupCreate { .. } => "backup made".to_owned(),
                 Update::AccountUpdated { .. } => "account".to_owned(),
                 Update::MessageRemoved { .. } => "removed".to_owned(),
                 Update::ChatRemoved { .. } => "chat removed".to_owned(),

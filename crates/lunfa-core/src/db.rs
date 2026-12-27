@@ -29,6 +29,7 @@ use sqlx::{ConnectOptions as _, Connection as _};
 use zeroize::Zeroizing;
 
 mod consent;
+mod export;
 mod history;
 mod kept;
 mod read;
@@ -39,6 +40,7 @@ mod telegram;
 mod write;
 
 pub use consent::Consent;
+pub use export::{ExportChat, ExportMention, ExportMessage, ExportQuote, ExportReaction};
 pub use history::PendingHistory;
 pub use kept::UnkeptAttachment;
 pub use read::{ChatLocalState, PREVIEW_MAX_CHARS, StoredAttachment};
@@ -352,7 +354,7 @@ mod tests {
     async fn a_new_database_is_created_with_the_schema() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_new(&dir).await;
-        assert_eq!(db.schema_version().await.unwrap(), 20_261_225_200_000);
+        assert_eq!(db.schema_version().await.unwrap(), 20_261_226_120_000);
         sample(&db).await;
         db.close().await;
     }
@@ -374,7 +376,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(applied, 21);
+        assert_eq!(applied, 22);
         db.close().await;
     }
 

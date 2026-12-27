@@ -287,6 +287,7 @@ pub(crate) async fn run(
                 Update::ConnectionState { .. }
                 | Update::HistoryImport { .. }
                 | Update::BackupImport { .. }
+                | Update::BackupCreate { .. }
                 | Update::AccountUpdated { .. }
                 | Update::MessageRemoved { .. }
                 | Update::ChatRemoved { .. }

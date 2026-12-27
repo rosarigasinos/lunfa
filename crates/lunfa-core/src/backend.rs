@@ -250,6 +250,13 @@ pub enum Update {
         /// Where it is now.
         progress: HistoryImport,
     },
+    /// Making a backup moved on; see [`Event::BackupCreate`](crate::Event::BackupCreate).
+    BackupCreate {
+        /// Whose.
+        account: AccountId,
+        /// Where it is now.
+        progress: crate::backup::BackupCreation,
+    },
     /// An account's summary changed, for example its owner's profile name became known.
     AccountUpdated {
         /// The account as it is now.
@@ -880,13 +887,6 @@ pub trait Backend {
         )))
     }
 
-    /// Stops the account's backup import ([`Backend::import_backup`]), keeping what it
-    /// saved; pushes nothing more for it. Answers whether one was running. The default
-    /// has none to stop.
-    ///
-    /// # Errors
-    ///
-    /// `not_found` for an unknown account.
     /// Counts the photos and files of the newest backup in `folder`, and their size
     /// ([`crate::Command::InspectBackup`]), without opening it.
     ///
@@ -905,9 +905,36 @@ pub trait Backend {
         )))
     }
 
+    /// Stops the account's backup import ([`Backend::import_backup`]), keeping what it
+    /// saved; pushes nothing more for it. Answers whether one was running. The default
+    /// has none to stop.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` for an unknown account.
     async fn cancel_backup_import(&self, account: &AccountId) -> Result<bool, BackendError> {
         let _ = account;
         Ok(false)
+    }
+
+    /// Starts making a Signal on-device backup of `account`'s history in `folder`
+    /// ([`crate::Command::CreateBackup`]), in the background, pushing
+    /// [`Update::BackupCreate`] until one end state. One per account at a time.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` for an unknown account; `not_allowed` when one is already being made.
+    /// The default is unsupported.
+    async fn create_backup(
+        &self,
+        account: &AccountId,
+        folder: &std::path::Path,
+    ) -> Result<(), BackendError> {
+        let _ = (account, folder);
+        Err(BackendError::unsupported(format!(
+            "the {} backend cannot make backups yet",
+            self.name()
+        )))
     }
 
     /// Where the backend is in catching up: at once when it differs from `seen` (always

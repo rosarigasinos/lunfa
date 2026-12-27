@@ -102,6 +102,9 @@ pub(crate) async fn run(
                                 drop_blocked(&live, &content, me).await;
                                 continue;
                             }
+                            if let Some(key) = crate::media_key::from_sync(&content, me) {
+                                crate::media_key::save(&live, &key).await;
+                            }
                             if crate::mutes::storage_changed(&content, me) {
                                 read_mutes(&live, &account, &updates);
                             }

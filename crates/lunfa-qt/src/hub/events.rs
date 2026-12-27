@@ -153,6 +153,11 @@ impl UiHub {
                 self.pending.remove(&request_id);
                 self.backup_inspected(request_id, media_files, media_bytes, missing_files);
             }
+            // Making a backup (#45) has no screen yet: `lunfa-cli backup` makes one.
+            Event::BackupCreateStarted { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
+            Event::BackupCreate { .. } => {}
             Event::BackupImportCancelled {
                 request_id,
                 account,

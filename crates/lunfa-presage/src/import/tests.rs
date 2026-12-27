@@ -14,7 +14,7 @@ mod edits;
 const ME: [u8; 16] = [1; 16];
 pub(crate) const ANA: [u8; 16] = [2; 16];
 const NAMELESS: [u8; 16] = [4; 16];
-const GROUP_KEY: [u8; 32] = [7; 32];
+pub(crate) const GROUP_KEY: [u8; 32] = [7; 32];
 
 pub(crate) fn field(out: &mut Vec<u8>, tag: u32, body: &[u8]) {
     prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, out);

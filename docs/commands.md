@@ -55,6 +55,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 | `import_backup` | `backup_import_started` | Import a Signal on-device backup folder into an account's history; progress follows as backup_import. |
 | `inspect_backup` | `backup_inspected` | Count a backup folder's photos and files and their size, before importing it. |
 | `cancel_backup_import` | `backup_import_cancelled` | Stop an account's backup import; what it saved stays. |
+| `create_backup` | `backup_create_started` | Make a Signal on-device backup of an account's history that a phone can restore; progress follows as backup_create. |
 | `stage_telegram_import` | `telegram_staged` | Read a Telegram Desktop export into staging and suggest a Signal chat for each of its chats. |
 | `get_telegram_staged` | `telegram_staged` | Show the account's staged Telegram import again. |
 | `set_telegram_match` | `telegram_match_set` | Choose where one staged Telegram chat goes: a Signal chat, a local chat, or nowhere. |
@@ -117,6 +118,7 @@ Protocol version 3. Every action in Lunfa is one of these commands. The UI, `lun
 {"type":"import_backup","request_id":1,"account":"demo-1","folder":"/demo/SignalBackups","recovery_key":"0000000000000000000000000000000000000000000000000000000000000000","media":"copy"}
 {"type":"inspect_backup","request_id":1,"folder":"/demo/SignalBackups"}
 {"type":"cancel_backup_import","request_id":1,"account":"demo-1"}
+{"type":"create_backup","request_id":1,"account":"demo-1","folder":"/demo/Backups"}
 {"type":"stage_telegram_import","request_id":1,"account":"demo-1","path":"demo:telegram"}
 {"type":"get_telegram_staged","request_id":1,"account":"demo-1"}
 {"type":"set_telegram_match","request_id":1,"account":"demo-1","batch":"tg-demo","chat":"9002","choice":{"to":"signal","chat":"chat-martin"}}

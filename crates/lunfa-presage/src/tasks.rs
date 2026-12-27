@@ -6,8 +6,11 @@ use std::path::PathBuf;
 
 use lunfa_core::db::AppDb;
 use lunfa_core::{AccountId, Update};
+use presage::libsignal_service::protocol::Aci;
 use tokio::sync::{mpsc, watch};
+use zeroize::Zeroizing;
 
+use crate::backup::write;
 use crate::live::Handle;
 use crate::transfer::{self, HistoryReport, HistoryTransfer};
 use crate::{PresageBackend, Registered, backup, mirror};
@@ -124,6 +127,119 @@ impl PresageBackend {
             },
         );
         Ok(answer)
+    }
+
+    /// [`lunfa_core::Backend::create_backup`]: gathers what a backup needs from
+    /// presage's store, then makes it in a task beside the receive loop.
+    pub(crate) async fn start_backup_create(
+        &self,
+        account: &AccountId,
+        folder: &std::path::Path,
+    ) -> Result<(), lunfa_core::BackendError> {
+        use presage::store::{ContentsStore as _, StateStore as _};
+        if self
+            .backup_creates
+            .borrow()
+            .get(account)
+            .is_some_and(|running| !running.is_finished())
+        {
+            return Err(lunfa_core::BackendError::not_allowed(
+                "a backup is already being made for this account",
+            ));
+        }
+        let live = self.linked(account).await?;
+        let Some(db) = self.app_db_watch(account).borrow().clone() else {
+            return Err(lunfa_core::BackendError::new(
+                "the account's database isn't open yet: try again in a moment",
+            ));
+        };
+        let failed = |what: &'static str| {
+            move |err: presage_store_sqlite::SqliteStoreError| {
+                tracing::warn!(%account, error = %err, "could not read {what} for a backup");
+                lunfa_core::BackendError::new(format!("could not read {what}"))
+            }
+        };
+        let Some(pool) = live
+            .store()
+            .fetch_account_entropy_pool()
+            .await
+            .map_err(failed("the account's keys"))?
+        else {
+            return Err(lunfa_core::BackendError::not_allowed(
+                "Lunfa doesn't have this account's recovery key yet: open Signal on the phone, wait a minute and try again",
+            ));
+        };
+        let backup_key = Zeroizing::new(
+            presage::libsignal_service::libsignal_account_keys::BackupKey::derive_from_account_entropy_pool(&pool).0,
+        );
+        write::check_folder(folder, &backup_key, &live.me).await?;
+        let settings = live.manager.settings();
+        let owner = write::Owner {
+            me: live.me,
+            backup_key,
+            media_root_key: Zeroizing::new([0; 32]),
+            profile_key: Zeroizing::new(live.manager.registration_data().profile_key().get_bytes()),
+            settings: write::Settings {
+                read_receipts: settings.read_receipts,
+                typing_indicators: settings.typing_indicators,
+                link_previews: settings.link_previews,
+                sealed_sender_indicators: settings.unidentified_delivery_indicators,
+                stories: settings.stories,
+                story_view_receipts: settings.story_view_receipts,
+            },
+        };
+        let mut known = write::Known::default();
+        for contact in live
+            .store()
+            .contacts()
+            .await
+            .map_err(failed("contacts"))?
+            .filter_map(Result::ok)
+        {
+            let person = write::Person {
+                profile_key: <[u8; 32]>::try_from(contact.profile_key.as_slice()).ok(),
+                e164: contact
+                    .phone_number
+                    .and_then(|p| p.to_string().strip_prefix('+')?.parse().ok()),
+            };
+            known.people.insert(Aci::from(contact.uuid), person);
+        }
+        for (master_key, group) in live
+            .store()
+            .groups()
+            .await
+            .map_err(failed("groups"))?
+            .filter_map(Result::ok)
+        {
+            for member in &group.members {
+                let person = known.people.entry(member.aci).or_default();
+                person
+                    .profile_key
+                    .get_or_insert(member.profile_key.get_bytes());
+            }
+            let (identifier, frame) = write::group_frame(master_key, &group);
+            known.groups.insert(identifier, frame);
+        }
+        let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system());
+        let snapshot = write::snapshot_name(&now.datetime());
+        let reporter = write::Reporter {
+            updates: self.updates_tx.clone(),
+            account: account.clone(),
+        };
+        tracing::info!(%account, %snapshot, "making a Signal backup");
+        let task = tokio::task::spawn_local(make_backup(
+            live,
+            db,
+            owner,
+            known,
+            folder.to_path_buf(),
+            snapshot,
+            reporter,
+        ));
+        self.backup_creates
+            .borrow_mut()
+            .insert(account.clone(), Transfer(task));
+        Ok(())
     }
 
     /// [`lunfa_core::Backend::cancel_backup_import`]: stops the account's backup import
@@ -314,4 +430,61 @@ fn send_report(report: Option<&std::sync::mpsc::Sender<HistoryReport>>, outcome:
     if report.send(outcome).is_err() {
         tracing::info!("a history transfer ended with nobody waiting for its report");
     }
+}
+
+/// Makes one backup ([`PresageBackend::start_backup_create`]): the phone's media key
+/// first (asked for when it isn't known), then the backup, then one end state.
+async fn make_backup(
+    live: Handle,
+    db: AppDb,
+    mut owner: write::Owner,
+    known: write::Known,
+    folder: PathBuf,
+    snapshot: String,
+    reporter: write::Reporter,
+) {
+    use lunfa_core::backup::{BackupCreateFailure, BackupCreation, MEDIA_KEY_WAIT_SECS};
+    let key = match db.media_root_key().await {
+        Ok(Some(key)) => Some(key),
+        _ => {
+            reporter.report(BackupCreation::WaitingForPhone).await;
+            if let Err(err) = crate::media_key::request(&live).await {
+                tracing::warn!(error = %err, "could not ask the phone for its media key");
+            }
+            crate::media_key::wait_for(&db, std::time::Duration::from_secs(MEDIA_KEY_WAIT_SECS))
+                .await
+        }
+    };
+    let Some(key) = key else {
+        tracing::info!("the phone didn't send its media key; no backup made");
+        let reason = BackupCreateFailure::NoMediaKey;
+        reporter.report(BackupCreation::Failed { reason }).await;
+        return;
+    };
+    owner.media_root_key = key;
+    let end = match write::make(&db, &owner, &known, &folder, &snapshot, &reporter).await {
+        Ok(written) => {
+            tracing::info!(
+                chats = written.chats,
+                messages = written.messages,
+                skipped = written.skipped,
+                "made a Signal backup"
+            );
+            BackupCreation::Done {
+                snapshot: written.snapshot,
+                folder: written.folder.display().to_string(),
+                chats: written.chats,
+                messages: written.messages,
+                skipped: written.skipped,
+                files_left_out: written.files_left_out,
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "could not make a Signal backup");
+            BackupCreation::Failed {
+                reason: err.reason(),
+            }
+        }
+    };
+    reporter.report(end).await;
 }

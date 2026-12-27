@@ -141,9 +141,9 @@ impl ArchiveKeys {
         Self { hmac, aes }
     }
 
-    /// `aes || hmac`, the layout libsignal-service's attachment cipher takes: the tests
-    /// encrypt with it, so decrypting is checked against another implementation.
-    #[cfg(test)]
+    /// `aes || hmac`, the layout libsignal-service's attachment cipher takes: a backup
+    /// made by Lunfa is encrypted with it (`src/backup/write.rs`), and the tests encrypt
+    /// with it, so decrypting is checked against another implementation.
     pub(crate) fn cipher_key(&self) -> Zeroizing<[u8; 64]> {
         let mut key = Zeroizing::new([0_u8; 64]);
         let (aes, hmac) = key.split_at_mut(32);
