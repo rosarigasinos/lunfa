@@ -140,7 +140,7 @@ fn linking_to_production_is_still_refused() {
     let r = Run::new();
     let err = r.fails(&["link", "--servers", "production", "--timeout", "5"]);
     assert!(
-        err.contains("linking to production is not allowed yet"),
+        err.contains("linking a real Signal account is off"),
         "{err}"
     );
 }
@@ -165,7 +165,7 @@ fn linking_to_production_with_history_is_still_refused() {
         "5",
     ]);
     assert!(
-        err.contains("linking to production is not allowed yet"),
+        err.contains("linking a real Signal account is off"),
         "{err}"
     );
     assert!(!err.contains("history:"), "{err}");

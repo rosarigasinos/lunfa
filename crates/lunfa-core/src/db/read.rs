@@ -898,7 +898,7 @@ impl std::fmt::Debug for StoredAttachment {
     }
 }
 
-fn attachment(row: &SqliteRow) -> Result<AttachmentSummary, DbError> {
+pub(super) fn attachment(row: &SqliteRow) -> Result<AttachmentSummary, DbError> {
     let position: i64 = row.try_get("position")?;
     let state: String = row.try_get("state")?;
     let pixels = |column: &'static str| -> Result<Option<u32>, DbError> {

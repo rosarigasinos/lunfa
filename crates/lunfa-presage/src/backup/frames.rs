@@ -385,8 +385,82 @@ pub(super) struct StandardMessage {
     pub(super) quote: Option<Quote>,
     #[prost(message, optional, tag = "2")]
     pub(super) text: Option<Text>,
+    #[prost(message, repeated, tag = "3")]
+    pub(super) attachments: Vec<MessageAttachment>,
     #[prost(message, repeated, tag = "6")]
     pub(super) reactions: Vec<Reaction>,
+}
+
+/// `MessageAttachment`: one photo or file of a message.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct MessageAttachment {
+    #[prost(message, optional, tag = "1")]
+    pub(super) pointer: Option<FilePointer>,
+    /// `Flag`: 0 none, 1 voice message.
+    #[prost(int32, tag = "2")]
+    pub(super) flag: i32,
+    #[prost(bool, tag = "3")]
+    pub(super) was_downloaded: bool,
+}
+
+/// `MessageAttachment.Flag.VOICE_MESSAGE`.
+pub(super) const VOICE_MESSAGE: i32 = 1;
+
+/// `FilePointer`: what a photo or file is and where its bytes are.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct FilePointer {
+    #[prost(string, optional, tag = "4")]
+    pub(super) content_type: Option<String>,
+    #[prost(string, optional, tag = "7")]
+    pub(super) file_name: Option<String>,
+    #[prost(uint32, optional, tag = "8")]
+    pub(super) width: Option<u32>,
+    #[prost(uint32, optional, tag = "9")]
+    pub(super) height: Option<u32>,
+    #[prost(string, optional, tag = "11")]
+    pub(super) blur_hash: Option<String>,
+    #[prost(message, optional, tag = "13")]
+    pub(super) locator_info: Option<LocatorInfo>,
+}
+
+/// `FilePointer.LocatorInfo`. Holds the file's keys: not logged. All empty means Signal
+/// has no copy of it ("invalid").
+#[derive(Clone, PartialEq, prost::Message)]
+#[prost(skip_debug)]
+pub(super) struct LocatorInfo {
+    #[prost(bytes = "vec", tag = "1")]
+    pub(super) key: Vec<u8>,
+    #[prost(uint32, tag = "3")]
+    pub(super) size: u32,
+    #[prost(string, optional, tag = "4")]
+    pub(super) transit_cdn_key: Option<String>,
+    #[prost(uint32, optional, tag = "5")]
+    pub(super) transit_cdn_number: Option<u32>,
+    /// The key of the backup's own copy, in its `files/` folder.
+    #[prost(bytes = "vec", optional, tag = "9")]
+    pub(super) local_key: Option<Vec<u8>>,
+    #[prost(oneof = "locator_info::IntegrityCheck", tags = "10, 11")]
+    pub(super) integrity_check: Option<locator_info::IntegrityCheck>,
+}
+
+impl std::fmt::Debug for LocatorInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocatorInfo")
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(super) mod locator_info {
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub(in super::super) enum IntegrityCheck {
+        /// SHA-256 of the plaintext: set once the file was read whole.
+        #[prost(bytes = "vec", tag = "10")]
+        PlaintextHash(Vec<u8>),
+        /// The sender's digest of the encrypted transit file.
+        #[prost(bytes = "vec", tag = "11")]
+        EncryptedDigest(Vec<u8>),
+    }
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

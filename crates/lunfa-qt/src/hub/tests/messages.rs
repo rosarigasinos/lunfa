@@ -475,9 +475,21 @@ fn other_send_failures_keep_the_core_s_words() {
         events::send_failure_text(ErrorCode::Backend, "no network".into()),
         "no network"
     );
-    assert!(
-        events::send_failure_text(ErrorCode::NotAllowed, "add it with --allow-send".into())
-            .starts_with("Not sent: ")
+    assert_eq!(
+        events::send_failure_text(
+            ErrorCode::NotAllowed,
+            "x is not on the send allow-list; add it with --allow-send".into()
+        ),
+        "Not sent: this chat isn't on the send allow-list (LUNFA_SEND_ALLOW_LIST)."
+    );
+    assert_eq!(
+        events::send_failure_text(ErrorCode::NotAllowed, lunfa_core::UNLINKED.into()),
+        "Not sent: this computer was unlinked from your phone. Link it again to send."
+    );
+    assert_eq!(
+        events::send_failure_text(ErrorCode::NotAllowed, "they blocked you".into()),
+        "Not sent: they blocked you",
+        "a chat closed to sends keeps the core's reason"
     );
 }
 
