@@ -153,6 +153,10 @@ struct Args {
     /// switcher.
     #[arg(long)]
     demo_two_accounts: bool,
+    /// With the demo backend: the second account unlinked from its phone (#50), to see
+    /// the banner and the relink flow.
+    #[arg(long, hide = true)]
+    demo_unlinked: bool,
     /// With the demo backend: no account linked, and a link whose QR code stays up (the
     /// phone never scans it), to see the first-run screen and the link dialog (#213).
     #[arg(long, hide = true)]
@@ -361,6 +365,7 @@ fn run(args: &Args) -> Result<ExitCode> {
         BackendChoice::Demo if args.demo_fail_sends => {
             Core::spawn(|| FailingSends(FakeBackend::demo()))
         }
+        BackendChoice::Demo if args.demo_unlinked => Core::spawn(FakeBackend::demo_unlinked),
         BackendChoice::Demo if args.demo_two_accounts => {
             Core::spawn(FakeBackend::demo_two_accounts)
         }
@@ -377,6 +382,9 @@ fn run(args: &Args) -> Result<ExitCode> {
         }
         BackendChoice::Presage if args.demo_first_run => {
             anyhow::bail!("--demo-first-run needs the demo backend (--backend demo)")
+        }
+        BackendChoice::Presage if args.demo_unlinked => {
+            anyhow::bail!("--demo-unlinked needs the demo backend (--backend demo)")
         }
         BackendChoice::Presage if args.demo_two_accounts => {
             anyhow::bail!("--demo-two-accounts needs the demo backend (--backend demo)")

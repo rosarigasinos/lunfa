@@ -1852,8 +1852,7 @@ pub struct StartupFailure {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum ConnectionState {
-    /// Not connected, and not trying right now (the network dropped and a retry waits,
-    /// or Signal refused this device).
+    /// Not connected, and not trying right now: the network dropped and a retry waits.
     Offline,
     /// Opening a connection.
     Connecting,
@@ -1861,6 +1860,11 @@ pub enum ConnectionState {
     CatchingUp,
     /// Connected and caught up: new messages are live.
     Connected,
+    /// Signal refused this device: it was unlinked, from the phone or by Signal (#50).
+    /// Nothing arrives and every send answers `not_allowed` until the account is linked
+    /// again ([`Command::LinkDevice`] with its `account`); its history stays readable.
+    /// Lunfa doesn't retry, and pushes this again at each start until then.
+    Unlinked,
 }
 
 impl ConnectionState {

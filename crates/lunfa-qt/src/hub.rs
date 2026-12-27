@@ -805,7 +805,7 @@ impl UiHub {
         Member = startup_log,
         Notify = startup_log_changed
     );
-    // "", "offline", "connecting", "catching_up" or "failed": the line in the chat list's header.
+    // "", "offline", "connecting", "catching_up", "unlinked" or "failed": the line in the chat list's header.
     qproperty!(
         "connection",
         Member = connection,

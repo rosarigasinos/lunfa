@@ -401,7 +401,7 @@ impl FakeBackend {
         let stage = |state: &ConnectionState| match state {
             ConnectionState::Offline | ConnectionState::Connecting => CatchUp::Connecting,
             ConnectionState::CatchingUp => CatchUp::Draining,
-            ConnectionState::Connected => CatchUp::Drained,
+            ConnectionState::Connected | ConnectionState::Unlinked => CatchUp::Drained,
         };
         if connection.values().any(|s| stage(s) == CatchUp::Connecting) {
             CatchUp::Connecting
@@ -507,6 +507,34 @@ impl FakeBackend {
     #[must_use]
     pub fn demo_two_accounts() -> Self {
         Self::demo().with_second_demo_account(wall_clock_ms())
+    }
+
+    /// [`FakeBackend::demo_two_accounts`] with the second account unlinked (#50): its
+    /// chats read, its sends refused, `unlinked` pushed at start.
+    #[must_use]
+    pub fn demo_unlinked() -> Self {
+        Self::demo_two_accounts().with_second_account_unlinked()
+    }
+
+    /// [`FakeBackend::demo_static_two_accounts`] with the second account unlinked.
+    #[must_use]
+    pub fn demo_static_unlinked() -> Self {
+        Self::demo_static_two_accounts().with_second_account_unlinked()
+    }
+
+    fn with_second_account_unlinked(self) -> Self {
+        let account = AccountId::new_unchecked(DEMO_SECOND_ACCOUNT);
+        self.connection
+            .borrow_mut()
+            .insert(account.clone(), ConnectionState::Unlinked);
+        self.schedule(
+            Duration::ZERO,
+            Pending::Connection {
+                account,
+                state: ConnectionState::Unlinked,
+            },
+        );
+        self
     }
 
     /// [`FakeBackend::demo_static`] with the second account.

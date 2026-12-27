@@ -59,6 +59,8 @@ pub(crate) mod connection {
     pub(crate) const OFFLINE: &str = "offline";
     pub(crate) const CONNECTING: &str = "connecting";
     pub(crate) const CATCHING_UP: &str = "catching_up";
+    /// Signal refused this device: it was unlinked from the phone (#50).
+    pub(crate) const UNLINKED: &str = "unlinked";
     /// A step after the chats failed: startup waits for Retry.
     pub(crate) const FAILED: &str = "failed";
 }

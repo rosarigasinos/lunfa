@@ -992,6 +992,9 @@ pub(crate) fn imported_stays(request_id: RequestId, message: &MessageId) -> Opti
 
 /// Refuses an outgoing change to a chat the send allow-list (the testing guard) doesn't
 /// name. Only real servers are guarded: the fake sends nothing anywhere.
+/// Why a send from an unlinked account (#50) is refused.
+pub const UNLINKED: &str = "this device was unlinked from the phone: link it again to send";
+
 pub(crate) async fn check_allowed<B: Backend>(
     backend: &B,
     allow: &SendAllowList,
@@ -999,6 +1002,17 @@ pub(crate) async fn check_allowed<B: Backend>(
     account: &AccountId,
     chat: &ChatId,
 ) -> Option<Event> {
+    // An unlinked device can't send at all (#50), scheduled sends included.
+    if matches!(
+        backend.connection_state(account).await,
+        Ok(crate::api::ConnectionState::Unlinked)
+    ) {
+        return Some(Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::NotAllowed,
+            message: UNLINKED.to_owned(),
+        });
+    }
     // A message request or a blocked chat takes nothing from us (#208).
     if let Some(why) = backend.closed_to_sends(account, chat).await {
         return Some(Event::Error {
