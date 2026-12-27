@@ -80,6 +80,11 @@ pub(crate) const ACTIONS: &[Action] = &[
         keys: &["Ctrl+/", "F1"],
     },
     Action {
+        id: "new_chat",
+        label: "Start a chat with a contact",
+        keys: &["Ctrl+N"],
+    },
+    Action {
         id: "settings",
         label: "Open the settings",
         keys: &["Ctrl+,"],

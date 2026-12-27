@@ -64,6 +64,10 @@ pub const DEMO_SECOND_ACCOUNT: &str = "demo-2";
 pub const DEMO_SECOND_ACCOUNT_NAME: &str = "Club";
 /// The demo chat the command examples use (300 messages, for scrolling).
 pub const DEMO_EXAMPLE_CHAT: &str = "chat-ana";
+/// Demo contacts with no chat yet, to start one with ([`Command::OpenDirectChat`]).
+///
+/// [`Command::OpenDirectChat`]: crate::Command::OpenDirectChat
+pub const DEMO_NEW_CONTACTS: [&str; 2] = ["Valentina", "Tomás"];
 /// The demo's message request (#208): someone we never wrote to. Its bots stay quiet
 /// there, and nothing can be sent to it until it is accepted.
 pub const DEMO_REQUEST_CHAT: &str = "chat-request-diego";
@@ -252,6 +256,8 @@ pub struct FakeBackend {
     catch_up_started: Cell<bool>,
     /// Whether the next startup connection fails (the demo's failed connection).
     connect_fails: Cell<bool>,
+    /// The demo's production-link switch, in memory, so the UI can show it.
+    production_link: Cell<bool>,
     /// The bytes of files we sent, by attachment id, so they load like received ones.
     sent_files: RefCell<BTreeMap<AttachmentId, AttachmentBytes>>,
     /// How many file sends there were, to fail every [`DEMO_UPLOAD_FAILS_EVERY`]th.
@@ -270,6 +276,9 @@ pub struct FakeBackend {
     receipt_people: RefCell<BTreeMap<AccountId, std::collections::BTreeSet<ChatId>>>,
     /// Telegram imports (#81): each batch's messages, and the chats it made.
     imported: RefCell<Vec<FakeImport>>,
+    /// Safety numbers: the identity key of the person in each direct chat that has one
+    /// ([`FakeBackend::change_safety_number`]); everyone else keeps their first key.
+    identities: RefCell<BTreeMap<(AccountId, ChatId), crate::safety::IdentityRecord>>,
 }
 
 /// What one demo Telegram import added (#81).
@@ -509,6 +518,21 @@ impl FakeBackend {
         }
     }
 
+    /// The live demo where Ana, verified, has a new safety number from the start
+    /// ([`FakeBackend::change_safety_number`]): her chat and the group show the notice,
+    /// and sends there are held until accepted.
+    #[must_use]
+    pub fn demo_changed_safety_number() -> Self {
+        let fake = Self::demo();
+        let ana = ChatId::new_unchecked(DEMO_EXAMPLE_CHAT);
+        if let Err(err) =
+            fake.change_safety_number(&AccountId::new_unchecked(DEMO_ACCOUNT), &ana, true)
+        {
+            tracing::warn!(error = %err, "the demo could not change a safety number");
+        }
+        fake
+    }
+
     /// The live demo with a second account ([`DEMO_SECOND_ACCOUNT`]) that has chats of
     /// its own, for the account switcher. Opt-in: the plain demo keeps one account.
     #[must_use]
@@ -606,6 +630,152 @@ impl FakeBackend {
             Ok(())
         } else {
             Err(BackendError::not_found(format!("no account {account}")))
+        }
+    }
+
+    /// The person in direct chat `chat`'s key record: the one
+    /// [`FakeBackend::change_safety_number`] made, or their first key.
+    fn identity(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<crate::safety::IdentityRecord, BackendError> {
+        self.check_account(account)?;
+        let key = (account.clone(), chat.clone());
+        if let Some(record) = self.identities.borrow().get(&key) {
+            return Ok(record.clone());
+        }
+        let chats = self.chats.borrow();
+        let direct = chats
+            .iter()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        if direct.summary.kind != ChatKind::Direct {
+            return Err(BackendError::not_allowed(
+                "safety numbers are with people, not groups or Note to Self",
+            ));
+        }
+        let first = format!("{chat}-key-0");
+        Ok(crate::safety::IdentityRecord::observe(None, first.as_bytes(), 0, None).0)
+    }
+
+    /// Test hook: the person in direct chat `chat` has a new identity key from now on, as
+    /// after a reinstall; with `verified`, we had verified them before. Their chat, and
+    /// every group they write in, gets the notice, pushed as
+    /// [`Update::MessageAdded`]. Sends to them are then held as Signal's are
+    /// ([`crate::safety`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Backend::safety_number`].
+    pub fn change_safety_number(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        verified: bool,
+    ) -> Result<(), BackendError> {
+        use crate::safety::{IdentityRecord, Verified};
+        let mut old = self.identity(account, chat)?;
+        if verified {
+            old.verified = Verified::Verified;
+        }
+        let now = self.now_ms();
+        let key = format!("{chat}-key-{}", self.next_counter());
+        let (new, _) = IdentityRecord::observe(Some(&old), key.as_bytes(), now, None);
+        self.identities
+            .borrow_mut()
+            .insert((account.clone(), chat.clone()), new);
+        let mut chats = self.chats.borrow_mut();
+        let name = chats
+            .iter()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .map(|c| c.summary.title.clone())
+            .unwrap_or_default();
+        for c in chats.iter_mut().filter(|c| {
+            &c.account == account
+                && (&c.summary.id == chat
+                    || (c.summary.kind == ChatKind::Group && c.people.contains(&name.as_str())))
+        }) {
+            let message = Message {
+                id: MessageId::new_unchecked(&format!(
+                    "{}-safety-{}",
+                    c.summary.id,
+                    self.next_counter()
+                )),
+                chat: c.summary.id.clone(),
+                from_me: false,
+                sender_name: Some(name.clone()),
+                text: crate::safety::change_text(&name),
+                sent_at_ms: now,
+                status: None,
+                attachments: Vec::new(),
+                extras: MessageExtras {
+                    kind: MessageKind::SafetyNumberChange,
+                    ..MessageExtras::default()
+                },
+            };
+            c.messages.push(message.clone());
+            self.schedule(
+                Duration::ZERO,
+                Pending::Ready(Box::new(Update::MessageAdded {
+                    account: account.clone(),
+                    message,
+                })),
+            );
+        }
+        Ok(())
+    }
+
+    /// Who in `chat` has a held safety number
+    /// ([`crate::safety::IdentityRecord::sending`]): the person of a direct chat, or
+    /// group members.
+    fn held_in(&self, account: &AccountId, chat: &ChatId) -> Vec<crate::safety::HeldPerson> {
+        let now = self.now_ms();
+        let chats = self.chats.borrow();
+        let Some(target) = chats
+            .iter()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+        else {
+            return Vec::new();
+        };
+        let mut held = Vec::new();
+        for ((owner, person), record) in self.identities.borrow().iter() {
+            if owner != account || record.sending(now).is_ok() {
+                continue;
+            }
+            let Some(name) = chats
+                .iter()
+                .find(|c| &c.account == account && &c.summary.id == person)
+                .map(|c| c.summary.title.clone())
+            else {
+                continue;
+            };
+            if person == chat
+                || (target.summary.kind == ChatKind::Group
+                    && target.people.contains(&name.as_str()))
+            {
+                held.push(crate::safety::HeldPerson {
+                    name,
+                    chat: person.clone(),
+                });
+            }
+        }
+        held
+    }
+
+    /// Refuses a send to `chat` while someone in it is held ([`FakeBackend::held_in`]).
+    fn check_trust(&self, account: &AccountId, chat: &ChatId) -> Result<(), BackendError> {
+        let held: Vec<String> = self
+            .held_in(account, chat)
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        if held.is_empty() {
+            Ok(())
+        } else {
+            Err(BackendError::untrusted_identity(crate::safety::held_text(
+                &held,
+            )))
         }
     }
 
@@ -1041,6 +1211,7 @@ impl FakeBackend {
         files: Vec<OutgoingFile>,
     ) -> Result<Message, BackendError> {
         self.check_account(account)?;
+        self.check_trust(account, chat)?;
         let id = self.new_message_id();
         let uploading = !files.is_empty();
         let mut attachments = Vec::with_capacity(files.len());
@@ -1054,10 +1225,11 @@ impl FakeBackend {
                 height: picture_size(&file.data).map(|(_, h)| h),
                 blurhash: None,
                 // As Signal: never for pictures, videos or voice notes.
-                file_name: (!file.content_type.starts_with("image/")
+                file_name: (!file.voice_note
+                    && !file.content_type.starts_with("image/")
                     && !file.content_type.starts_with("video/"))
                 .then_some(file.file_name),
-                voice_note: false,
+                voice_note: file.voice_note,
                 state: AttachmentState::Ready,
                 content_type: file.content_type.clone(),
             };
@@ -1400,6 +1572,45 @@ impl Backend for FakeBackend {
     async fn connection_state(&self, account: &AccountId) -> Result<ConnectionState, BackendError> {
         self.check_account(account)?;
         Ok(self.connection_of(account))
+    }
+
+    async fn reconnect(&self, account: Option<&AccountId>) -> Result<(), BackendError> {
+        if let Some(account) = account {
+            self.check_account(account)?;
+        }
+        let offline: Vec<AccountId> = self
+            .connection
+            .borrow()
+            .iter()
+            .filter(|(id, state)| {
+                account.is_none_or(|a| a == *id)
+                    && matches!(
+                        state,
+                        ConnectionState::Offline | ConnectionState::Connecting
+                    )
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        // The demo's connection comes back at once.
+        for account in offline {
+            self.schedule(
+                Duration::ZERO,
+                Pending::Connection {
+                    account,
+                    state: ConnectionState::Connected,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn production_link(&self) -> Option<bool> {
+        Some(self.production_link.get())
+    }
+
+    async fn set_production_link(&self, on: bool) -> Result<(), BackendError> {
+        self.production_link.set(on);
+        Ok(())
     }
 
     async fn link_slot(&self) -> Option<AccountId> {
@@ -2029,6 +2240,60 @@ impl Backend for FakeBackend {
         Ok(())
     }
 
+    async fn safety_number(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<crate::SafetyNumber, BackendError> {
+        let record = self.identity(account, chat)?;
+        // Not a real fingerprint: 60 digits from the key, so a change shows.
+        let digits: String = (0..60)
+            .map(|i| {
+                let byte = record
+                    .key
+                    .get(i % record.key.len().max(1))
+                    .copied()
+                    .unwrap_or(0);
+                char::from(b'0' + (byte.wrapping_add(u8::try_from(i).unwrap_or(0)) % 10))
+            })
+            .collect();
+        Ok(crate::SafetyNumber {
+            scannable: crate::base64::encode(&record.key),
+            digits,
+            verified: record.verified,
+            changed: record.changed_at_ms.is_some(),
+        })
+    }
+
+    async fn held_people(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<Vec<crate::safety::HeldPerson>, BackendError> {
+        self.check_account(account)?;
+        if !self
+            .chats
+            .borrow()
+            .iter()
+            .any(|c| &c.account == account && &c.summary.id == chat)
+        {
+            return Err(BackendError::not_found(format!("no chat {chat}")));
+        }
+        Ok(self.held_in(account, chat))
+    }
+
+    async fn accept_safety_number(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<(), BackendError> {
+        let record = self.identity(account, chat)?.accept();
+        self.identities
+            .borrow_mut()
+            .insert((account.clone(), chat.clone()), record);
+        Ok(())
+    }
+
     async fn respond_to_chat(
         &self,
         account: &AccountId,
@@ -2293,6 +2558,89 @@ impl Backend for FakeBackend {
         text: &str,
     ) -> Result<Message, BackendError> {
         self.edit(account, chat, message, text, Vec::new())
+    }
+
+    async fn contacts(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<crate::chat::Contact>, BackendError> {
+        self.check_account(account)?;
+        let chats = self.chats.borrow();
+        let mine: Vec<&FakeChat> = chats.iter().filter(|c| &c.account == account).collect();
+        let mut names: Vec<&str> = mine.iter().flat_map(|c| c.people.iter().copied()).collect();
+        names.extend(DEMO_NEW_CONTACTS);
+        names.sort_unstable();
+        names.dedup();
+        // Requests and blocked people are answered in their own chat, as in presage.
+        let closed = |id: &ChatId| {
+            mine.iter()
+                .any(|c| &c.summary.id == id && (c.summary.request || c.summary.blocked))
+        };
+        Ok(names
+            .into_iter()
+            .map(|name| (name, person_chat(&mine, name)))
+            .filter(|(_, recipient)| !closed(recipient))
+            .map(|(name, recipient)| {
+                let has_chat = mine.iter().any(|c| c.summary.id == recipient);
+                crate::chat::Contact {
+                    recipient,
+                    name: name.to_owned(),
+                    has_chat,
+                }
+            })
+            .collect())
+    }
+
+    async fn open_direct_chat(
+        &self,
+        account: &AccountId,
+        recipient: &ChatId,
+    ) -> Result<ChatSummary, BackendError> {
+        self.check_account(account)?;
+        let name: Option<&'static str> = self
+            .chats
+            .borrow()
+            .iter()
+            .filter(|c| &c.account == account)
+            .flat_map(|c| c.people.iter().copied())
+            .chain(DEMO_NEW_CONTACTS)
+            .find(|n| {
+                let chats = self.chats.borrow();
+                let mine: Vec<&FakeChat> = chats.iter().filter(|c| &c.account == account).collect();
+                &person_chat(&mine, n) == recipient
+            });
+        let Some(name) = name else {
+            return Err(BackendError::not_found(format!("no contact {recipient}")));
+        };
+        let mut chats = self.chats.borrow_mut();
+        if let Some(c) = chats
+            .iter()
+            .find(|c| &c.account == account && &c.summary.id == recipient)
+        {
+            if c.summary.kind != ChatKind::Direct {
+                return Err(BackendError::not_allowed(
+                    "only one-to-one chats are opened by contact",
+                ));
+            }
+            return Ok(c.summary.clone());
+        }
+        let mut row = summary(recipient.as_str(), ChatKind::Direct, name);
+        row.last_activity_ms = self.now_ms();
+        chats.push(FakeChat {
+            account: account.clone(),
+            summary: row.clone(),
+            messages: Vec::new(),
+            people: vec![name],
+        });
+        drop(chats);
+        self.schedule(
+            Duration::ZERO,
+            Pending::Ready(Box::new(Update::ChatUpdated {
+                account: account.clone(),
+                chat: row.clone(),
+            })),
+        );
+        Ok(row)
     }
 
     async fn group_members(
@@ -2754,6 +3102,14 @@ const REPLY_LINES: &[&str] = &["Dale 👍", "jaja sí", "Ahí te contesto", "Bue
 
 /// The demo's one-to-one chat id for a person: `chat-` and their name in plain lower-case
 /// letters ("Martín" is `chat-martin`), whether or not that chat exists.
+/// A demo person's one-to-one chat: the one they have, else the id a new one gets.
+fn person_chat(chats: &[&FakeChat], name: &str) -> ChatId {
+    chats
+        .iter()
+        .find(|c| c.summary.kind == ChatKind::Direct && c.people == [name])
+        .map_or_else(|| demo_person_chat(name), |c| c.summary.id.clone())
+}
+
 fn demo_person_chat(name: &str) -> ChatId {
     let plain: String = name
         .chars()
@@ -3429,6 +3785,7 @@ mod tests {
             file_name: format!("notes-{n}.txt"),
             content_type: "text/plain".to_owned(),
             data: vec![b'a'; 1_000 * n],
+            voice_note: false,
         };
         let sent = rt
             .block_on(fake.send_files(&account(), &sofia, "", vec![file(1), file(2)], None))

@@ -71,6 +71,11 @@ Item {
         // the chat opens where it was left (#41).
         "scroll-check": (arg) => scrollCheck.start(),
         // `--screenshot-settings`: open the settings screen, waiting for search's keys.
+        // `--screenshot-real-account`: the settings at the real-account switch.
+        "real-account": (arg) => {
+            run.settingsScreen.open()
+            realAccountShot.start()
+        },
         "settings": (arg) => {
             run.settingsScreen.open()
             run.settingsScreen.listen("search")
@@ -94,6 +99,14 @@ Item {
                 Qt.exit(1)
             }
             backupCheck.start()
+        },
+        // `--screenshot-new-chat`: open the new-chat dialog and filter it to "val"; fail
+        // unless Valentina, who has no chat yet, is the one left.
+        "new-chat": (arg) => {
+            run.grabbed = run.appWindow.contentItem.parent.parent
+            run.appWindow.openNewChat()
+            run.appWindow.hub.filterNewChat("val")
+            newChatCheck.start()
         },
         // `--screenshot-backup-make`: make a Signal backup in the demo's folder, and fail
         // unless it finishes (#284; the demo takes about 5 s).
@@ -196,6 +209,20 @@ Item {
         }
     }
 
+    // `--screenshot-real-account`: fail unless the switch shows (the demo has one).
+    Timer {
+        id: realAccountShot
+        interval: 300
+        onTriggered: {
+            if (!run.settingsScreen.showRealAccount()) {
+                console.error("the real-account switch isn't shown")
+                Qt.exit(1)
+                return
+            }
+            Qt.callLater(run.takeScreenshot)
+        }
+    }
+
     Timer {
         id: backupMakeCheck
         property int tries: 0
@@ -269,6 +296,24 @@ Item {
         }
     }
 
+    Timer {
+        id: newChatCheck
+        property int tries: 0
+        interval: 100
+        repeat: true
+        onTriggered: {
+            const hub = run.appWindow.hub
+            const rows = JSON.parse(hub.newChatContacts)
+            if (hub.newChatState === "ready" && rows.length === 1 && rows[0].name === "Valentina" && !rows[0].hasChat) {
+                stop()
+                Qt.callLater(run.takeScreenshot)
+            } else if (++tries > 50) {
+                stop()
+                console.error("the new-chat dialog did not narrow to Valentina: " + hub.newChatState + " " + hub.newChatContacts)
+                Qt.exit(1)
+            }
+        }
+    }
     Timer {
         id: findCheck
         property int tries: 0

@@ -341,6 +341,36 @@ fn a_send_that_fails_stays_failed() {
 }
 
 #[test]
+fn a_send_held_by_a_changed_safety_number_fails_visibly_and_waits() {
+    let due = now_ms() + 300;
+    let (core, mut events) = start(move || {
+        let fake =
+            FakeBackend::demo_static().with_scheduled(vec![seed("s1", DEMO_EXAMPLE_CHAT, due)]);
+        fake.change_safety_number(&account(), &chat(), true)
+            .unwrap();
+        fake
+    });
+    let mut pushed = Vec::new();
+    let event = wait_for(&mut events, &mut pushed, |e| {
+        matches!(e, Event::ScheduledUpdated { .. })
+    });
+    let Event::ScheduledUpdated { scheduled, .. } = event else {
+        unreachable!()
+    };
+    assert!(
+        matches!(&scheduled.state, ScheduleState::Failed { error } if error.contains("safety number")),
+        "{scheduled:?}"
+    );
+    assert!(
+        !pushed
+            .iter()
+            .any(|e| matches!(e, Event::MessageAdded { message, .. } if message.from_me)),
+        "nothing went out"
+    );
+    core.shutdown().unwrap();
+}
+
+#[test]
 fn without_the_core_there_are_no_schedules() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

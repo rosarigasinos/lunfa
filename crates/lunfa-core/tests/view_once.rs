@@ -132,6 +132,8 @@ fn we_send_view_once_media_we_cannot_open() {
         text: text.to_owned(),
         quote: None,
         view_once: true,
+        voice: false,
+        duration_ms: None,
     };
     let photo = photo.display().to_string();
     let event = run(&rt, &backend, send(vec![photo.clone()], ""));

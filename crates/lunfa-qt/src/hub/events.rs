@@ -38,13 +38,24 @@ impl UiHub {
                 }
             }
             Event::Info {
-                backend, server, ..
+                backend,
+                server,
+                production_link,
+                ..
             } => {
                 update!(self.backend = backend, backend_changed);
                 let server = server.map(|s| s.as_str().to_owned()).unwrap_or_default();
-                update!(self.server = server, server_changed);
+                self.production_link_shown = production_link.is_some();
+                self.production_link = production_link.unwrap_or(false);
+                // server_changed also tells QML about the switch.
+                self.server = server;
+                self.server_changed();
             }
-            Event::LinkUrl { for_request, url } => self.link_url(for_request, &url),
+            Event::LinkUrl {
+                for_request,
+                url,
+                expires_in_secs,
+            } => self.link_url(for_request, &url, expires_in_secs),
             Event::Linked {
                 request_id,
                 account,
@@ -62,6 +73,10 @@ impl UiHub {
                 self.video_ready(request_id, url, streaming);
             }
             Event::VideoClosed { request_id } => {
+                self.pending.remove(&request_id);
+            }
+            // Voice recording is the UI's next PR; nothing asks for these yet.
+            Event::VoiceNotePath { request_id, .. } | Event::VoiceNoteDiscarded { request_id } => {
                 self.pending.remove(&request_id);
             }
             Event::AttachmentData {
@@ -143,11 +158,13 @@ impl UiHub {
             }
             // Only the account count shows yet; the account rail (#112) draws names.
             Event::AccountUpdated { account } => self.account_updated(account),
+            // `old_key_copies` is UI's to draw (#307).
             Event::AppLock {
                 request_id,
                 enabled,
                 locked,
-            } => self.app_lock_reported(request_id, enabled, locked),
+                old_key_copies,
+            } => self.app_lock_reported(request_id, enabled, locked, old_key_copies),
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}
             // The backup import screen (#45).
@@ -202,9 +219,13 @@ impl UiHub {
                 self.pending.remove(&request_id);
                 self.forget_receipts(&account);
             }
+            // The window has no safety-number view yet: nothing to draw.
             Event::ChatAccepted { request_id, .. }
             // The window has no forward dialog yet.
             | Event::Forwarded { request_id, .. }
+            | Event::SafetyNumber { request_id, .. }
+            | Event::SafetyNumberAccepted { request_id, .. }
+            | Event::HeldPeople { request_id, .. }
             | Event::ChatUnblocked { request_id, .. }
             | Event::ChatDeleted { request_id, .. } => {
                 self.pending.remove(&request_id);
@@ -276,6 +297,39 @@ impl UiHub {
             } => self.video_progressed(&url, have_bytes, size_bytes),
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
+            }
+            // The window doesn't ask to reconnect yet; the states follow as pushes.
+            Event::ReconnectStarted { request_id } => {
+                self.pending.remove(&request_id);
+            }
+            // The new-chat dialog (hub/new_chat.rs).
+            Event::Contacts {
+                request_id,
+                account,
+                contacts,
+            } => {
+                if matches!(self.pending.remove(&request_id), Some(Pending::Contacts)) {
+                    self.contacts_listed(request_id, &account, contacts);
+                }
+            }
+            Event::DirectChatOpened {
+                request_id,
+                account,
+                chat,
+            } => {
+                if matches!(self.pending.remove(&request_id), Some(Pending::OpenDirect)) {
+                    self.direct_chat_opened(&account, chat);
+                }
+            }
+            // Settings' real-account switch.
+            Event::ProductionLinkSet { request_id, on } => {
+                if matches!(
+                    self.pending.remove(&request_id),
+                    Some(Pending::ProductionLink)
+                ) {
+                    self.production_link = on;
+                    self.server_changed();
+                }
             }
             // The Telegram import screen (#87).
             Event::TelegramStaged {
@@ -796,8 +850,12 @@ impl UiHub {
                         self.lock_failed(false, code, &message);
                         return;
                     }
-                    Some(Pending::LockSetting) => {
-                        self.lock_failed(true, code, &message);
+                    Some(Pending::LockSetting(enabling)) => {
+                        if code == ErrorCode::OldKeyCopies && enabling {
+                            self.old_key_copies_found();
+                        } else {
+                            self.lock_failed(true, code, &message);
+                        }
                         return;
                     }
                     // The list says "no messages found"; a bad query isn't worth a bar.
@@ -805,6 +863,15 @@ impl UiHub {
                         tracing::debug!(?code, "search failed");
                         self.search_failed(request_id);
                         return;
+                    }
+                    Some(Pending::Contacts | Pending::OpenDirect) => {
+                        self.new_chat_failed(code, &message);
+                        return;
+                    }
+                    Some(Pending::ProductionLink) => {
+                        // The switch goes back to what it was.
+                        self.server_changed();
+                        format!("Couldn't change real-account linking: {message}")
                     }
                     Some(Pending::Find) => {
                         tracing::debug!(?code, "find failed");

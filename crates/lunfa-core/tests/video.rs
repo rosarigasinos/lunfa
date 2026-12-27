@@ -208,6 +208,7 @@ fn locking_the_app_forgets_every_video_and_opens_none() {
     let enable = Command::EnableAppLock {
         request_id: RequestId(2),
         passphrase: lunfa_core::passphrase::Passphrase::new("correct horse".to_owned()),
+        remove_old_key_copies: false,
     };
     ask(&core, &mut events, enable);
     let lock = Command::LockApp {
@@ -232,6 +233,7 @@ fn a_video_still_loading_when_the_app_locks_is_not_served() {
     let enable = Command::EnableAppLock {
         request_id: RequestId(1),
         passphrase: lunfa_core::passphrase::Passphrase::new("correct horse".to_owned()),
+        remove_old_key_copies: false,
     };
     ask(&core, &mut events, enable);
     // The demo takes a while to "download" the video the first time: lock meanwhile.
