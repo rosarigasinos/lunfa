@@ -305,3 +305,26 @@ fn not_now_sends_nothing() {
     rig.settle();
     rig.finish();
 }
+
+#[test]
+fn a_leftover_copy_found_at_startup_is_offered_for_removal() {
+    let mut rig = Rig::demo();
+    rig.hub.apply_events(vec![Event::AppLock {
+        request_id: None,
+        enabled: true,
+        locked: false,
+        old_key_copies: true,
+    }]);
+    assert!(
+        rig.hub.lock_old_copies,
+        "the settings ask, from the core's word"
+    );
+    rig.hub.apply_events(vec![Event::AppLock {
+        request_id: None,
+        enabled: true,
+        locked: false,
+        old_key_copies: false,
+    }]);
+    assert!(!rig.hub.lock_old_copies, "gone once the core says so");
+    rig.finish();
+}

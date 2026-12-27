@@ -129,8 +129,8 @@ impl UiHub {
                 request_id,
                 enabled,
                 locked,
-                ..
-            } => self.app_lock_reported(request_id, enabled, locked),
+                old_key_copies,
+            } => self.app_lock_reported(request_id, enabled, locked, old_key_copies),
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}
             // The backup import screen (#45).

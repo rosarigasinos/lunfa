@@ -225,6 +225,7 @@ impl UiHub {
         request_id: Option<RequestId>,
         enabled: bool,
         locked: bool,
+        old_key_copies: bool,
     ) {
         let pending = request_id.and_then(|id| self.pending.remove(&id));
         let was_covered = self.lock.covered();
@@ -232,9 +233,11 @@ impl UiHub {
             Some(Pending::LockSetting(_)) => self.lock.changed(enabled, locked),
             _ => self.lock.reported(enabled, locked),
         }
-        // With the lock off there's nothing left to complete.
-        if !enabled && self.lock_old_copies {
-            self.lock_old_copies = false;
+        // The core says whether an old keyring copy is left (it checks again at startup);
+        // with the lock off there's nothing left to complete.
+        let ask = enabled && old_key_copies;
+        if self.lock_old_copies != ask {
+            self.lock_old_copies = ask;
             self.lock_changed();
         }
         match (was_covered, self.lock.covered()) {
