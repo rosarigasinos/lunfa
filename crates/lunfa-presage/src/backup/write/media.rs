@@ -150,7 +150,7 @@ impl Copies {
         let name = media_name(&hash, local_key.as_slice());
         let dir = self.folder.join(name.get(..2).unwrap_or_default());
         let path = dir.join(&name);
-        if !already_there(&path, plaintext.len()).await {
+        if !already_there(&path, plaintext.len(), &local_key).await {
             tokio::fs::create_dir_all(&dir).await?;
             let key = Zeroizing::new(*local_key);
             let encrypted = tokio::task::spawn_blocking(move || {
@@ -208,13 +208,74 @@ fn media_name(hash: &[u8], local_key: &[u8]) -> String {
         .collect()
 }
 
-/// Whether an earlier backup wrote this copy whole: a regular file of the size its
-/// encryption gives (IV, PKCS#7-padded blocks, MAC). A cut-off one is written again.
-async fn already_there(path: &Path, plaintext_len: usize) -> bool {
+/// Whether an earlier backup wrote this copy whole and intact: a regular file of the
+/// size its encryption gives (IV, PKCS#7-padded blocks, MAC) whose MAC checks under
+/// `key`. One cut off or damaged is written again, so a restore never meets it.
+async fn already_there(path: &Path, plaintext_len: usize, key: &[u8; 64]) -> bool {
     let want = 16 + (plaintext_len / 16 + 1) * 16 + 32;
-    tokio::fs::symlink_metadata(path)
+    let right_size = tokio::fs::symlink_metadata(path)
         .await
-        .is_ok_and(|m| m.is_file() && usize::try_from(m.len()).is_ok_and(|len| len == want))
+        .is_ok_and(|m| m.is_file() && usize::try_from(m.len()).is_ok_and(|len| len == want));
+    if !right_size {
+        return false;
+    }
+    let Ok(bytes) = tokio::fs::read(path).await else {
+        return false;
+    };
+    let mac_key = Zeroizing::new(key.get(32..).unwrap_or_default().to_vec());
+    tokio::task::spawn_blocking(move || mac_checks(&bytes, &mac_key, want))
+        .await
+        .unwrap_or(false)
+}
+
+/// Whether `bytes` (IV, ciphertext, MAC) are `want` long and end in their HMAC-SHA256.
+fn mac_checks(bytes: &[u8], mac_key: &[u8], want: usize) -> bool {
+    use hmac::{KeyInit as _, Mac as _};
+    if bytes.len() != want {
+        return false;
+    }
+    let Some((body, mac)) = bytes.split_at_checked(want.saturating_sub(32)) else {
+        return false;
+    };
+    let Ok(mut check) = hmac::Hmac::<Sha256>::new_from_slice(mac_key) else {
+        return false;
+    };
+    check.update(body);
+    check.verify_slice(mac).is_ok()
+}
+
+/// Removes the hidden `.<name>.<random>.tmp` files a crash left in `files` (the
+/// `SignalBackups/files` folder) when they are older than `age`; younger ones may be
+/// another run's, still being written.
+pub(super) async fn sweep_stale_temps(files: &Path, age: std::time::Duration) {
+    let Ok(mut subs) = tokio::fs::read_dir(files).await else {
+        return;
+    };
+    while let Ok(Some(sub)) = subs.next_entry().await {
+        if !sub.file_type().await.is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Ok(mut entries) = tokio::fs::read_dir(sub.path()).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !(name.starts_with('.') && name.ends_with(".tmp")) {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .await
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|at| at.elapsed().ok())
+                .is_some_and(|elapsed| elapsed >= age);
+            if stale && tokio::fs::remove_file(entry.path()).await.is_ok() {
+                tracing::info!("removed a file copy an earlier backup didn't finish");
+            }
+        }
+    }
 }
 
 /// Writes `bytes` as `dir/name` so it is never seen half-written: into a hidden file,

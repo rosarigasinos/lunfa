@@ -545,12 +545,45 @@ async fn a_later_backup_reuses_the_copies_an_earlier_one_wrote() {
 
     // One cut short (a power cut while it was written) is written again.
     let path = files.join(before[0].0.get(..2).unwrap()).join(&before[0].0);
+    let good = std::fs::read(&path).unwrap();
     std::fs::write(&path, b"cut").unwrap();
     make_named(&db, target.path(), "signal-backup-2026-12-28-10-00-00")
         .await
         .0
         .unwrap();
     assert!(std::fs::metadata(&path).unwrap().len() > 5000);
+
+    // So is one damaged but of the right size: its MAC no longer checks.
+    let mut damaged = good.clone();
+    damaged[100] ^= 1;
+    std::fs::write(&path, &damaged).unwrap();
+    make_named(&db, target.path(), "signal-backup-2026-12-29-10-00-00")
+        .await
+        .0
+        .unwrap();
+    let rewritten = std::fs::read(&path).unwrap();
+    assert_eq!(rewritten.len(), good.len());
+    assert_ne!(rewritten, damaged, "the damaged copy is written again");
+
+    // A crash's half-written copy is swept once it is old; a young one stays.
+    let sub = path.parent().unwrap();
+    let old = sub.join(".abc.0000000000000001.tmp");
+    let young = sub.join(".abc.0000000000000002.tmp");
+    for temp in [&old, &young] {
+        std::fs::write(temp, b"half").unwrap();
+    }
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - STALE_PARTIAL * 2)
+        .unwrap();
+    make_named(&db, target.path(), "signal-backup-2026-12-30-10-00-00")
+        .await
+        .0
+        .unwrap();
+    assert!(!old.exists());
+    assert!(young.exists(), "another run's may still be writing");
     db.close().await;
 }
 

@@ -194,6 +194,7 @@ pub(crate) async fn make(
         )));
     }
     sweep_stale_partials(&folder).await;
+    media::sweep_stale_temps(&folder.join("files"), STALE_PARTIAL).await;
     // A random part, so two runs never share one, whatever the time.
     let partial = folder.join(format!(
         ".{snapshot}.{:016x}{PARTIAL_SUFFIX}",

@@ -62,8 +62,9 @@ time. It is encrypted as an attachment is, with a 64-byte `localKey`, and named
 `hex(sha256(plaintextHash || localKey))` in a folder of its first two characters, as
 Signal-Desktop does. The `localKey` is HKDF-SHA256 of the media root key and the file's
 hash, so the same file has the same name in every backup of the account: a later backup
-reuses the copy (when its size is right) and writes only new files. Each copy is written
-to a hidden file, synced and renamed. A backup that fails keeps the copies it wrote; the
+reuses the copy (when its size is right and its MAC checks) and writes only new files.
+Each copy is written to a hidden file, synced and renamed; hidden files a crash left are
+swept after 6 hours. A backup that fails keeps the copies it wrote; the
 next one reuses them. Nothing removes copies no backup uses any more: that comes with
 rotation (slice 3).
 
