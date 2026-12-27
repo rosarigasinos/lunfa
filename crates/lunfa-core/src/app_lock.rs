@@ -62,6 +62,9 @@ pub(crate) enum LockError {
     /// The change was made for some accounts only.
     #[error("the app lock changed for some accounts only: {0}")]
     Partly(String),
+    /// The data folder's keyring scope could not be read or made.
+    #[error(transparent)]
+    Storage(#[from] crate::storage::StorageError),
 }
 
 fn left_text(left: &[(AccountId, KeyError)]) -> String {
@@ -80,6 +83,14 @@ pub(crate) struct Accounts<'a, S> {
 }
 
 impl<S: SecretStore> Accounts<'_, S> {
+    /// The keyring entry of `account` in this data folder. Every keyring write and
+    /// removal here goes through it, so the lock never touches another folder's keys,
+    /// nor an old-style entry ([`SecretName::legacy_app_db`]) another folder may use.
+    fn key_name(&self, account: &AccountId) -> Result<SecretName, LockError> {
+        let scope = crate::secrets::KeyringScope::open(self.server_dir)?;
+        Ok(SecretName::app_db(self.server, &scope, account))
+    }
+
     fn file(&self, account: &AccountId, name: &str) -> PathBuf {
         account_dir(self.server_dir, account).join(name)
     }
@@ -117,8 +128,7 @@ impl<S: SecretStore> Accounts<'_, S> {
         let mut written = Vec::new();
         let made = async {
             for id in &keyring {
-                let key =
-                    app_db_key(self.store, &SecretName::app_db(self.server, id), true).await?;
+                let key = app_db_key(self.store, &self.key_name(id)?, true).await?;
                 let next = self.file(id, NEXT);
                 written.push(next.clone());
                 self.wrap_aside(&next, &key, passphrase).await?;
@@ -134,9 +144,13 @@ impl<S: SecretStore> Accounts<'_, S> {
         // ones a half-done earlier try left too.
         let mut left = Vec::new();
         for id in &self.ids {
-            if let Err(err) =
-                remove_app_db_key(self.store, &SecretName::app_db(self.server, id)).await
-            {
+            let removed = match self.key_name(id) {
+                Ok(name) => remove_app_db_key(self.store, &name).await,
+                Err(err) => Err(KeyError::Store(crate::secrets::StoreError::Failed(
+                    err.to_string(),
+                ))),
+            };
+            if let Err(err) = removed {
                 left.push((id.clone(), err));
             }
         }
@@ -219,7 +233,7 @@ impl<S: SecretStore> Accounts<'_, S> {
         let keys = self.open_all(passphrase).await?;
         let mut stored = Vec::new();
         for (id, key) in &keys {
-            let name = SecretName::app_db(self.server, id);
+            let name = self.key_name(id)?;
             if let Err(err) = put_app_db_key(self.store, &name, key).await {
                 // Nothing changed: the key files still hold every key.
                 for name in &stored {

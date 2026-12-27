@@ -51,12 +51,14 @@ fn accounts<'a>(store: &'a MemorySecretStore, dir: &'a Path) -> Accounts<'a, Mem
     }
 }
 
-async fn in_keyring(store: &MemorySecretStore, id: &AccountId) -> bool {
-    store
-        .get(&SecretName::app_db(Server::Staging, id))
-        .await
-        .unwrap()
-        .is_some()
+/// `id`'s keyring entry in the data folder at `root`.
+fn key_name(root: &Path, id: &AccountId) -> SecretName {
+    let scope = crate::secrets::KeyringScope::open(root).unwrap();
+    SecretName::app_db(Server::Staging, &scope, id)
+}
+
+async fn in_keyring(store: &MemorySecretStore, root: &Path, id: &AccountId) -> bool {
+    store.get(&key_name(root, id)).await.unwrap().is_some()
 }
 
 #[tokio::test]
@@ -70,7 +72,7 @@ async fn turning_it_on_moves_every_key_out_of_the_keyring_and_off_puts_them_back
     lock.enable(&pass("correct horse")).await.unwrap();
     assert!(lock.enabled());
     for id in ids() {
-        assert!(!in_keyring(&store, &id).await, "{id}");
+        assert!(!in_keyring(&store, root.path(), &id).await, "{id}");
         assert!(!lock.file(&id, NEXT).exists());
         // The next start needs the passphrase, and it opens the same database.
         assert!(matches!(
@@ -97,7 +99,7 @@ async fn turning_it_on_moves_every_key_out_of_the_keyring_and_off_puts_them_back
     lock.disable(&pass("correct horse")).await.unwrap();
     assert!(!lock.enabled());
     for id in ids() {
-        assert!(in_keyring(&store, &id).await, "{id}");
+        assert!(in_keyring(&store, root.path(), &id).await, "{id}");
         assert!(!lock.file(&id, WRAPPED_KEY_FILE).exists());
         let (db, _) = open(&store, root.path(), &id, None).await.unwrap();
         db.close().await;
@@ -116,7 +118,7 @@ async fn a_short_passphrase_changes_nothing() {
     ));
     assert!(!lock.enabled());
     for id in ids() {
-        assert!(in_keyring(&store, &id).await);
+        assert!(in_keyring(&store, root.path(), &id).await);
         assert!(!lock.file(&id, NEXT).exists());
     }
 }
@@ -215,9 +217,9 @@ async fn a_keyring_that_keeps_one_key_is_reported_and_every_account_still_opens(
     // The lock is on all the same: every account has its key file and opens with it;
     // only acc-2's keyring copy is left.
     assert!(lock.enabled());
-    assert!(!in_keyring(&store.0, &three[0]).await);
-    assert!(in_keyring(&store.0, &three[1]).await);
-    assert!(!in_keyring(&store.0, &three[2]).await);
+    assert!(!in_keyring(&store.0, root.path(), &three[0]).await);
+    assert!(in_keyring(&store.0, root.path(), &three[1]).await);
+    assert!(!in_keyring(&store.0, root.path(), &three[2]).await);
     for id in &three {
         let (db, _) = open(&store.0, root.path(), id, Some(&pass("correct horse")))
             .await
@@ -259,12 +261,12 @@ async fn turning_it_on_again_removes_a_left_keyring_copy() {
     let store = MemorySecretStore::new();
     two_accounts(&store, root.path()).await;
     let lock = accounts(&store, root.path());
-    let name = SecretName::app_db(Server::Staging, &ids()[1]);
+    let name = key_name(root.path(), &ids()[1]);
     let copy = store.get(&name).await.unwrap().unwrap();
     lock.enable(&pass("correct horse")).await.unwrap();
     store.set(&name, &copy).await.unwrap();
     lock.enable(&pass("correct horse")).await.unwrap();
-    assert!(!in_keyring(&store, &ids()[1]).await);
+    assert!(!in_keyring(&store, root.path(), &ids()[1]).await);
 }
 
 #[tokio::test]
@@ -302,4 +304,53 @@ async fn a_key_file_left_by_an_earlier_try_never_replaces_a_key_file() {
             .unwrap();
         db.close().await;
     }
+}
+
+/// Two data folders with the same accounts, one keyring (a test folder beside the real
+/// one, #298): turning the lock on or off in one never removes or replaces the other's
+/// keys, nor an old-style entry another folder may use.
+#[tokio::test]
+async fn the_lock_in_one_data_folder_never_touches_another_folders_keys() {
+    let real = tempfile::tempdir().unwrap();
+    let test = tempfile::tempdir().unwrap();
+    let store = MemorySecretStore::new();
+    two_accounts(&store, real.path()).await;
+    two_accounts(&store, test.path()).await;
+    let legacy = SecretName::legacy_app_db(Server::Staging, &ids()[0]);
+    store.set(&legacy, &[9; 32]).await.unwrap();
+    let mut before = Vec::new();
+    for id in ids() {
+        before.push(
+            store
+                .get(&key_name(real.path(), &id))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+
+    let lock = accounts(&store, test.path());
+    lock.enable(&pass("correct horse")).await.unwrap();
+    for id in ids() {
+        assert!(!in_keyring(&store, test.path(), &id).await, "{id}");
+    }
+    lock.disable(&pass("correct horse")).await.unwrap();
+    for id in ids() {
+        assert!(in_keyring(&store, test.path(), &id).await, "{id}");
+    }
+
+    for (id, key) in ids().iter().zip(&before) {
+        let now = store
+            .get(&key_name(real.path(), id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(now.as_slice(), key.as_slice(), "{id}");
+        let (db, _) = open(&store, real.path(), id, None).await.unwrap();
+        db.close().await;
+    }
+    assert_eq!(
+        store.get(&legacy).await.unwrap().unwrap().as_slice(),
+        [9; 32]
+    );
 }

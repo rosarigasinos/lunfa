@@ -8,7 +8,9 @@ use std::path::Path;
 
 use crate::db::APP_DB_FILE;
 use crate::ids::AccountId;
-use crate::secrets::{SecretName, SecretStore, has_app_db_key, keyring_locked, unlock};
+use crate::secrets::{
+    KeyringScope, SecretName, SecretStore, has_app_db_key, keyring_locked, unlock,
+};
 use crate::server::Server;
 use crate::storage::account_dir;
 
@@ -126,18 +128,43 @@ async fn account_check(
         Ok(exists) => exists,
         Err(err) => return Check::fail(name, format!("could not look at {}: {err}", db.display())),
     };
-    let secret = SecretName::app_db(server, account);
-    match (exists, has_app_db_key(store, &secret).await) {
+    let scope = match KeyringScope::read(server_dir) {
+        Ok(scope) => scope,
+        Err(err) => return Check::fail(name, err.to_string()),
+    };
+    let scoped = match &scope {
+        Some(scope) => has_app_db_key(store, &SecretName::app_db(server, scope, account)).await,
+        None => Ok(false),
+    };
+    let secret = scope.as_ref().map_or_else(
+        || SecretName::legacy_app_db(server, account),
+        |scope| SecretName::app_db(server, scope, account),
+    );
+    match (exists, scoped) {
         (_, Err(err)) => Check::fail(name, err.to_string()),
         (true, Ok(true)) => Check::ok(name, "app database and its key are both there"),
-        (true, Ok(false)) => Check::fail(
-            name,
-            format!(
-                "the app database exists but the keyring has no key {secret}; Lunfa will not \
-                 make a new one over it. Was the keyring reset, or is another keyring \
-                 database open?"
-            ),
-        ),
+        (true, Ok(false)) => {
+            // Before keyring scopes the key had a name shared by every data folder.
+            let legacy = SecretName::legacy_app_db(server, account);
+            match has_app_db_key(store, &legacy).await {
+                Ok(true) => Check::ok(
+                    name,
+                    format!(
+                        "app database there, its key under the old shared name {legacy}; \
+                         the next start copies it to this data folder's own entry"
+                    ),
+                ),
+                Ok(false) => Check::fail(
+                    name,
+                    format!(
+                        "the app database exists but the keyring has no key {secret}; Lunfa \
+                         will not make a new one over it. Was the keyring reset, or is another \
+                         keyring database open?"
+                    ),
+                ),
+                Err(err) => Check::fail(name, err.to_string()),
+            }
+        }
         (false, Ok(true)) => Check::ok(name, "key there; the database is made at next start"),
         (false, Ok(false)) => Check::ok(name, "no app database yet; made at next start"),
     }
@@ -174,6 +201,12 @@ mod tests {
     use super::*;
     use crate::secrets::MemorySecretStore;
 
+    /// `account`'s keyring entry in the data folder at `server_dir`.
+    fn scoped(server_dir: &Path, account: &AccountId) -> SecretName {
+        let scope = KeyringScope::open(server_dir).unwrap();
+        SecretName::app_db(Server::Staging, &scope, account)
+    }
+
     #[tokio::test]
     async fn accounts_with_and_without_keys_are_told_apart() {
         let dir = tempfile::tempdir().unwrap();
@@ -189,7 +222,7 @@ mod tests {
         std::fs::create_dir_all(account_dir(dir.path(), &fresh)).unwrap();
         std::fs::write(dir.path().join("lunfa-server"), b"staging\n").unwrap();
         store
-            .set(&SecretName::app_db(Server::Staging, &fine), &[7; 32])
+            .set(&scoped(dir.path(), &fine), &[7; 32])
             .await
             .unwrap();
 
@@ -201,7 +234,7 @@ mod tests {
         assert!(lines.iter().any(|l| l.starts_with("ok    account acc-1")));
         assert!(lines.iter().any(|l| l.starts_with("ok    account acc-3")));
         // Nothing was made.
-        let made = SecretName::app_db(Server::Staging, &fresh);
+        let made = scoped(dir.path(), &fresh);
         assert!(store.get(&made).await.unwrap().is_none());
     }
 
@@ -340,7 +373,7 @@ mod tests {
         let account = AccountId::try_from("acc-1").unwrap();
         with_account(dir.path(), &account, true);
         let store = MemorySecretStore::new();
-        let name = SecretName::app_db(Server::Staging, &account);
+        let name = scoped(dir.path(), &account);
         store.set(&name, b"too short").await.unwrap();
         let checks = keyring_checks(&store, Server::Staging, dir.path()).await;
         let failed: Vec<String> = lines(&checks)
@@ -366,7 +399,7 @@ mod tests {
         with_account(dir.path(), &account, false);
         let store = MemorySecretStore::new();
         store
-            .set(&SecretName::app_db(Server::Staging, &account), &[7; 32])
+            .set(&scoped(dir.path(), &account), &[7; 32])
             .await
             .unwrap();
         let checks = keyring_checks(&store, Server::Staging, dir.path()).await;

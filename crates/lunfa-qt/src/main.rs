@@ -332,12 +332,14 @@ fn init_logging() {
         .init();
 }
 
-/// The send allow-list from `LUNFA_SEND_ALLOW_LIST` ([`lunfa_core::guard`]). Empty when
-/// the variable is unset, and also when it is invalid, with a warning: the window must
-/// start either way, and an empty list sends nothing.
+/// The send allow-list from `LUNFA_SEND_ALLOW_LIST` ([`lunfa_core::guard`]). With the
+/// variable unset, a release build sends to anyone (Nico, 27/12/2026) and a debug build
+/// to nobody, so test runs can't message real people. An invalid value allows nothing,
+/// with a warning: the window must start either way.
 fn send_allow_list() -> SendAllowList {
     match std::env::var(SEND_ALLOW_LIST_ENV) {
         Ok(text) => allow_list_from(Some(&text)),
+        Err(std::env::VarError::NotPresent) if !cfg!(debug_assertions) => SendAllowList::anyone(),
         Err(std::env::VarError::NotPresent) => allow_list_from(None),
         Err(std::env::VarError::NotUnicode(_)) => {
             tracing::warn!("{SEND_ALLOW_LIST_ENV} is not valid UTF-8; nothing can be sent");

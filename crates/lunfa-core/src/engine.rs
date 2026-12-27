@@ -3383,7 +3383,9 @@ impl<S: SecretStore> Startup<S> {
                         ErrorCode::InvalidCommand
                     }
                     LockError::Keyring(_) | LockError::LeftInKeyring(..) => ErrorCode::Keyring,
-                    LockError::Passphrase(_) | LockError::Partly(_) => ErrorCode::Backend,
+                    LockError::Passphrase(_) | LockError::Partly(_) | LockError::Storage(_) => {
+                        ErrorCode::Backend
+                    }
                 };
                 error(code, err.to_string())
             }
