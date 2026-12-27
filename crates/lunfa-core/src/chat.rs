@@ -529,6 +529,29 @@ pub struct Contact {
     pub has_chat: bool,
 }
 
+/// A chat a forward went to ([`crate::Event::Forwarded`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardSent {
+    /// The chat.
+    pub chat: ChatId,
+    /// The new message there.
+    pub message: MessageId,
+    /// The comment sent after it, if one was asked and it went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<MessageId>,
+}
+
+/// A chat a forward didn't go to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardFailed {
+    /// The chat.
+    pub chat: ChatId,
+    /// Why, for code to match on.
+    pub code: crate::api::ErrorCode,
+    /// Why, for people.
+    pub message: String,
+}
+
 /// A member of a group, as `list_group_members` gives them (#255): to pick whom to
 /// mention.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
