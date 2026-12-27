@@ -116,7 +116,7 @@ Dialog {
                     wrapMode: Text.Wrap
                     color: Theme.text
                     textFormat: Text.PlainText
-                    text: qsTr("• Photos and files older than what Lunfa got when it was linked (about 45 days), unless they were imported\n• Stickers, call lines and group changes\n• Disappearing messages and view-once media\n• Chats imported from Telegram\n• Some settings, chat colours, wallpapers and sticker packs")
+                    text: qsTr("• Photos and files older than what Lunfa got when it was linked (about 45 days), unless they were imported\n• Stickers, call lines and group changes\n• Disappearing messages that go within a day, and view-once media\n• Chats imported from Telegram\n• Some settings, chat colours, wallpapers and sticker packs")
                 }
             }
         }
@@ -131,6 +131,7 @@ Dialog {
             }
             Label {
                 Layout.fillWidth: true
+                textFormat: Text.PlainText
                 text: dialog.folder.length > 0 ? dialog.folder
                     : qsTr("It goes in a SignalBackups folder there")
                 color: Theme.secondary
@@ -151,6 +152,7 @@ Dialog {
             visible: dialog.state_ !== "" && dialog.state_ !== "failed"
             wrapMode: Text.Wrap
             color: Theme.text
+            textFormat: Text.PlainText
             text: dialog.state_ === "starting" && dialog.progress.length === 0
                 ? qsTr("Starting…") : dialog.progress
         }
@@ -175,6 +177,7 @@ Dialog {
             spacing: 8
             Label {
                 Layout.fillWidth: true
+                textFormat: Text.PlainText
                 text: dialog.folder
                 color: Theme.secondary
                 elide: Text.ElideMiddle
@@ -194,6 +197,7 @@ Dialog {
             visible: dialog.problem.length > 0
             wrapMode: Text.Wrap
             color: Theme.danger
+            textFormat: Text.PlainText
             text: dialog.problem
         }
     }
