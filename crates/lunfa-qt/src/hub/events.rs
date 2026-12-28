@@ -1085,8 +1085,11 @@ impl UiHub {
                     // The tile or the viewer says so, where it happened: no error bar.
                     Some(Pending::Attachment { key, variant }) => {
                         tracing::debug!(?code, ?variant, "an attachment could not be loaded");
-                        let problem = self.attachment_problem_for(&key, code);
-                        self.attachment_failed(key, variant, problem);
+                        self.attachment_failed(
+                            key,
+                            variant,
+                            attachments::attachment_problem_text(code),
+                        );
                         return;
                     }
                     _ => message,
