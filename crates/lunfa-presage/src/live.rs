@@ -53,6 +53,19 @@ pub(crate) struct Handle {
     pub(crate) updates: mpsc::Sender<lunfa_core::Update>,
     /// Rung to reconnect now ([`crate::wake`]).
     pub(crate) bell: crate::wake::Bell,
+    /// Taken around every send ([`Handle::encrypt_turn`]).
+    pub(crate) sending: std::rc::Rc<tokio::sync::Mutex<()>>,
+}
+
+impl Handle {
+    /// This account's turn to send, held across one send. Encrypting reads a session,
+    /// moves its ratchet on and writes it back, awaiting the store in between: two sends
+    /// at once both read the same state, use the same counter, and the recipient can't
+    /// read the second ("old counter", the lost messages of the live run of 28/12). Uploads
+    /// run before it, beside each other; only encrypting and handing to the server wait.
+    pub(crate) async fn encrypt_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.sending.lock().await
+    }
 }
 
 impl std::fmt::Debug for Handle {
@@ -150,6 +163,7 @@ impl PresageBackend {
             sfu: crate::calls::sfu_url(self.server),
             updates: self.updates_tx.clone(),
             bell: crate::wake::Bell::default(),
+            sending: std::rc::Rc::default(),
         };
         let task = tokio::task::spawn_local(receive::run(
             handle.clone(),

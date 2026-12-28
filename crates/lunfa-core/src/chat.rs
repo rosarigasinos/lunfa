@@ -548,6 +548,18 @@ pub struct ForwardSent {
     /// The comment sent after it, if one was asked and it went.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<MessageId>,
+    /// Why the comment asked didn't go, if it didn't: the forward itself stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_failed: Option<CommentFailed>,
+}
+
+/// Why a forward's comment didn't go to a chat the forward went to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentFailed {
+    /// Why, for code to match on.
+    pub code: crate::api::ErrorCode,
+    /// Why, for people.
+    pub message: String,
 }
 
 /// A chat a forward didn't go to.
