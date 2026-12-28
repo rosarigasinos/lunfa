@@ -1076,3 +1076,52 @@ fn a_changed_safety_number_holds_sends_and_both_sides_see_the_same_number() {
         presage::store::Store::close(&store).await.unwrap();
     });
 }
+
+/// A message that couldn't be decrypted leaves a notice in its sender's chat (the live
+/// run of 28/12 lost one without a word): kept as its own kind, never unread.
+#[test]
+fn a_message_that_could_not_be_read_leaves_a_notice_in_its_chat() {
+    use lunfa_core::db::{APP_DB_FILE, DbKey, NewChat};
+    use lunfa_core::{ChatKind, MessageKind};
+    use presage::libsignal_service::protocol::Aci;
+
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        let account = slot(1).unwrap();
+        let store = fake_link(&b, &account).await;
+        let dir = lunfa_core::storage::account_dir(&b.server_dir, &account);
+        let db = AppDb::open(&dir.join(APP_DB_FILE), &DbKey::from_bytes([5; 32]))
+            .await
+            .unwrap();
+        let me = Aci::from_uuid_bytes([1; 16]);
+        let ana = ServiceId::from(Aci::from_uuid_bytes([7; 16]));
+        let chat = crate::convert::Chat::Direct(ana).id().unwrap();
+        db.save_chat(&NewChat {
+            id: chat.clone(),
+            kind: ChatKind::Direct,
+            title: "Ana".to_owned(),
+        })
+        .await
+        .unwrap();
+        let id = crate::convert::message_id(1_000, &ana).unwrap();
+        let notice = crate::delivery_issue::notice(id, chat.clone(), "Ana", 1_000);
+        assert!(
+            crate::mirror::message(&db, &store, me, &notice)
+                .await
+                .unwrap()
+        );
+
+        let page = db.messages(&chat, None, 10).await.unwrap();
+        let [shown] = page.messages.as_slice() else {
+            panic!("{:?}", page.messages);
+        };
+        assert_eq!(shown.extras.kind, MessageKind::DeliveryIssue);
+        assert_eq!(
+            shown.text,
+            "A message from Ana couldn't be read. Ask them to send it again."
+        );
+        let row = db.chat(&chat).await.unwrap().unwrap();
+        assert_eq!(row.unread_count, 0, "a notice is never unread");
+        db.close().await;
+    });
+}

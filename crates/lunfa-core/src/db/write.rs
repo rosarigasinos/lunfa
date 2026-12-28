@@ -1817,6 +1817,13 @@ async fn write_extras(
             .await?;
         return Ok(());
     }
+    if extras.kind == MessageKind::DeliveryIssue {
+        sqlx::query("UPDATE messages SET delivery_issue = 1 WHERE seq = ?")
+            .bind(seq)
+            .execute(&mut **tx)
+            .await?;
+        return Ok(());
+    }
     if extras.kind == MessageKind::TimerChange {
         // The new timer, not one of its own.
         sqlx::query("UPDATE messages SET timer_notice_s = ? WHERE seq = ?")
@@ -1894,7 +1901,7 @@ async fn fill_extras(
     if deleted
         || matches!(
             extras.kind,
-            MessageKind::TimerChange | MessageKind::SafetyNumberChange
+            MessageKind::TimerChange | MessageKind::SafetyNumberChange | MessageKind::DeliveryIssue
         )
     {
         return Ok(());
@@ -2005,10 +2012,12 @@ pub(super) fn message_kind_str(kind: MessageKind) -> &'static str {
         MessageKind::Text => "text",
         MessageKind::Sticker => "sticker",
         // A timer notice is a group change row with `timer_notice_s` (schema 10).
-        // So is a safety number notice, with `safety_notice`.
-        MessageKind::GroupUpdate | MessageKind::TimerChange | MessageKind::SafetyNumberChange => {
-            "group_update"
-        }
+        // So is a safety number notice, with `safety_notice`, and a delivery issue,
+        // with `delivery_issue`.
+        MessageKind::GroupUpdate
+        | MessageKind::TimerChange
+        | MessageKind::SafetyNumberChange
+        | MessageKind::DeliveryIssue => "group_update",
         MessageKind::Call => "call",
         MessageKind::StoryReply => "story_reply",
     }
