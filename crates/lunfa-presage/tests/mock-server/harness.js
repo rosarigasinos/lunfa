@@ -20,7 +20,8 @@ const { decodeKyberPreKey, decodeSignedPreKey } = require('@signalapp/mock-serve
 const { parseAuthHeader } = require('@signalapp/mock-server/src/util');
 const { authenticatedGrpcRoute } = require('@signalapp/mock-server/src/server/grpc/utils/route');
 const { org } = require('@signalapp/mock-server/protos/compiled');
-const { Aci, Pni } = require('@signalapp/libsignal-client');
+const { Aci, Pni, PrivateKey } = require('@signalapp/libsignal-client');
+const { generateRegistrationId } = require('@signalapp/mock-server/src/util');
 const { router } = require('microrouter');
 const { run } = require('micro');
 
@@ -329,6 +330,33 @@ const commands = {
         .sendReceipt(source, { type: ReceiptType.Delivery, messageTimestamps: [timestamp], ...at })
         .catch((error) => log(`${name}'s receipt failed:`, error.message));
     };
+    return {};
+  },
+
+  // `phone` is installed again, as after a new phone: a new identity key (so a new
+  // safety number), a new registration id and keys on the server, and no sessions.
+  // Sends to it get "stale devices" and fetch its new keys, as from Signal's server.
+  async reinstall({ phone: name }) {
+    const primary = phone(name);
+    const key = PrivateKey.generate();
+    const registrationId = generateRegistrationId();
+    primary.privateKey = key;
+    primary.publicKey = key.getPublicKey();
+    primary.device.registrationId = registrationId;
+    const identity = primary.identity.get(ServiceIdKind.ACI);
+    await identity.updateIdentityKey(key);
+    await identity.updateLocalRegistrationId(registrationId);
+    identity.knownIdentities.clear();
+    await identity.saveIdentity(primary.device.getAddressByKind(ServiceIdKind.ACI), primary.publicKey);
+    primary.sessions.sessions.clear();
+    await primary.device.setKeys(
+      ServiceIdKind.ACI,
+      await primary.generateKeys(primary.device, ServiceIdKind.ACI),
+    );
+    // As at a link: a session with each Lunfa, so it can write first.
+    for (const device of desktops.values()) {
+      await primary.addSingleUseKey(device, await device.popSingleUseKey());
+    }
     return {};
   },
 

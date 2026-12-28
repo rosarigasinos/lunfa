@@ -999,3 +999,94 @@ fn two_messages_in_one_millisecond_are_both_kept() {
     }
     no_one_is_named_in(&mut lunfa, &secrets);
 }
+
+/// Bob gets a new phone, so a new safety number (#311, #313, #316, live run 27/12): our
+/// next text is stopped before it is encrypted to his new key, names him, and waits;
+/// once accepted ("Send anyway") it reaches him exactly once. His own texts with the new
+/// key come in meanwhile.
+#[test]
+#[ignore = "needs Node 22+ and the mock server: cargo xtask mock"]
+fn a_new_safety_number_holds_our_text_until_accepted() {
+    let Pair {
+        mut mock,
+        mut lunfa,
+        account,
+        to_bob,
+        secrets,
+        // Kept to the end: dropped, its folder goes, and Lunfa with it.
+        data: _data,
+        ..
+    } = alice_and_bob();
+    let id = lunfa.submit(json!({
+        "type": "send_text", "account": account, "chat": to_bob, "text": "antes del cambio",
+    }));
+    lunfa.until(|e| e["type"] == "message_sent" && e["request_id"] == id);
+    exactly_once(&["antes del cambio".to_owned()], &bobs_texts(&mut mock));
+
+    mock.call("reinstall", json!({"phone": "bob"}));
+    let id = lunfa.submit(json!({
+        "type": "send_text", "account": account, "chat": to_bob, "text": "después del cambio",
+    }));
+    let refused = loop {
+        let event = lunfa.next();
+        if event["request_id"] == id {
+            break event;
+        }
+    };
+    assert_eq!(
+        refused["type"], "error",
+        "sent to a new safety number: {refused}"
+    );
+    assert_eq!(refused["code"], "untrusted_identity", "{refused}");
+    // Nothing went to his new key.
+    let got = bobs_texts(&mut mock);
+    assert!(
+        got.is_empty(),
+        "Bob got {got:?} before the change was accepted"
+    );
+
+    let id = lunfa.submit(json!({
+        "type": "list_held_people", "account": account, "chat": to_bob,
+    }));
+    let held = lunfa.until(|e| e["request_id"] == id);
+    assert_eq!(
+        held["people"]
+            .as_array()
+            .map(|p| p.iter().map(|p| p["chat"].clone()).collect::<Vec<_>>()),
+        Some(vec![json!(to_bob.as_str())]),
+        "{held}"
+    );
+
+    let id = lunfa.submit(json!({
+        "type": "accept_safety_number", "account": account, "chat": to_bob,
+    }));
+    lunfa.until(|e| e["type"] == "safety_number_accepted" && e["request_id"] == id);
+    // Retry it, as the "Not sent · Retry" row does.
+    let failed: Vec<Value> = {
+        let id = lunfa.submit(json!({
+            "type": "load_messages", "account": account, "chat": to_bob, "limit": 50,
+        }));
+        let page = lunfa.until(|e| e["type"] == "messages" && e["request_id"] == id);
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["status"] == "failed")
+            .map(|m| m["id"].clone())
+            .collect()
+    };
+    assert_eq!(failed.len(), 1, "the held text isn't shown Not sent");
+    let id = lunfa.submit(json!({
+        "type": "retry_send", "account": account, "chat": to_bob, "message": failed[0],
+    }));
+    lunfa.until(|e| e["type"] == "send_retried" && e["request_id"] == id);
+    exactly_once(&["después del cambio".to_owned()], &bobs_texts(&mut mock));
+
+    // His texts with the new key are read.
+    mock.call(
+        "send_text",
+        json!({"from": "bob", "to": "alice", "text": "teléfono nuevo"}),
+    );
+    lunfa.until(|e| e["type"] == "message_added" && e["message"]["text"] == "teléfono nuevo");
+    no_one_is_named_in(&mut lunfa, &secrets);
+}
