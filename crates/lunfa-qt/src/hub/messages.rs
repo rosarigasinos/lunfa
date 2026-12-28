@@ -266,6 +266,7 @@ pub(super) fn message_actions(hub: &UiHub, key: &str) -> String {
         copy: !copy_text(m).is_empty(),
         edit: crate::timeline::can_edit(m, now) && !is_imported(m),
         reply: can_reply(m),
+        forward: can_forward(m),
         react: can_react(m),
         delete: is_stored(m) && !is_imported(m),
         delete_for_everyone: can_delete_for_everyone(m, now),
@@ -440,6 +441,8 @@ struct MessageActions {
     edit: bool,
     /// Reply.
     reply: bool,
+    /// Forward…
+    forward: bool,
     /// The reaction strip.
     react: bool,
     /// Delete for me.
@@ -485,6 +488,18 @@ fn is_imported(message: &Message) -> bool {
     message.extras.imported_from.is_some()
 }
 
+/// Forward…: something people wrote that Signal has, not view-once (Signal never lets
+/// those go further) nor a sticker (the core doesn't forward those). Imported history counts: the core says if an attachment is missing.
+pub(super) fn can_forward(message: &Message) -> bool {
+    is_stored(message)
+        && is_conversation(message)
+        && message.extras.kind != lunfa_core::MessageKind::StoryReply
+        && has_reached_signal(message)
+        && !message.extras.view_once
+        && message.extras.kind != lunfa_core::MessageKind::Sticker
+        && (!message.text.is_empty() || !message.attachments.is_empty())
+}
+
 fn can_react(message: &Message) -> bool {
     can_reply(message)
 }
@@ -509,7 +524,7 @@ fn our_reaction(message: &Message) -> Option<&str> {
 }
 
 /// The reply bar's line for `message`: its text, else what it carries.
-fn quote_preview(message: &Message) -> String {
+pub(super) fn quote_preview(message: &Message) -> String {
     use lunfa_core::MessageKind;
     if !message.text.is_empty() && message.extras.kind != MessageKind::Sticker {
         return crate::timeline::plain_text(message);
@@ -541,7 +556,7 @@ fn echo_quote(message: &Message) -> lunfa_core::Quote {
     }
 }
 
-fn message_by_key<'a>(hub: &'a UiHub, key: &str) -> Option<&'a Message> {
+pub(super) fn message_by_key<'a>(hub: &'a UiHub, key: &str) -> Option<&'a Message> {
     let id = MessageId::try_from(key.to_owned()).ok()?;
     hub.timeline.find(&id)
 }

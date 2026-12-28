@@ -21,6 +21,7 @@ Menu {
     // + on the strip: react with an emoji from the picker.
     signal moreReactionsRequested(string key)
     signal replyRequested(string key)
+    signal forwardRequested(string key)
     signal copyRequested(string key)
     signal editRequested(string key)
     signal deleteRequested(string key)
@@ -137,6 +138,12 @@ Menu {
         visible: menu.actions.reply === true
         height: visible ? implicitHeight : 0
         onTriggered: menu.replyRequested(menu.key)
+    }
+    MenuItem {
+        text: qsTr("Forward…")
+        visible: menu.actions.forward === true
+        height: visible ? implicitHeight : 0
+        onTriggered: menu.forwardRequested(menu.key)
     }
     MenuItem {
         text: qsTr("Copy text")

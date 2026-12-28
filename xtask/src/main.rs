@@ -588,11 +588,21 @@ const DEMO_RUNS: &[(&str, &str, &str, &[&str])] = &[
     ("failed-send", DEMO_SMOKE_CHAT, "1500", &["--demo-fail-sends", "--screenshot-failed-send", FAILED_SEND_TEXT]),
     // Find in this chat: the bar counts the hits and steps to the second (#42).
     ("find", DEMO_SMOKE_CHAT, "1500", &["--screenshot-find"]),
+    // The forward dialog with two chats picked.
+    ("forward", DEMO_SMOKE_CHAT, "1500", &["--screenshot-forward"]),
     // The history import banner, held in one state (#31).
     ("history-downloading", DEMO_SMOKE_CHAT, "1500", &["--preview-history", "downloading"]),
     ("history-failed", DEMO_SMOKE_CHAT, "1500", &["--preview-history", "failed"]),
     // The group chat that has every kind of message (#32).
     ("message-kinds", DEMO_KINDS_CHAT, "1500", &[]),
+    // The new-chat dialog, filtered to a contact who has no chat yet.
+    ("new-chat", DEMO_SMOKE_CHAT, "1500", &["--screenshot-new-chat"]),
+    // Settings at the switch that lets a real Signal account link.
+    ("real-account", DEMO_SMOKE_CHAT, "1500", &["--screenshot-real-account"]),
+    // Ana's safety number changed: a send to her is held and the dialog asks.
+    ("safety-held", DEMO_SMOKE_CHAT, "1500", &["--demo-changed-safety-number", "--screenshot-safety-held"]),
+    // The shield's view of Ana's changed safety number.
+    ("safety-number", DEMO_SMOKE_CHAT, "1500", &["--demo-changed-safety-number", "--screenshot-safety-number"]),
     // A chat opens where it was left: the app fails if the place isn't restored (#41).
     ("scroll", DEMO_SMOKE_CHAT, "1500", &["--screenshot-scroll-check"]),
     // Type-to-search in the chat list (#41).

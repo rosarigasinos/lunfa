@@ -20,10 +20,10 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use lunfa_core::db::{APP_DB_FILE, DbKey};
+use lunfa_core::db::{APP_DB_FILE, AppDb, DbKey};
 use lunfa_core::diagnose::{Outcome, keyring_checks};
 use lunfa_core::secrets::{
-    OsSecretStore, SecretName, app_db_key, put_app_db_key, remove_app_db_key,
+    KEYRING_SCOPE_FILE, OsSecretStore, SecretName, app_db_key, put_app_db_key, remove_app_db_key,
 };
 use lunfa_core::storage::{account_dir, open_server_dir};
 use lunfa_core::{AccountId, Server};
@@ -107,7 +107,7 @@ pub(super) fn matrix(cli: &Path) -> Result<()> {
     }
     // The key the third step made: removed, so runs don't pile entries up.
     if let Ok(account) = AccountId::try_from(KEPT) {
-        let name = SecretName::app_db(Server::Staging, &account);
+        let name = SecretName::app_db(Server::Staging, &scope(), &account);
         if let Err(err) = runtime().and_then(|rt| {
             rt.block_on(remove_app_db_key(&OsSecretStore::new(), &name))
                 .map_err(anyhow::Error::from)
@@ -126,14 +126,33 @@ fn run_step(cli: &Path, step: &Step, data: &Path) -> Result<()> {
     std::fs::create_dir_all(data).context("making the step's data directory")?;
     if !step.account.is_empty() {
         let account = AccountId::try_from(step.account).context("the step's account slot")?;
-        if step.make_key {
-            make_key(&account)?;
-        }
+        let key = if step.make_key {
+            Some(make_key(&account)?)
+        } else {
+            None
+        };
         let server_dir = open_server_dir(data, Server::Staging)?;
+        if step.make_key {
+            // The folder's keyring scope, as startup keeps it: the one the key was made
+            // under. Without it the checks look for the old shared name.
+            std::fs::write(server_dir.join(KEYRING_SCOPE_FILE), format!("{SCOPE_ID}\n"))
+                .context("writing the step's keyring scope")?;
+        }
         let dir = account_dir(&server_dir, &account);
         std::fs::create_dir_all(&dir)?;
-        // Only its presence matters: the diagnose never opens it.
-        std::fs::write(dir.join(APP_DB_FILE), b"")?;
+        match key {
+            // A real database under the key, written out (closing checkpoints its
+            // log): the diagnose tries the key on it.
+            Some(key) => runtime()?.block_on(async {
+                let db = AppDb::open(&dir.join(APP_DB_FILE), &key)
+                    .await
+                    .context("making the step's app database")?;
+                db.close().await;
+                anyhow::Ok(())
+            })?,
+            // Only its presence matters: with no key, the diagnose doesn't open it.
+            None => std::fs::write(dir.join(APP_DB_FILE), b"")?,
+        }
     }
     let started = Instant::now();
     if step.make_key {
@@ -173,13 +192,21 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .context("starting a tokio runtime")
 }
 
+/// The id of [`scope`].
+const SCOPE_ID: &str = "00000000000000000000000000c1c4ec";
+
+/// The keyring scope of these checks: fixed, so a run finds and removes what an earlier
+/// one left, and never one of a real data folder (those are random).
+fn scope() -> lunfa_core::secrets::KeyringScope {
+    lunfa_core::secrets::KeyringScope::for_tests(SCOPE_ID)
+}
+
 /// Makes (or finds) the account's database key exactly as startup does.
-fn make_key(account: &AccountId) -> Result<()> {
+fn make_key(account: &AccountId) -> Result<DbKey> {
     let store = OsSecretStore::new();
-    let name = SecretName::app_db(Server::Staging, account);
+    let name = SecretName::app_db(Server::Staging, &scope(), account);
     runtime()?
         .block_on(app_db_key(&store, &name, false))
-        .map(drop)
         .with_context(|| format!("making the key {name}"))
 }
 
@@ -188,7 +215,7 @@ fn make_key(account: &AccountId) -> Result<()> {
 fn app_lock_round_trip() -> Result<()> {
     let store = OsSecretStore::new();
     let account = AccountId::try_from(MOVED).context("the step's account slot")?;
-    let name = SecretName::app_db(Server::Staging, &account);
+    let name = SecretName::app_db(Server::Staging, &scope(), &account);
     let key = DbKey::random().map_err(|err| anyhow::anyhow!("making a key: {err}"))?;
     let started = Instant::now();
     let rt = runtime()?;

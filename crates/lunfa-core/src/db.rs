@@ -31,6 +31,7 @@ use zeroize::Zeroizing;
 mod consent;
 mod export;
 mod history;
+mod identities;
 mod kept;
 mod read;
 mod receipts;
@@ -169,8 +170,39 @@ pub enum DbError {
     #[error("no such {0} in the database")]
     NotFound(&'static str),
     /// Opening or querying the database failed.
-    #[error("database error")]
+    #[error("database error: {}", sql_cause(.0))]
     Sql(#[source] sqlx::Error),
+    /// The file is shorter than one page, so a key can't be checked against it without
+    /// its `-wal` log (which [`key_opens`] never reads).
+    #[error(
+        "the database file is too short to check a key against (its data may still be in its log)"
+    )]
+    TooShortToCheck,
+}
+
+/// What went wrong in `err`, for logs and error messages: SQLite's own message and code,
+/// or the kind of failure. Never a stored value or a bound parameter (a decode error's
+/// text can quote one), so it is safe to log.
+fn sql_cause(err: &sqlx::Error) -> String {
+    match err {
+        sqlx::Error::Database(db) => match db.code() {
+            Some(code) => format!("{} (SQLite code {code})", db.message()),
+            None => db.message().to_owned(),
+        },
+        sqlx::Error::PoolTimedOut => {
+            "timed out waiting for the connection (something else holds it)".to_owned()
+        }
+        sqlx::Error::PoolClosed => "the database was closed".to_owned(),
+        sqlx::Error::WorkerCrashed => "the database worker stopped".to_owned(),
+        sqlx::Error::Io(io) => format!("input/output error ({:?})", io.kind()),
+        sqlx::Error::RowNotFound => "no such row".to_owned(),
+        sqlx::Error::ColumnDecode { index, .. } => {
+            format!("a stored value could not be read (column {index})")
+        }
+        sqlx::Error::ColumnNotFound(name) => format!("no column {name}"),
+        sqlx::Error::Protocol(what) => what.clone(),
+        _ => "unexpected failure".to_owned(),
+    }
 }
 
 impl From<sqlx::Error> for DbError {
@@ -217,6 +249,10 @@ impl AppDb {
             .filename(path)
             .create_if_missing(true)
             .pragma("key", String::clone(&key.pragma_value()))
+            // SQLCipher prints its own errors straight to stderr, past the log and its
+            // redaction ("hmac check failed" three times for a wrong key). Lunfa says what
+            // went wrong itself. The level is SQLCipher's, for the whole process.
+            .pragma("cipher_log_level", "NONE")
             .foreign_keys(true)
             .disable_statement_logging();
 
@@ -270,7 +306,51 @@ impl AppDb {
 
 /// Fails unless SQLCipher is present and the key decrypts the file, then turns on WAL
 /// (stored in the file, so every later connection uses it).
-async fn check_and_set_up(conn: &mut SqliteConnection) -> Result<(), DbError> {
+/// Whether `key` opens the app database at `path`, which must exist: reads it and
+/// changes nothing. Opened immutable: SQLite reads the main file only, takes no locks
+/// and makes no `-wal` or `-shm` file, so it never checkpoints the write-ahead log into
+/// the file either (the last connection to close would, when Lunfa isn't running). The
+/// key is checked on the file's first page, which a log never holds alone once the
+/// database was closed once. For `--diagnose`, which must not touch a database it only
+/// looks at.
+///
+/// # Errors
+///
+/// [`DbError::NotEncrypted`] without SQLCipher; [`DbError::Sql`] if the file can't be
+/// opened (missing, unreadable).
+pub async fn key_opens(path: &Path, key: &DbKey) -> Result<bool, DbError> {
+    // immutable=1 reads the file alone: an empty or partial one would "open" with any
+    // key, its data all in the log.
+    if std::fs::metadata(path)
+        .map_err(|err| DbError::Sql(err.into()))?
+        .len()
+        < KEY_CHECK_MIN_BYTES
+    {
+        return Err(DbError::TooShortToCheck);
+    }
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .immutable(true)
+        .pragma("key", String::clone(&key.pragma_value()))
+        .pragma("cipher_log_level", "NONE")
+        .disable_statement_logging();
+    let mut conn = SqliteConnection::connect_with(&options).await?;
+    let checked = check_key(&mut conn).await;
+    let closed = conn.close().await;
+    match checked {
+        Ok(()) => closed.map(|()| true).map_err(DbError::from),
+        Err(DbError::WrongKey) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// SQLCipher's page (Lunfa keeps the default): a file with its first page written.
+const KEY_CHECK_MIN_BYTES: u64 = 4096;
+
+/// Fails with [`DbError::NotEncrypted`] without SQLCipher, and with
+/// [`DbError::WrongKey`] if the connection's key doesn't decrypt the file.
+async fn check_key(conn: &mut SqliteConnection) -> Result<(), DbError> {
     // Plain SQLite ignores `PRAGMA key` silently; only SQLCipher answers this.
     let version: Option<String> = sqlx::query_scalar("PRAGMA cipher_version")
         .fetch_optional(&mut *conn)
@@ -282,6 +362,11 @@ async fn check_and_set_up(conn: &mut SqliteConnection) -> Result<(), DbError> {
     sqlx::query("SELECT count(*) FROM sqlite_master")
         .execute(&mut *conn)
         .await?;
+    Ok(())
+}
+
+async fn check_and_set_up(conn: &mut SqliteConnection) -> Result<(), DbError> {
+    check_key(conn).await?;
     let mode: String = sqlx::query_scalar("PRAGMA journal_mode = WAL")
         .fetch_one(&mut *conn)
         .await?;
@@ -376,8 +461,34 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(applied, 23);
+        assert_eq!(applied, 24);
         db.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_database_error_says_what_went_wrong_without_the_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_new(&dir).await;
+        exec(&db, "CREATE TABLE t (v TEXT UNIQUE)").await.unwrap();
+        exec(&db, "INSERT INTO t VALUES ('secret-value')")
+            .await
+            .unwrap();
+        let err = DbError::from(
+            exec(&db, "INSERT INTO t VALUES ('secret-value')")
+                .await
+                .unwrap_err(),
+        );
+        let text = err.to_string();
+        assert!(text.contains("UNIQUE constraint failed"), "{text}");
+        assert!(!text.contains("secret-value"), "{text}");
+
+        let same = db.clone();
+        db.close().await;
+        let closed = DbError::from(exec(&same, "SELECT 1").await.unwrap_err());
+        assert_eq!(
+            closed.to_string(),
+            "database error: the database was closed"
+        );
     }
 
     #[tokio::test]
@@ -392,6 +503,51 @@ mod tests {
         let err = AppDb::open(&path, &key(2)).await.unwrap_err();
         assert!(matches!(err, DbError::WrongKey), "{err:?}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn checking_a_key_changes_neither_the_file_nor_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(APP_DB_FILE);
+        let mut wal = path.clone().into_os_string();
+        wal.push("-wal");
+        let wal = std::path::PathBuf::from(wal);
+        // Lengths and hashes, so a failure prints something readable.
+        let digest = |bytes: &[u8]| {
+            use sha2::Digest as _;
+            (bytes.len(), sha2::Sha256::digest(bytes)[..8].to_vec())
+        };
+        let files = || {
+            (
+                digest(&std::fs::read(&path).unwrap()),
+                std::fs::read(&wal).ok().map(|w| digest(&w)),
+            )
+        };
+        // Lunfa running: the log holds frames not yet in the file.
+        let db = open_new(&dir).await;
+        sample(&db).await;
+        assert!(
+            std::fs::metadata(&wal).unwrap().len() > 0,
+            "frames in the log"
+        );
+        let before = files();
+        assert!(key_opens(&path, &key(1)).await.unwrap());
+        assert!(!key_opens(&path, &key(2)).await.unwrap());
+        assert_eq!(files(), before, "Lunfa running");
+        // A file with all its data still in the log can't be checked: an error, not
+        // "opens".
+        let empty = dir.path().join("empty.sqlite");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(matches!(
+            key_opens(&empty, &key(1)).await,
+            Err(DbError::TooShortToCheck)
+        ));
+        db.close().await;
+        // Lunfa not running: the last close checkpointed; a check doesn't write either.
+        let before = files();
+        assert!(key_opens(&path, &key(1)).await.unwrap());
+        assert!(!key_opens(&path, &key(2)).await.unwrap());
+        assert_eq!(files(), before, "Lunfa not running");
     }
 
     #[tokio::test]

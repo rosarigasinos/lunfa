@@ -117,7 +117,8 @@ Rectangle {
                             Text {
                                 anchors.centerIn: parent
                                 visible: !row.isActive || row.isFailed
-                                text: row.isFailed ? "✕" : (row.isDone ? "✓" : "○")
+                                text: row.isFailed ? Theme.icon.close : (row.isDone ? Theme.icon.check : "○")
+                                font.family: Theme.iconFont
                                 color: row.isFailed ? Theme.danger : (row.isDone ? Theme.accent : Theme.badgeMuted)
                                 font.pixelSize: 14
                                 font.weight: Font.DemiBold

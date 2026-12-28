@@ -29,6 +29,18 @@ impl UiHub {
     }
 
     pub(super) fn apply(&mut self, event: Event) {
+        // A send answered: forget the copy kept for "Send anyway", unless this answer
+        // holds it (the Error arm takes it then).
+        let holds = matches!(
+            &event,
+            Event::Error {
+                code: ErrorCode::UntrustedIdentity,
+                ..
+            }
+        );
+        if let (false, Some(id)) = (holds, event.request_id()) {
+            safety::answered(self, id);
+        }
         match event {
             Event::Pong { request_id } => {
                 if let Some(Pending::Ping(sent)) = self.pending.remove(&request_id) {
@@ -38,13 +50,24 @@ impl UiHub {
                 }
             }
             Event::Info {
-                backend, server, ..
+                backend,
+                server,
+                production_link,
+                ..
             } => {
                 update!(self.backend = backend, backend_changed);
                 let server = server.map(|s| s.as_str().to_owned()).unwrap_or_default();
-                update!(self.server = server, server_changed);
+                self.production_link_shown = production_link.is_some();
+                self.production_link = production_link.unwrap_or(false);
+                // server_changed also tells QML about the switch.
+                self.server = server;
+                self.server_changed();
             }
-            Event::LinkUrl { for_request, url } => self.link_url(for_request, &url),
+            Event::LinkUrl {
+                for_request,
+                url,
+                expires_in_secs,
+            } => self.link_url(for_request, &url, expires_in_secs),
             Event::Linked {
                 request_id,
                 account,
@@ -64,6 +87,18 @@ impl UiHub {
                 }
             }
             Event::VideoClosed { request_id } => {
+                self.pending.remove(&request_id);
+            }
+            // Recording a voice note (hub/recording.rs).
+            Event::VoiceNotePath { request_id, path } => {
+                if matches!(
+                    self.pending.remove(&request_id),
+                    Some(Pending::VoiceNotePath)
+                ) {
+                    self.voice_note_path(request_id, path);
+                }
+            }
+            Event::VoiceNoteDiscarded { request_id } => {
                 self.pending.remove(&request_id);
             }
             Event::AttachmentData {
@@ -145,11 +180,13 @@ impl UiHub {
             }
             // Only the account count shows yet; the account rail (#112) draws names.
             Event::AccountUpdated { account } => self.account_updated(account),
+            // `old_key_copies` is UI's to draw (#307).
             Event::AppLock {
                 request_id,
                 enabled,
                 locked,
-            } => self.app_lock_reported(request_id, enabled, locked),
+                old_key_copies,
+            } => self.app_lock_reported(request_id, enabled, locked, old_key_copies),
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
             Event::ChatStateSaved { .. } => {}
             // The backup import screen (#45).
@@ -203,6 +240,50 @@ impl UiHub {
             } => {
                 self.pending.remove(&request_id);
                 self.forget_receipts(&account);
+            }
+            Event::Forwarded {
+                request_id, failed, ..
+            } => {
+                if matches!(self.pending.remove(&request_id), Some(Pending::Forward)) {
+                    self.forwarded(request_id, failed);
+                }
+            }
+            // Safety numbers (hub/safety.rs).
+            Event::SafetyNumber {
+                request_id,
+                account,
+                chat,
+                digits,
+                scannable,
+                verified,
+                changed,
+            } => {
+                if matches!(
+                    self.pending.remove(&request_id),
+                    Some(Pending::SafetyNumber)
+                ) {
+                    self.safety_number_shown(
+                        &account, &chat, &digits, &scannable, verified, changed,
+                    );
+                }
+            }
+            Event::HeldPeople {
+                request_id,
+                account,
+                chat,
+                people,
+            } => {
+                if matches!(self.pending.remove(&request_id), Some(Pending::HeldPeople)) {
+                    self.held_people(request_id, &account, &chat, people);
+                }
+            }
+            Event::SafetyNumberAccepted { request_id, .. } => {
+                if matches!(
+                    self.pending.remove(&request_id),
+                    Some(Pending::AcceptSafetyNumber)
+                ) {
+                    self.safety_number_accepted(request_id);
+                }
             }
             Event::ChatAccepted { request_id, .. }
             | Event::ChatUnblocked { request_id, .. }
@@ -276,6 +357,39 @@ impl UiHub {
             } => self.video_progressed(&url, have_bytes, size_bytes),
             Event::TypingSent { request_id, .. } => {
                 self.pending.remove(&request_id);
+            }
+            // The window doesn't ask to reconnect yet; the states follow as pushes.
+            Event::ReconnectStarted { request_id } => {
+                self.pending.remove(&request_id);
+            }
+            // The new-chat dialog (hub/new_chat.rs).
+            Event::Contacts {
+                request_id,
+                account,
+                contacts,
+            } => {
+                if matches!(self.pending.remove(&request_id), Some(Pending::Contacts)) {
+                    self.contacts_listed(request_id, &account, contacts);
+                }
+            }
+            Event::DirectChatOpened {
+                request_id,
+                account,
+                chat,
+            } => {
+                if matches!(self.pending.remove(&request_id), Some(Pending::OpenDirect)) {
+                    self.direct_chat_opened(&account, chat);
+                }
+            }
+            // Settings' real-account switch.
+            Event::ProductionLinkSet { request_id, on } => {
+                if matches!(
+                    self.pending.remove(&request_id),
+                    Some(Pending::ProductionLink)
+                ) {
+                    self.production_link = on;
+                    self.server_changed();
+                }
             }
             // The Telegram import screen (#87).
             Event::TelegramStaged {
@@ -567,7 +681,9 @@ impl UiHub {
                     let ops = self.timeline.replace(&*self.clock, &local, message);
                     self.sink.messages(ops);
                 }
-                Some(Pending::SendFiles) if self.account.as_ref() == Some(&account) => {
+                Some(Pending::SendFiles | Pending::SendVoice { .. })
+                    if self.account.as_ref() == Some(&account) =>
+                {
                     let ops = self.timeline.add_newest(&*self.clock, message);
                     self.sink.messages(ops);
                 }
@@ -717,6 +833,18 @@ impl UiHub {
                     self.refused_while_waiting = true;
                     return;
                 }
+                if code == ErrorCode::UntrustedIdentity
+                    && let Some(id) = request_id
+                    && let Some(pending) = self.pending.remove(&id)
+                {
+                    match self.send_held(id, pending, &message) {
+                        Ok(()) => return,
+                        Err(pending) => {
+                            safety::answered(self, id);
+                            self.pending.insert(id, pending);
+                        }
+                    }
+                }
                 let message = match request_id.and_then(|id| self.pending.remove(&id)) {
                     Some(Pending::LoadOlder(_)) => {
                         update!(self.loading_older = false, loading_older_changed);
@@ -744,7 +872,59 @@ impl UiHub {
                         format!("Couldn't edit the message: {message}")
                     }
                     Some(Pending::SendFiles) => send_failure_text(code, message),
+                    Some(Pending::SendVoice {
+                        account,
+                        chat,
+                        path,
+                        duration_ms,
+                    }) => {
+                        let kept = recording::Kept {
+                            account,
+                            chat,
+                            path,
+                            duration_ms,
+                        };
+                        self.voice_send_failed(code, kept);
+                        let again = if self.voice_kept_ms > 0 {
+                            " Send it again when you're ready."
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "The voice message wasn't sent. {}{again}",
+                            send_failure_text(code, message)
+                        )
+                    }
+                    Some(Pending::VoiceNotePath) => {
+                        if let Some(id) = request_id {
+                            self.voice_note_path_failed(id);
+                        }
+                        if code == ErrorCode::NotAllowed {
+                            return;
+                        }
+                        format!("Couldn't start recording: {message}")
+                    }
+                    Some(Pending::DiscardVoiceNote) => {
+                        tracing::warn!(?code, "a recording couldn't be thrown away");
+                        return;
+                    }
                     Some(Pending::React) => format!("Couldn't react: {message}"),
+                    Some(Pending::Forward) => {
+                        self.forward_failed(request_id, code, message);
+                        return;
+                    }
+                    Some(Pending::SafetyNumber) => {
+                        self.safety_number_failed(code, &message);
+                        return;
+                    }
+                    Some(Pending::HeldPeople) => {
+                        self.held_people_failed();
+                        format!("Couldn't find whose safety number changed: {message}")
+                    }
+                    Some(Pending::AcceptSafetyNumber) => {
+                        self.safety_accept_failed();
+                        format!("Couldn't accept the new safety number: {message}")
+                    }
                     Some(Pending::Retry) => format!("Couldn't send it again: {message}"),
                     Some(Pending::Delete { for_everyone: true })
                         if code == ErrorCode::NotAllowed =>
@@ -803,8 +983,12 @@ impl UiHub {
                         self.lock_failed(false, code, &message);
                         return;
                     }
-                    Some(Pending::LockSetting) => {
-                        self.lock_failed(true, code, &message);
+                    Some(Pending::LockSetting(enabling)) => {
+                        if code == ErrorCode::OldKeyCopies && enabling {
+                            self.old_key_copies_found();
+                        } else {
+                            self.lock_failed(true, code, &message);
+                        }
                         return;
                     }
                     // The list says "no messages found"; a bad query isn't worth a bar.
@@ -812,6 +996,15 @@ impl UiHub {
                         tracing::debug!(?code, "search failed");
                         self.search_failed(request_id);
                         return;
+                    }
+                    Some(Pending::Contacts | Pending::OpenDirect) => {
+                        self.new_chat_failed(code, &message);
+                        return;
+                    }
+                    Some(Pending::ProductionLink) => {
+                        // The switch goes back to what it was.
+                        self.server_changed();
+                        format!("Couldn't change real-account linking: {message}")
                     }
                     Some(Pending::Find) => {
                         tracing::debug!(?code, "find failed");

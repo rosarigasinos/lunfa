@@ -146,6 +146,16 @@ Rectangle {
     property var emojiSections: function () { return "[]" }
     property var emojiMatches: function (query) { return "[]" }
     signal emojiUsed(string emoji)
+    // Voice notes (hub/voice_note.rs): see Composer.qml.
+    property bool voiceAllowed: false
+    property string voiceUrl: ""
+    property int voiceKeptMs: 0
+    property var startVoice: function (extension) {}
+    signal voiceSent(int durationMs)
+    signal voiceCancelled()
+    signal voiceFailed(string message)
+    // Esc: stops and throws away a recording. Returns whether there was one.
+    function cancelVoice() { return composer.cancelVoice() }
     function closeEmoji() {
         if (reactPicker.opened) {
             reactPicker.close()
@@ -223,6 +233,10 @@ Rectangle {
     }
     signal reactRequested(string key, string emoji)
     signal deleteRequested(string key, bool forEveryone)
+    // The message menu's Forward…: Main opens the forward dialog.
+    signal forwardRequested(string key)
+    // The shield, or a click on a "safety number changed" line: Main shows the number.
+    signal safetyNumberRequested()
     // Bubbles call these through their `media` property.
     function openMenu(key, item, x, y) {
         messageMenu.openFor(key, pane.actions(key), item, x, y)
@@ -242,6 +256,18 @@ Rectangle {
             return false
         item.openMenu()
         return messageMenu.opened || messageMenu.visible
+    }
+    // Screenshot checks: the loaded messages' keys, newest first.
+    function loadedKeys() {
+        const keys = []
+        for (let i = 0; i < timeline.count; ++i) {
+            const item = timeline.itemAtIndex(i)
+            if (item === null)
+                break
+            if (!item.isEvent)
+                keys.push(item.key)
+        }
+        return keys
     }
     // Screenshot checks: reply to the newest message from someone else. Returns its key,
     // or "" when there was none to reply to.
@@ -508,7 +534,8 @@ Rectangle {
                 Accessible.name: text
             }
             ToolButton {
-                text: "▲"
+                text: Theme.icon.chevronUp
+                font.family: Theme.iconFont
                 enabled: pane.findOlder
                 Accessible.name: qsTr("Older result")
                 ToolTip.visible: hovered
@@ -517,7 +544,8 @@ Rectangle {
                 onClicked: pane.findStepped(true)
             }
             ToolButton {
-                text: "▼"
+                text: Theme.icon.chevronDown
+                font.family: Theme.iconFont
                 enabled: pane.findNewer
                 Accessible.name: qsTr("Newer result")
                 ToolTip.visible: hovered
@@ -526,7 +554,8 @@ Rectangle {
                 onClicked: pane.findStepped(false)
             }
             ToolButton {
-                text: "✕"
+                text: Theme.icon.close
+                font.family: Theme.iconFont
                 Accessible.name: qsTr("Close find")
                 onClicked: pane.closeFind()
             }
@@ -564,12 +593,12 @@ Rectangle {
             Accessible.name: qsTr("%n scheduled message(s)", "", pane.scheduled.length)
             Accessible.onPressAction: scheduledPanel.open()
 
-            Text {
+            IconText {
                 id: chipLabel
                 anchors.centerIn: parent
-                text: "🕓 " + pane.scheduled.length
+                icon: Theme.icon.clock
+                text: String(pane.scheduled.length)
                 color: pane.scheduledAttention > 0 ? Theme.danger : Theme.text
-                font.pixelSize: Theme.fontSmall
             }
             MouseArea {
                 anchors.fill: parent
@@ -621,9 +650,10 @@ Rectangle {
         // 🔍: find in this chat (#42).
         Button {
             id: findButton
-            anchors { right: receiptsButton.left; rightMargin: 2; verticalCenter: parent.verticalCenter }
+            anchors { right: safetyButton.left; rightMargin: 2; verticalCenter: parent.verticalCenter }
             flat: true
-            text: "🔍"
+            text: Theme.icon.search
+            font.family: Theme.iconFont
             font.pixelSize: Theme.fontTitle
             palette.buttonText: findBar.visible ? Theme.accent : Theme.secondary
             Accessible.name: qsTr("Find in this chat")
@@ -633,6 +663,24 @@ Rectangle {
             onClicked: findBar.visible ? pane.closeFind() : pane.openFind()
         }
 
+        // The shield: this person's safety number, to compare or scan.
+        Button {
+            id: safetyButton
+            anchors { right: receiptsButton.left; rightMargin: 2; verticalCenter: parent.verticalCenter }
+            visible: pane.kind === "direct" && pane.gate !== "imported"
+            width: visible ? implicitWidth : 0
+            flat: true
+            text: Theme.icon.shield
+            font.family: Theme.iconFont
+            font.pixelSize: Theme.fontTitle
+            palette.buttonText: Theme.secondary
+            Accessible.name: qsTr("Safety number with %1").arg(pane.title)
+            ToolTip.visible: hovered
+            ToolTip.delay: 600
+            ToolTip.text: Accessible.name
+            onClicked: pane.safetyNumberRequested()
+        }
+
         // ✓✓: send this person read receipts though Signal's setting is off (#85).
         Button {
             id: receiptsButton
@@ -640,7 +688,8 @@ Rectangle {
             visible: pane.receipts !== "" && pane.gate !== "imported"
             width: visible ? implicitContentWidth + 20 : 0
             flat: true
-            text: "✓✓"
+            text: Theme.icon.checkCheck
+            font.family: Theme.iconFont
             font.pixelSize: Theme.fontBody
             palette.buttonText: pane.receipts === "on" ? Theme.accent : Theme.secondary
             font.weight: pane.receipts === "on" ? Font.DemiBold : Font.Normal
@@ -669,10 +718,14 @@ Rectangle {
             visible: pane.kind !== "group" && pane.gate !== "imported"
             width: visible ? implicitWidth : 0
             flat: true
-            text: pane.timer > 0 ? "⏱ " + pane.timerText : "⏱"
-            // Off: a plain glyph, big enough to find.
-            font.pixelSize: pane.timer > 0 ? Theme.fontBody : Theme.fontTitle
-            palette.buttonText: pane.timer > 0 ? Theme.accent : Theme.secondary
+            // Off: the icon alone, big enough to find.
+            contentItem: IconText {
+                icon: Theme.icon.timer
+                text: pane.timer > 0 ? pane.timerText : ""
+                pixelSize: Theme.fontBody
+                iconPixelSize: pane.timer > 0 ? Theme.fontBody : Theme.fontTitle
+                color: pane.timer > 0 ? Theme.accent : Theme.secondary
+            }
             Accessible.name: pane.timer > 0
                 ? qsTr("Disappearing messages: %1").arg(pane.timerText)
                 : qsTr("Disappearing messages: off")
@@ -906,7 +959,8 @@ Rectangle {
 
         Text {
             anchors.centerIn: parent
-            text: "⌄"
+            text: Theme.icon.chevronDown
+            font.family: Theme.iconFont
             color: Theme.secondary
             font.pixelSize: 22
             anchors.verticalCenterOffset: -4
@@ -992,7 +1046,8 @@ Rectangle {
 
                 Text {
                     anchors.centerIn: parent
-                    text: errorBar.notice ? "✓" : "!"
+                    text: errorBar.notice ? Theme.icon.check : Theme.icon.alert
+                    font.family: Theme.iconFont
                     color: Theme.dark ? Theme.backdrop : "white"
                     font.pixelSize: Theme.fontSmall
                     font.weight: Font.Bold
@@ -1013,7 +1068,8 @@ Rectangle {
 
             Text {
                 id: closeText
-                text: "✕"
+                text: Theme.icon.close
+                font.family: Theme.iconFont
                 color: Theme.secondary
                 font.pixelSize: Theme.fontBody
             }
@@ -1137,6 +1193,13 @@ Rectangle {
         emojiSections: pane.emojiSections
         emojiMatches: pane.emojiMatches
         onEmojiUsed: (emoji) => pane.emojiUsed(emoji)
+        voiceAllowed: pane.voiceAllowed
+        voiceUrl: pane.voiceUrl
+        voiceKeptMs: pane.voiceKeptMs
+        startVoice: pane.startVoice
+        onVoiceSent: (durationMs) => pane.voiceSent(durationMs)
+        onVoiceCancelled: pane.voiceCancelled()
+        onVoiceFailed: (message) => pane.voiceFailed(message)
         onEditCancelled: pane.editCancelled()
         replyingName: pane.replyingName
         replyingText: pane.replyingText
@@ -1210,6 +1273,7 @@ Rectangle {
         onReactRequested: (key, emoji) => pane.react(key, emoji)
         onMoreReactionsRequested: (key) => pane.openReactPicker(key)
         onReplyRequested: (key) => pane.reply(key)
+        onForwardRequested: (key) => pane.forwardRequested(key)
         onCopyRequested: (key) => {
             const text = pane.messageText(key)
             if (text.length === 0)

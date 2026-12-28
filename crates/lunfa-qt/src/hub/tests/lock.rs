@@ -196,10 +196,10 @@ fn the_lock_turns_on_locks_unlocks_and_turns_off_through_the_core() {
     rig.settle();
     assert!(!rig.hub.app_lock_enabled);
     assert!(
-        !rig.hub
-            .pending
-            .values()
-            .any(|p| matches!(p, Pending::Unlock | Pending::LockSetting | Pending::LockNow)),
+        !rig.hub.pending.values().any(|p| matches!(
+            p,
+            Pending::Unlock | Pending::LockSetting(_) | Pending::LockNow
+        )),
         "every lock request was answered"
     );
     rig.finish();
@@ -236,6 +236,96 @@ fn auto_lock_locks_after_the_idle_time_only_when_on() {
 
     rig.hub.set_auto_lock(7);
     assert_eq!(rig.hub.auto_lock_minutes, 0, "not one of the choices: off");
+    rig.finish();
+}
+
+/// The id of the app-lock change waiting for its answer.
+fn lock_request(rig: &Rig) -> RequestId {
+    *rig.hub
+        .pending
+        .iter()
+        .find(|(_, p)| matches!(p, Pending::LockSetting(_)))
+        .map(|(id, _)| id)
+        .expect("a lock change is waiting")
+}
+
+#[test]
+fn an_old_keyring_copy_is_removed_with_the_passphrase_typed_again() {
+    let mut rig = Rig::demo();
+    rig.hub
+        .enable_app_lock("correct horse".into(), "correct horse".into());
+    let first = lock_request(&rig);
+    // The core turned the lock on but found an old shared copy (#306).
+    rig.hub.apply_events(vec![Event::Error {
+        request_id: Some(first),
+        code: ErrorCode::OldKeyCopies,
+        message: "old copies".into(),
+    }]);
+    assert!(rig.hub.app_lock_enabled, "the lock is on");
+    assert!(rig.hub.lock_old_copies, "the settings ask");
+    assert_eq!(rig.hub.lock_setting_problem, "");
+    assert!(
+        !rig.hub
+            .pending
+            .values()
+            .any(|p| matches!(p, Pending::LockSetting(_))),
+        "no passphrase is held for later"
+    );
+    rig.hub.remove_old_key_copies(String::new());
+    assert!(rig.hub.lock_old_copies, "it needs the passphrase");
+    assert!(rig.hub.lock_setting_problem.contains("passphrase"));
+    rig.hub.remove_old_key_copies("correct horse".into());
+    assert!(!rig.hub.lock_old_copies);
+    let again = lock_request(&rig);
+    assert_ne!(again, first, "asked the core again, with the removal");
+    rig.settle();
+    rig.finish();
+}
+
+#[test]
+fn not_now_sends_nothing() {
+    let mut rig = Rig::demo();
+    rig.hub
+        .enable_app_lock("correct horse".into(), "correct horse".into());
+    let first = lock_request(&rig);
+    rig.hub.apply_events(vec![Event::Error {
+        request_id: Some(first),
+        code: ErrorCode::OldKeyCopies,
+        message: "old copies".into(),
+    }]);
+    rig.hub.dismiss_old_key_copies();
+    assert!(!rig.hub.lock_old_copies);
+    assert!(
+        !rig.hub
+            .pending
+            .values()
+            .any(|p| matches!(p, Pending::LockSetting(_))),
+        "nothing sent"
+    );
+    rig.settle();
+    rig.finish();
+}
+
+#[test]
+fn a_leftover_copy_found_at_startup_is_offered_for_removal() {
+    let mut rig = Rig::demo();
+    rig.hub.apply_events(vec![Event::AppLock {
+        request_id: None,
+        enabled: true,
+        locked: false,
+        old_key_copies: true,
+    }]);
+    assert!(
+        rig.hub.lock_old_copies,
+        "the settings ask, from the core's word"
+    );
+    rig.hub.apply_events(vec![Event::AppLock {
+        request_id: None,
+        enabled: true,
+        locked: false,
+        old_key_copies: false,
+    }]);
+    assert!(!rig.hub.lock_old_copies, "gone once the core says so");
     rig.finish();
 }
 

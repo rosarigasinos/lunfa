@@ -140,7 +140,7 @@ fn linking_to_production_is_still_refused() {
     let r = Run::new();
     let err = r.fails(&["link", "--servers", "production", "--timeout", "5"]);
     assert!(
-        err.contains("linking to production is not allowed yet"),
+        err.contains("linking a real Signal account is off"),
         "{err}"
     );
 }
@@ -165,7 +165,7 @@ fn linking_to_production_with_history_is_still_refused() {
         "5",
     ]);
     assert!(
-        err.contains("linking to production is not allowed yet"),
+        err.contains("linking a real Signal account is off"),
         "{err}"
     );
     assert!(!err.contains("history:"), "{err}");
@@ -191,12 +191,14 @@ fn commands_table() {
 fn commands_json_examples_are_accepted_by_session() {
     let list: serde_json::Value = serde_json::from_str(&run(&["commands", "--json"], "")).unwrap();
     // cancel_link's example names a link that already ended (answered `not_found`): the
-    // core's tests/linking.rs covers it.
+    // core's tests/linking.rs covers it. discard_voice_note's example names a recording
+    // in a data folder the demo doesn't use (answered `invalid_command`): the core's
+    // tests/voice_notes.rs covers it.
     let list: Vec<serde_json::Value> = list
         .as_array()
         .unwrap()
         .iter()
-        .filter(|c| c["name"] != "cancel_link")
+        .filter(|c| c["name"] != "cancel_link" && c["name"] != "discard_voice_note")
         .cloned()
         .collect();
     assert!(!list.is_empty());
@@ -406,12 +408,17 @@ fn logs_never_contain_message_text() {
 }
 
 #[test]
-fn send_on_demo_prints_the_new_message_id() {
+fn send_on_demo_prints_when_the_message_was_sent() {
     let out = run(
         &["--backend", "demo", "send", "--chat", "chat-ana", "hola"],
         "",
     );
-    assert!(out.starts_with("sent: "), "{out}");
+    // Only the time: the message id names the recipient.
+    let time = out
+        .trim_end()
+        .strip_prefix("sent: ")
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(time.parse::<u64>().is_ok(), "{out}");
 }
 
 #[test]

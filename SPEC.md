@@ -355,7 +355,7 @@ keyring → open database → show UI from the database → connect → drain qu
 - One CI pipeline builds every target on each tag, so nobody compiles locally.
 - **Qt Multimedia ships with the app** for videos (#237, Nico 25/12/2026): its FFmpeg
   backend (LGPL, part of Qt's packages) plays H.264 and AAC on every OS. Arch needs
-  `qt6-multimedia-ffmpeg`; the bundles carry it (deployqt). Without it only the video
+  `qt6-multimedia-ffmpeg` and `libpulse`; the bundles carry them (deployqt). Without it only the video
   viewer is missing, never the window.
 
 ## Milestones
@@ -426,6 +426,10 @@ The aim is to beat Signal Desktop on all four.
   such as SPQR.
 - No spam tooling: no bulk sends, and no auto-replies to strangers. Respect rate limits
   and Signal's remote configuration.
+- Safety numbers as Signal Desktop handles them (27/12/2026): a changed key adds a notice
+  in the chat and shared groups; sends wait for an accept to someone verified, or for
+  5 s after any change. Lunfa checks before and after each send; a key that changes
+  inside a send is seen only after it (no fork patch yet, `lunfa-presage/src/identity.rs`).
 - Never send our users to Signal's support. Report problems upstream (presage first)
   with a minimal reproduction.
 - **Give back:**

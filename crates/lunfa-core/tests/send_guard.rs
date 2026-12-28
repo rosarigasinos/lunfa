@@ -214,6 +214,8 @@ fn files_replies_reactions_and_deletes_for_everyone_go_through_the_list() {
                 text: String::new(),
                 quote: None,
                 view_once: false,
+                voice: false,
+                duration_ms: None,
             },
             Command::SendText {
                 request_id: RequestId(1),

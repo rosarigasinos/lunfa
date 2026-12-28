@@ -71,6 +71,11 @@ Item {
         // the chat opens where it was left (#41).
         "scroll-check": (arg) => scrollCheck.start(),
         // `--screenshot-settings`: open the settings screen, waiting for search's keys.
+        // `--screenshot-real-account`: the settings at the real-account switch.
+        "real-account": (arg) => {
+            run.settingsScreen.open()
+            realAccountShot.start()
+        },
         "settings": (arg) => {
             run.settingsScreen.open()
             run.settingsScreen.listen("search")
@@ -95,6 +100,14 @@ Item {
             }
             backupCheck.start()
         },
+        // `--screenshot-new-chat`: open the new-chat dialog and filter it to "val"; fail
+        // unless Valentina, who has no chat yet, is the one left.
+        "new-chat": (arg) => {
+            run.grabbed = run.appWindow.contentItem.parent.parent
+            run.appWindow.openNewChat()
+            run.appWindow.hub.filterNewChat("val")
+            newChatCheck.start()
+        },
         // `--screenshot-backup-make`: make a Signal backup in the demo's folder, and fail
         // unless it finishes (#284; the demo takes about 5 s).
         "backup-make": (arg) => {
@@ -103,6 +116,40 @@ Item {
             run.appWindow.hub.chooseBackupMakeFolder("demo:backup-target")
             run.appWindow.hub.startBackupMake()
             backupMakeCheck.start()
+        },
+        // `--screenshot-forward`: Forward… on the newest message that can go, pick two
+        // chats, and fail unless the dialog counts them.
+        "forward": (arg) => {
+            run.grabbed = run.appWindow.contentItem.parent.parent
+            const hub = run.appWindow.hub
+            const key = run.conversation.loadedKeys().find((k) => run.appWindow.openForward(k))
+            const rows = key === undefined ? [] : JSON.parse(hub.forwardTargets)
+            if (rows.length < 2 || !hub.toggleForwardTarget(rows[0].chat) || !hub.toggleForwardTarget(rows[1].chat)
+                    || hub.forwardPicked !== 2 || hub.forwardState !== "picking") {
+                console.error("the forward dialog did not pick two chats: " + hub.forwardState + " " + hub.forwardTargets)
+                Qt.exit(1)
+                return
+            }
+            Qt.callLater(run.takeScreenshot)
+        },
+        // `--screenshot-safety-held`: with Ana's safety number changed, send to her, and
+        // fail unless the send is held and the dialog names her.
+        "safety-held": (arg) => {
+            run.grabbed = run.appWindow.contentItem.parent.parent
+            if (!run.appWindow.hub.sendText("hola")) {
+                console.error("the send did not start")
+                Qt.exit(1)
+                return
+            }
+            safetyCheck.held = true
+            safetyCheck.start()
+        },
+        // `--screenshot-safety-number`: the shield's view of Ana's (changed) number.
+        "safety-number": (arg) => {
+            run.grabbed = run.appWindow.contentItem.parent.parent
+            run.appWindow.hub.showSafetyNumber()
+            safetyCheck.held = false
+            safetyCheck.start()
         },
         // `--screenshot-find`: find in the open chat, step to the second hit, and fail
         // unless the bar counts it (#42).
@@ -196,6 +243,20 @@ Item {
         }
     }
 
+    // `--screenshot-real-account`: fail unless the switch shows (the demo has one).
+    Timer {
+        id: realAccountShot
+        interval: 300
+        onTriggered: {
+            if (!run.settingsScreen.showRealAccount()) {
+                console.error("the real-account switch isn't shown")
+                Qt.exit(1)
+                return
+            }
+            Qt.callLater(run.takeScreenshot)
+        }
+    }
+
     Timer {
         id: backupMakeCheck
         property int tries: 0
@@ -269,6 +330,45 @@ Item {
         }
     }
 
+    Timer {
+        id: newChatCheck
+        property int tries: 0
+        interval: 100
+        repeat: true
+        onTriggered: {
+            const hub = run.appWindow.hub
+            const rows = JSON.parse(hub.newChatContacts)
+            if (hub.newChatState === "ready" && rows.length === 1 && rows[0].name === "Valentina" && !rows[0].hasChat) {
+                stop()
+                Qt.callLater(run.takeScreenshot)
+            } else if (++tries > 50) {
+                stop()
+                console.error("the new-chat dialog did not narrow to Valentina: " + hub.newChatState + " " + hub.newChatContacts)
+                Qt.exit(1)
+            }
+        }
+    }
+    Timer {
+        id: safetyCheck
+        property bool held: false
+        property int tries: 0
+        interval: 100
+        repeat: true
+        onTriggered: {
+            const hub = run.appWindow.hub
+            const ok = held ? hub.safetyHeld && hub.safetyHeldNames === "Ana" && hub.safetyHeldAccept
+                : hub.safetyState === "shown" && hub.safetyQr.length > 0
+            if (ok) {
+                stop()
+                // The popup's open animation first.
+                Qt.callLater(run.takeScreenshot)
+            } else if (++tries > 50) {
+                stop()
+                console.error("the safety number did not show: held " + hub.safetyHeld + " " + hub.safetyHeldNames + ", view " + hub.safetyState + " " + hub.safetyProblem)
+                Qt.exit(1)
+            }
+        }
+    }
     Timer {
         id: findCheck
         property int tries: 0
