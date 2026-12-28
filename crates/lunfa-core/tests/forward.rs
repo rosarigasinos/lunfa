@@ -182,3 +182,123 @@ fn view_once_and_bad_targets_are_refused_before_anything_goes() {
         "{answer:?}"
     );
 }
+
+/// The demo, where a text that says [`COMMENT_THAT_FAILS`] doesn't go.
+struct CommentFails(FakeBackend);
+
+const COMMENT_THAT_FAILS: &str = "this one won't go";
+
+impl lunfa_core::Backend for CommentFails {
+    fn name(&self) -> &'static str {
+        "comment-fails"
+    }
+    fn server(&self) -> Option<lunfa_core::Server> {
+        None
+    }
+    async fn accounts(&self) -> Result<Vec<lunfa_core::AccountSummary>, lunfa_core::BackendError> {
+        self.0.accounts().await
+    }
+    async fn link_device(
+        &self,
+        _: &str,
+        _: bool,
+        _: &mut dyn FnMut(String),
+    ) -> Result<lunfa_core::AccountSummary, lunfa_core::BackendError> {
+        Err(lunfa_core::BackendError::unsupported("not here"))
+    }
+    async fn chats(
+        &self,
+        account: &lunfa_core::AccountId,
+    ) -> Result<Vec<lunfa_core::ChatSummary>, lunfa_core::BackendError> {
+        self.0.chats(account).await
+    }
+    async fn messages(
+        &self,
+        account: &lunfa_core::AccountId,
+        chat: &lunfa_core::ChatId,
+        before: Option<&lunfa_core::MessageId>,
+        limit: u32,
+    ) -> Result<lunfa_core::MessagePage, lunfa_core::BackendError> {
+        self.0.messages(account, chat, before, limit).await
+    }
+    async fn messages_from(
+        &self,
+        account: &lunfa_core::AccountId,
+        chat: &lunfa_core::ChatId,
+        from: &lunfa_core::MessageId,
+        limit: u32,
+    ) -> Result<lunfa_core::NewerPage, lunfa_core::BackendError> {
+        self.0.messages_from(account, chat, from, limit).await
+    }
+    async fn send_text(
+        &self,
+        account: &lunfa_core::AccountId,
+        chat: &lunfa_core::ChatId,
+        text: &str,
+    ) -> Result<lunfa_core::Message, lunfa_core::BackendError> {
+        if text == COMMENT_THAT_FAILS {
+            return Err(lunfa_core::BackendError::new(
+                "sending failed: the network went",
+            ));
+        }
+        self.0.send_text(account, chat, text).await
+    }
+    async fn mark_read(
+        &self,
+        account: &lunfa_core::AccountId,
+        chat: &lunfa_core::ChatId,
+        up_to: &lunfa_core::MessageId,
+    ) -> Result<(), lunfa_core::BackendError> {
+        self.0.mark_read(account, chat, up_to).await
+    }
+    async fn load_attachment(
+        &self,
+        account: &lunfa_core::AccountId,
+        chat: &lunfa_core::ChatId,
+        message: &lunfa_core::MessageId,
+        attachment: &lunfa_core::AttachmentId,
+        variant: lunfa_core::AttachmentVariant,
+    ) -> Result<lunfa_core::AttachmentBytes, lunfa_core::BackendError> {
+        self.0
+            .load_attachment(account, chat, message, attachment, variant)
+            .await
+    }
+}
+
+#[test]
+fn a_comment_that_fails_is_reported_and_the_forward_stands() {
+    let backend = CommentFails(FakeBackend::demo_static());
+    let command = serde_json::from_value(json!({
+        "type": "forward_message", "request_id": 1, "account": DEMO_ACCOUNT,
+        "chat": DEMO_EXAMPLE_CHAT, "message": DEMO_EXAMPLE_MESSAGE,
+        "to": [DEMO_ATTACHMENT_CHAT], "comment": COMMENT_THAT_FAILS,
+    }))
+    .unwrap();
+    let mut pushed = Vec::new();
+    let answer = rt().block_on(dispatch(
+        &backend,
+        &SendAllowList::default(),
+        command,
+        &mut |e| pushed.push(e),
+    ));
+    let Event::Forwarded { sent, failed, .. } = answer else {
+        panic!("{answer:?}");
+    };
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].comment, None);
+    let why = sent[0]
+        .comment_failed
+        .as_ref()
+        .expect("the comment's failure is told");
+    assert_eq!(why.code, ErrorCode::Backend);
+    assert!(why.message.contains("network"), "{}", why.message);
+    assert_eq!(
+        added(&pushed).len(),
+        1,
+        "the forward went, the comment didn't"
+    );
+    // In the answer's JSON, for the UI.
+    let json = serde_json::to_value(&sent[0]).unwrap();
+    assert_eq!(json["comment_failed"]["code"], "backend");
+}

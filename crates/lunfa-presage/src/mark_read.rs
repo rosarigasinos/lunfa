@@ -54,13 +54,7 @@ impl PresageBackend {
                 (read, live.row(&target).await?)
             }
         };
-        if !read.is_empty() {
-            let receipts = self.accepted(account, chat).await;
-            // Marked read here already; a failed report is logged, not an error.
-            if let Err(err) = live.report_read(&read, receipts).await {
-                tracing::warn!(%account, error = %err, "could not report messages as read");
-            }
-        }
+        // The new unread count shows first: the report below waits on the network.
         if let Some(row) = row
             && self
                 .updates_tx
@@ -71,6 +65,13 @@ impl PresageBackend {
                 .is_err()
         {
             tracing::warn!(%account, "dropped a chat update: the update queue is full");
+        }
+        if !read.is_empty() {
+            let receipts = self.accepted(account, chat).await;
+            // Marked read here already; a failed report is logged, not an error.
+            if let Err(err) = live.report_read(&read, receipts).await {
+                tracing::warn!(%account, error = %err, "could not report messages as read");
+            }
         }
         Ok(())
     }
@@ -135,6 +136,7 @@ impl Handle {
                 read: batch.to_vec(),
                 ..SyncMessage::with_padding(&mut rand::rng())
             };
+            let _turn = self.encrypt_turn().await;
             Box::pin(manager.send_message(self.me, sync, now_ms()?))
                 .await
                 .map_err(failed)?;
@@ -152,6 +154,7 @@ impl Handle {
                     r#type: Some(receipt_message::Type::Read.into()),
                     timestamp: batch.to_vec(),
                 };
+                let _turn = self.encrypt_turn().await;
                 Box::pin(manager.send_message(*sender, receipt, now_ms()?))
                     .await
                     .map_err(failed)?;
