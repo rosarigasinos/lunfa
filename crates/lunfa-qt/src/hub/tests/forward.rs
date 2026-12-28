@@ -183,3 +183,60 @@ fn another_account_closes_the_dialog() {
     rig.settle();
     rig.finish();
 }
+
+#[test]
+fn a_forward_into_the_open_chat_shows_once() {
+    let mut rig = forwarding();
+    if !targets(&rig).iter().any(|r| r["chat"] == "chat-ana") {
+        rig.finish();
+        return;
+    }
+    let before = rig.models.messages.borrow().len();
+    assert!(rig.hub.toggle_forward_target(String::from("chat-ana")));
+    rig.hub.send_forward(String::new());
+    rig.settle();
+    assert_eq!(rig.hub.forward_state, "", "all went: closed");
+    let rows = rig.models.messages.borrow().clone();
+    assert_eq!(rows.len(), before + 1, "one new row, not two");
+    let mut keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(keys.len(), rows.len(), "no row twice");
+    rig.finish();
+}
+
+#[test]
+fn a_comment_that_did_not_go_is_said_once_the_forward_went() {
+    let mut rig = forwarding();
+    let to = targets(&rig)[0]["chat"].as_str().unwrap().to_owned();
+    rig.hub.toggle_forward_target(to.clone());
+    rig.hub.send_forward(String::from("mirá"));
+    let request = rig.hub.forward.sending.unwrap();
+    let (account, chat, message) = rig.hub.forward.source.clone().unwrap();
+    rig.hub.apply_events(vec![Event::Forwarded {
+        request_id: request,
+        account,
+        chat,
+        message: message.clone(),
+        sent: vec![lunfa_core::chat::ForwardSent {
+            chat: ChatId::try_from(to).unwrap(),
+            message,
+            comment: None,
+            comment_failed: Some(lunfa_core::chat::CommentFailed {
+                code: ErrorCode::Backend,
+                message: "no network".into(),
+            }),
+        }],
+        failed: Vec::new(),
+    }]);
+    assert_eq!(rig.hub.forward_state, "", "the forward went: closed");
+    assert!(
+        rig.hub
+            .last_error
+            .contains("the comment didn't go: no network"),
+        "{}",
+        rig.hub.last_error
+    );
+    rig.settle();
+    rig.finish();
+}

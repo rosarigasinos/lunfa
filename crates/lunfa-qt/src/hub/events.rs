@@ -240,10 +240,13 @@ impl UiHub {
                 self.forget_receipts(&account);
             }
             Event::Forwarded {
-                request_id, failed, ..
+                request_id,
+                sent,
+                failed,
+                ..
             } => {
                 if matches!(self.pending.remove(&request_id), Some(Pending::Forward)) {
-                    self.forwarded(request_id, failed);
+                    self.forwarded(request_id, &sent, failed);
                 }
             }
             // Safety numbers (hub/safety.rs).
