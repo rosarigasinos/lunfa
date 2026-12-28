@@ -39,6 +39,10 @@ pub(crate) async fn note(live: &Handle, account: &AccountId, sender: ServiceId) 
             return;
         }
     }
+    // One notice for a run of them: a broken session fails every message.
+    if already_noted(&db, &chat).await {
+        return;
+    }
     let name = crate::history::person_name(live.store(), &sender)
         .await
         .unwrap_or_else(|| "Unknown".to_owned());
@@ -58,6 +62,16 @@ pub(crate) async fn note(live: &Handle, account: &AccountId, sender: ServiceId) 
             tracing::warn!(%account, %error, "could not save a delivery issue notice");
         }
     }
+}
+
+/// Whether `chat`'s newest message is already a delivery-issue notice: then another
+/// adds nothing (Signal Android shows one for a run of failures, too).
+pub(crate) async fn already_noted(db: &lunfa_core::db::AppDb, chat: &lunfa_core::ChatId) -> bool {
+    db.messages(chat, None, 1).await.is_ok_and(|page| {
+        page.messages
+            .last()
+            .is_some_and(|m| m.extras.kind == MessageKind::DeliveryIssue)
+    })
 }
 
 /// The notice row.

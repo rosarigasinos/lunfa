@@ -1122,6 +1122,26 @@ fn a_message_that_could_not_be_read_leaves_a_notice_in_its_chat() {
         );
         let row = db.chat(&chat).await.unwrap().unwrap();
         assert_eq!(row.unread_count, 0, "a notice is never unread");
+
+        // A run of failures gets one notice; a message read in between ends the run.
+        assert!(crate::delivery_issue::already_noted(&db, &chat).await);
+        let read = lunfa_core::Message {
+            id: crate::convert::message_id(2_000, &ana).unwrap(),
+            chat: chat.clone(),
+            from_me: false,
+            sender_name: Some("Ana".to_owned()),
+            text: "hola".to_owned(),
+            sent_at_ms: 2_000,
+            status: None,
+            attachments: Vec::new(),
+            extras: lunfa_core::MessageExtras::default(),
+        };
+        assert!(
+            crate::mirror::message(&db, &store, me, &read)
+                .await
+                .unwrap()
+        );
+        assert!(!crate::delivery_issue::already_noted(&db, &chat).await);
         db.close().await;
     });
 }
