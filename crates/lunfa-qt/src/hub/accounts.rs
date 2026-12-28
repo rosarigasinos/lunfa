@@ -71,6 +71,7 @@ impl UiHub {
         self.sync_uploads();
         self.close_viewer();
         video::close_video(self);
+        gif::drop_gifs(self);
         find::close_find(self);
         new_chat::close(self);
         // A "From" person is a chat of the account that was shown.

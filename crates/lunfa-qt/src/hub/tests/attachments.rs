@@ -93,11 +93,21 @@ fn only_pictures_of_loaded_messages_are_asked_for() {
     rig.finish();
 }
 
+/// The message with the demo's panorama, whose first fetch fails.
+fn panorama(rig: &Rig) -> String {
+    let rows = rig.models.messages.borrow().clone();
+    rows.iter()
+        .find(|r| r.attachments.contains("sofia-panorama"))
+        .unwrap()
+        .key
+        .clone()
+}
+
 #[test]
 fn a_failed_thumbnail_says_so_quietly_and_waits_for_a_retry() {
     let mut rig = sofia();
-    // The demo's panorama fails its first fetch: it is in the newest message.
-    let m = rig.models.newest().key;
+    // The demo's panorama fails its first fetch.
+    let m = panorama(&rig);
     let a = String::from("sofia-panorama");
     assert_eq!(rig.hub.attachment_thumbnail(m.clone(), a.clone()), "");
     rig.pump_for(FIRST_LOAD);
@@ -183,7 +193,7 @@ fn switching_chats_closes_the_viewer() {
 #[test]
 fn a_failed_whole_picture_shows_in_the_viewer() {
     let mut rig = sofia();
-    let m = rig.models.newest().key;
+    let m = panorama(&rig);
     rig.hub.open_picture(m, "sofia-panorama".to_owned());
     rig.pump_for(FIRST_LOAD);
     assert!(rig.hub.viewer_open);

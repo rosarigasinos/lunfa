@@ -349,6 +349,7 @@ pub(crate) fn summaries(attachments: &[convert::RawAttachment]) -> Vec<Attachmen
                 blurhash: a.blurhash.clone(),
                 file_name: a.file_name.clone(),
                 voice_note: a.voice_note,
+                gif: a.gif,
                 state: AttachmentState::NotDownloaded,
             })
         })

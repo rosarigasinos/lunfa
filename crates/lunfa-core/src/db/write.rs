@@ -230,6 +230,8 @@ pub struct NewAttachment {
     pub file_name: Option<String>,
     /// True for a voice note.
     pub voice_note: bool,
+    /// True for a GIF (a short silent MP4).
+    pub gif: bool,
     /// Whether the bytes are here yet.
     pub state: AttachmentState,
     /// What the backend needs to download it later, in the backend's own format (the
@@ -2049,8 +2051,8 @@ async fn insert_attachments(
     for (position, attachment) in (0_i64..).zip(attachments) {
         sqlx::query(
             "INSERT INTO attachments (message, position, content_type, size_bytes, width, \
-                 height, blurhash, file_name, voice_note, state, pointer) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 height, blurhash, file_name, voice_note, gif, state, pointer) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(seq)
         .bind(position)
@@ -2061,6 +2063,7 @@ async fn insert_attachments(
         .bind(attachment.blurhash.as_deref())
         .bind(attachment.file_name.as_deref())
         .bind(attachment.voice_note)
+        .bind(attachment.gif)
         .bind(attachment_state_str(attachment.state))
         .bind(attachment.pointer.as_deref())
         .execute(&mut **tx)
