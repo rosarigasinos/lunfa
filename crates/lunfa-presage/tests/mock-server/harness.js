@@ -275,14 +275,17 @@ const commands = {
 
   // From now on, `phone` answers each message with a delivery receipt, as a phone does
   // the moment it gets one. Those receipts reach Lunfa while it is still sending.
-  async auto_receipts({ phone: name }) {
+  // With `same_time`, each receipt is sent at its message's own time, as a phone may by
+  // chance: presage keeps both in one chat by that time, and the receipt replaces the text.
+  async auto_receipts({ phone: name, same_time = false }) {
     const primary = phone(name);
     const handle = primary.handleDataMessage.bind(primary);
     primary.handleDataMessage = (source, ...rest) => {
       handle(source, ...rest);
       const timestamp = Number(rest[3].timestamp);
+      const at = same_time ? { timestamp } : {};
       primary
-        .sendReceipt(source, { type: ReceiptType.Delivery, messageTimestamps: [timestamp] })
+        .sendReceipt(source, { type: ReceiptType.Delivery, messageTimestamps: [timestamp], ...at })
         .catch((error) => log(`${name}'s receipt failed:`, error.message));
     };
     return {};

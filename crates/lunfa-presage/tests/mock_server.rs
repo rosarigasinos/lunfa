@@ -687,6 +687,76 @@ fn texts_in(lunfa: &mut Lunfa, account: &Value, chat: &ChatId) -> Vec<(String, V
         .collect()
 }
 
+/// A text Lunfa said was sent stays sent after a kill, with Bob's receipts at their
+/// message's own millisecond, where presage's store keeps one row per chat (QA on #339,
+/// 28/12: a receipt saved after the text replaces it, and the next start would show it
+/// "Not sent" though Bob had it). A guard: the race it guards (a kill between the send
+/// returning and the mirror marking it) is too narrow to hit from here, so this passed
+/// before `outbox::went_out` too.
+#[test]
+#[ignore = "needs Node 22+ and the mock server: cargo xtask mock"]
+fn a_text_said_sent_before_a_kill_is_never_shown_failed() {
+    let Pair {
+        mut mock,
+        ready,
+        mut lunfa,
+        account,
+        to_bob,
+        data,
+        secrets,
+    } = alice_and_bob();
+    mock.call("auto_receipts", json!({"phone": "bob", "same_time": true}));
+
+    let mut said_sent = Vec::new();
+    for n in 0..5 {
+        let text = format!("dicho enviado {n}");
+        lunfa.submit(json!({
+            "type": "send_text", "account": account, "chat": to_bob, "text": text,
+        }));
+        let sent = lunfa.until(|e| e["type"] == "message_sent");
+        said_sent.push(sent["message"]["text"].as_str().unwrap().to_owned());
+    }
+    no_one_is_named_in(&mut lunfa, &secrets);
+    // At once: whatever Lunfa does after saying "sent" is cut off.
+    lunfa.kill();
+    let next_id = lunfa.next_id;
+    drop(lunfa);
+    // Bob has them all, and his receipts have taken their places in presage's store.
+    exactly_once(&said_sent, &bobs_texts(&mut mock));
+
+    let mut again = Lunfa::start(&ready, data.path(), std::slice::from_ref(&to_bob), next_id);
+    let deadline = Instant::now() + STEP;
+    let mine = loop {
+        let mine: Vec<(String, Value)> = texts_in(&mut again, &account, &to_bob)
+            .into_iter()
+            .filter(|(text, _)| text != "hola")
+            .collect();
+        if mine.iter().all(|(_, status)| status != "sending") {
+            break mine;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still sending after a restart: {mine:?}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let kept: Vec<String> = mine.iter().map(|(text, _)| text.clone()).collect();
+    exactly_once(&said_sent, &kept);
+    let shown_failed: Vec<&(String, Value)> = mine
+        .iter()
+        .filter(|(_, status)| status == "failed")
+        .collect();
+    assert!(
+        shown_failed.is_empty(),
+        "said sent, Bob has them, shown Not sent after the restart: {shown_failed:?}"
+    );
+    let restarted = again.log();
+    assert!(
+        !secrets.iter().any(|s| restarted.contains(s.as_str())),
+        "the restarted Lunfa's log names Alice or Bob"
+    );
+    again.stop();
+}
 /// Lunfa is killed (as `kill -9` would) while it sends 10 texts, with Bob's receipts
 /// coming back. Started again on the same folder, Lunfa still has all 10 in Alice's
 /// history: each sent, or failed with a Retry, none left "sending" (#331, #333). Retrying
