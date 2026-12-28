@@ -452,7 +452,7 @@ impl AppDb {
                 concat!(
                     "SELECT m.seq, m.id, m.from_me, m.sent_at_ms, m.body, m.status, r.name, \
                          m.kind, m.edited_at_ms, m.deleted, m.quote_author, \
-                         m.expire_timer_s, m.expires_at_ms, m.timer_notice_s, m.safety_notice, m.view_once, m.viewed, \
+                         m.expire_timer_s, m.expires_at_ms, m.timer_notice_s, m.safety_notice, m.delivery_issue, m.view_once, m.viewed, \
                          m.quote_sent_at_ms, m.quote_text, m.quote_has_attachments, \
                          q.id AS quote_id, q.seq AS quote_seq, qr.name AS quote_name \
                      FROM messages m LEFT JOIN recipients r ON r.id = m.author \
@@ -825,6 +825,12 @@ fn extras(row: &SqliteRow, me: Option<&str>) -> Result<MessageExtras, DbError> {
     if row.try_get::<Option<i64>, _>("safety_notice")?.is_some() {
         return Ok(MessageExtras {
             kind: MessageKind::SafetyNumberChange,
+            ..MessageExtras::default()
+        });
+    }
+    if row.try_get::<Option<i64>, _>("delivery_issue")?.is_some() {
+        return Ok(MessageExtras {
+            kind: MessageKind::DeliveryIssue,
             ..MessageExtras::default()
         });
     }

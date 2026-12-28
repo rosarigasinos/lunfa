@@ -129,6 +129,7 @@ impl PresageBackend {
             action: Some(action.into()),
             group_id,
         };
+        let turn = live.encrypt_turn().await;
         let sent = match to {
             To::Person(person) => {
                 let mut sender = live.manager.clone();
@@ -145,6 +146,7 @@ impl PresageBackend {
                     .map_err(|err| err.to_string())
             }
         };
+        drop(turn);
         if let Err(error) = sent {
             tracing::debug!(%account, %error, "could not send a typing indicator");
         }

@@ -139,8 +139,10 @@ pub(crate) async fn run(
     {
         tracing::warn!(error = %err, "could not record whose account the database is");
     }
-    // Files sends cut off by a quit or a crash, before this run: failed, as the UI
-    // would have shown them.
+    // Texts cut off by a quit or a crash, before this run: sent if presage's store has
+    // them (crate::outbox). Then the rest, and files: failed, as the UI would have shown
+    // them, to send again.
+    crate::outbox::settle(&db, live.store(), live.me).await;
     match db.fail_unfinished_sends(crate::started_ms()).await {
         Ok(0) => {}
         Ok(failed) => tracing::info!(failed, "marked sends cut off last time as failed"),
@@ -562,13 +564,22 @@ pub(crate) async fn push_updated(
 }
 
 /// Saves files we are sending ([`Side::SendingFiles`]): `sending`, no pointers yet.
-async fn sending_files(db: &AppDb, store: &SqliteStore, text: &Text) -> Result<(), BackendError> {
+pub(crate) async fn sending_files(
+    db: &AppDb,
+    store: &SqliteStore,
+    text: &Text,
+) -> Result<(), BackendError> {
     let (Some(id), Some(chat), Some(author)) =
         (text.id(), text.chat.id(), recipient_id(text.author))
     else {
         return Ok(());
     };
     save_chat(db, store, &text.chat).await?;
+    // Kept as it was asked for (crate::outbox::Held), with what was known of its files
+    // then: they are known now.
+    if !text.attachments.is_empty() {
+        db.clear_held_attachments(&id).await.map_err(db_failed)?;
+    }
     db.save_message(&NewMessage {
         id,
         chat,

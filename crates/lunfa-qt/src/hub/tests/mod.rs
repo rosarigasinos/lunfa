@@ -368,6 +368,7 @@ mod notifications;
 mod receipts;
 mod recording;
 mod requests;
+mod resend;
 mod safety;
 mod schedule;
 mod search;

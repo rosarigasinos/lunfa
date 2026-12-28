@@ -81,6 +81,8 @@ fn kind_name(message: &Message) -> &'static str {
         // A centred line with a shield (MessageDelegate.qml).
         MessageKind::SafetyNumberChange => "safety_number",
         MessageKind::TimerChange => "timer",
+        // A centred line too, as a group change is drawn, until it has its own look.
+        MessageKind::DeliveryIssue => "group_update",
         MessageKind::Call => "call",
         MessageKind::StoryReply => "story_reply",
     }
@@ -181,6 +183,10 @@ fn extras_json(message: &Message) -> String {
                 "retry": !extras.view_once,
             }),
         );
+    }
+    // Our text that didn't go: "Not sent" and a Retry, sent whole at its own time.
+    if can_resend(message) {
+        out.insert("resend".into(), true.into());
     }
     // A group call still running (#32): "In progress" on its line. Lunfa has no calls,
     // so there is nothing to join.
@@ -336,6 +342,7 @@ fn same_author(a: &Message, b: &Message) -> bool {
                 | MessageKind::TimerChange
                 | MessageKind::Call
                 | MessageKind::SafetyNumberChange
+                | MessageKind::DeliveryIssue
         )
     };
     !notice(a) && !notice(b) && a.from_me == b.from_me && a.sender_name == b.sender_name
@@ -896,6 +903,20 @@ pub(crate) fn can_edit(message: &Message, now_ms: u64) -> bool {
         && !message.extras.deleted
         && !message.text.is_empty()
         && now_ms.saturating_sub(message.sent_at_ms) <= EDIT_WINDOW_MS
+}
+
+/// Whether `message` is our text whose send failed, kept by the core, so Retry can send
+/// it again: whole, at its own time, which their apps read as the same message. Files and
+/// view-once media go anew instead (the core refuses those).
+pub(crate) fn can_resend(message: &Message) -> bool {
+    message.from_me
+        && message.status == Some(MessageStatus::Failed)
+        && !message.id.as_str().starts_with(LOCAL_ID_PREFIX)
+        && message.extras.kind == MessageKind::Text
+        && message.attachments.is_empty()
+        && !message.extras.deleted
+        && !message.extras.view_once
+        && !message.text.is_empty()
 }
 
 #[cfg(test)]
