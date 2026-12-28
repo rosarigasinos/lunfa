@@ -38,6 +38,7 @@ Signal's server does.
 | `every_text_sent_while_receipts_come_back_arrives_exactly_once` | The 28/12 lost messages: a delivery receipt decrypted beside an encrypt stored the old counter. 40 texts, receipts at once, 0 to 30 ms delays. Without the session lock (forks patches 9 and 10), 2 to 4 of 40 are unreadable on every run (5 of 5); with it, 0 (5 of 5) |
 | `every_text_received_over_a_dropping_connection_is_kept_exactly_once` | Receiving while the connection drops every 4th envelope, some before the ack: each text shown once and kept once |
 | `a_kill_while_sending_loses_no_text_and_retry_sends_each_once` | SIGKILL after the first of 10 texts goes out, restart on the same folder: every text still in history, none left `sending`, the ones that didn't go out are `failed`, and Retry gets each to the phone exactly once. It found a bug (fixed here): at the restart a receipt kept by presage at the same millisecond as an unsent text marked it `sent`, so it was lost with no Retry (about 1 run in 5) |
+| `a_text_said_sent_before_a_kill_is_never_shown_failed` | Five texts, Bob's receipts at each message's own millisecond (presage's store then keeps the receipt in the text's place), SIGKILL right after the last "sent": after the restart none shows "Not sent". A guard for `outbox::went_out`, which marks a text sent as its send returns |
 | Every test, at the end | `no_one_is_named_in`: the log (stderr and `get_log`, also of the killed process) has no phone number, ACI, PNI or profile name of either side, with or without dashes and `+` |
 
 ## The staging runs of 27 and 28/12, and what would catch each
@@ -57,7 +58,7 @@ Signal's server does.
 
 ## Plan
 
-- **Every PR (Linux `checks` job):** `cargo xtask mock`: the three tests above, each with the log
+- **Every PR (Linux `checks` job):** `cargo xtask mock`: the four tests above, each with the log
   scan. Keep the whole run under a minute (about 15 s today).
 - **Nightly (scheduled run):** a soak against the mock server: thousands of texts both ways
   with receipts, drops and kills, checking exactly-once, memory and database latency;

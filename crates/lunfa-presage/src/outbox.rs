@@ -2,11 +2,13 @@
 //! send left the recipient with the message and our own history without it).
 //!
 //! - [`save`]: the text goes into the app database as `sending` before it's encrypted.
+//! - [`went_out`]: a send that returns marks its text `sent` at once.
 //! - [`failed`]: a send that fails is kept, `failed`, so it can be sent again
 //!   ([`lunfa_core::Backend::retry_send`], at the same time, which the recipient's apps
 //!   read as the same message, never twice).
-//! - [`settle`]: at the next start, a text still `sending` is `sent` if presage's store
-//!   has it (presage saves a message there once Signal took it), and `failed` otherwise.
+//! - [`settle`]: at the next start, a text still `sending` (cut off before its send
+//!   returned) is `sent` if presage's store has it (presage saves a message there once
+//!   Signal took it, and a receipt saved before it can't replace it), `failed` otherwise.
 //! - [`sent_error`]: what a failed send says: failed, or may have gone out.
 
 use std::time::Duration;
@@ -52,6 +54,24 @@ pub(crate) async fn save(live: &Handle, account: &AccountId, text: &Text) {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!(%account, %error, "could not save a text before sending"),
         Err(_) => tracing::warn!(%account, "the app database was busy: sending a text unsaved"),
+    }
+}
+
+/// Marks our text `id` sent as soon as its send returns, before Lunfa says so. Not left to
+/// the mirror's queue, or a kill between the two would leave it to [`settle`] and presage's
+/// store, where a receipt at the same millisecond can take its place (QA on #339, 28/12):
+/// shown "Not sent" though it arrived. A receipt applied first is kept (statuses only move
+/// forward).
+pub(crate) async fn went_out(live: &Handle, account: &AccountId, id: &MessageId) {
+    let Some(db) = live.app_db.borrow().clone() else {
+        return;
+    };
+    match tokio::time::timeout(SAVE_WAIT, db.set_status(id, MessageStatus::Sent)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => tracing::warn!(%account, %error, "could not mark a text sent"),
+        Err(_) => {
+            tracing::warn!(%account, "the app database was busy: a sent text waits for the mirror")
+        }
     }
 }
 

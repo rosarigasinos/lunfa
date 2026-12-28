@@ -588,6 +588,9 @@ impl PresageBackend {
                 return Err(error);
             }
         };
+        if let Some(id) = convert::message_id(sent_at_ms, &live.me.into()) {
+            crate::outbox::went_out(&live, account, &id).await;
+        }
         tracing::info!(%account, %chat, reply = quoted.is_some(), "sent a message");
         self.typing_ended(account, chat);
         let timer = live.chat_timer(&to).await;
