@@ -425,10 +425,9 @@ mod tests {
         .await
         .unwrap();
         db.close().await;
-        let err = AppDb::open(&dir.path().join(APP_DB_FILE), &key(1))
-            .await
-            .err()
-            .expect("a newer schema doesn't open");
+        let Err(err) = AppDb::open(&dir.path().join(APP_DB_FILE), &key(1)).await else {
+            panic!("a newer schema doesn't open");
+        };
         assert!(matches!(err, DbError::NewerSchema), "{err:?}");
         assert!(err.to_string().contains("newer version of Lunfa"), "{err}");
         // Still there, untouched.
