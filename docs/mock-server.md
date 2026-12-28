@@ -32,6 +32,12 @@ Each test keeps its data folder (`Pair::data`) to its end: one left to drop goes
 Lunfa runs, and Lunfa then reads chats from presage's store instead of its own database
 (the first three tests did, until 28/12).
 
+To check that a test fails without a fork patch, build against a local copy of the fork
+with the patch taken out, and give the patch file to nextest itself:
+`cargo nextest run --config local-forks.toml ...`. Given to cargo instead
+(`cargo --config local-forks.toml nextest run`), it reaches `cargo tree` but not nextest's
+own build, so the test runs on the pinned fork and seems to pass without the patch.
+
 It also redelivers an envelope whose connection closed before Lunfa acknowledged it, as
 Signal's server does.
 
@@ -39,7 +45,7 @@ Signal's server does.
 
 | Test | Catches |
 |---|---|
-| `every_text_sent_while_receipts_come_back_arrives_exactly_once` | 40 texts, receipts at once, 0 to 30 ms delays: each arrives once and readable. Written for the 28/12 lost messages (a receipt decrypted beside an encrypt stored the old counter). On its first base it failed 5 of 5 without the session lock (forks patches 9 and 10); on main since #323 to #335 it passes without the lock too (0 of 8, rechecked 28/12), so only #328's crypto-level unit test proves the lock now |
+| `every_text_sent_while_receipts_come_back_arrives_exactly_once` | The 28/12 lost messages: a delivery receipt decrypted beside an encrypt stored the old counter. 40 texts, receipts at once, 0 to 30 ms delays. Without the session lock (forks patches 9 and 10), some are unreadable on every run (5 of 5 on its first base, 4 of 4 on main with #328's send lock in, 28/12); with it, 0. Timing-based: the deterministic proof is the unit test `a_message_read_while_one_is_sent_loses_the_next_unless_both_hold_one_lock` |
 | `every_text_received_over_a_dropping_connection_is_kept_exactly_once` | Receiving while the connection drops every 4th envelope, some before the ack: each text shown once and kept once |
 | `a_kill_while_sending_loses_no_text_and_retry_sends_each_once` | SIGKILL after the first of 10 texts goes out, restart on the same folder: every text still in history, none left `sending`, the ones that didn't go out are `failed`, and Retry gets each to the phone exactly once. It found a bug (fixed here): at the restart a receipt kept by presage at the same millisecond as an unsent text marked it `sent`, so it was lost with no Retry (about 1 run in 5) |
 | `a_text_said_sent_before_a_kill_is_never_shown_failed` | Five texts, Bob's receipts at each message's own millisecond (presage's store then keeps the receipt in the text's place), SIGKILL right after the last "sent": after the restart none shows "Not sent". A guard for `outbox::went_out`, which marks a text sent as its send returns |
@@ -52,8 +58,8 @@ Signal's server does.
 
 | Found live | Fixed in | Test today | Can the mock server catch it? |
 |---|---|---|---|
-| Lost messages: two sends at once on one session | #328 | crypto-level unit test | Partly: the first test sends concurrently, but no longer fails without the fix |
-| Lost messages: a receipt decrypted while sending | forks patches 9, 10 | crypto-level unit test | Partly: the first test did until #323 to #335 changed the timing; a soak may still hit it |
+| Lost messages: two sends at once on one session | #328 | crypto-level unit test | Partly: the first test sends concurrently; not checked without #328's lock |
+| Lost messages: a receipt decrypted while sending | forks patches 9, 10 | crypto-level unit test, on the fork's own lock and cipher | **Yes: the first test** (4 of 4 runs fail without the lock) |
 | A kill mid-send lost the sender's own copy | #331, #333, #334 | unit tests | **Yes: the kill test** (and it found the false `sent` above) |
 | A linking code ran out after 90 s, no new one | #298 | unit tests | Yes: the harness can close the provisioning socket before the scan |
 | No history transfer offered at link | not a bug (the tester's QR had a trailing newline) | none | Partly: check the capability Lunfa's link URL asks for |
