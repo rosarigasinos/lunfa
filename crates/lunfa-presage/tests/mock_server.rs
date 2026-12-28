@@ -27,7 +27,6 @@ use base64::prelude::BASE64_STANDARD;
 use lunfa_core::api::{Command, Event};
 use lunfa_core::engine::Core;
 use lunfa_core::guard::SendAllowList;
-use lunfa_core::secrets::MemorySecretStore;
 use lunfa_core::startup::StartupPlan;
 use lunfa_core::{ChatId, Server};
 use lunfa_presage::PresageBackend;
@@ -141,54 +140,74 @@ impl Drop for Mock {
     }
 }
 
-/// [`use_test_servers`] is one setting for the whole process: tests that run side by
-/// side in one process (`cargo test`, not nextest) take turns.
-static ONE_MOCK_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// What a test's Lunfa child needs: the mock server, its own data folder, and the chats
+/// it may send to. Passed in [`CHILD_ENV`] as JSON.
+const CHILD_ENV: &str = "LUNFA_MOCK_CHILD";
 
-/// Sends libsignal-service's staging connections to the mock server.
-fn use_mock_servers(ready: &Value) {
-    let servers = ServiceConfiguration::test_servers(
-        ready["url"].as_str().unwrap().parse().unwrap(),
-        ready["ca"].as_str().unwrap().to_owned(),
-        &BASE64_STANDARD
-            .decode(ready["trust_root"].as_str().unwrap())
-            .unwrap(),
-        &BASE64_STANDARD
-            .decode(ready["zk_public"].as_str().unwrap())
-            .unwrap(),
-    )
-    .unwrap();
-    use_test_servers(Some(servers));
-}
-
-/// The core as the app runs it, on the presage backend, with a keyring in memory.
+/// Lunfa as the app runs it, in a process of its own so a test can kill it: this test
+/// binary again, running [`lunfa_child`]. Its stdout carries events as JSON lines; its
+/// stderr is Lunfa's own log, written as the app writes it (redacted), kept for the
+/// checks in [`no_one_is_named_in`].
 struct Lunfa {
-    core: Option<Core>,
-    events: tokio::sync::mpsc::Receiver<Event>,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    events: mpsc::Receiver<Value>,
+    log: std::sync::Arc<std::sync::Mutex<String>>,
     next_id: u64,
-    _data: tempfile::TempDir,
 }
 
 impl Lunfa {
-    fn start(allow: Vec<ChatId>) -> Self {
-        let data = tempfile::tempdir().unwrap();
-        let server_dir =
-            lunfa_core::storage::open_server_dir(data.path(), Server::Staging).unwrap();
-        let plan = StartupPlan {
-            server: Server::Staging,
-            server_dir: server_dir.clone(),
-            store: MemorySecretStore::new(),
-        };
-        let (core, events) =
-            Core::spawn_with_startup(SendAllowList::new(allow), Some(plan), move || {
-                PresageBackend::new(Server::Staging, server_dir)
-            })
-            .unwrap();
+    /// Starts Lunfa on `data`, a folder that outlives it, so a second start picks up
+    /// where a killed one stopped. Request ids go on from `first_id`.
+    fn start(ready: &Value, data: &std::path::Path, allow: &[ChatId], first_id: u64) -> Self {
+        let setup = json!({
+            "url": ready["url"], "ca": ready["ca"], "trust_root": ready["trust_root"],
+            "zk_public": ready["zk_public"], "data": data,
+            "allow": allow.iter().map(ChatId::as_str).collect::<Vec<_>>(),
+        });
+        let mut child = Process::new(std::env::current_exe().unwrap())
+            .args(["lunfa_child", "--exact", "--ignored", "--nocapture", "--test-threads", "1"])
+            .env(CHILD_ENV, setup.to_string())
+            // Lunfa's crates at every level, libraries at info and above: the most any
+            // build can log (`lunfa_core::logging::may_log`).
+            .env("LUNFA_LOG", "trace")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the test binary runs again");
+        let stdin = child.stdin.take();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        let (tx, events) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines() {
+                let Ok(line) = line else { break };
+                // libtest prints its own lines around ours.
+                let Ok(event) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if tx.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        let log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let kept = std::sync::Arc::clone(&log);
+        std::thread::spawn(move || {
+            for line in stderr.lines() {
+                let Ok(line) = line else { break };
+                let mut kept = kept.lock().unwrap();
+                kept.push_str(&line);
+                kept.push('\n');
+            }
+        });
         Self {
-            core: Some(core),
+            child,
+            stdin,
             events,
-            next_id: 1,
-            _data: data,
+            log,
+            next_id: first_id,
         }
     }
 
@@ -198,32 +217,23 @@ impl Lunfa {
         let id = self.next_id;
         self.next_id += 1;
         command["request_id"] = json!(id);
-        let command: Command = serde_json::from_value(command).unwrap();
-        self.core
-            .as_ref()
-            .unwrap()
-            .sender()
-            .submit_blocking(command)
-            .unwrap();
+        let stdin = self.stdin.as_mut().expect("Lunfa is running");
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
         id
     }
 
-    /// The next event, as JSON, within [`STEP`].
+    /// The next event within [`STEP`].
     fn next(&mut self) -> Value {
-        let deadline = Instant::now() + STEP;
-        loop {
-            match self.events.try_recv() {
-                Ok(event) => return serde_json::to_value(&event).unwrap(),
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "no event from Lunfa for {STEP:?}"
-                    );
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => panic!("Lunfa stopped: {err}"),
-            }
+        match self.events.recv_timeout(STEP) {
+            Ok(event) => event,
+            Err(err) => panic!("no event from Lunfa ({err}); its log:\n{}", self.log()),
         }
+    }
+
+    /// The next event if one comes within `wait`.
+    fn next_within(&mut self, wait: Duration) -> Option<Value> {
+        self.events.recv_timeout(wait).ok()
     }
 
     /// Events until one matches `wanted`, which is returned; errors fail the test.
@@ -236,14 +246,183 @@ impl Lunfa {
             }
         }
     }
+
+    /// Kills Lunfa at once, as a crash or `kill -9` would: no shutdown, nothing flushed.
+    fn kill(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+
+    fn log(&self) -> String {
+        self.log.lock().unwrap().clone()
+    }
+
+    /// Closes stdin, so Lunfa shuts down as the CLI's session does, and waits for it.
+    fn stop(&mut self) {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + STEP;
+        while self.child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = self.child.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 impl Drop for Lunfa {
     fn drop(&mut self) {
-        if let Some(core) = self.core.take() {
-            let _ = core.shutdown();
-        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
+}
+
+/// A keyring that outlives Lunfa: each secret is a file in one folder, so a Lunfa started
+/// again after a kill opens the same databases. Tests only.
+#[derive(Debug)]
+struct FileKeyring(PathBuf);
+
+impl FileKeyring {
+    fn path(&self, name: &lunfa_core::secrets::SecretName) -> PathBuf {
+        let file: String = name
+            .as_str()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.0.join(file)
+    }
+}
+
+impl lunfa_core::secrets::SecretStore for FileKeyring {
+    fn prompts_on_access(&self) -> bool {
+        false
+    }
+
+    async fn unlock(&self) -> Result<(), lunfa_core::secrets::StoreError> {
+        Ok(())
+    }
+
+    async fn get(
+        &self,
+        name: &lunfa_core::secrets::SecretName,
+    ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, lunfa_core::secrets::StoreError> {
+        Ok(std::fs::read(self.path(name))
+            .ok()
+            .map(zeroize::Zeroizing::new))
+    }
+
+    async fn set(
+        &self,
+        name: &lunfa_core::secrets::SecretName,
+        secret: &[u8],
+    ) -> Result<(), lunfa_core::secrets::StoreError> {
+        std::fs::create_dir_all(&self.0).unwrap();
+        std::fs::write(self.path(name), secret).unwrap();
+        Ok(())
+    }
+
+    async fn delete(
+        &self,
+        name: &lunfa_core::secrets::SecretName,
+    ) -> Result<(), lunfa_core::secrets::StoreError> {
+        let _ = std::fs::remove_file(self.path(name));
+        Ok(())
+    }
+}
+
+/// Not a test: the Lunfa a test starts in a process of its own ([`Lunfa::start`]). Does
+/// nothing unless [`CHILD_ENV`] is set. Runs the core on the presage backend against the
+/// mock server, takes commands as JSON lines on stdin, prints each event as a JSON line,
+/// and stops when stdin closes.
+#[test]
+#[ignore = "started by the mock server tests, as their Lunfa"]
+fn lunfa_child() {
+    let Ok(setup) = std::env::var(CHILD_ENV) else {
+        return;
+    };
+    let setup: Value = serde_json::from_str(&setup).unwrap();
+    init_logging_as_the_app_does();
+    use_test_servers(Some(
+        ServiceConfiguration::test_servers(
+            setup["url"].as_str().unwrap().parse().unwrap(),
+            setup["ca"].as_str().unwrap().to_owned(),
+            &BASE64_STANDARD
+                .decode(setup["trust_root"].as_str().unwrap())
+                .unwrap(),
+            &BASE64_STANDARD
+                .decode(setup["zk_public"].as_str().unwrap())
+                .unwrap(),
+        )
+        .unwrap(),
+    ));
+    let data = PathBuf::from(setup["data"].as_str().unwrap());
+    let allow: Vec<ChatId> = setup["allow"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chat| ChatId::try_from(chat.as_str().unwrap()).unwrap())
+        .collect();
+    let server_dir = lunfa_core::storage::open_server_dir(&data, Server::Staging).unwrap();
+    let plan = StartupPlan {
+        server: Server::Staging,
+        server_dir: server_dir.clone(),
+        store: FileKeyring(data.join("keyring")),
+    };
+    let (core, mut events) =
+        Core::spawn_with_startup(SendAllowList::new(allow), Some(plan), move || {
+            PresageBackend::new(Server::Staging, server_dir)
+        })
+        .unwrap();
+    let commands = core.sender();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            let command: Command = serde_json::from_str(&line).unwrap();
+            if commands.submit_blocking(command).is_err() {
+                break;
+            }
+        }
+        // stdin closed: the test is done with this Lunfa.
+        std::process::exit(0);
+    });
+    let mut out = std::io::stdout();
+    while let Some(event) = events.blocking_recv() {
+        let event: Event = event;
+        writeln!(out, "{}", serde_json::to_string(&event).unwrap()).unwrap();
+        out.flush().unwrap();
+    }
+    let _ = core.shutdown();
+}
+
+/// Lunfa's logging as `lunfa-cli` sets it up (crates/lunfa-cli/src/main.rs,
+/// `init_logging`): the same filter and the same redacting writer, so the checks read
+/// what a user's terminal or journal would get.
+fn init_logging_as_the_app_does() {
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+    lunfa_core::logging::redact_panics();
+    let filter = tracing_subscriber::EnvFilter::try_from_env("LUNFA_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::filter::filter_fn(
+            lunfa_core::logging::may_log,
+        ))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(lunfa_core::logging::redacting_stderr)
+                .with_ansi(false)
+                .with_filter(filter),
+        )
+        .with(lunfa_core::logging::memory_layer())
+        .init();
 }
 
 /// Links a new Lunfa to `phone`'s account through the mock server; returns the account.
@@ -262,27 +441,46 @@ fn link(lunfa: &mut Lunfa, mock: &mut Mock, phone: &str) -> Value {
 /// Alice's account linked on a new Lunfa, Bob as another account with his phone, and a
 /// session both ways: Bob wrote first and Alice accepted his message request.
 struct Pair {
-    _turn: std::sync::MutexGuard<'static, ()>,
     mock: Mock,
+    ready: Value,
     lunfa: Lunfa,
     account: Value,
     to_bob: ChatId,
+    /// Lunfa's data folder, which outlives each Lunfa process.
+    data: tempfile::TempDir,
+    /// What names Alice and Bob: their numbers, ids and profile names. None may show
+    /// in Lunfa's logs.
+    secrets: Vec<String>,
 }
 
 fn alice_and_bob() -> Pair {
-    let turn = ONE_MOCK_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (mut mock, ready) = Mock::start();
-    use_mock_servers(&ready);
-    let bob = mock.call("phone", json!({"name": "bob"}))["aci"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    mock.call("phone", json!({"name": "alice", "contacts": ["bob"]}));
-    let to_bob = ChatId::try_from(format!("aci:{bob}")).unwrap();
+    // Profile names nothing else in a log could contain.
+    let bob = mock.call(
+        "phone",
+        json!({"name": "bob", "profile_name": "Perfil Bobqx"}),
+    );
+    let alice = mock.call(
+        "phone",
+        json!({"name": "alice", "profile_name": "Perfil Aliceqx", "contacts": ["bob"]}),
+    );
+    let mut secrets = vec!["Perfil Bobqx".to_owned(), "Perfil Aliceqx".to_owned()];
+    for who in [&alice, &bob] {
+        for key in ["aci", "pni"] {
+            if let Some(id) = who[key].as_str() {
+                secrets.push(id.to_owned());
+                secrets.push(id.replace('-', ""));
+            }
+        }
+        if let Some(number) = who["number"].as_str() {
+            secrets.push(number.to_owned());
+            secrets.push(number.trim_start_matches('+').to_owned());
+        }
+    }
+    let to_bob = ChatId::try_from(format!("aci:{}", bob["aci"].as_str().unwrap())).unwrap();
 
-    let mut lunfa = Lunfa::start(vec![to_bob.clone()]);
+    let data = tempfile::tempdir().unwrap();
+    let mut lunfa = Lunfa::start(&ready, data.path(), std::slice::from_ref(&to_bob), 1);
     let account = link(&mut lunfa, &mut mock, "alice");
     mock.call(
         "send_text",
@@ -293,15 +491,18 @@ fn alice_and_bob() -> Pair {
     lunfa.submit(json!({"type": "accept_chat", "account": account, "chat": to_bob}));
     lunfa.until(|e| e["type"] == "chat_accepted");
     Pair {
-        _turn: turn,
         mock,
+        ready,
         lunfa,
         account,
         to_bob,
+        data,
+        secrets,
     }
 }
 
 /// Fails unless each of `sent` is in `got` exactly once.
+#[track_caller]
 fn exactly_once(sent: &[String], got: &[String]) {
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for text in got {
@@ -321,6 +522,71 @@ fn exactly_once(sent: &[String], got: &[String]) {
     assert!(twice.is_empty(), "arrived more than once: {twice:?}");
 }
 
+/// What Bob's phone got until nothing more came for 3 s, as Bob's phone shows it: one
+/// message per timestamp, as Signal's apps keep a message sent again at its own time
+/// once. Fails if the phone couldn't read anything.
+fn bobs_texts(mock: &mut Mock) -> Vec<String> {
+    let mut seen: HashMap<(u64, String), ()> = HashMap::new();
+    let mut unreadable: Vec<String> = Vec::new();
+    let mut quiet_since = Instant::now();
+    while quiet_since.elapsed() < Duration::from_secs(3) {
+        let got = mock.call("received", json!({"phone": "bob"}));
+        let new_texts = got["texts"].as_array().unwrap();
+        let new_errors = got["unreadable"].as_array().unwrap();
+        if !new_texts.is_empty() || !new_errors.is_empty() {
+            quiet_since = Instant::now();
+        }
+        for text in new_texts {
+            seen.insert(
+                (
+                    text["timestamp"].as_u64().unwrap(),
+                    text["body"].as_str().unwrap().to_owned(),
+                ),
+                (),
+            );
+        }
+        unreadable.extend(new_errors.iter().map(|e| e.as_str().unwrap().to_owned()));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        unreadable.is_empty(),
+        "Bob's phone couldn't read {} messages: {unreadable:?}",
+        unreadable.len()
+    );
+    seen.into_keys().map(|(_, body)| body).collect()
+}
+
+/// Fails if Lunfa's log names Alice or Bob: a number, an account id (with or without
+/// dashes) or a profile name (#305; CLAUDE.md's rule on numbers). Checks the log as the
+/// app writes it, at the most it can log, and the in-memory log `get_log` hands out.
+fn no_one_is_named_in(lunfa: &mut Lunfa, secrets: &[String]) {
+    lunfa.submit(json!({"type": "get_log", "limit": 1000}));
+    let memory = lunfa.until(|e| e["type"] == "log").to_string();
+    let log = lunfa.log();
+    assert!(
+        log.lines().count() > 10,
+        "Lunfa logged almost nothing:\n{log}"
+    );
+    for (name, text) in [("stderr", &log), ("get_log", &memory)] {
+        let named: Vec<&String> = secrets
+            .iter()
+            .filter(|s| text.contains(s.as_str()))
+            .collect();
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| secrets.iter().any(|s| line.contains(s.as_str())))
+            .take(5)
+            .collect();
+        assert!(
+            named.is_empty(),
+            "Lunfa's {name} log names Alice or Bob ({} of {} checked strings), e.g.:\n{}",
+            named.len(),
+            secrets.len(),
+            lines.join("\n")
+        );
+    }
+}
+
 /// The lost messages of 28/12/2026: Bob's phone answers every message with a delivery
 /// receipt at once, as phones do, so the receipts reach Lunfa while it is still sending
 /// the next ones. A decrypt beside an encrypt on one session stored the old sending
@@ -331,11 +597,12 @@ fn exactly_once(sent: &[String], got: &[String]) {
 #[ignore = "needs Node and `npm ci` in tests/mock-server: `cargo xtask mock`"]
 fn every_text_sent_while_receipts_come_back_arrives_exactly_once() {
     let Pair {
-        _turn,
         mut mock,
         mut lunfa,
         account,
         to_bob,
+        secrets,
+        ..
     } = alice_and_bob();
     mock.call("auto_receipts", json!({"phone": "bob"}));
     mock.call("faults", json!({"delay_min_ms": 0, "delay_max_ms": 30}));
@@ -353,32 +620,8 @@ fn every_text_sent_while_receipts_come_back_arrives_exactly_once() {
         let event = lunfa.until(|e| e["type"] == "message_sent");
         pending.retain(|id| Some(*id) != event["request_id"].as_u64());
     }
-
-    // Everything Bob's phone got, until nothing more comes for a while.
-    let mut texts: Vec<String> = Vec::new();
-    let mut unreadable: Vec<String> = Vec::new();
-    let mut quiet_since = Instant::now();
-    while quiet_since.elapsed() < Duration::from_secs(3) {
-        let got = mock.call("received", json!({"phone": "bob"}));
-        let new_texts = got["texts"].as_array().unwrap();
-        let new_errors = got["unreadable"].as_array().unwrap();
-        if !new_texts.is_empty() || !new_errors.is_empty() {
-            quiet_since = Instant::now();
-        }
-        texts.extend(
-            new_texts
-                .iter()
-                .map(|t| t["body"].as_str().unwrap().to_owned()),
-        );
-        unreadable.extend(new_errors.iter().map(|e| e.as_str().unwrap().to_owned()));
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert!(
-        unreadable.is_empty(),
-        "Bob's phone couldn't read {} messages: {unreadable:?}",
-        unreadable.len()
-    );
-    exactly_once(&sent, &texts);
+    exactly_once(&sent, &bobs_texts(&mut mock));
+    no_one_is_named_in(&mut lunfa, &secrets);
 }
 
 /// Bob writes 30 texts while Lunfa's connection keeps dropping, sometimes before Lunfa
@@ -388,11 +631,12 @@ fn every_text_sent_while_receipts_come_back_arrives_exactly_once() {
 #[ignore = "needs Node and `npm ci` in tests/mock-server: `cargo xtask mock`"]
 fn every_text_received_over_a_dropping_connection_is_kept_exactly_once() {
     let Pair {
-        _turn,
         mut mock,
         mut lunfa,
         account,
         to_bob,
+        secrets,
+        ..
     } = alice_and_bob();
     mock.call(
         "faults",
@@ -409,30 +653,120 @@ fn every_text_received_over_a_dropping_connection_is_kept_exactly_once() {
     let mut shown: Vec<String> = Vec::new();
     let mut quiet_since = Instant::now();
     while quiet_since.elapsed() < Duration::from_secs(5) {
-        match lunfa.events.try_recv() {
-            Ok(event) => {
-                let event = serde_json::to_value(&event).unwrap();
-                if event["type"] == "message_added" && event["message"]["chat"] == to_bob.as_str() {
-                    shown.push(event["message"]["text"].as_str().unwrap().to_owned());
-                    quiet_since = Instant::now();
-                }
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        let Some(event) = lunfa.next_within(Duration::from_millis(200)) else {
+            continue;
+        };
+        if event["type"] == "message_added" && event["message"]["chat"] == to_bob.as_str() {
+            shown.push(event["message"]["text"].as_str().unwrap().to_owned());
+            quiet_since = Instant::now();
         }
     }
     shown.retain(|text| text != "hola");
     exactly_once(&sent, &shown);
 
-    lunfa.submit(json!({
-        "type": "load_messages", "account": account, "chat": to_bob, "limit": 200,
+    let mut kept = texts_in(&mut lunfa, &account, &to_bob)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect::<Vec<_>>();
+    kept.retain(|text| text != "hola");
+    exactly_once(&sent, &kept);
+    no_one_is_named_in(&mut lunfa, &secrets);
+}
+
+/// Each text in Lunfa's history of `chat`, with its status (null for theirs).
+fn texts_in(lunfa: &mut Lunfa, account: &Value, chat: &ChatId) -> Vec<(String, Value)> {
+    let id = lunfa.submit(json!({
+        "type": "load_messages", "account": account, "chat": chat, "limit": 200,
     }));
-    let page = lunfa.until(|e| e["type"] == "messages");
-    let mut kept: Vec<String> = page["messages"]
+    let page = lunfa.until(|e| e["type"] == "messages" && e["request_id"] == id);
+    page["messages"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|m| m["text"].as_str().unwrap().to_owned())
-        .collect();
-    kept.retain(|text| text != "hola");
+        .map(|m| (m["text"].as_str().unwrap().to_owned(), m["status"].clone()))
+        .collect()
+}
+
+/// Lunfa is killed (as `kill -9` would) while it sends 10 texts, with Bob's receipts
+/// coming back. Started again on the same folder, Lunfa still has all 10 in Alice's
+/// history: each sent, or failed with a Retry, none left "sending" (#331, #333). Retrying
+/// the failed ones gets every text to Bob's phone exactly once, and nothing unreadable.
+#[test]
+#[ignore = "needs Node and `npm ci` in tests/mock-server: `cargo xtask mock`"]
+fn a_kill_while_sending_loses_no_text_and_retry_sends_each_once() {
+    let Pair {
+        mut mock,
+        ready,
+        mut lunfa,
+        account,
+        to_bob,
+        data,
+        secrets,
+    } = alice_and_bob();
+    mock.call("auto_receipts", json!({"phone": "bob"}));
+    mock.call("faults", json!({"delay_min_ms": 0, "delay_max_ms": 30}));
+
+    let sent: Vec<String> = (0..10).map(|n| format!("antes del corte {n}")).collect();
+    for text in &sent {
+        lunfa.submit(json!({
+            "type": "send_text", "account": account, "chat": to_bob, "text": text,
+        }));
+    }
+    // Kill it as soon as the first is out: the others are queued, being encrypted or on
+    // the wire.
+    lunfa.until(|e| e["type"] == "message_sent");
+    lunfa.kill();
+    let before_kill = lunfa.log();
+    let next_id = lunfa.next_id;
+    drop(lunfa);
+
+    let mut again = Lunfa::start(&ready, data.path(), std::slice::from_ref(&to_bob), next_id);
+    // Lunfa settles what was still sending once the account is open again.
+    let deadline = Instant::now() + STEP;
+    let mine = loop {
+        let mine: Vec<(String, Value)> = texts_in(&mut again, &account, &to_bob)
+            .into_iter()
+            .filter(|(text, _)| text != "hola")
+            .collect();
+        if mine.iter().all(|(_, status)| status != "sending") {
+            break mine;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still sending after a restart: {mine:?}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let kept: Vec<String> = mine.iter().map(|(text, _)| text.clone()).collect();
     exactly_once(&sent, &kept);
+    assert!(
+        mine.iter().any(|(_, status)| status == "failed"),
+        "the kill came after every send ended, so nothing was tested: {mine:?}"
+    );
+
+    // Retry each failed text, as the person would.
+    let id = again.submit(json!({
+        "type": "load_messages", "account": account, "chat": to_bob, "limit": 200,
+    }));
+    let page = again.until(|e| e["type"] == "messages" && e["request_id"] == id);
+    let failed: Vec<Value> = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["status"] == "failed")
+        .map(|m| m["id"].clone())
+        .collect();
+    for message in &failed {
+        let id = again.submit(json!({
+            "type": "retry_send", "account": account, "chat": to_bob, "message": message,
+        }));
+        again.until(|e| e["type"] == "send_retried" && e["request_id"] == id);
+    }
+    exactly_once(&sent, &bobs_texts(&mut mock));
+    assert!(
+        !secrets.iter().any(|s| before_kill.contains(s.as_str())),
+        "the killed Lunfa's log names Alice or Bob"
+    );
+    no_one_is_named_in(&mut again, &secrets);
+    again.stop();
 }

@@ -7,14 +7,14 @@ It plays Signal's chat server (HTTP, websockets and gRPC) and the phones: a mock
 primary device links Lunfa, encrypts and decrypts with libsignal, and sends receipts.
 
 Run it with `cargo xtask mock` (needs Node 22 or newer). CI runs it in the `checks` job
-on every PR, after the other tests, in about 25 s.
+on every PR, after the other tests, in about 15 s.
 
 ## How it fits together
 
 | Piece | Where | What |
 |---|---|---|
 | Harness | `crates/lunfa-presage/tests/mock-server/harness.js` | Starts the mock server on 127.0.0.1, takes JSON-line commands (`phone`, `link`, `send_text`, `auto_receipts`, `faults`, `received`) |
-| Tests | `crates/lunfa-presage/tests/mock_server.rs` | `Core::spawn_with_startup` on `PresageBackend`, keyring in memory, driven by JSON commands as `lunfa-cli session` takes them |
+| Tests | `crates/lunfa-presage/tests/mock_server.rs` | Lunfa runs as a child process (the test binary re-runs itself as `lunfa_child`): `Core::spawn_with_startup` on `PresageBackend`, logging set up as `lunfa-cli` does it, a keyring in files so it survives a kill, driven by JSON commands as `lunfa-cli session` takes them |
 | Switch | libsignal-service-rs fork, feature `test-servers` (docs/forks.md, patch 11) | `use_test_servers(Some(cfg))` sends `SignalServers::Staging` to the mock server. A dev-dependency of lunfa-presage only |
 | Guards | `cargo xtask layers`; the fork itself | `layers` fails if any build without dev-dependencies turns on `test-servers`, or if anything outside a `tests/` folder calls `use_test_servers`; the feature refuses to compile without debug assertions, so no release build can have it |
 
@@ -37,6 +37,8 @@ Signal's server does.
 |---|---|
 | `every_text_sent_while_receipts_come_back_arrives_exactly_once` | The 28/12 lost messages: a delivery receipt decrypted beside an encrypt stored the old counter. 40 texts, receipts at once, 0 to 30 ms delays. Without the session lock (forks patches 9 and 10), 2 to 4 of 40 are unreadable on every run (5 of 5); with it, 0 (5 of 5) |
 | `every_text_received_over_a_dropping_connection_is_kept_exactly_once` | Receiving while the connection drops every 4th envelope, some before the ack: each text shown once and kept once |
+| `a_kill_while_sending_loses_no_text_and_retry_sends_each_once` | SIGKILL after the first of 10 texts goes out, restart on the same folder: every text still in history, none left `sending`, the ones that didn't go out are `failed`, and Retry gets each to the phone exactly once. It found a bug (fixed here): at the restart a receipt kept by presage at the same millisecond as an unsent text marked it `sent`, so it was lost with no Retry (about 1 run in 5) |
+| Every test, at the end | `no_one_is_named_in`: the log (stderr and `get_log`, also of the killed process) has no phone number, ACI, PNI or profile name of either side, with or without dashes and `+` |
 
 ## The staging runs of 27 and 28/12, and what would catch each
 
@@ -44,20 +46,19 @@ Signal's server does.
 |---|---|---|---|
 | Lost messages: two sends at once on one session | #328 | crypto-level unit test | Yes: covered by the first test (sends are concurrent there) |
 | Lost messages: a receipt decrypted while sending | forks patches 9, 10 | crypto-level unit test | **Yes: the first test** |
-| A kill mid-send lost the sender's own copy | #331, #333, #334 | unit tests | Yes, next: kill the core mid-send, restart on the same folder, check `failed` and that Retry arrives once |
+| A kill mid-send lost the sender's own copy | #331, #333, #334 | unit tests | **Yes: the kill test** (and it found the false `sent` above) |
 | A linking code ran out after 90 s, no new one | #298 | unit tests | Yes: the harness can close the provisioning socket before the scan |
 | No history transfer offered at link | open | none | Partly: check the capability Lunfa's link URL asks for; the phone's side is Signal's app |
 | Keyring key shared across data folders (data loss) | #306 | `xtask keyring-matrix` | No: keyring, not the server |
 | App database stall under load | #318 | unit test | Yes, nightly: a burst of incoming messages while loading pages |
-| Numbers or ids in logs | #305 | redaction unit tests | **Yes, cheap:** run the tests with logs on and fail if a mock phone's number or ACI appears |
+| Numbers or ids in logs | #305 | redaction unit tests | **Yes: every test scans its log** |
 | Memory growth over hours | none needed | none | Yes, nightly soak |
 | Sending bubbles vanish after switching chats | #333 | none | UI: needs the Qt app under Xvfb against the mock server |
 
 ## Plan
 
-- **Every PR (Linux `checks` job):** `cargo xtask mock`: the two tests above, plus the kill
-  and restart test and the log scan for numbers once written. Keep the whole run under
-  a minute.
+- **Every PR (Linux `checks` job):** `cargo xtask mock`: the three tests above, each with the log
+  scan. Keep the whole run under a minute (about 15 s today).
 - **Nightly (scheduled run):** a soak against the mock server: thousands of texts both ways
   with receipts, drops and kills, checking exactly-once, memory and database latency;
   the Qt app under Xvfb against the mock server for the timeline cases.

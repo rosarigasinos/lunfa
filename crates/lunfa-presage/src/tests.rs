@@ -1565,8 +1565,9 @@ fn a_text_cut_off_mid_send_is_kept_and_settled_at_the_next_start() {
             view_once: false,
             group_call: None,
         };
-        // Two texts saved as they went out; Signal took the first before the crash.
-        for (body, at) in [("llegó", 1_000), ("no llegó", 2_000)] {
+        // Three texts saved as they went out; Signal took the first before the crash. Ana's
+        // receipt for it came at the third's millisecond (the mock server tests, 28/12).
+        for (body, at) in [("llegó", 1_000), ("no llegó", 2_000), ("tampoco", 3_000)] {
             crate::mirror::sending_files(&db, &store, &text(body, at))
                 .await
                 .unwrap();
@@ -1576,6 +1577,22 @@ fn a_text_cut_off_mid_send_is_kept_and_settled_at_the_next_start() {
                 &Thread::Contact(ana.into()),
                 content_to(me, ana, ContentBody::DataMessage(data("llegó", 1_000))),
             )
+            .await
+            .unwrap();
+        let mut receipt = content_to(
+            ana,
+            me,
+            ContentBody::ReceiptMessage(presage::libsignal_service::proto::ReceiptMessage {
+                r#type: Some(
+                    presage::libsignal_service::proto::receipt_message::Type::Delivery.into(),
+                ),
+                timestamp: vec![1_000],
+            }),
+        );
+        receipt.metadata.client_timestamp =
+            (std::time::UNIX_EPOCH + std::time::Duration::from_millis(3_000)).into();
+        store
+            .save_message(&Thread::Contact(ana.into()), receipt)
             .await
             .unwrap();
         let status = |at| {
@@ -1592,6 +1609,7 @@ fn a_text_cut_off_mid_send_is_kept_and_settled_at_the_next_start() {
         db.fail_unfinished_sends(crate::started_ms()).await.unwrap();
         assert_eq!(status(1_000).await, Some(MessageStatus::Sent));
         assert_eq!(status(2_000).await, Some(MessageStatus::Failed));
+        assert_eq!(status(3_000).await, Some(MessageStatus::Failed));
         db.close().await;
         presage::store::Store::close(&store).await.unwrap();
     });
