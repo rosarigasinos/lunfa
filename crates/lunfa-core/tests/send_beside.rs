@@ -164,8 +164,7 @@ fn a_slow_send_does_not_hold_up_listing_the_chats() {
 #[test]
 fn a_forward_pushes_its_new_messages_before_its_answer() {
     let (core, mut events) =
-        lunfa_core::Core::spawn_with(SendAllowList::anyone(), || FakeBackend::demo_static())
-            .unwrap();
+        lunfa_core::Core::spawn_with(SendAllowList::anyone(), FakeBackend::demo_static).unwrap();
     core.sender()
         .submit_blocking(Command::ForwardMessage {
             request_id: RequestId(1),
