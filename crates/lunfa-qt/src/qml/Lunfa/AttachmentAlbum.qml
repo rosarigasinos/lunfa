@@ -18,6 +18,11 @@ Item {
     // A sticker (attachments.rs, describe_sticker): its emoji, shown until the image
     // arrives or if it can't.
     property string fallback: ""
+    // Ours, still on its way: the upload ring is in the middle, so a tile with nothing
+    // to show says why under it ("Waiting to send"), with no retry.
+    property bool sending: false
+    // Ours, and its send failed: the file has to be attached again, so no retry.
+    property bool unsent: false
     readonly property bool sticker: info !== null && info.sticker === true
 
     // Gap between tiles, in pixels.
@@ -128,12 +133,13 @@ Item {
             // Failed: what went wrong, and a retry.
             // A sticker shows its emoji, faded, and retries on a click.
             Column {
-                visible: tile.failed && !album.sticker
+                visible: tile.failed && !album.sticker && !album.sending
                 anchors.centerIn: parent
                 width: parent.width - 12
                 spacing: 4
 
                 Rectangle {
+                    visible: !album.unsent
                     anchors.horizontalCenter: parent.horizontalCenter
                     width: 36
                     height: 36
@@ -162,20 +168,44 @@ Item {
                 }
             }
 
+            // Waiting to send: the ring is in the middle, the words go under it.
+            Rectangle {
+                visible: tile.failed && !album.sticker && album.sending
+                anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: 8 }
+                width: Math.min(parent.width - 12, waitingLabel.implicitWidth + 12)
+                height: waitingLabel.implicitHeight + 4
+                radius: height / 2
+                color: "#80000000"
+
+                Text {
+                    id: waitingLabel
+                    anchors.centerIn: parent
+                    width: Math.min(implicitWidth, parent.parent.width - 24)
+                    text: tile.problem
+                    color: "white"
+                    elide: Text.ElideRight
+                    font.pixelSize: Theme.fontSmall - 1
+                }
+            }
+
             Accessible.role: Accessible.Button
             Accessible.name: album.sticker
                 ? (tile.failed ? qsTr("Sticker %1, couldn't load: retry").arg(album.fallback)
                                : qsTr("Sticker %1").arg(album.fallback))
+                : tile.failed && (album.sending || album.unsent) ? qsTr("Picture, %1").arg(tile.problem)
                 : tile.failed ? qsTr("Picture, couldn't load: retry") : qsTr("Open picture")
             Accessible.onPressAction: tileArea.clicked(null)
 
             MouseArea {
                 id: tileArea
                 anchors.fill: parent
-                cursorShape: tile.failed || (tile.url.length > 0 && !album.sticker)
+                readonly property bool canRetry: tile.failed && !album.sending && !album.unsent
+                cursorShape: canRetry || (tile.url.length > 0 && !album.sticker)
                     ? Qt.PointingHandCursor : Qt.ArrowCursor
                 onClicked: {
-                    if (tile.failed) {
+                    if (tile.failed && (album.sending || album.unsent)) {
+                        // Nothing to load again until it is sent, or attached anew.
+                    } else if (tile.failed) {
                         tile.problem = ""
                         album.media.retry(album.messageKey, tile.key)
                     } else if (!album.sticker) {
