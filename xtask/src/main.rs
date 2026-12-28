@@ -66,8 +66,13 @@ enum Task {
     /// workspace's `rust-version`; install it with rustup first).
     Msrv,
     /// Check the layer rules: no Qt or Signal crates in lunfa-core, only lunfa-qt uses the
-    /// binding, only lunfa-presage uses presage.
+    /// binding, only lunfa-presage uses presage, and no build that ships can reach a mock
+    /// server (libsignal-service's `test-servers` feature).
     Layers,
+    /// Run Lunfa end to end against Signal's mock server (crates/lunfa-presage/tests/
+    /// mock_server.rs): link, send and receive with faults injected. Needs Node 22+ and
+    /// npm; installs the harness's packages first (npm ci) when they're missing.
+    Mock,
     /// Generate docs/commands.md from the command registry.
     Docs {
         /// Fail if the file is out of date instead of writing it.
@@ -151,6 +156,7 @@ fn main() -> ExitCode {
         Task::Doc => doc(),
         Task::Msrv => msrv(),
         Task::Layers => layers(),
+        Task::Mock => mock(),
         Task::Docs { check } => docs(check),
         Task::Smoke {
             screenshot,
@@ -341,15 +347,77 @@ fn need_tool(sub: &str, package: &str) -> Result<()> {
 
 // ---------------------------------------------------------------- layers
 
+/// Where the mock server's harness lives (tests/mock_server.rs runs it).
+const MOCK_HARNESS: &str = "crates/lunfa-presage/tests/mock-server";
+
+fn mock() -> Result<()> {
+    need_tool("nextest", "cargo-nextest")?;
+    let root = workspace_root()?;
+    let harness = root.join(MOCK_HARNESS);
+    // The mock server uses Promise.withResolvers: Node 22 or newer.
+    let node = Command::new("node").arg("--version").output();
+    let major = node
+        .as_ref()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| {
+            let version = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .trim_start_matches('v')
+                .to_owned();
+            version.split('.').next()?.parse::<u32>().ok()
+        });
+    match major {
+        Some(major) if major >= 22 => {}
+        Some(major) => bail!("the mock server needs Node 22 or newer; this is Node {major}"),
+        None => {
+            bail!("node is missing: install Node.js 22 or newer (Arch: sudo pacman -S nodejs npm)")
+        }
+    }
+    let installed = harness.join("node_modules/.package-lock.json");
+    let lock = harness.join("package-lock.json");
+    let stale = match (std::fs::metadata(&installed), std::fs::metadata(&lock)) {
+        (Ok(have), Ok(want)) => have.modified()? < want.modified()?,
+        _ => true,
+    };
+    if stale {
+        say(&format!("+ npm ci --prefix {MOCK_HARNESS}"));
+        let status = Command::new("npm")
+            .args(["ci", "--no-audit", "--no-fund", "--prefix"])
+            .arg(&harness)
+            .status()
+            .context("could not run npm")?;
+        if !status.success() {
+            bail!("`npm ci` failed in {MOCK_HARNESS}");
+        }
+    }
+    run_cargo(
+        &[
+            "nextest",
+            "run",
+            "--locked",
+            "--package",
+            "lunfa-presage",
+            "--test",
+            "mock_server",
+            "--run-ignored",
+            "only",
+            "--no-tests=fail",
+        ],
+        &[],
+    )
+}
+
 fn layers() -> Result<()> {
     let meta = MetadataCommand::new()
         .exec()
         .context("cargo metadata failed")?;
-    let violations = layer_violations(&meta);
+    let mut violations = layer_violations(&meta);
+    violations.extend(test_servers_shipped()?);
     if violations.is_empty() {
         say(
             "layers: ok (no Qt or Signal crates in lunfa-core; only lunfa-qt depends on the \
-             binding; only lunfa-presage depends on presage)",
+             binding; only lunfa-presage depends on presage; no mock servers outside tests)",
         );
         Ok(())
     } else {
@@ -358,6 +426,48 @@ fn layers() -> Result<()> {
         }
         bail!("{} layer rule(s) broken", violations.len())
     }
+}
+
+/// libsignal-service's `test-servers` feature sends Staging to a test's own server. Only
+/// lunfa-presage's tests may turn it on (a dev-dependency): this resolves the features of
+/// everything without dev-dependencies, as a build that ships does, on every platform.
+fn test_servers_shipped() -> Result<Vec<String>> {
+    let args = [
+        "tree",
+        "--workspace",
+        "--locked",
+        "--target",
+        "all",
+        "--edges",
+        "no-dev",
+        "--invert",
+        "libsignal-service",
+        "--depth",
+        "0",
+        "--format",
+        "{p} {f}",
+    ];
+    let out = Command::new(env_cargo())
+        .args(args)
+        .current_dir(workspace_root()?)
+        .output()
+        .context("could not run cargo tree")?;
+    if !out.status.success() {
+        bail!(
+            "`cargo {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let tree = String::from_utf8_lossy(&out.stdout);
+    Ok(tree
+        .lines()
+        .filter(|line| {
+            line.split([' ', ','])
+                .any(|feature| feature == "test-servers")
+        })
+        .map(|line| format!("a build that ships turns on libsignal-service's test-servers: {line}"))
+        .collect())
 }
 
 fn layer_violations(meta: &Metadata) -> Vec<String> {
