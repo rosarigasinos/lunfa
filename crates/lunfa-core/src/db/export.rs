@@ -325,7 +325,7 @@ impl AppDb {
         }
         let files = sqlx::query(
             "SELECT message, position, content_type, size_bytes, width, height, blurhash, \
-                    file_name, voice_note, state, pointer FROM attachments \
+                    file_name, voice_note, gif, state, pointer FROM attachments \
              WHERE message IN (SELECT value FROM json_each(?)) ORDER BY message, position",
         )
         .bind(&wanted)

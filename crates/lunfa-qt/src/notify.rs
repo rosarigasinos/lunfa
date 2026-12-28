@@ -632,6 +632,7 @@ mod tests {
             blurhash: None,
             file_name: None,
             voice_note: false,
+            gif: false,
             state: lunfa_core::AttachmentState::NotDownloaded,
         }];
         let toast = shown(n.incoming(&acc(), MARTIN, &photo));

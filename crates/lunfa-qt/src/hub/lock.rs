@@ -159,6 +159,7 @@ impl UiHub {
         let ops = self.notifications.set_locked(false);
         self.notifier.apply(ops);
         self.auto_lock.used(self.clock.now_ms());
+        gif::reopen_gifs(self);
     }
 
     fn change_lock(&mut self, change: LockChange) {
@@ -177,6 +178,7 @@ impl UiHub {
     fn covered(&mut self) {
         self.close_viewer();
         video::close_video(self);
+        gif::pause_gifs(self);
         self.stop_voice();
         forward::close(self);
         safety::drop_all(self);

@@ -424,6 +424,7 @@ fn text_of(
                 blurhash: None,
                 file_name: u.summary.file_name.clone(),
                 voice_note: false,
+                gif: false,
                 pointer: Vec::new(),
             })
             .collect(),
@@ -466,6 +467,7 @@ fn prepare(files: Vec<OutgoingFile>) -> Result<Vec<Upload>, BackendError> {
                 blurhash: None,
                 file_name: file_name.clone(),
                 voice_note: file.voice_note,
+                gif: false,
                 state: AttachmentState::Ready,
             };
             let spec = AttachmentSpec {

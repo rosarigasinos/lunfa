@@ -647,6 +647,10 @@ pub struct AttachmentSummary {
     pub file_name: Option<String>,
     /// True for a voice note (recorded in the chat), not an audio file someone attached.
     pub voice_note: bool,
+    /// True for a GIF: a short silent video (Signal sends GIFs as MP4) that plays muted
+    /// and looped in the bubble.
+    #[serde(default)]
+    pub gif: bool,
     /// Whether the bytes are here yet.
     pub state: AttachmentState,
 }
@@ -806,6 +810,7 @@ mod tests {
                 blurhash: Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj".into()),
                 file_name: None,
                 voice_note: false,
+                gif: false,
                 state: AttachmentState::NotDownloaded,
             }],
             extras: MessageExtras::default(),
