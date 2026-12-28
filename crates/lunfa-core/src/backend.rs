@@ -52,6 +52,11 @@ pub enum BackendErrorKind {
     /// Held: the safety number with someone it would go to changed
     /// ([`crate::safety`]).
     UntrustedIdentity,
+    /// A send that failed after it may have gone out: the network or the server stopped
+    /// answering once the message was encrypted, so it may have reached them. The
+    /// message is kept as failed; sending it again uses the same time, which their apps
+    /// read as the same message, never twice.
+    MaybeSent,
 }
 
 /// A failure inside the Signal backend.
@@ -112,6 +117,15 @@ impl BackendError {
         }
     }
 
+    /// A send that may have gone out ([`BackendErrorKind::MaybeSent`]).
+    #[must_use]
+    pub fn maybe_sent(message: impl Into<String>) -> Self {
+        Self {
+            kind: BackendErrorKind::MaybeSent,
+            message: message.into(),
+        }
+    }
+
     /// An attachment too large to load in memory.
     #[must_use]
     pub fn too_large(message: impl Into<String>) -> Self {
@@ -162,6 +176,31 @@ impl std::fmt::Debug for OutgoingFile {
         f.debug_struct("OutgoingFile")
             .field("content_type", &self.content_type)
             .field("len", &self.data.len())
+            .field("voice_note", &self.voice_note)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A file a send waits to upload ([`Backend::hold_files`]): what is known of it before
+/// it is read.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HeldFile {
+    /// The file's name, without its folder.
+    pub file_name: String,
+    /// Its MIME type, from its name ([`crate::content_type_for`]).
+    pub content_type: String,
+    /// Its size on disk.
+    pub size_bytes: u64,
+    /// Sent as a voice note.
+    pub voice_note: bool,
+}
+
+impl std::fmt::Debug for HeldFile {
+    /// The type and size, never the name: it is someone's file.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldFile")
+            .field("content_type", &self.content_type)
+            .field("size_bytes", &self.size_bytes)
             .field("voice_note", &self.voice_note)
             .finish_non_exhaustive()
     }
@@ -731,6 +770,51 @@ pub trait Backend {
         ))
     }
 
+    /// A text was asked for and waits its turn behind the account's other sends: keep it
+    /// now, `sending`, so it shows in its chat if the chat is opened again and survives a
+    /// quit or a crash before its turn; its send then goes at the time kept. The core has
+    /// checked it as for sending. The default keeps nothing: the send keeps it when it
+    /// goes.
+    async fn hold_text(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<&MessageId>,
+        mentions: &[crate::OutgoingMention],
+    ) {
+        let _ = (account, chat, text, quote, mentions);
+    }
+
+    /// As [`Backend::hold_text`], for files with `text` as their caption: kept now,
+    /// `sending`, with what is known of `files` before they are read, so the message shows
+    /// if its chat is opened again; after a quit or crash before its turn it shows failed
+    /// with its caption, and the person picks the files again. Never for view-once media.
+    /// The default keeps nothing.
+    async fn hold_files(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        files: &[HeldFile],
+        quote: Option<&MessageId>,
+    ) {
+        let _ = (account, chat, text, files, quote);
+    }
+
+    /// A files send kept by [`Backend::hold_files`] was refused before it reached
+    /// [`Backend::send_files`] (a file can't be read any more, say): show it failed. The
+    /// default does nothing.
+    async fn unhold_files(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<&MessageId>,
+    ) {
+        let _ = (account, chat, text, quote);
+    }
+
     /// Sends a text with @mentions (#255), replying to `quote` if given. The core has
     /// checked the ranges ([`check_mentions`](crate::chat::check_mentions)) and the send
     /// allow-list. The default answers `unsupported`.
@@ -756,8 +840,9 @@ pub trait Backend {
     /// Sends our group message `message` again to the members it missed (#255), and
     /// returns it with its [`group_delivery`](crate::MessageExtras::group_delivery) as it
     /// is now (also pushed as [`Update::MessageUpdated`]). Same message and time, so it
-    /// shows once for everyone. The core has checked the send allow-list. The default
-    /// answers `unsupported`.
+    /// shows once for everyone. Also one of our texts whose send failed, whole, at its
+    /// own time ([`BackendErrorKind::MaybeSent`]). The core has checked the send
+    /// allow-list. The default answers `unsupported`.
     ///
     /// # Errors
     ///

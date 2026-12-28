@@ -563,6 +563,59 @@ impl AppDb {
         Ok(())
     }
 
+    /// Our texts still `sending` from before `before_ms`, with no files: sends cut off by
+    /// a quit or a crash, which may have gone out. The backend settles each, from what
+    /// it knows was sent, before [`AppDb::fail_unfinished_sends`] fails the rest. Each
+    /// is its id, chat and sent time.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Invalid`] if the time does not fit; [`DbError::Sql`] if the database
+    /// cannot be read.
+    pub async fn unfinished_texts(
+        &self,
+        before_ms: u64,
+    ) -> Result<Vec<(MessageId, ChatId, u64)>, DbError> {
+        let before = to_i64(before_ms, "before_ms")?;
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT id, chat, sent_at_ms FROM messages m \
+             WHERE from_me = 1 AND status = 'sending' AND sent_at_ms < ? \
+             AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.message = m.seq) \
+             ORDER BY sent_at_ms",
+        )
+        .bind(before)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(id, chat, at)| {
+                Ok((
+                    MessageId::try_from(id).map_err(|_| DbError::Invalid("message id"))?,
+                    ChatId::try_from(chat).map_err(|_| DbError::Invalid("chat id"))?,
+                    u64::try_from(at).map_err(|_| DbError::Invalid("sent_at_ms"))?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Takes away the attachments our message `id` was kept with while it waited to
+    /// send ([`crate::Backend::hold_files`]): only while it is still `sending`, and only
+    /// those with nothing to download. Its send then saves the files as they really
+    /// are. Returns how many went.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written.
+    pub async fn clear_held_attachments(&self, id: &MessageId) -> Result<u64, DbError> {
+        let done = sqlx::query(
+            "DELETE FROM attachments WHERE pointer IS NULL AND message = \
+                 (SELECT seq FROM messages WHERE id = ? AND from_me = 1 AND status = 'sending')",
+        )
+        .bind(id.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected())
+    }
+
     /// Marks our messages still `sending` from before `before_ms` as `failed`: a send
     /// that was cut off (Lunfa quit or crashed mid-upload) never finishes by itself.
     /// Returns how many.
@@ -1817,6 +1870,13 @@ async fn write_extras(
             .await?;
         return Ok(());
     }
+    if extras.kind == MessageKind::DeliveryIssue {
+        sqlx::query("UPDATE messages SET delivery_issue = 1 WHERE seq = ?")
+            .bind(seq)
+            .execute(&mut **tx)
+            .await?;
+        return Ok(());
+    }
     if extras.kind == MessageKind::TimerChange {
         // The new timer, not one of its own.
         sqlx::query("UPDATE messages SET timer_notice_s = ? WHERE seq = ?")
@@ -1894,7 +1954,7 @@ async fn fill_extras(
     if deleted
         || matches!(
             extras.kind,
-            MessageKind::TimerChange | MessageKind::SafetyNumberChange
+            MessageKind::TimerChange | MessageKind::SafetyNumberChange | MessageKind::DeliveryIssue
         )
     {
         return Ok(());
@@ -2005,10 +2065,12 @@ pub(super) fn message_kind_str(kind: MessageKind) -> &'static str {
         MessageKind::Text => "text",
         MessageKind::Sticker => "sticker",
         // A timer notice is a group change row with `timer_notice_s` (schema 10).
-        // So is a safety number notice, with `safety_notice`.
-        MessageKind::GroupUpdate | MessageKind::TimerChange | MessageKind::SafetyNumberChange => {
-            "group_update"
-        }
+        // So is a safety number notice, with `safety_notice`, and a delivery issue,
+        // with `delivery_issue`.
+        MessageKind::GroupUpdate
+        | MessageKind::TimerChange
+        | MessageKind::SafetyNumberChange
+        | MessageKind::DeliveryIssue => "group_update",
         MessageKind::Call => "call",
         MessageKind::StoryReply => "story_reply",
     }

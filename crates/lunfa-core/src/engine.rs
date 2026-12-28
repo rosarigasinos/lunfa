@@ -25,7 +25,7 @@ use crate::api::{
 };
 use crate::app_lock::{Accounts, LockError, MemoryLock};
 use crate::backend::{
-    Backend, BackendError, BackendErrorKind, CatchUp, ChatResponse, OutgoingFile, Update,
+    Backend, BackendError, BackendErrorKind, CatchUp, ChatResponse, HeldFile, OutgoingFile, Update,
 };
 use crate::chat::{ATTACHMENT_DATA_MAX_BYTES, VIDEO_MAX_BYTES};
 use crate::chat::{ChatId, Message, MessageId, content_type_for};
@@ -251,16 +251,19 @@ pub async fn dispatch<B: Backend>(
             quote,
             mentions,
         } => {
-            if let Some(refused) = quote.as_ref().and_then(|q| imported_stays(request_id, q)) {
-                return refused;
-            }
-            if let Some(refused) =
-                check_outgoing(backend, allow, request_id, &account, &chat, &text).await
+            if let Some(refused) = text_refused(
+                backend,
+                allow,
+                request_id,
+                &account,
+                &chat,
+                &text,
+                quote.as_ref(),
+                &mentions,
+            )
+            .await
             {
                 return refused;
-            }
-            if let Err(why) = crate::chat::check_mentions(&text, &mentions) {
-                return invalid(request_id, why.to_owned());
             }
             let sent = match (&quote, mentions.is_empty()) {
                 (_, false) => {
@@ -291,62 +294,29 @@ pub async fn dispatch<B: Backend>(
             voice,
             duration_ms,
         } => {
-            if let Some(refused) = quote.as_ref().and_then(|q| imported_stays(request_id, q)) {
-                return refused;
-            }
-            if let Some(refused) =
-                check_voice(request_id, &files, &text, view_once, voice, duration_ms)
+            let text = caption(text);
+            let read = match files_to_send(
+                backend,
+                allow,
+                request_id,
+                &account,
+                &chat,
+                files,
+                &text,
+                quote.as_ref(),
+                (view_once, voice, duration_ms),
+            )
+            .await
             {
-                return refused;
-            }
-            if files.is_empty() || files.len() > SEND_FILES_MAX {
-                return invalid(
-                    request_id,
-                    format!("send 1 to {SEND_FILES_MAX} files at once"),
-                );
-            }
-            // A caption of only spaces is no caption.
-            let text = if text.trim().is_empty() {
-                String::new()
-            } else {
-                text
-            };
-            if text.chars().count() > TEXT_MAX_CHARS {
-                return invalid(
-                    request_id,
-                    format!("a caption has at most {TEXT_MAX_CHARS} characters"),
-                );
-            }
-            if view_once && !is_view_once_media(&files, &text) {
-                return invalid(
-                    request_id,
-                    "view-once is for one photo or video, with no caption".to_owned(),
-                );
-            }
-            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat).await
-            {
-                return refused;
-            }
-            let read = match tokio::task::spawn_blocking(move || read_files(&files)).await {
-                Ok(Ok(mut read)) => {
-                    if voice && let Some(refused) = mark_voice_note(request_id, &mut read) {
-                        return refused;
+                Ok(read) => read,
+                Err(refused) => {
+                    // Kept as it was asked for, refused before its files went: it failed.
+                    if !view_once {
+                        backend
+                            .unhold_files(&account, &chat, &text, quote.as_ref())
+                            .await;
                     }
-                    read
-                }
-                Ok(Err((code, message))) => {
-                    return Event::Error {
-                        request_id: Some(request_id),
-                        code,
-                        message,
-                    };
-                }
-                Err(err) => {
-                    return Event::Error {
-                        request_id: Some(request_id),
-                        code: ErrorCode::Backend,
-                        message: format!("reading the files stopped: {err}"),
-                    };
+                    return *refused;
                 }
             };
             if view_once {
@@ -1168,6 +1138,30 @@ async fn check_outgoing<B: Backend>(
 /// Refuses a reply, reaction or delete aimed at an imported message (#81): Signal never
 /// had it, so nothing about it can be sent, and it goes only with its whole import
 /// ([`Command::RemoveTelegramImport`]).
+/// Why a [`Command::SendText`] can't go, answered at once; `None` if it can.
+#[allow(clippy::too_many_arguments)]
+async fn text_refused<B: Backend>(
+    backend: &B,
+    allow: &SendAllowList,
+    request_id: RequestId,
+    account: &AccountId,
+    chat: &ChatId,
+    text: &str,
+    quote: Option<&MessageId>,
+    mentions: &[crate::OutgoingMention],
+) -> Option<Event> {
+    if let Some(refused) = quote.and_then(|q| imported_stays(request_id, q)) {
+        return Some(refused);
+    }
+    if let Some(refused) = check_outgoing(backend, allow, request_id, account, chat, text).await {
+        return Some(refused);
+    }
+    if let Err(why) = crate::chat::check_mentions(text, mentions) {
+        return Some(invalid(request_id, why.to_owned()));
+    }
+    None
+}
+
 pub(crate) fn imported_stays(request_id: RequestId, message: &MessageId) -> Option<Event> {
     message.as_str().starts_with("tg:").then(|| Event::Error {
         request_id: Some(request_id),
@@ -1233,6 +1227,126 @@ pub(crate) async fn check_allowed<B: Backend>(
         });
     }
     None
+}
+
+/// [`Command::SendFiles`]'s checks, then its files read: what it sends, or why it can't.
+/// `text` is its caption, trimmed ([`caption`]).
+#[allow(clippy::too_many_arguments)]
+async fn files_to_send<B: Backend>(
+    backend: &B,
+    allow: &SendAllowList,
+    request_id: RequestId,
+    account: &AccountId,
+    chat: &ChatId,
+    files: Vec<String>,
+    text: &str,
+    quote: Option<&MessageId>,
+    (view_once, voice, duration_ms): (bool, bool, Option<u64>),
+) -> Result<Vec<OutgoingFile>, Box<Event>> {
+    if let Some(refused) = files_refused(
+        backend,
+        allow,
+        request_id,
+        account,
+        chat,
+        &files,
+        text,
+        quote,
+        (view_once, voice, duration_ms),
+    )
+    .await
+    {
+        return Err(Box::new(refused));
+    }
+    match tokio::task::spawn_blocking(move || read_files(&files)).await {
+        Ok(Ok(mut read)) => {
+            if voice && let Some(refused) = mark_voice_note(request_id, &mut read) {
+                return Err(Box::new(refused));
+            }
+            Ok(read)
+        }
+        Ok(Err((code, message))) => Err(Box::new(Event::Error {
+            request_id: Some(request_id),
+            code,
+            message,
+        })),
+        Err(err) => Err(Box::new(Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::Backend,
+            message: format!("reading the files stopped: {err}"),
+        })),
+    }
+}
+
+/// A caption of only spaces is no caption.
+fn caption(text: String) -> String {
+    if text.trim().is_empty() {
+        String::new()
+    } else {
+        text
+    }
+}
+
+/// Why a [`Command::SendFiles`] can't go, before any file is read; `None` if it may.
+/// `text` is its caption, trimmed ([`caption`]).
+#[allow(clippy::too_many_arguments)]
+async fn files_refused<B: Backend>(
+    backend: &B,
+    allow: &SendAllowList,
+    request_id: RequestId,
+    account: &AccountId,
+    chat: &ChatId,
+    files: &[String],
+    text: &str,
+    quote: Option<&MessageId>,
+    (view_once, voice, duration_ms): (bool, bool, Option<u64>),
+) -> Option<Event> {
+    if let Some(refused) = quote.and_then(|q| imported_stays(request_id, q)) {
+        return Some(refused);
+    }
+    if let Some(refused) = check_voice(request_id, files, text, view_once, voice, duration_ms) {
+        return Some(refused);
+    }
+    if files.is_empty() || files.len() > SEND_FILES_MAX {
+        return Some(invalid(
+            request_id,
+            format!("send 1 to {SEND_FILES_MAX} files at once"),
+        ));
+    }
+    if text.chars().count() > TEXT_MAX_CHARS {
+        return Some(invalid(
+            request_id,
+            format!("a caption has at most {TEXT_MAX_CHARS} characters"),
+        ));
+    }
+    if view_once && !is_view_once_media(files, text) {
+        return Some(invalid(
+            request_id,
+            "view-once is for one photo or video, with no caption".to_owned(),
+        ));
+    }
+    check_allowed(backend, allow, request_id, account, chat).await
+}
+
+/// What is known of `paths` before they are read ([`Backend::hold_files`]); `None` if
+/// one can't be looked at (its send then says why).
+fn held_files(paths: &[String], voice: bool) -> Option<Vec<HeldFile>> {
+    paths
+        .iter()
+        .map(|path| {
+            let path = std::path::Path::new(path);
+            let meta = std::fs::metadata(path)
+                .ok()
+                .filter(std::fs::Metadata::is_file)?;
+            let file_name = path.file_name()?.to_string_lossy().into_owned();
+            Some(HeldFile {
+                content_type: content_type_for(&file_name).to_owned(),
+                file_name,
+                size_bytes: meta.len(),
+                voice_note: voice,
+            })
+        })
+        .collect()
 }
 
 /// Sends files already read, with their caption: [`Command::SendFiles`] once its files
@@ -1424,6 +1538,7 @@ pub(crate) fn backend_error(request_id: RequestId, err: BackendError) -> Event {
         BackendErrorKind::TooLarge => ErrorCode::TooLarge,
         BackendErrorKind::NotAllowed => ErrorCode::NotAllowed,
         BackendErrorKind::UntrustedIdentity => ErrorCode::UntrustedIdentity,
+        BackendErrorKind::MaybeSent => ErrorCode::MaybeSent,
     };
     Event::Error {
         request_id: Some(request_id),
@@ -2233,6 +2348,128 @@ enum Beside {
     Load,
     /// Saving a Telegram import (#81).
     Import,
+    /// A send, another change that goes out over the network, or a read report, in
+    /// its [`Lane`] (by its place in [`Lanes`]): one at a time, in order.
+    Send(usize),
+}
+
+/// Sends and the other changes that go out over the network, run beside the command
+/// loop one at a time, in the order asked. A send waits on the network (for the queued
+/// messages to come in first, then for the server's answer, which a dead connection
+/// holds until its keepalive gives up), and opening or reading a chat must not wait
+/// behind it.
+#[derive(Default)]
+struct Lane {
+    /// Waiting their turn, each with the voice recording it sends, if it does.
+    queue: VecDeque<(Command, Option<std::path::PathBuf>)>,
+    /// Whether one is running, and the voice recording it sends.
+    running: Option<Option<std::path::PathBuf>>,
+}
+
+impl Lane {
+    /// Takes `command`: it comes back to start now if nothing else is running.
+    fn take(&mut self, command: Command, recording: Option<std::path::PathBuf>) -> Option<Command> {
+        if self.running.is_some() {
+            self.queue.push_back((command, recording));
+            None
+        } else {
+            self.running = Some(recording);
+            Some(command)
+        }
+    }
+
+    /// The running one answered `event`: deletes its voice recording once sent, and
+    /// hands back the next to start.
+    fn finished(&mut self, voice: &VoiceNotes, event: &Event) -> Option<Command> {
+        if let Some(Some(path)) = self.running.take()
+            && matches!(event, Event::MessageSent { .. })
+            && let Err(err) = voice.discard(&path)
+        {
+            // The next start sweeps it.
+            tracing::warn!(error = %err.kind(), "could not delete a sent voice recording");
+        }
+        let (next, recording) = self.queue.pop_front()?;
+        self.running = Some(recording);
+        Some(next)
+    }
+}
+
+/// Which [`Lane`] a command runs in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LaneKey {
+    /// Each account has its own lanes: one account's dead connection must not hold
+    /// another's sends.
+    account: AccountId,
+    /// Marking read has a lane of its own: its read sync and receipts go out over the
+    /// network too, but a chat's unread count must not wait behind a stuck send.
+    reports: bool,
+}
+
+/// Every [`Lane`] made so far, found by its place: lanes are few (two an account) and
+/// stay for the run.
+#[derive(Default)]
+struct Lanes(Vec<(LaneKey, Lane)>);
+
+impl Lanes {
+    /// The place of `key`'s lane, made if new.
+    fn place(&mut self, key: LaneKey) -> usize {
+        if let Some(at) = self.0.iter().position(|(k, _)| *k == key) {
+            return at;
+        }
+        self.0.push((key, Lane::default()));
+        self.0.len() - 1
+    }
+
+    fn lane(&mut self, at: usize) -> Option<&mut Lane> {
+        self.0.get_mut(at).map(|(_, lane)| lane)
+    }
+
+    fn running(&self) -> bool {
+        self.0.iter().any(|(_, lane)| lane.running.is_some())
+    }
+}
+
+/// The [`Lane`] `command` runs in, if it goes out over the network.
+fn lane_of(command: &Command) -> Option<LaneKey> {
+    let (account, reports) = match command {
+        Command::SendText { account, .. }
+        | Command::SendFiles { account, .. }
+        | Command::ForwardMessage { account, .. }
+        | Command::RetrySend { account, .. }
+        | Command::EditText { account, .. }
+        | Command::React { account, .. }
+        | Command::DeleteMessage { account, .. }
+        | Command::AcceptChat { account, .. }
+        | Command::BlockChat { account, .. }
+        | Command::UnblockChat { account, .. }
+        | Command::DeleteChat { account, .. }
+        | Command::SetTyping { account, .. }
+        | Command::SetChatTimer { account, .. } => (account, false),
+        Command::MarkRead { account, .. } => (account, true),
+        _ => return None,
+    };
+    Some(LaneKey {
+        account: account.clone(),
+        reports,
+    })
+}
+
+/// Runs one [`Lane`] command. What it pushes on the way (a forward's new messages) goes
+/// out before its answer.
+async fn send_beside<B: Backend>(
+    backend: &B,
+    allow: &SendAllowList,
+    command: Command,
+    events: &mpsc::Sender<Event>,
+) -> Event {
+    let mut pushed = Vec::new();
+    let answer = dispatch(backend, allow, command, &mut |event| pushed.push(event)).await;
+    for event in pushed {
+        if events.send(event).await.is_err() {
+            break;
+        }
+    }
+    answer
 }
 
 /// The work running beside the command loop: started through `start`, answered
@@ -2323,6 +2560,9 @@ async fn command_loop<'a, B: Backend, S: SecretStore>(
     // Saving a Telegram import runs beside the other commands as well (#81): a large
     // one takes minutes.
     let mut importing: Option<Importing> = None;
+    // Sends run beside the other commands too, one at a time and in order, in a lane per
+    // account; read reports in another.
+    let mut lanes = Lanes::default();
     // Recordings for voice notes: one owner-only folder, emptied now, so a
     // recording left by a crash or a failed send doesn't stay on disk. The instance lock
     // is held, so no other Lunfa is recording there.
@@ -2346,6 +2586,28 @@ async fn command_loop<'a, B: Backend, S: SecretStore>(
         // Shutting down: answer what is already queued, nothing new from the backend
         // (`cancel` still ends it at SHUTDOWN_DRAIN_LIMIT).
         if drain.is_cancelled() {
+            // A send under way, and those asked before it, finish first, as they would
+            // have before the stop.
+            if lanes.running() {
+                let done = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => None,
+                    done = loads.done.recv() => done,
+                };
+                let Some((kind, event)) = done else {
+                    break;
+                };
+                if let Beside::Send(at) = kind
+                    && let Some(next) = lanes.lane(at).and_then(|l| l.finished(&voice, &event))
+                {
+                    let next = send_beside(backend, allow, next, events);
+                    loads.start(Beside::Send(at), Box::pin(next));
+                }
+                if !send(events, cancel, event).await {
+                    break;
+                }
+                continue;
+            }
             match commands.try_recv() {
                 Ok(command) if cancel.is_cancelled() => drop(command),
                 Ok(Command::GetStartupState { request_id }) => {
@@ -2444,6 +2706,12 @@ async fn command_loop<'a, B: Backend, S: SecretStore>(
             Some((kind, event)) = loads.done.recv() => {
                 match kind {
                     Beside::Import => importing = None,
+                    Beside::Send(at) => {
+                        if let Some(next) = lanes.lane(at).and_then(|l| l.finished(&voice, &event)) {
+                            let next = send_beside(backend, allow, next, events);
+                            loads.start(Beside::Send(at), Box::pin(next));
+                        }
+                    }
                     Beside::Load => {
                         loads.running -= 1;
                         if let Some((next, slot)) = waiting.pop_front() {
@@ -2548,6 +2816,89 @@ async fn command_loop<'a, B: Backend, S: SecretStore>(
                 .filter(|path| voice.owns(path)),
             _ => None,
         };
+        // A text is kept as it's asked for, not when its turn comes: one waiting behind
+        // a slow send then shows when its chat is opened again, and outlives a kill.
+        // What can't go is answered now, so nothing is kept for it.
+        if let Command::SendText {
+            request_id,
+            account,
+            chat,
+            text,
+            quote,
+            mentions,
+        } = &command
+        {
+            if let Some(refused) = text_refused(
+                backend,
+                allow,
+                *request_id,
+                account,
+                chat,
+                text,
+                quote.as_ref(),
+                mentions,
+            )
+            .await
+            {
+                if !send(events, cancel, refused).await {
+                    break;
+                }
+                continue;
+            }
+            backend
+                .hold_text(account, chat, text, quote.as_ref(), mentions)
+                .await;
+        }
+        // Files too, with what is known of them before they're read (never view-once).
+        if let Command::SendFiles {
+            request_id,
+            account,
+            chat,
+            files,
+            text,
+            quote,
+            view_once,
+            voice,
+            duration_ms,
+        } = &command
+        {
+            let text = caption(text.clone());
+            if let Some(refused) = files_refused(
+                backend,
+                allow,
+                *request_id,
+                account,
+                chat,
+                files,
+                &text,
+                quote.as_ref(),
+                (*view_once, *voice, *duration_ms),
+            )
+            .await
+            {
+                if !send(events, cancel, refused).await {
+                    break;
+                }
+                continue;
+            }
+            let (paths, voice) = (files.clone(), *voice);
+            if !*view_once
+                && let Ok(Some(held)) =
+                    tokio::task::spawn_blocking(move || held_files(&paths, voice)).await
+            {
+                backend
+                    .hold_files(account, chat, &text, &held, quote.as_ref())
+                    .await;
+            }
+        }
+        if let Some(key) = lane_of(&command) {
+            let at = lanes.place(key);
+            if let Some(now) = lanes.lane(at).and_then(|l| l.take(command, recording)) {
+                let now = send_beside(backend, allow, now, events);
+                loads.start(Beside::Send(at), Box::pin(now));
+            }
+            continue;
+        }
         if matches!(
             command,
             Command::LoadAttachment { .. } | Command::OpenVideo { .. }
@@ -2986,12 +3337,6 @@ async fn command_loop<'a, B: Backend, S: SecretStore>(
             }
         };
         let mut event = event;
-        if let (Some(path), Event::MessageSent { .. }) = (&recording, &event)
-            && let Err(err) = voice.discard(path)
-        {
-            // The next start sweeps it.
-            tracing::warn!(error = %err.kind(), "could not delete a sent voice recording");
-        }
         // The backend lists every linked account; the core knows which didn't open.
         if let Event::Accounts { accounts, .. } = &mut event {
             for account in accounts {

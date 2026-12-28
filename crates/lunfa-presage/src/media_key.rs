@@ -61,6 +61,7 @@ pub(crate) async fn request(live: &Handle) -> Result<(), BackendError> {
         .ok()
         .and_then(|d| u64::try_from(d.as_millis()).ok())
         .unwrap_or(0);
+    let _turn = live.encrypt_turn().await;
     Box::pin(manager.send_message(live.me, sync, now))
         .await
         .map(|_| ())

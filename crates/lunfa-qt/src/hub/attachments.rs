@@ -14,6 +14,23 @@ pub(super) fn attachment_problem_text(code: ErrorCode) -> String {
     .to_owned()
 }
 
+/// What a picture of ours that is still on its way says instead of "No longer
+/// available": the core has no bytes to show until it is sent, and none at all once a
+/// send that held it failed (the file has to be picked again).
+const WAITING_TO_SEND: &str = "Waiting to send";
+const ATTACH_AGAIN: &str = "Not sent. Attach it again.";
+
+fn send_problem(message: &Message) -> Option<&'static str> {
+    if !message.from_me {
+        return None;
+    }
+    match message.status {
+        Some(MessageStatus::Sending) => Some(WAITING_TO_SEND),
+        Some(MessageStatus::Failed) => Some(ATTACH_AGAIN),
+        _ => None,
+    }
+}
+
 pub(super) fn attachment_thumbnail(hub: &mut UiHub, message: String, attachment: String) -> String {
     let Some(key) = hub.picture_key(&message, &attachment) else {
         return String::new();
@@ -245,6 +262,47 @@ impl UiHub {
                     self.viewer_source = url;
                     self.viewer_problem = String::new();
                     self.viewer_changed();
+                }
+            }
+        }
+    }
+
+    /// Why the picture `key` couldn't load, as the tile says it.
+    pub(super) fn attachment_problem_for(&self, key: &ThumbnailKey, code: ErrorCode) -> String {
+        let ours = self.timeline.find(&key.1).and_then(send_problem);
+        match ours {
+            Some(problem) if code == ErrorCode::NotFound => problem.to_owned(),
+            _ => attachment_problem_text(code),
+        }
+    }
+
+    /// Our message's send moved on: its pictures that waited say so, or load now that it
+    /// went.
+    pub(super) fn attachments_send_changed(&mut self, message: &Message) {
+        if !message.from_me {
+            return;
+        }
+        let now = send_problem(message);
+        for attachment in &message.attachments {
+            let key = (
+                message.chat.clone(),
+                message.id.clone(),
+                attachment.id.clone(),
+            );
+            let Some(problem) = self.attachment_problems.get(&key) else {
+                continue;
+            };
+            if problem != WAITING_TO_SEND && problem != ATTACH_AGAIN {
+                continue;
+            }
+            match now {
+                Some(now) if problem != now => {
+                    self.attachment_failed(key, AttachmentVariant::Thumbnail, now.to_owned());
+                }
+                Some(_) => {}
+                None => {
+                    self.attachment_problems.remove(&key);
+                    self.request_attachment(key, AttachmentVariant::Thumbnail);
                 }
             }
         }

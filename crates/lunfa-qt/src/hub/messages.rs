@@ -366,8 +366,16 @@ pub(super) fn react(hub: &mut UiHub, key: String, emoji: String) {
 }
 
 /// Retry on our group message that missed someone: the core sends it again to them and
-/// answers with the message as it is now (`SendRetried`), which redraws its row.
+/// answers with the message as it is now (`SendRetried`), which redraws its row. On our
+/// text that didn't go, it sends it again whole (hub/resend.rs).
 pub(super) fn retry_send(hub: &mut UiHub, key: String) {
+    if let Some(id) = message_by_key(hub, &key)
+        .filter(|m| crate::timeline::can_resend(m))
+        .map(|m| m.id.clone())
+    {
+        hub.resend(id);
+        return;
+    }
     let Some(message) = message_by_key(hub, &key).filter(|m| {
         m.from_me
             && !m.extras.deleted
@@ -633,7 +641,13 @@ pub(super) fn send_text(hub: &mut UiHub, text: String) -> bool {
     hub.sink.messages(ops);
     hub.typing_ended_by_send();
     let request_id = hub.request_id();
-    hub.pending.insert(request_id, Pending::Send { local });
+    hub.pending.insert(
+        request_id,
+        Pending::Send {
+            local,
+            stored: None,
+        },
+    );
     hub.submit(Command::SendText {
         request_id,
         account,

@@ -16,6 +16,9 @@ pub(super) fn send_failure_text(code: ErrorCode, message: String) -> String {
             format!("Not sent: this chat isn't on the send allow-list ({SEND_ALLOW_LIST_ENV}).")
         }
         ErrorCode::NotAllowed => format!("Not sent: {message}"),
+        // The core keeps it failed, with Retry: a retry goes at its own time, which
+        // their apps read as the same message, never twice.
+        ErrorCode::MaybeSent => String::from("This may have arrived. It's safe to send it again."),
         _ => message,
     }
 }
@@ -242,10 +245,13 @@ impl UiHub {
                 self.forget_receipts(&account);
             }
             Event::Forwarded {
-                request_id, failed, ..
+                request_id,
+                sent,
+                failed,
+                ..
             } => {
                 if matches!(self.pending.remove(&request_id), Some(Pending::Forward)) {
-                    self.forwarded(request_id, failed);
+                    self.forwarded(request_id, &sent, failed);
                 }
             }
             // Safety numbers (hub/safety.rs).
@@ -677,7 +683,7 @@ impl UiHub {
                 account,
                 message,
             } => match self.pending.remove(&request_id) {
-                Some(Pending::Send { local }) if self.account.as_ref() == Some(&account) => {
+                Some(Pending::Send { local, .. }) if self.account.as_ref() == Some(&account) => {
                     let ops = self.timeline.replace(&*self.clock, &local, message);
                     self.sink.messages(ops);
                 }
@@ -777,8 +783,15 @@ impl UiHub {
                     self.maybe_notify_reactions(&account, &message);
                 }
                 if self.account.as_ref() == Some(&account) {
-                    let ops = self.timeline.update(&*self.clock, message);
+                    // Our text whose send failed, now kept by the core: it takes its
+                    // echo's place (hub/resend.rs).
+                    let message = match self.adopt_failed(message) {
+                        Some(message) => message,
+                        None => return,
+                    };
+                    let ops = self.timeline.update(&*self.clock, message.clone());
                     self.sink.messages(ops);
+                    self.attachments_send_changed(&message);
                 }
             }
             Event::ChatUpdated { account, chat } => {
@@ -936,8 +949,19 @@ impl UiHub {
                     Some(Pending::Delete { .. }) => {
                         format!("Couldn't delete the message: {message}")
                     }
-                    Some(Pending::Send { local }) => {
-                        let ops = self.timeline.fail(&*self.clock, &local);
+                    Some(Pending::Send { local, stored }) => {
+                        match stored {
+                            // Paired already (a held send that didn't wait).
+                            Some(id) => {
+                                let ops = self.timeline.fail(&*self.clock, &id);
+                                self.sink.messages(ops);
+                            }
+                            None => self.send_failed(&local),
+                        }
+                        send_failure_text(code, message)
+                    }
+                    Some(Pending::Resend(id)) => {
+                        let ops = self.timeline.fail(&*self.clock, &id);
                         self.sink.messages(ops);
                         send_failure_text(code, message)
                     }
@@ -1061,11 +1085,8 @@ impl UiHub {
                     // The tile or the viewer says so, where it happened: no error bar.
                     Some(Pending::Attachment { key, variant }) => {
                         tracing::debug!(?code, ?variant, "an attachment could not be loaded");
-                        self.attachment_failed(
-                            key,
-                            variant,
-                            attachments::attachment_problem_text(code),
-                        );
+                        let problem = self.attachment_problem_for(&key, code);
+                        self.attachment_failed(key, variant, problem);
                         return;
                     }
                     _ => message,

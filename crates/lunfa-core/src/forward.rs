@@ -9,7 +9,8 @@
 use crate::api::{ErrorCode, Event, FORWARD_MAX_CHATS, TEXT_MAX_CHARS};
 use crate::backend::{Backend, OutgoingFile};
 use crate::chat::{
-    AttachmentVariant, ChatId, ForwardFailed, ForwardSent, Message, MessageId, MessageKind,
+    AttachmentVariant, ChatId, CommentFailed, ForwardFailed, ForwardSent, Message, MessageId,
+    MessageKind,
 };
 use crate::engine::{backend_error, check_allowed};
 use crate::guard::SendAllowList;
@@ -125,7 +126,7 @@ pub(crate) async fn forward<B: Backend>(
             message: new,
         });
         // The comment follows; the forward stands even if it fails.
-        let mut comment_id = None;
+        let (mut comment_id, mut comment_failed) = (None, None);
         if let Some(comment) = &comment {
             match backend.send_text(&account, &target, comment).await {
                 Ok(said) => {
@@ -135,13 +136,18 @@ pub(crate) async fn forward<B: Backend>(
                         message: said,
                     });
                 }
-                Err(err) => tracing::warn!(%account, error = %err, "a forward's comment failed"),
+                Err(err) => {
+                    tracing::warn!(%account, error = %err, "a forward's comment failed");
+                    let (code, message) = why(backend_error(request_id, err));
+                    comment_failed = Some(CommentFailed { code, message });
+                }
             }
         }
         sent.push(ForwardSent {
             chat: target,
             message: id,
             comment: comment_id,
+            comment_failed,
         });
     }
     tracing::info!(

@@ -99,36 +99,63 @@ pub(super) fn failure_text(code: ErrorCode, message: String) -> String {
 
 impl UiHub {
     /// forward_message answered. All went: the dialog closes. Some didn't: it stays
-    /// with only those picked, and says why, so Send tries them again.
+    /// with only those picked, and says why, so Send tries them again. A comment that
+    /// didn't go where the forward did is said too: in the dialog when it stays, else in
+    /// the error bar (the forward itself is there).
     pub(super) fn forwarded(
         &mut self,
         request_id: RequestId,
+        sent: &[lunfa_core::chat::ForwardSent],
         failed: Vec<lunfa_core::chat::ForwardFailed>,
     ) {
         if self.forward.sending != Some(request_id) {
             return;
         }
         self.forward.sending = None;
+        let comment_failed: Vec<&lunfa_core::chat::ForwardSent> =
+            sent.iter().filter(|s| s.comment_failed.is_some()).collect();
+        let comment_note = (!comment_failed.is_empty()).then(|| {
+            let names: Vec<String> = comment_failed
+                .iter()
+                .map(|s| self.chat_name(&s.chat))
+                .collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let why = comment_failed
+                .first()
+                .and_then(|s| s.comment_failed.as_ref())
+                .map(|c| c.message.clone())
+                .unwrap_or_default();
+            format!(
+                "Forwarded to {}, but the comment didn't go: {why}",
+                names_text(&names)
+            )
+        });
         if failed.is_empty() {
             close(self);
+            if let Some(note) = comment_note {
+                self.report_error(Some(request_id), note);
+            }
             return;
         }
         self.forward.picked = failed.iter().map(|f| f.chat.clone()).collect();
-        let names: Vec<String> = failed
-            .iter()
-            .map(|f| {
-                self.chats
-                    .get(&f.chat)
-                    .map_or_else(|| f.chat.as_str().to_owned(), |c| c.title.clone())
-            })
-            .collect();
+        let names: Vec<String> = failed.iter().map(|f| self.chat_name(&f.chat)).collect();
         let why = failed
             .first()
             .map(|f| failure_text(f.code, f.message.clone()))
             .unwrap_or_default();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        let problem = format!("Not sent to {}. {why}", names_text(&names));
+        let mut problem = format!("Not sent to {}. {why}", names_text(&names));
+        if let Some(note) = comment_note {
+            problem = format!("{problem} {note}");
+        }
         self.set_forward("failed", problem);
+    }
+
+    /// A chat's title, or its id when the list doesn't have it.
+    fn chat_name(&self, chat: &ChatId) -> String {
+        self.chats
+            .get(chat)
+            .map_or_else(|| chat.as_str().to_owned(), |c| c.title.clone())
     }
 
     /// forward_message refused before anything went.

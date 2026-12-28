@@ -49,6 +49,7 @@ mod calls;
 mod changes;
 mod contacts;
 mod convert;
+mod delivery_issue;
 mod expire;
 mod groups;
 mod history;
@@ -60,6 +61,7 @@ mod marks;
 mod media_key;
 mod mirror;
 mod mutes;
+mod outbox;
 mod phones;
 mod receipts;
 mod receive;
@@ -178,6 +180,11 @@ pub struct PresageBackend {
     /// Backups being made (#45), one per account at most; stopped if the backend goes
     /// away first.
     backup_creates: RefCell<HashMap<AccountId, Transfer>>,
+    /// Texts kept as they were asked for, waiting their turn to go (crate::outbox).
+    held: RefCell<Vec<outbox::Held>>,
+    /// The last time a text of ours was stamped with: each gets a later one, so two sent
+    /// in the same millisecond don't share an id.
+    last_stamp: std::cell::Cell<u64>,
 }
 
 impl PresageBackend {
@@ -231,6 +238,8 @@ impl PresageBackend {
             attachment_cache: RefCell::new(attachments::Cache::default()),
             backup_imports: RefCell::new(HashMap::new()),
             backup_creates: RefCell::new(HashMap::new()),
+            held: RefCell::new(Vec::new()),
+            last_stamp: std::cell::Cell::new(0),
         }
     }
 
@@ -321,6 +330,44 @@ impl Backend for PresageBackend {
         limit: u32,
     ) -> Result<NewerPage, BackendError> {
         Box::pin(self.message_page_from(account, chat, from, limit)).await
+    }
+
+    async fn hold_text(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<&MessageId>,
+        mentions: &[lunfa_core::OutgoingMention],
+    ) {
+        Box::pin(self.hold(account, chat, text, quote, mentions)).await;
+    }
+
+    async fn hold_files(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        files: &[lunfa_core::HeldFile],
+        quote: Option<&MessageId>,
+    ) {
+        Box::pin(PresageBackend::hold_files(
+            self, account, chat, text, files, quote,
+        ))
+        .await;
+    }
+
+    async fn unhold_files(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<&MessageId>,
+    ) {
+        Box::pin(PresageBackend::unhold_files(
+            self, account, chat, text, quote,
+        ))
+        .await;
     }
 
     async fn send_text(
@@ -482,7 +529,7 @@ impl Backend for PresageBackend {
         chat: &ChatId,
         message: &MessageId,
     ) -> Result<Message, BackendError> {
-        Box::pin(self.retry_group_send(account, chat, message)).await
+        Box::pin(self.retry(account, chat, message)).await
     }
 
     async fn contact_phones(
