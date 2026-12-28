@@ -158,6 +158,10 @@ pub enum DbError {
     /// The key does not decrypt the file, or the file is not an encrypted Lunfa database.
     #[error("the key does not open this database, or it is not a Lunfa database")]
     WrongKey,
+    /// A newer Lunfa made or updated this database: its schema has changes this build
+    /// doesn't know, so it is left as it is.
+    #[error("this data was made by a newer version of Lunfa: update Lunfa to open it")]
+    NewerSchema,
     /// The schema could not be brought up to date.
     #[error("could not update the database schema")]
     Migrate(#[source] sqlx::migrate::MigrateError),
@@ -239,6 +243,7 @@ impl AppDb {
     /// - [`DbError::NotEncrypted`] if SQLite was built without SQLCipher.
     /// - [`DbError::WrongKey`] if the file exists but `key` does not decrypt it, including
     ///   a plaintext SQLite file.
+    /// - [`DbError::NewerSchema`] if a newer Lunfa has updated the file.
     /// - [`DbError::Migrate`] or [`DbError::Sql`] if the file cannot be opened or updated.
     pub async fn open(path: &Path, key: &DbKey) -> Result<Self, DbError> {
         // The key check connects with pragmas that don't read the file. Under a wrong key
@@ -274,6 +279,8 @@ impl AppDb {
             pool.close().await;
             return Err(match err {
                 sqlx::migrate::MigrateError::Execute(sql) => DbError::from(sql),
+                // Applied, but not among this build's migrations: a newer build's.
+                sqlx::migrate::MigrateError::VersionMissing(_) => DbError::NewerSchema,
                 other => DbError::Migrate(other),
             });
         }
@@ -402,6 +409,51 @@ mod tests {
             .map(|_| ())
     }
 
+    /// An older Lunfa that opens what a newer one updated says so, and leaves it as it is
+    /// (the live run of 28/12 said only "could not update the database schema").
+    #[tokio::test]
+    async fn a_database_from_a_newer_lunfa_says_so_and_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_new(&dir).await;
+        // What a newer build's migration leaves behind.
+        exec(
+            &db,
+            "INSERT INTO _sqlx_migrations \
+                 (version, description, success, checksum, execution_time) \
+                 VALUES (99991231000000, 'from a newer lunfa', 1, x'00', 0)",
+        )
+        .await
+        .unwrap();
+        db.close().await;
+        let Err(err) = AppDb::open(&dir.path().join(APP_DB_FILE), &key(1)).await else {
+            panic!("a newer schema doesn't open");
+        };
+        assert!(matches!(err, DbError::NewerSchema), "{err:?}");
+        assert!(err.to_string().contains("newer version of Lunfa"), "{err}");
+        // Still there, untouched.
+        let db = open_raw(&dir).await;
+        let kept: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM _sqlx_migrations WHERE version = 99991231000000",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(kept, 1);
+        db.close().await;
+    }
+
+    /// The file as it is, opened with its key but not migrated.
+    async fn open_raw(dir: &tempfile::TempDir) -> SqlitePool {
+        let options = SqliteConnectOptions::new()
+            .filename(dir.path().join(APP_DB_FILE))
+            .pragma("key", String::clone(&key(1).pragma_value()));
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap()
+    }
+
     /// A chat with one message from someone else, and one of ours.
     async fn sample(db: &AppDb) {
         exec(
@@ -439,7 +491,7 @@ mod tests {
     async fn a_new_database_is_created_with_the_schema() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_new(&dir).await;
-        assert_eq!(db.schema_version().await.unwrap(), 20_261_227_120_000);
+        assert_eq!(db.schema_version().await.unwrap(), 20_261_228_030_000);
         sample(&db).await;
         db.close().await;
     }
@@ -461,7 +513,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(applied, 23);
+        assert_eq!(applied, 25);
         db.close().await;
     }
 

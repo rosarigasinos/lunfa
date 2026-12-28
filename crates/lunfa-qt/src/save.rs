@@ -206,6 +206,7 @@ mod tests {
             blurhash: None,
             file_name: file_name.map(str::to_owned),
             voice_note,
+            gif: false,
             state: AttachmentState::Ready,
         }
     }

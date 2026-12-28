@@ -24,6 +24,7 @@ pub(super) fn open_chat(hub: &mut UiHub, chat_id: String) {
     hub.stop_voice();
     safety::close(hub);
     recording::cancel(hub);
+    gif::drop_gifs(hub);
     let ops = hub.timeline.open(Some(chat.clone()), group, unread);
     super::mentions::chat_opened(hub, &chat, group);
     hub.jump_returns.clear();
@@ -61,6 +62,7 @@ pub(super) fn close_chat(hub: &mut UiHub) {
     hub.stop_voice();
     safety::close(hub);
     recording::cancel(hub);
+    gif::drop_gifs(hub);
     find::close_find(hub);
     let ops = hub.timeline.open(None, false, 0);
     hub.jump_returns.clear();

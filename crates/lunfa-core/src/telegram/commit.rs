@@ -668,6 +668,7 @@ fn memory_chats(
                                 blurhash: None,
                                 file_name: file.file_name.clone(),
                                 voice_note: file.voice_note,
+                                gif: false,
                                 state: AttachmentState::Failed,
                             })
                         })

@@ -25,7 +25,7 @@ use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 use super::super::frames::{
-    FilePointer, LocatorInfo, MessageAttachment, VOICE_MESSAGE, locator_info::IntegrityCheck,
+    FilePointer, GIF, LocatorInfo, MessageAttachment, VOICE_MESSAGE, locator_info::IntegrityCheck,
 };
 use crate::attachments::StoredPointer;
 
@@ -131,7 +131,13 @@ impl Copies {
         Ok((
             MessageAttachment {
                 pointer: Some(pointer),
-                flag: if summary.voice_note { VOICE_MESSAGE } else { 0 },
+                flag: if summary.voice_note {
+                    VOICE_MESSAGE
+                } else if summary.gif {
+                    GIF
+                } else {
+                    0
+                },
                 was_downloaded: copied,
             },
             copied,

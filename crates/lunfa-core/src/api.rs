@@ -461,12 +461,17 @@ pub enum Command {
     /// The answer is [`Event::SendRetried`] with the message as it is now; it is also
     /// pushed as [`Event::MessageUpdated`]. A message that missed nobody, or was deleted
     /// for everyone, answers `not_allowed`: hide the retry then. The send allow-list applies as for [`Command::SendText`].
+    ///
+    /// Also sends one of our texts again whose send failed (status `failed`, in any
+    /// chat): whole, at its own time, so it shows once for them even if the first try
+    /// arrived ([`ErrorCode::MaybeSent`]). Files and view-once media answer
+    /// `not_allowed`.
     RetrySend {
         /// Echoed back in the answer.
         request_id: RequestId,
         /// Whose message.
         account: AccountId,
-        /// In which group.
+        /// In which chat.
         chat: ChatId,
         /// Which message.
         message: MessageId,
@@ -2356,6 +2361,10 @@ pub enum ErrorCode {
     /// message waits until it is accepted ([`Command::AcceptSafetyNumber`]). The message
     /// names who.
     UntrustedIdentity,
+    /// A send failed after it may have gone out: the connection dropped once the message
+    /// was encrypted. The message stays in its chat as failed, with
+    /// [`Command::RetrySend`]; a retry uses the same time, so it never arrives twice.
+    MaybeSent,
 }
 
 /// What the registry says about one command.

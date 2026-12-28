@@ -49,6 +49,7 @@ mod calls;
 mod changes;
 mod contacts;
 mod convert;
+mod delivery_issue;
 mod expire;
 mod groups;
 mod history;
@@ -60,6 +61,7 @@ mod marks;
 mod media_key;
 mod mirror;
 mod mutes;
+mod outbox;
 mod phones;
 mod receipts;
 mod receive;
@@ -482,7 +484,7 @@ impl Backend for PresageBackend {
         chat: &ChatId,
         message: &MessageId,
     ) -> Result<Message, BackendError> {
-        Box::pin(self.retry_group_send(account, chat, message)).await
+        Box::pin(self.retry(account, chat, message)).await
     }
 
     async fn contact_phones(

@@ -103,9 +103,12 @@ impl PresageBackend {
         live.catch_up(account).await;
         let sent_at_ms = now_ms()?;
         let mut manager = live.manager.clone();
-        Box::pin(manager.set_group_disappearing_timer(&key, seconds.unwrap_or(0), sent_at_ms))
-            .await
-            .map_err(group_change_failed)?;
+        let turn = live.encrypt_turn().await;
+        let changed =
+            Box::pin(manager.set_group_disappearing_timer(&key, seconds.unwrap_or(0), sent_at_ms))
+                .await;
+        drop(turn);
+        changed.map_err(group_change_failed)?;
         tracing::info!(%account, on = seconds.is_some(), "set a group's timer");
         let notice = notice(live, chat, seconds, sent_at_ms)?;
         // presage saved the group's new state: the row takes its timer from there.

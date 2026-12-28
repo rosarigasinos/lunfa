@@ -411,7 +411,7 @@ impl AppDb {
         };
         let row = sqlx::query(
             "SELECT a.position, a.content_type, a.size_bytes, a.width, a.height, a.blurhash, \
-                 a.file_name, a.voice_note, a.state, a.pointer \
+                 a.file_name, a.voice_note, a.gif, a.state, a.pointer \
              FROM attachments a JOIN messages m ON m.seq = a.message \
              WHERE m.id = ? AND m.chat = ? AND a.position = ?",
         )
@@ -452,7 +452,7 @@ impl AppDb {
                 concat!(
                     "SELECT m.seq, m.id, m.from_me, m.sent_at_ms, m.body, m.status, r.name, \
                          m.kind, m.edited_at_ms, m.deleted, m.quote_author, \
-                         m.expire_timer_s, m.expires_at_ms, m.timer_notice_s, m.safety_notice, m.view_once, m.viewed, \
+                         m.expire_timer_s, m.expires_at_ms, m.timer_notice_s, m.safety_notice, m.delivery_issue, m.view_once, m.viewed, \
                          m.quote_sent_at_ms, m.quote_text, m.quote_has_attachments, \
                          q.id AS quote_id, q.seq AS quote_seq, qr.name AS quote_name \
                      FROM messages m LEFT JOIN recipients r ON r.id = m.author \
@@ -508,7 +508,7 @@ impl AppDb {
             .map_err(|_| DbError::Invalid("message sequence numbers"))?;
         let attachment_rows = sqlx::query(
             "SELECT message, position, content_type, size_bytes, width, height, blurhash, \
-                 file_name, voice_note, state \
+                 file_name, voice_note, gif, state \
              FROM attachments WHERE message IN (SELECT value FROM json_each(?)) \
              ORDER BY message, position",
         )
@@ -828,6 +828,12 @@ fn extras(row: &SqliteRow, me: Option<&str>) -> Result<MessageExtras, DbError> {
             ..MessageExtras::default()
         });
     }
+    if row.try_get::<Option<i64>, _>("delivery_issue")?.is_some() {
+        return Ok(MessageExtras {
+            kind: MessageKind::DeliveryIssue,
+            ..MessageExtras::default()
+        });
+    }
     let notice: Option<i64> = row.try_get("timer_notice_s")?;
     if let Some(timer) = notice {
         // A timer notice (schema 10): the new timer, and nothing else.
@@ -922,6 +928,7 @@ pub(super) fn attachment(row: &SqliteRow) -> Result<AttachmentSummary, DbError> 
         blurhash: row.try_get("blurhash")?,
         file_name: row.try_get("file_name")?,
         voice_note: row.try_get("voice_note")?,
+        gif: row.try_get("gif")?,
         state: attachment_state_from_str(&state).ok_or_else(|| corrupt("attachments.state"))?,
     })
 }

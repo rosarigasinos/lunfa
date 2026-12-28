@@ -181,6 +181,7 @@ ApplicationWindow {
                 model: window.messages
                 chatId: window.hub.currentChatId
                 uploads: JSON.parse(window.hub.uploadProgress)
+                gifs: JSON.parse(window.hub.gifUrls)
                 title: window.hub.currentChatTitle
                 kind: window.hub.currentChatKind
                 initials: window.hub.currentChatInitials
@@ -281,6 +282,8 @@ ApplicationWindow {
                 voiceDuration: function (message, attachment) { return window.hub.voiceDuration(message, attachment) }
                 onVoiceToggled: (message, attachment) => window.hub.toggleVoice(message, attachment)
                 onVideoOpened: (message, attachment) => window.hub.openVideo(message, attachment)
+                onGifShown: (message, attachment) => window.hub.showGif(message, attachment)
+                onGifHidden: (message, attachment) => window.hub.hideGif(message, attachment)
                 onDraftEdited: (text, cursor) => window.hub.setDraft(text, cursor)
                 onScrollAnchorChanged: (key, offset) => window.hub.setScrollAnchor(key, offset)
             }

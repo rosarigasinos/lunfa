@@ -1,4 +1,4 @@
-// Starting a chat (✎ in the chat list, ⋮ › New chat…, Ctrl+N): the shown account's
+// Starting a chat (the pencil in the chat list, ⋮ › New chat…, Ctrl+N): the shown account's
 // contacts by name, filtered as you type; Enter or a click opens the chat, making it
 // if they have none yet. Only names show, never phone numbers. The hub runs it
 // (hub/new_chat.rs): `phase` is "" (closed), "loading", "ready", "opening" or "failed".

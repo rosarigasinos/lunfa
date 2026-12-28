@@ -1424,6 +1424,7 @@ pub(crate) fn backend_error(request_id: RequestId, err: BackendError) -> Event {
         BackendErrorKind::TooLarge => ErrorCode::TooLarge,
         BackendErrorKind::NotAllowed => ErrorCode::NotAllowed,
         BackendErrorKind::UntrustedIdentity => ErrorCode::UntrustedIdentity,
+        BackendErrorKind::MaybeSent => ErrorCode::MaybeSent,
     };
     Event::Error {
         request_id: Some(request_id),
@@ -2233,9 +2234,9 @@ enum Beside {
     Load,
     /// Saving a Telegram import (#81).
     Import,
-    /// A send, or another change that goes out over the network: one at a time, in
-    /// order ([`Lane`]).
-    Send,
+    /// A send, another change that goes out over the network, or a read report, in
+    /// its [`Lane`] (by its place in [`Lanes`]): one at a time, in order.
+    Send(usize),
 }
 
 /// Sends and the other changes that go out over the network, run beside the command
@@ -2279,24 +2280,64 @@ impl Lane {
     }
 }
 
-/// Whether `command` goes out over the network, and so runs in the [`Lane`].
-fn is_outgoing(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::SendText { .. }
-            | Command::SendFiles { .. }
-            | Command::ForwardMessage { .. }
-            | Command::RetrySend { .. }
-            | Command::EditText { .. }
-            | Command::React { .. }
-            | Command::DeleteMessage { .. }
-            | Command::AcceptChat { .. }
-            | Command::BlockChat { .. }
-            | Command::UnblockChat { .. }
-            | Command::DeleteChat { .. }
-            | Command::SetTyping { .. }
-            | Command::SetChatTimer { .. }
-    )
+/// Which [`Lane`] a command runs in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LaneKey {
+    /// Each account has its own lanes: one account's dead connection must not hold
+    /// another's sends.
+    account: AccountId,
+    /// Marking read has a lane of its own: its read sync and receipts go out over the
+    /// network too, but a chat's unread count must not wait behind a stuck send.
+    reports: bool,
+}
+
+/// Every [`Lane`] made so far, found by its place: lanes are few (two an account) and
+/// stay for the run.
+#[derive(Default)]
+struct Lanes(Vec<(LaneKey, Lane)>);
+
+impl Lanes {
+    /// The place of `key`'s lane, made if new.
+    fn place(&mut self, key: LaneKey) -> usize {
+        if let Some(at) = self.0.iter().position(|(k, _)| *k == key) {
+            return at;
+        }
+        self.0.push((key, Lane::default()));
+        self.0.len() - 1
+    }
+
+    fn lane(&mut self, at: usize) -> Option<&mut Lane> {
+        self.0.get_mut(at).map(|(_, lane)| lane)
+    }
+
+    fn running(&self) -> bool {
+        self.0.iter().any(|(_, lane)| lane.running.is_some())
+    }
+}
+
+/// The [`Lane`] `command` runs in, if it goes out over the network.
+fn lane_of(command: &Command) -> Option<LaneKey> {
+    let (account, reports) = match command {
+        Command::SendText { account, .. }
+        | Command::SendFiles { account, .. }
+        | Command::ForwardMessage { account, .. }
+        | Command::RetrySend { account, .. }
+        | Command::EditText { account, .. }
+        | Command::React { account, .. }
+        | Command::DeleteMessage { account, .. }
+        | Command::AcceptChat { account, .. }
+        | Command::BlockChat { account, .. }
+        | Command::UnblockChat { account, .. }
+        | Command::DeleteChat { account, .. }
+        | Command::SetTyping { account, .. }
+        | Command::SetChatTimer { account, .. } => (account, false),
+        Command::MarkRead { account, .. } => (account, true),
+        _ => return None,
+    };
+    Some(LaneKey {
+        account: account.clone(),
+        reports,
+    })
 }
 
 /// Runs one [`Lane`] command. What it pushes on the way (a forward's new messages) goes
@@ -2405,8 +2446,9 @@ async fn command_loop<'a, B: Backend, S: SecretStore>(
     // Saving a Telegram import runs beside the other commands as well (#81): a large
     // one takes minutes.
     let mut importing: Option<Importing> = None;
-    // Sends run beside the other commands too, one at a time and in order.
-    let mut lane = Lane::default();
+    // Sends run beside the other commands too, one at a time and in order, in a lane per
+    // account; read reports in another.
+    let mut lanes = Lanes::default();
     // Recordings for voice notes: one owner-only folder, emptied now, so a
     // recording left by a crash or a failed send doesn't stay on disk. The instance lock
     // is held, so no other Lunfa is recording there.
@@ -2432,7 +2474,7 @@ async fn command_loop<'a, B: Backend, S: SecretStore>(
         if drain.is_cancelled() {
             // A send under way, and those asked before it, finish first, as they would
             // have before the stop.
-            if lane.running.is_some() {
+            if lanes.running() {
                 let done = tokio::select! {
                     biased;
                     () = cancel.cancelled() => None,
@@ -2441,11 +2483,11 @@ async fn command_loop<'a, B: Backend, S: SecretStore>(
                 let Some((kind, event)) = done else {
                     break;
                 };
-                if kind == Beside::Send
-                    && let Some(next) = lane.finished(&voice, &event)
+                if let Beside::Send(at) = kind
+                    && let Some(next) = lanes.lane(at).and_then(|l| l.finished(&voice, &event))
                 {
                     let next = send_beside(backend, allow, next, events);
-                    loads.start(Beside::Send, Box::pin(next));
+                    loads.start(Beside::Send(at), Box::pin(next));
                 }
                 if !send(events, cancel, event).await {
                     break;
@@ -2550,10 +2592,10 @@ async fn command_loop<'a, B: Backend, S: SecretStore>(
             Some((kind, event)) = loads.done.recv() => {
                 match kind {
                     Beside::Import => importing = None,
-                    Beside::Send => {
-                        if let Some(next) = lane.finished(&voice, &event) {
+                    Beside::Send(at) => {
+                        if let Some(next) = lanes.lane(at).and_then(|l| l.finished(&voice, &event)) {
                             let next = send_beside(backend, allow, next, events);
-                            loads.start(Beside::Send, Box::pin(next));
+                            loads.start(Beside::Send(at), Box::pin(next));
                         }
                     }
                     Beside::Load => {
@@ -2660,10 +2702,11 @@ async fn command_loop<'a, B: Backend, S: SecretStore>(
                 .filter(|path| voice.owns(path)),
             _ => None,
         };
-        if is_outgoing(&command) {
-            if let Some(now) = lane.take(command, recording) {
+        if let Some(key) = lane_of(&command) {
+            let at = lanes.place(key);
+            if let Some(now) = lanes.lane(at).and_then(|l| l.take(command, recording)) {
                 let now = send_beside(backend, allow, now, events);
-                loads.start(Beside::Send, Box::pin(now));
+                loads.start(Beside::Send(at), Box::pin(now));
             }
             continue;
         }
