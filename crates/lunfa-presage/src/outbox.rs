@@ -104,7 +104,7 @@ pub(crate) async fn settle(
         let Some(thread) = thread_of(&chat, store).await.map(|c| c.thread(me)) else {
             continue;
         };
-        if matches!(store.message(&thread, sent_at_ms).await, Ok(Some(_)))
+        if matches!(store.message(&thread, sent_at_ms).await, Ok(Some(found)) if is_our_text(&found, me))
             && db.set_status(&id, MessageStatus::Sent).await.is_ok()
         {
             sent += 1;
@@ -113,6 +113,27 @@ pub(crate) async fn settle(
     if sent > 0 {
         tracing::info!(sent, "texts cut off last time had gone out");
     }
+}
+
+/// Whether `found`, kept in presage's store at one of our texts' times, is that text as
+/// Signal took it. presage keeps other things in a chat by their time too: their receipts
+/// and typing, which can share the millisecond (the mock server tests, 28/12: a receipt
+/// marked a text that never went out as sent, with no Retry).
+fn is_our_text(
+    found: &presage::libsignal_service::content::Content,
+    me: presage::libsignal_service::protocol::Aci,
+) -> bool {
+    use presage::libsignal_service::content::ContentBody;
+    use presage::libsignal_service::proto::{SyncMessage, sync_message};
+    found.metadata.sender == presage::libsignal_service::protocol::ServiceId::from(me)
+        && matches!(
+            found.body,
+            ContentBody::DataMessage(_)
+                | ContentBody::SynchronizeMessage(SyncMessage {
+                    content: Some(sync_message::Content::Sent(_)),
+                    ..
+                })
+        )
 }
 
 /// The presage chat of one of our app database chats.
