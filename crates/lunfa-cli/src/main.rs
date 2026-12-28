@@ -188,7 +188,14 @@ enum Cmd {
     ///
     /// Each command is answered before the next line is read, so the output order is
     /// deterministic. Events the core pushes on its own appear before the next answer.
-    Session,
+    Session {
+        /// Hand every line to the core as it is read, as the app does, and print the
+        /// answers as they come: a slow send then doesn't hold up the next command. The
+        /// output order is no longer fixed. Stops once stdin ends and every command is
+        /// answered.
+        #[arg(long)]
+        concurrent: bool,
+    },
 }
 
 fn parse_chat(text: &str) -> Result<ChatId, lunfa_core::InvalidId> {
@@ -278,7 +285,10 @@ fn main() -> Result<()> {
             )
         }
         Cmd::Backup { to, account } => create_backup(&cli.opts, &mut out, &to, account),
-        Cmd::Session => session(&cli.opts, io::stdin().lock(), &mut out),
+        Cmd::Session { concurrent: false } => session(&cli.opts, io::stdin().lock(), &mut out),
+        Cmd::Session { concurrent: true } => {
+            session_concurrent(&cli.opts, io::BufReader::new(io::stdin()), &mut out)
+        }
     }
 }
 
@@ -1184,6 +1194,120 @@ fn session(opts: &Opts, input: impl BufRead, out: &mut impl Write) -> Result<()>
         }
     }
     client.finish()
+}
+
+/// What [`session_concurrent`]'s reader hands the printer.
+enum Read {
+    /// A command was handed to the core: its answer is owed.
+    Asked(lunfa_core::RequestId),
+    /// An answer of the reader's own: a line that isn't a command, or a full queue.
+    Answered(Box<Event>),
+}
+
+/// [`session`] with every line handed to the core as it is read.
+fn session_concurrent(
+    opts: &Opts,
+    input: impl BufRead + Send + 'static,
+    out: &mut impl Write,
+) -> Result<()> {
+    let mut client = Client::start(opts)?;
+    let mut print = |event: &Event| -> Result<()> {
+        writeln!(out, "{}", encode_event(event))?;
+        out.flush().context("could not write to stdout")
+    };
+    client.drain_startup(&mut print)?;
+    let sender = client.sender.clone();
+    let (read_tx, read_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || -> Result<()> {
+        for line in input.lines() {
+            let line = line.context("could not read stdin")?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let read = match decode_command(&line) {
+                Ok(command) => {
+                    let id = command.request_id();
+                    // Owed before it is asked, so its answer is never early.
+                    let _ = read_tx.send(Read::Asked(id));
+                    match sender.submit_blocking(command) {
+                        Ok(()) => continue,
+                        Err(err) => Read::Answered(Box::new(err.into_event())),
+                    }
+                }
+                Err(err) => Read::Answered(Box::new(err.into_event())),
+            };
+            let _ = read_tx.send(read);
+        }
+        Ok(())
+    });
+    let mut owed = std::collections::HashMap::<lunfa_core::RequestId, usize>::new();
+    // Takes in what the reader did; prints its own answers. Asked comes before the
+    // core's answer can, so it is always taken in first.
+    let take_in = |read: Read,
+                   owed: &mut std::collections::HashMap<lunfa_core::RequestId, usize>|
+     -> Option<Event> {
+        match read {
+            Read::Asked(id) => {
+                *owed.entry(id).or_default() += 1;
+                None
+            }
+            Read::Answered(event) => Some(*event),
+        }
+    };
+    loop {
+        while let Ok(read) = read_rx.try_recv() {
+            if let Some(event) = take_in(read, &mut owed) {
+                print(&event)?;
+            }
+        }
+        if owed.is_empty() {
+            if reader.is_finished() {
+                // Anything it said last is in the channel by now.
+                match read_rx.try_recv() {
+                    Ok(read) => {
+                        if let Some(event) = take_in(read, &mut owed) {
+                            print(&event)?;
+                        }
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Ok(read) = read_rx.recv_timeout(std::time::Duration::from_millis(50))
+                && let Some(event) = take_in(read, &mut owed)
+            {
+                print(&event)?;
+            }
+            continue;
+        }
+        let event = client.next_event()?;
+        while let Ok(read) = read_rx.try_recv() {
+            if let Some(event) = take_in(read, &mut owed) {
+                print(&event)?;
+            }
+        }
+        if let Some(id) = event.request_id() {
+            settle(&mut owed, id);
+        }
+        print(&event)?;
+    }
+    reader
+        .join()
+        .map_err(|_| anyhow!("the stdin reader stopped"))??;
+    client.finish()
+}
+
+/// One answer to `id` came: one fewer owed.
+fn settle(
+    owed: &mut std::collections::HashMap<lunfa_core::RequestId, usize>,
+    id: lunfa_core::RequestId,
+) {
+    if let Some(left) = owed.get_mut(&id) {
+        *left -= 1;
+        if *left == 0 {
+            owed.remove(&id);
+        }
+    }
 }
 
 /// A core plus the receiving end of its events, used synchronously.
