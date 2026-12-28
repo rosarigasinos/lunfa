@@ -1172,6 +1172,63 @@ async fn read_from(
     .map_err(|err| err.to_string())
 }
 
+/// A session store that, after each load, waits at `barrier` for the other sends to load
+/// too: what two sends at once do when presage's store awaits between a load and its
+/// store, made certain for the test.
+struct LoadTogether<S> {
+    inner: S,
+    barrier: std::rc::Rc<tokio::sync::Barrier>,
+}
+
+impl<S: presage::libsignal_service::protocol::SessionStore>
+    presage::libsignal_service::protocol::SessionStore for LoadTogether<S>
+{
+    fn load_session<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        address: &'life1 presage::libsignal_service::protocol::ProtocolAddress,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        Option<presage::libsignal_service::protocol::SessionRecord>,
+                        presage::libsignal_service::protocol::SignalProtocolError,
+                    >,
+                > + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let loaded = self.inner.load_session(address).await;
+            self.barrier.wait().await;
+            loaded
+        })
+    }
+
+    fn store_session<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 mut self,
+        address: &'life1 presage::libsignal_service::protocol::ProtocolAddress,
+        record: &'life2 presage::libsignal_service::protocol::SessionRecord,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<(), presage::libsignal_service::protocol::SignalProtocolError>,
+                > + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.inner.store_session(address, record).await })
+    }
+}
+
 /// Two sends at once to the same person, encrypted from the same session in presage's
 /// store: each reads the session, awaits the store, and writes it back, so both use the
 /// same counter and the second can't be read ("message with old counter": the lost
@@ -1196,10 +1253,21 @@ fn sends_at_once_need_the_account_s_turn_or_a_message_is_lost() {
             .unwrap();
         let alice_at = ProtocolAddress::new("alice".to_owned(), DeviceId::new(1).unwrap());
 
-        // Each send has its own handle on the store, as each send task does.
-        let encrypt = |to: &ProtocolAddress, text: &'static [u8]| {
-            let (mut sessions, mut identities) =
-                (store.aci_protocol_store(), store.aci_protocol_store());
+        // Each send has its own handle on the store, as each send task does. In the race,
+        // both load before either stores; in turn, the second can't load until the first
+        // has stored, so the barrier lets each through alone.
+        let barrier = std::rc::Rc::new(tokio::sync::Barrier::new(2));
+        let alone = std::rc::Rc::new(tokio::sync::Barrier::new(1));
+        let encrypt = |to: &ProtocolAddress, text: &'static [u8], together: bool| {
+            let mut sessions = LoadTogether {
+                inner: store.aci_protocol_store(),
+                barrier: if together {
+                    std::rc::Rc::clone(&barrier)
+                } else {
+                    std::rc::Rc::clone(&alone)
+                },
+            };
+            let mut identities = store.aci_protocol_store();
             let (alice_at, to) = (alice_at.clone(), to.clone());
             async move {
                 message_encrypt(
@@ -1218,7 +1286,10 @@ fn sends_at_once_need_the_account_s_turn_or_a_message_is_lost() {
         // At once: the second reuses the first's counter.
         let bob_at = ProtocolAddress::new("bob".to_owned(), DeviceId::new(1).unwrap());
         let mut bob = session_to_bob(&store, &alice_at, &bob_at).await;
-        let (first, second) = futures::join!(encrypt(&bob_at, b"uno"), encrypt(&bob_at, b"dos"));
+        let (first, second) = futures::join!(
+            encrypt(&bob_at, b"uno", true),
+            encrypt(&bob_at, b"dos", true)
+        );
         read_from(&mut bob, &alice_at, &bob_at, first)
             .await
             .unwrap();
@@ -1233,7 +1304,7 @@ fn sends_at_once_need_the_account_s_turn_or_a_message_is_lost() {
         let mut cleo = session_to_bob(&store, &alice_at, &cleo_at).await;
         let turn = tokio::sync::Mutex::new(());
         let in_turn = |text| {
-            let (turn, send) = (&turn, encrypt(&cleo_at, text));
+            let (turn, send) = (&turn, encrypt(&cleo_at, text, false));
             async move {
                 let _turn = turn.lock().await;
                 send.await
