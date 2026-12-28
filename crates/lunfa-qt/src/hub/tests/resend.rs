@@ -296,6 +296,54 @@ fn send_anyway_sends_the_kept_text_itself() {
     rig.finish();
 }
 
+fn waiting_photo(status: MessageStatus) -> Message {
+    let mut photo = kept_as("m-photo-waiting", "", status);
+    photo.attachments = vec![lunfa_core::AttachmentSummary {
+        id: lunfa_core::AttachmentId::try_from("att-photo").unwrap(),
+        content_type: String::from("image/jpeg"),
+        size_bytes: 1000,
+        width: Some(40),
+        height: Some(30),
+        blurhash: None,
+        file_name: None,
+        voice_note: false,
+        gif: false,
+        state: lunfa_core::AttachmentState::Ready,
+    }];
+    photo
+}
+
+/// The tile's answer can come back while its chat isn't open (the person switched
+/// chats): once the chat is back, our failed photo still says to attach it again, not
+/// that it is gone.
+#[test]
+fn a_failed_photo_says_attach_again_after_switching_chats() {
+    let mut rig = open_example();
+    let photo = waiting_photo(MessageStatus::Failed);
+    rig.hub.apply_events(vec![Event::MessageAdded {
+        account: account(),
+        message: photo.clone(),
+    }]);
+    let _ = rig
+        .hub
+        .attachment_thumbnail("m-photo-waiting".into(), "att-photo".into());
+    // Away before the core answers (not_found: the fake has no such photo).
+    rig.hub.open_chat(String::from("chat-martin"));
+    rig.settle();
+    rig.hub.open_chat(DEMO_EXAMPLE_CHAT.to_owned());
+    rig.settle();
+    rig.hub.apply_events(vec![Event::MessageAdded {
+        account: account(),
+        message: photo,
+    }]);
+    assert_eq!(
+        rig.hub
+            .attachment_problem("m-photo-waiting".into(), "att-photo".into()),
+        "Not sent. Attach it again."
+    );
+    rig.finish();
+}
+
 /// Our photo still waiting to send has no bytes to show yet: its tile says it waits, not
 /// that it is gone; once its send failed, that it must be attached again; once it went,
 /// it loads.
@@ -347,6 +395,27 @@ fn a_photo_waiting_to_send_says_so_not_that_it_is_gone() {
         problem(&mut rig),
         "No longer available",
         "sent and still missing: gone"
+    );
+    rig.finish();
+}
+
+/// After a kill and a restart, our photo whose send was cut off loads failed: its tile
+/// says to attach it again, not that it is gone.
+#[test]
+fn a_photo_cut_off_by_a_restart_says_attach_again() {
+    let mut rig = open_example();
+    rig.hub.apply_events(vec![Event::MessageAdded {
+        account: account(),
+        message: waiting_photo(MessageStatus::Failed),
+    }]);
+    let _ = rig
+        .hub
+        .attachment_thumbnail("m-photo-waiting".into(), "att-photo".into());
+    rig.settle();
+    assert_eq!(
+        rig.hub
+            .attachment_problem("m-photo-waiting".into(), "att-photo".into()),
+        "Not sent. Attach it again."
     );
     rig.finish();
 }

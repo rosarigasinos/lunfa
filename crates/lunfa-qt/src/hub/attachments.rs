@@ -8,15 +8,20 @@ pub(super) fn attachment_problem_text(code: ErrorCode) -> String {
     match code {
         ErrorCode::TooLarge => "Too large to show here",
         ErrorCode::Unsupported => "Can't show this here yet",
-        ErrorCode::NotFound => "No longer available",
+        ErrorCode::NotFound => NOT_FOUND,
         _ => "Couldn't load",
     }
     .to_owned()
 }
 
+/// What `not_found` says: the CDN no longer has it, or it never came.
+const NOT_FOUND: &str = "No longer available";
+
 /// What a picture of ours that is still on its way says instead of "No longer
 /// available": the core has no bytes to show until it is sent, and none at all once a
-/// send that held it failed (the file has to be picked again).
+/// send that held it failed (the file has to be picked again). Worked out from the
+/// message as it is when the tile asks, never kept: the answer can come while its chat
+/// isn't open, and the send moves on after it.
 const WAITING_TO_SEND: &str = "Waiting to send";
 const ATTACH_AGAIN: &str = "Not sent. Attach it again.";
 
@@ -46,7 +51,10 @@ pub(super) fn attachment_thumbnail(hub: &mut UiHub, message: String, attachment:
 
 pub(super) fn attachment_problem(hub: &mut UiHub, message: String, attachment: String) -> String {
     hub.picture_key(&message, &attachment)
-        .and_then(|key| hub.attachment_problems.get(&key).cloned())
+        .and_then(|key| {
+            let kept = hub.attachment_problems.get(&key)?;
+            Some(hub.shown_problem(&key, kept))
+        })
         .unwrap_or_default()
 }
 
@@ -267,43 +275,36 @@ impl UiHub {
         }
     }
 
-    /// Why the picture `key` couldn't load, as the tile says it.
-    pub(super) fn attachment_problem_for(&self, key: &ThumbnailKey, code: ErrorCode) -> String {
-        let ours = self.timeline.find(&key.1).and_then(send_problem);
-        match ours {
-            Some(problem) if code == ErrorCode::NotFound => problem.to_owned(),
-            _ => attachment_problem_text(code),
+    /// What the tile of picture `key` says for the kept `problem`: ours still on its way,
+    /// or failed, waits or must be attached again rather than being gone.
+    fn shown_problem(&self, key: &ThumbnailKey, problem: &str) -> String {
+        match self.timeline.find(&key.1).and_then(send_problem) {
+            Some(ours) if problem == NOT_FOUND => ours.to_owned(),
+            _ => problem.to_owned(),
         }
     }
 
-    /// Our message's send moved on: its pictures that waited say so, or load now that it
-    /// went.
+    /// Our message's send moved on: its pictures that had nothing to show say so again,
+    /// or load now that it went.
     pub(super) fn attachments_send_changed(&mut self, message: &Message) {
         if !message.from_me {
             return;
         }
-        let now = send_problem(message);
+        let went = send_problem(message).is_none();
         for attachment in &message.attachments {
             let key = (
                 message.chat.clone(),
                 message.id.clone(),
                 attachment.id.clone(),
             );
-            let Some(problem) = self.attachment_problems.get(&key) else {
-                continue;
-            };
-            if problem != WAITING_TO_SEND && problem != ATTACH_AGAIN {
+            if self.attachment_problems.get(&key).map(String::as_str) != Some(NOT_FOUND) {
                 continue;
             }
-            match now {
-                Some(now) if problem != now => {
-                    self.attachment_failed(key, AttachmentVariant::Thumbnail, now.to_owned());
-                }
-                Some(_) => {}
-                None => {
-                    self.attachment_problems.remove(&key);
-                    self.request_attachment(key, AttachmentVariant::Thumbnail);
-                }
+            if went {
+                self.attachment_problems.remove(&key);
+                self.request_attachment(key, AttachmentVariant::Thumbnail);
+            } else {
+                self.attachment_failed(key, AttachmentVariant::Thumbnail, NOT_FOUND.to_owned());
             }
         }
     }
@@ -316,8 +317,9 @@ impl UiHub {
     ) {
         match variant {
             AttachmentVariant::Thumbnail => {
-                self.attachment_problems
-                    .insert(key.clone(), problem.clone());
+                let shown = self.shown_problem(&key, &problem);
+                self.attachment_problems.insert(key.clone(), problem);
+                let problem = shown;
                 let (_, message, attachment) = key;
                 self.attachment_loaded(
                     message.as_str().to_owned(),
@@ -328,7 +330,7 @@ impl UiHub {
             }
             AttachmentVariant::Full => {
                 if self.viewer.as_ref() == Some(&key) {
-                    self.viewer_problem = problem;
+                    self.viewer_problem = self.shown_problem(&key, &problem);
                     self.viewer_changed();
                 }
             }
