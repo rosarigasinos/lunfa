@@ -243,13 +243,15 @@ function desktop(name) {
 
 const commands = {
   // A new account with its phone. `contacts` are names of phones made before it.
-  async phone({ name, contacts = [] }) {
+  // Answers what identifies the account, for the tests' checks on logs.
+  async phone({ name, profile_name = name, contacts = [] }) {
     const primary = await server.createPrimaryDevice({
-      profileName: name,
+      profileName: profile_name,
       contacts: contacts.map(phone),
     });
     addPhone(name, primary);
-    return { aci: primary.device.aci };
+    const { aci, pni, number } = primary.device;
+    return { aci, pni: pni ? pni.replace(/^PNI:/, '') : null, number: number ?? null };
   },
 
   // Lunfa shows `url` as its QR code: `phone` scans it.
