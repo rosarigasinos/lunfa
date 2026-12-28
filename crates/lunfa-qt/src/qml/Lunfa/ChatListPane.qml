@@ -220,12 +220,13 @@ Rectangle {
             }
         }
 
-        // ✎: start a chat with a contact.
+        // New chat (the bundled pencil icon): start a chat with a contact.
         ToolButton {
             id: newChatButton
             anchors { right: menuButton.left; verticalCenter: parent.verticalCenter }
-            text: "✎"
-            font.pixelSize: 16
+            text: Theme.icon.newChat
+            font.family: Theme.iconFont
+            font.pixelSize: 18
             Accessible.name: qsTr("New chat")
             ToolTip.visible: hovered
             ToolTip.delay: 600
