@@ -251,16 +251,19 @@ pub async fn dispatch<B: Backend>(
             quote,
             mentions,
         } => {
-            if let Some(refused) = quote.as_ref().and_then(|q| imported_stays(request_id, q)) {
-                return refused;
-            }
-            if let Some(refused) =
-                check_outgoing(backend, allow, request_id, &account, &chat, &text).await
+            if let Some(refused) = text_refused(
+                backend,
+                allow,
+                request_id,
+                &account,
+                &chat,
+                &text,
+                quote.as_ref(),
+                &mentions,
+            )
+            .await
             {
                 return refused;
-            }
-            if let Err(why) = crate::chat::check_mentions(&text, &mentions) {
-                return invalid(request_id, why.to_owned());
             }
             let sent = match (&quote, mentions.is_empty()) {
                 (_, false) => {
@@ -1168,6 +1171,30 @@ async fn check_outgoing<B: Backend>(
 /// Refuses a reply, reaction or delete aimed at an imported message (#81): Signal never
 /// had it, so nothing about it can be sent, and it goes only with its whole import
 /// ([`Command::RemoveTelegramImport`]).
+/// Why a [`Command::SendText`] can't go, answered at once; `None` if it can.
+#[allow(clippy::too_many_arguments)]
+async fn text_refused<B: Backend>(
+    backend: &B,
+    allow: &SendAllowList,
+    request_id: RequestId,
+    account: &AccountId,
+    chat: &ChatId,
+    text: &str,
+    quote: Option<&MessageId>,
+    mentions: &[crate::OutgoingMention],
+) -> Option<Event> {
+    if let Some(refused) = quote.and_then(|q| imported_stays(request_id, q)) {
+        return Some(refused);
+    }
+    if let Some(refused) = check_outgoing(backend, allow, request_id, account, chat, text).await {
+        return Some(refused);
+    }
+    if let Err(why) = crate::chat::check_mentions(text, mentions) {
+        return Some(invalid(request_id, why.to_owned()));
+    }
+    None
+}
+
 pub(crate) fn imported_stays(request_id: RequestId, message: &MessageId) -> Option<Event> {
     message.as_str().starts_with("tg:").then(|| Event::Error {
         request_id: Some(request_id),
@@ -2702,6 +2729,39 @@ async fn command_loop<'a, B: Backend, S: SecretStore>(
                 .filter(|path| voice.owns(path)),
             _ => None,
         };
+        // A text is kept as it's asked for, not when its turn comes: one waiting behind
+        // a slow send then shows when its chat is opened again, and outlives a kill.
+        // What can't go is answered now, so nothing is kept for it.
+        if let Command::SendText {
+            request_id,
+            account,
+            chat,
+            text,
+            quote,
+            mentions,
+        } = &command
+        {
+            if let Some(refused) = text_refused(
+                backend,
+                allow,
+                *request_id,
+                account,
+                chat,
+                text,
+                quote.as_ref(),
+                mentions,
+            )
+            .await
+            {
+                if !send(events, cancel, refused).await {
+                    break;
+                }
+                continue;
+            }
+            backend
+                .hold_text(account, chat, text, quote.as_ref(), mentions)
+                .await;
+        }
         if let Some(key) = lane_of(&command) {
             let at = lanes.place(key);
             if let Some(now) = lanes.lane(at).and_then(|l| l.take(command, recording)) {

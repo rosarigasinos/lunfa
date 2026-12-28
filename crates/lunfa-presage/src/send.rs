@@ -342,7 +342,90 @@ impl PresageBackend {
         text: &str,
         mentions: &[OutgoingMention],
     ) -> Result<Message, BackendError> {
-        Box::pin(self.send_at(account, chat, text, None, mentions, now_ms()?)).await
+        let at = self.stamp_for(account, chat, text, None)?;
+        Box::pin(self.send_at(account, chat, text, None, mentions, at)).await
+    }
+
+    /// Keeps a text as it's asked for ([`lunfa_core::Backend::hold_text`]): saved
+    /// `sending` (crate::outbox), at the time its send then takes. Nothing is kept if it
+    /// can't be read now; its send says why.
+    pub(crate) async fn hold(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<&MessageId>,
+        mentions: &[OutgoingMention],
+    ) {
+        let Ok(live) = self.linked(account).await else {
+            return;
+        };
+        let Ok(to) = live.text_chat(chat).await else {
+            return;
+        };
+        let Ok(tagged) = tagged(&live, &to, mentions).await else {
+            return;
+        };
+        let raw = match quote {
+            Some(quote) => match self.quoted(account, &live, chat, quote).await {
+                Ok((raw, _)) => Some(raw),
+                Err(_) => return,
+            },
+            None => None,
+        };
+        let Ok(at) = self.stamp() else {
+            return;
+        };
+        let text_row = Text {
+            chat: to,
+            author: live.me.into(),
+            from_me: true,
+            body: text.to_owned(),
+            sent_at_ms: at,
+            kind: MessageKind::Text,
+            quote: raw,
+            mentions: tagged.raw,
+            attachments: Vec::new(),
+            expire_timer_s: live.chat_timer(&to).await,
+            view_once: false,
+            group_call: None,
+        };
+        crate::outbox::save(&live, account, &text_row).await;
+        self.held.borrow_mut().push(crate::outbox::Held {
+            account: account.clone(),
+            chat: chat.clone(),
+            text: text.to_owned(),
+            quote: quote.cloned(),
+            at,
+        });
+    }
+
+    /// The time a send of this text goes at: the one it was kept with ([`Self::hold`]),
+    /// the oldest first for the same words, or a new one.
+    pub(crate) fn stamp_for(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<&MessageId>,
+    ) -> Result<u64, BackendError> {
+        let mut held = self.held.borrow_mut();
+        match held.iter().position(|h| {
+            &h.account == account && &h.chat == chat && h.text == text && h.quote.as_ref() == quote
+        }) {
+            Some(at) => Ok(held.remove(at).at),
+            None => {
+                drop(held);
+                self.stamp()
+            }
+        }
+    }
+
+    /// Now, or just after the last time a text of ours took: never the same twice.
+    fn stamp(&self) -> Result<u64, BackendError> {
+        let at = now_ms()?.max(self.last_stamp.get().saturating_add(1));
+        self.last_stamp.set(at);
+        Ok(at)
     }
 
     /// Sends a text, maybe a reply to `quote`, at `sent_at_ms`: now, or a failed text's own
@@ -610,7 +693,8 @@ impl PresageBackend {
         quote: &MessageId,
         mentions: &[OutgoingMention],
     ) -> Result<Message, BackendError> {
-        Box::pin(self.send_at(account, chat, text, Some(quote), mentions, now_ms()?)).await
+        let at = self.stamp_for(account, chat, text, Some(quote))?;
+        Box::pin(self.send_at(account, chat, text, Some(quote), mentions, at)).await
     }
 
     /// The message a reply quotes, from the app database (so replies need it), and how

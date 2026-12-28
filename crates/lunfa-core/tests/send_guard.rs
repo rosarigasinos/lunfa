@@ -360,12 +360,12 @@ fn the_core_thread_applies_its_list() {
     let sender = core.sender();
     sender.submit_blocking(send(1, "note-to-self")).unwrap();
     sender.submit_blocking(send(2, "aci:other")).unwrap();
+    // A refused text is answered as it's asked for, maybe before the send ahead of it.
+    let mut answers = [events.blocking_recv(), events.blocking_recv()];
+    answers.sort_by_key(|e| e.as_ref().and_then(Event::request_id));
+    assert!(matches!(answers[0], Some(Event::MessageSent { .. })));
     assert!(matches!(
-        events.blocking_recv(),
-        Some(Event::MessageSent { .. })
-    ));
-    assert!(matches!(
-        events.blocking_recv(),
+        answers[1],
         Some(Event::Error {
             code: ErrorCode::NotAllowed,
             ..

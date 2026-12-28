@@ -1665,3 +1665,52 @@ fn a_message_that_could_not_be_read_leaves_a_notice_in_its_chat() {
         db.close().await;
     });
 }
+
+/// A text is kept as it's asked for, not when its turn to go comes (VM, 28/12: six
+/// typed fast on a slow network, the chat opened again, only the first showed; and a
+/// kill right after Enter left no copy). Each kept text is in the chat, `sending`, at a
+/// time of its own, and its send goes at that time.
+#[test]
+fn texts_waiting_their_turn_are_kept_as_they_are_asked_for() {
+    use lunfa_core::Backend as _;
+    use lunfa_core::db::{APP_DB_FILE, DbKey};
+
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        let account = slot(1).unwrap();
+        let store = fake_link(&b, &account).await;
+        let dir = lunfa_core::storage::account_dir(&b.server_dir, &account);
+        let db = AppDb::open(&dir.join(APP_DB_FILE), &DbKey::from_bytes([5; 32]))
+            .await
+            .unwrap();
+        b.attach_app_db(&account, db.clone());
+        let chat = crate::convert::Chat::NoteToSelf.id().unwrap();
+        for text in ["uno", "dos", "dos"] {
+            b.hold_text(&account, &chat, text, None, &[]).await;
+        }
+
+        let page = db.messages(&chat, None, 10).await.unwrap();
+        let kept: Vec<_> = page
+            .messages
+            .iter()
+            .map(|m| (m.text.as_str(), m.status, m.sent_at_ms))
+            .collect();
+        assert_eq!(kept.len(), 3, "{kept:?}");
+        assert!(
+            kept.iter()
+                .all(|(_, s, _)| *s == Some(MessageStatus::Sending))
+        );
+        assert!(
+            kept.windows(2).all(|w| w[0].2 < w[1].2),
+            "each its own time: {kept:?}"
+        );
+        // Their sends take those times, the same words oldest first.
+        let at = |text| b.stamp_for(&account, &chat, text, None).unwrap();
+        assert_eq!(at("dos"), kept[1].2);
+        assert_eq!(at("dos"), kept[2].2);
+        assert_eq!(at("uno"), kept[0].2);
+        assert!(at("uno") > kept[2].2, "a new text gets a new time");
+        db.close().await;
+        presage::store::Store::close(&store).await.unwrap();
+    });
+}

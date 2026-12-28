@@ -745,6 +745,22 @@ pub trait Backend {
         ))
     }
 
+    /// A text was asked for and waits its turn behind the account's other sends: keep it
+    /// now, `sending`, so it shows in its chat if the chat is opened again and survives a
+    /// quit or a crash before its turn; its send then goes at the time kept. The core has
+    /// checked it as for sending. The default keeps nothing: the send keeps it when it
+    /// goes.
+    async fn hold_text(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<&MessageId>,
+        mentions: &[crate::OutgoingMention],
+    ) {
+        let _ = (account, chat, text, quote, mentions);
+    }
+
     /// Sends a text with @mentions (#255), replying to `quote` if given. The core has
     /// checked the ranges ([`check_mentions`](crate::chat::check_mentions)) and the send
     /// allow-list. The default answers `unsupported`.

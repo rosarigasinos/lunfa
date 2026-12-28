@@ -20,6 +20,17 @@ use presage_store_sqlite::SqliteStore;
 use crate::convert::{self, Target, Text};
 use crate::live::Handle;
 
+/// A text kept as it was asked for, waiting its turn ([`lunfa_core::Backend::hold_text`]):
+/// its send takes `at`, the time it was saved with.
+#[derive(Debug)]
+pub(crate) struct Held {
+    pub(crate) account: AccountId,
+    pub(crate) chat: lunfa_core::ChatId,
+    pub(crate) text: String,
+    pub(crate) quote: Option<MessageId>,
+    pub(crate) at: u64,
+}
+
 /// How long a send waits to save its text first. The app database has one connection, and
 /// a long write (the first copy of a big store) could hold it: the send goes on unsaved
 /// rather than wait, as before this.
