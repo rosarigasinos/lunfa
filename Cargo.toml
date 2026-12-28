@@ -17,8 +17,8 @@ lunfa-presage = { path = "crates/lunfa-presage" }
 # The Signal backend (SPEC.md, D2): presage pinned by rev, from Lunfa's fork, which carries
 # small patches on top of an upstream rev (upload progress, #35). How to carry them over
 # at each upstream bump: docs/forks.md. Bump presage and libsignal-service (below) together.
-presage = { git = "https://github.com/rosarigasinos/presage", rev = "0f824aade4c33518d0ac287c3dc2b3d09ab7cb9a" }
-presage-store-sqlite = { git = "https://github.com/rosarigasinos/presage", rev = "0f824aade4c33518d0ac287c3dc2b3d09ab7cb9a" }
+presage = { git = "https://github.com/rosarigasinos/presage", rev = "33f45219a9dfa294c8f1b721de4beaba72866a24" }
+presage-store-sqlite = { git = "https://github.com/rosarigasinos/presage", rev = "33f45219a9dfa294c8f1b721de4beaba72866a24" }
 
 anyhow = "1.0.105"
 base64 = "0.22.1"
@@ -100,7 +100,7 @@ libsqlite3-sys = { git = "https://github.com/whisperfish/rusqlite", rev = "2a42b
 # presage asks for upstream libsignal-service-rs; Lunfa's fork carries the upload-progress
 # patch on top of the same rev presage pins (docs/forks.md).
 [patch."https://github.com/whisperfish/libsignal-service-rs"]
-libsignal-service = { git = "https://github.com/rosarigasinos/libsignal-service-rs", rev = "289f5725a8b3da3a2754327bb20a281055e41766" }
+libsignal-service = { git = "https://github.com/rosarigasinos/libsignal-service-rs", rev = "67dc4293aeccd1b90892f76ceffae5ce5a7b982f" }
 
 # Unoptimised ML-KEM overflows the stack when decrypting PQXDH prekey messages.
 [profile.dev.package.libcrux-ml-kem]
