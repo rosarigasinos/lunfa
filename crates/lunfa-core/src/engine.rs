@@ -1424,6 +1424,7 @@ pub(crate) fn backend_error(request_id: RequestId, err: BackendError) -> Event {
         BackendErrorKind::TooLarge => ErrorCode::TooLarge,
         BackendErrorKind::NotAllowed => ErrorCode::NotAllowed,
         BackendErrorKind::UntrustedIdentity => ErrorCode::UntrustedIdentity,
+        BackendErrorKind::MaybeSent => ErrorCode::MaybeSent,
     };
     Event::Error {
         request_id: Some(request_id),

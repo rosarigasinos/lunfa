@@ -617,6 +617,7 @@ async fn a_file_lunfa_cant_read_keeps_signals_transit_copy() {
         blurhash: None,
         file_name: None,
         voice_note,
+        gif: false,
         state: lunfa_core::AttachmentState::NotDownloaded,
         pointer,
     };

@@ -803,13 +803,16 @@ fn attachment(
     attachment: &proto::MessageAttachment,
     files: Option<&Path>,
 ) -> Option<NewAttachment> {
-    /// `MessageAttachment.Flag.VOICE_MESSAGE`.
+    /// `MessageAttachment.Flag.VOICE_MESSAGE` and `GIF` (not the pointer's bit values).
     const VOICE_MESSAGE: i32 = 1;
-    file_attachment(
+    const GIF: i32 = 3;
+    let mut found = file_attachment(
         attachment.pointer.as_ref()?,
         attachment.flag == VOICE_MESSAGE,
         files,
-    )
+    )?;
+    found.gif = attachment.flag == GIF;
+    Some(found)
 }
 
 /// A `FilePointer` as an attachment to save: a message's, or a sticker's image. `files`
@@ -848,6 +851,7 @@ fn file_attachment(
             pointer.file_name.clone().filter(|n| !n.is_empty())
         },
         voice_note,
+        gif: false,
         content_type,
         state: AttachmentState::NotDownloaded,
         pointer: stored,

@@ -52,6 +52,11 @@ pub enum BackendErrorKind {
     /// Held: the safety number with someone it would go to changed
     /// ([`crate::safety`]).
     UntrustedIdentity,
+    /// A send that failed after it may have gone out: the network or the server stopped
+    /// answering once the message was encrypted, so it may have reached them. The
+    /// message is kept as failed; sending it again uses the same time, which their apps
+    /// read as the same message, never twice.
+    MaybeSent,
 }
 
 /// A failure inside the Signal backend.
@@ -108,6 +113,15 @@ impl BackendError {
     pub fn untrusted_identity(message: impl Into<String>) -> Self {
         Self {
             kind: BackendErrorKind::UntrustedIdentity,
+            message: message.into(),
+        }
+    }
+
+    /// A send that may have gone out ([`BackendErrorKind::MaybeSent`]).
+    #[must_use]
+    pub fn maybe_sent(message: impl Into<String>) -> Self {
+        Self {
+            kind: BackendErrorKind::MaybeSent,
             message: message.into(),
         }
     }
@@ -756,8 +770,9 @@ pub trait Backend {
     /// Sends our group message `message` again to the members it missed (#255), and
     /// returns it with its [`group_delivery`](crate::MessageExtras::group_delivery) as it
     /// is now (also pushed as [`Update::MessageUpdated`]). Same message and time, so it
-    /// shows once for everyone. The core has checked the send allow-list. The default
-    /// answers `unsupported`.
+    /// shows once for everyone. Also one of our texts whose send failed, whole, at its
+    /// own time ([`BackendErrorKind::MaybeSent`]). The core has checked the send
+    /// allow-list. The default answers `unsupported`.
     ///
     /// # Errors
     ///

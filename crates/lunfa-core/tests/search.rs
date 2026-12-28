@@ -116,6 +116,7 @@ async fn fill(account: &AccountId, db: &AppDb) {
             blurhash: None,
             file_name: None,
             voice_note: true,
+            gif: false,
             state: AttachmentState::NotDownloaded,
             pointer: None,
         }];

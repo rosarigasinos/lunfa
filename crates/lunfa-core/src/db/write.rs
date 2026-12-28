@@ -230,6 +230,8 @@ pub struct NewAttachment {
     pub file_name: Option<String>,
     /// True for a voice note.
     pub voice_note: bool,
+    /// True for a GIF (a short silent MP4).
+    pub gif: bool,
     /// Whether the bytes are here yet.
     pub state: AttachmentState,
     /// What the backend needs to download it later, in the backend's own format (the
@@ -559,6 +561,40 @@ impl AppDb {
             return Err(DbError::NotFound("chat"));
         }
         Ok(())
+    }
+
+    /// Our texts still `sending` from before `before_ms`, with no files: sends cut off by
+    /// a quit or a crash, which may have gone out. The backend settles each, from what
+    /// it knows was sent, before [`AppDb::fail_unfinished_sends`] fails the rest. Each
+    /// is its id, chat and sent time.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Invalid`] if the time does not fit; [`DbError::Sql`] if the database
+    /// cannot be read.
+    pub async fn unfinished_texts(
+        &self,
+        before_ms: u64,
+    ) -> Result<Vec<(MessageId, ChatId, u64)>, DbError> {
+        let before = to_i64(before_ms, "before_ms")?;
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT id, chat, sent_at_ms FROM messages m \
+             WHERE from_me = 1 AND status = 'sending' AND sent_at_ms < ? \
+             AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.message = m.seq) \
+             ORDER BY sent_at_ms",
+        )
+        .bind(before)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(id, chat, at)| {
+                Ok((
+                    MessageId::try_from(id).map_err(|_| DbError::Invalid("message id"))?,
+                    ChatId::try_from(chat).map_err(|_| DbError::Invalid("chat id"))?,
+                    u64::try_from(at).map_err(|_| DbError::Invalid("sent_at_ms"))?,
+                ))
+            })
+            .collect()
     }
 
     /// Marks our messages still `sending` from before `before_ms` as `failed`: a send
@@ -2049,8 +2085,8 @@ async fn insert_attachments(
     for (position, attachment) in (0_i64..).zip(attachments) {
         sqlx::query(
             "INSERT INTO attachments (message, position, content_type, size_bytes, width, \
-                 height, blurhash, file_name, voice_note, state, pointer) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 height, blurhash, file_name, voice_note, gif, state, pointer) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(seq)
         .bind(position)
@@ -2061,6 +2097,7 @@ async fn insert_attachments(
         .bind(attachment.blurhash.as_deref())
         .bind(attachment.file_name.as_deref())
         .bind(attachment.voice_note)
+        .bind(attachment.gif)
         .bind(attachment_state_str(attachment.state))
         .bind(attachment.pointer.as_deref())
         .execute(&mut **tx)
