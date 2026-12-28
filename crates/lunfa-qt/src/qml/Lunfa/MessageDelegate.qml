@@ -290,6 +290,8 @@ Item {
                         messageKey: message.key
                         media: message.media
                         fallback: message.stickerImage ? message.text : ""
+                        sending: message.mine && message.status === "sending"
+                        unsent: message.mine && message.status === "failed"
 
                         // Our pictures uploading (#35): a ring that fills as the core
                         // reports bytes sent; it spins until the first report.
