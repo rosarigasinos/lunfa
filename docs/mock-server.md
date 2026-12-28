@@ -28,6 +28,10 @@ copied from the mock server's own handler and marked in the code:
 - `PUT /v1/devices/link` comes over HTTP, logged in by phone number;
 - gRPC `Keys/GetPreKeys` (logged in), which the mock server leaves out.
 
+Each test keeps its data folder (`Pair::data`) to its end: one left to drop goes while
+Lunfa runs, and Lunfa then reads chats from presage's store instead of its own database
+(the first three tests did, until 28/12).
+
 It also redelivers an envelope whose connection closed before Lunfa acknowledged it, as
 Signal's server does.
 
@@ -39,6 +43,8 @@ Signal's server does.
 | `every_text_received_over_a_dropping_connection_is_kept_exactly_once` | Receiving while the connection drops every 4th envelope, some before the ack: each text shown once and kept once |
 | `a_kill_while_sending_loses_no_text_and_retry_sends_each_once` | SIGKILL after the first of 10 texts goes out, restart on the same folder: every text still in history, none left `sending`, the ones that didn't go out are `failed`, and Retry gets each to the phone exactly once. It found a bug (fixed here): at the restart a receipt kept by presage at the same millisecond as an unsent text marked it `sent`, so it was lost with no Retry (about 1 run in 5) |
 | `a_text_said_sent_before_a_kill_is_never_shown_failed` | Five texts, Bob's receipts at each message's own millisecond (presage's store then keeps the receipt in the text's place), SIGKILL right after the last "sent": after the restart none shows "Not sent". A guard for `outbox::went_out`, which marks a text sent as its send returns |
+| `a_dead_connection_freezes_nothing_and_loses_nothing` | The network goes dead without a word (`faults {stall}`: websockets silent both ways and never closed, new connections and requests held): Lunfa still answers within 1 s and shows the text waiting; after `reconnect` (what the app sends on a network change) Bob's texts from meanwhile arrive within 20 s, before a keepalive (30 to 60 s) could notice, each once; the hung text reaches Bob once and shows sent. Fails without the `reconnect` |
+| `two_messages_in_one_millisecond_are_both_kept` | Our text and Bob's at the same millisecond in one chat: both kept and shown. presage's store keeps one per chat and millisecond, so this holds only for Lunfa's own database (from the first copy after linking on) |
 | Every test, at the end | `no_one_is_named_in`: the log (stderr and `get_log`, also of the killed process) has no phone number, ACI, PNI or profile name of either side, with or without dashes and `+` |
 
 ## The staging runs of 27 and 28/12, and what would catch each
@@ -49,8 +55,11 @@ Signal's server does.
 | Lost messages: a receipt decrypted while sending | forks patches 9, 10 | crypto-level unit test | **Yes: the first test** |
 | A kill mid-send lost the sender's own copy | #331, #333, #334 | unit tests | **Yes: the kill test** (and it found the false `sent` above) |
 | A linking code ran out after 90 s, no new one | #298 | unit tests | Yes: the harness can close the provisioning socket before the scan |
-| No history transfer offered at link | open | none | Partly: check the capability Lunfa's link URL asks for; the phone's side is Signal's app |
+| No history transfer offered at link | not a bug (the tester's QR had a trailing newline) | none | Partly: check the capability Lunfa's link URL asks for |
 | Keyring key shared across data folders (data loss) | #306 | `xtask keyring-matrix` | No: keyring, not the server |
+| A dead connection after suspend or a Wi-Fi switch | #299, #319 | unit tests | **Yes: the dead-connection test** |
+| Freezes while a send waits on a bad network | #323, #326 | core tests on a fake backend | **Yes: the dead-connection test** (commands answer within 1 s) |
+| Safety number changes during a send | #311, #313, #316 | presage-level unit tests | Yes, next: the phone changes its identity key mid-send |
 | App database stall under load | #318 | unit test | Yes, nightly: a burst of incoming messages while loading pages |
 | Numbers or ids in logs | #305 | redaction unit tests | **Yes: every test scans its log** |
 | Memory growth over hours | none needed | none | Yes, nightly soak |
@@ -58,7 +67,7 @@ Signal's server does.
 
 ## Plan
 
-- **Every PR (Linux `checks` job):** `cargo xtask mock`: the four tests above, each with the log
+- **Every PR (Linux `checks` job):** `cargo xtask mock`: the six tests above, each with the log
   scan. Keep the whole run under a minute (about 15 s today).
 - **Nightly (scheduled run):** a soak against the mock server: thousands of texts both ways
   with receipts, drops and kills, checking exactly-once, memory and database latency;
