@@ -9,11 +9,12 @@ use std::time::Duration;
 use lunfa_core::{
     AccountId, AccountSummary, AttachmentBytes, AttachmentId, AttachmentVariant, Backend,
     BackendError, ChatId, ChatSummary, Command, DEMO_ACCOUNT, DEMO_ATTACHMENT_CHAT,
-    DEMO_EXAMPLE_CHAT, DEMO_EXAMPLE_MESSAGE, Event, FakeBackend, Message, MessageId, MessagePage,
-    RequestId, SendAllowList, Server,
+    DEMO_EXAMPLE_CHAT, DEMO_EXAMPLE_MESSAGE, DEMO_SECOND_ACCOUNT, Event, FakeBackend, Message,
+    MessageId, MessagePage, RequestId, SendAllowList, Server,
 };
 
-/// The demo, with a network that takes [`SEND_TAKES`] to answer a send.
+/// The demo, with a network that takes [`SEND_TAKES`] to answer a send from
+/// [`DEMO_ACCOUNT`] and to report a chat read.
 struct SlowSend(FakeBackend);
 
 const SEND_TAKES: Duration = Duration::from_secs(3);
@@ -54,7 +55,9 @@ impl Backend for SlowSend {
         chat: &ChatId,
         text: &str,
     ) -> Result<Message, BackendError> {
-        tokio::time::sleep(SEND_TAKES).await;
+        if account.as_str() == DEMO_ACCOUNT {
+            tokio::time::sleep(SEND_TAKES).await;
+        }
         self.0.send_text(account, chat, text).await
     }
     async fn mark_read(
@@ -63,6 +66,7 @@ impl Backend for SlowSend {
         chat: &ChatId,
         up_to: &MessageId,
     ) -> Result<(), BackendError> {
+        tokio::time::sleep(SEND_TAKES).await;
         self.0.mark_read(account, chat, up_to).await
     }
     async fn load_attachment(
@@ -196,5 +200,97 @@ fn a_forward_pushes_its_new_messages_before_its_answer() {
         }
     }
     assert_eq!(added, 1, "the forwarded message was not pushed");
+    core.shutdown().unwrap();
+}
+
+/// Waits for the answers to `ids`, in the order they come, failing on any error answer
+/// or if they take longer than `within`.
+fn answers(
+    events: &mut tokio::sync::mpsc::Receiver<Event>,
+    ids: &[u64],
+    within: Duration,
+) -> Vec<(u64, Duration)> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let start = tokio::time::Instant::now();
+    rt.block_on(async {
+        let mut got = Vec::new();
+        while got.len() < ids.len() {
+            let event = tokio::time::timeout(within, events.recv())
+                .await
+                .expect("an answer never came")
+                .unwrap();
+            if let Event::Error {
+                request_id: Some(_),
+                ..
+            } = &event
+            {
+                panic!("{event:?}");
+            }
+            if let Some(RequestId(id)) = event.request_id()
+                && ids.contains(&id)
+            {
+                got.push((id, start.elapsed()));
+            }
+        }
+        got
+    })
+}
+
+/// One account's stuck send doesn't hold up another account's.
+#[test]
+fn one_account_s_slow_send_does_not_hold_up_another_s() {
+    let (core, mut events) = lunfa_core::Core::spawn_with(SendAllowList::anyone(), || {
+        SlowSend(FakeBackend::demo_static_two_accounts())
+    })
+    .unwrap();
+    let sender = core.sender();
+    let send = |request_id, account: &str, chat: &str| Command::SendText {
+        request_id: RequestId(request_id),
+        account: AccountId::try_from(account).unwrap(),
+        chat: ChatId::try_from(chat).unwrap(),
+        text: "hola".to_owned(),
+        quote: None,
+        mentions: Vec::new(),
+    };
+    sender
+        .submit_blocking(send(1, DEMO_ACCOUNT, DEMO_EXAMPLE_CHAT))
+        .unwrap();
+    sender
+        .submit_blocking(send(2, DEMO_SECOND_ACCOUNT, "two-lucas"))
+        .unwrap();
+    let got = answers(&mut events, &[1, 2], SEND_TAKES * 4);
+    assert_eq!(got[0].0, 2, "the second account's send waited: {got:?}");
+    assert!(got[0].1 < SEND_TAKES / 2, "{got:?}");
+    core.shutdown().unwrap();
+}
+
+/// Marking read sends a read sync and receipts, so it can wait on the network too.
+#[test]
+fn a_slow_read_report_does_not_hold_up_the_chat_list() {
+    let (core, mut events) = lunfa_core::Core::spawn_with(SendAllowList::anyone(), || {
+        SlowSend(FakeBackend::demo_static())
+    })
+    .unwrap();
+    let sender = core.sender();
+    sender
+        .submit_blocking(Command::MarkRead {
+            request_id: RequestId(1),
+            account: account(),
+            chat: chat(),
+            up_to: MessageId::try_from(DEMO_EXAMPLE_MESSAGE).unwrap(),
+        })
+        .unwrap();
+    sender
+        .submit_blocking(Command::ListChats {
+            request_id: RequestId(2),
+            account: account(),
+        })
+        .unwrap();
+    let got = answers(&mut events, &[1, 2], SEND_TAKES * 4);
+    assert_eq!(got[0].0, 2, "the list waited for the read report: {got:?}");
+    assert!(got[0].1 < SEND_TAKES / 2, "{got:?}");
     core.shutdown().unwrap();
 }
