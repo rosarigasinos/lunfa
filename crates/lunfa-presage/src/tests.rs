@@ -1178,6 +1178,21 @@ async fn read_from(
 struct LoadTogether<S> {
     inner: S,
     barrier: std::rc::Rc<tokio::sync::Barrier>,
+    /// Waited for before storing, to choose which of two operations stores last.
+    store_after: Option<std::rc::Rc<tokio::sync::Notify>>,
+    /// Told once this handle has stored.
+    stored: Option<std::rc::Rc<tokio::sync::Notify>>,
+}
+
+impl<S> LoadTogether<S> {
+    fn new(inner: S, barrier: &std::rc::Rc<tokio::sync::Barrier>) -> Self {
+        Self {
+            inner,
+            barrier: std::rc::Rc::clone(barrier),
+            store_after: None,
+            stored: None,
+        }
+    }
 }
 
 impl<S: presage::libsignal_service::protocol::SessionStore>
@@ -1225,7 +1240,16 @@ impl<S: presage::libsignal_service::protocol::SessionStore>
         'life2: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move { self.inner.store_session(address, record).await })
+        Box::pin(async move {
+            if let Some(first) = &self.store_after {
+                first.notified().await;
+            }
+            let stored = self.inner.store_session(address, record).await;
+            if let Some(stored) = &self.stored {
+                stored.notify_one();
+            }
+            stored
+        })
     }
 }
 
@@ -1259,14 +1283,10 @@ fn sends_at_once_need_the_account_s_turn_or_a_message_is_lost() {
         let barrier = std::rc::Rc::new(tokio::sync::Barrier::new(2));
         let alone = std::rc::Rc::new(tokio::sync::Barrier::new(1));
         let encrypt = |to: &ProtocolAddress, text: &'static [u8], together: bool| {
-            let mut sessions = LoadTogether {
-                inner: store.aci_protocol_store(),
-                barrier: if together {
-                    std::rc::Rc::clone(&barrier)
-                } else {
-                    std::rc::Rc::clone(&alone)
-                },
-            };
+            let mut sessions = LoadTogether::new(
+                store.aci_protocol_store(),
+                if together { &barrier } else { &alone },
+            );
             let mut identities = store.aci_protocol_store();
             let (alice_at, to) = (alice_at.clone(), to.clone());
             async move {
@@ -1318,4 +1338,190 @@ fn sends_at_once_need_the_account_s_turn_or_a_message_is_lost() {
             .await
             .unwrap();
     });
+}
+
+/// A message read while one is sent to the same person, from the same session in
+/// presage's store (a delivery receipt arriving while we send the next message, the
+/// live run of 28/12 after #328): the decrypt loads the session, the encrypt loads it
+/// too and stores its next sending counter, then the decrypt stores what it loaded with
+/// the counter as it was. The next message reuses that counter, and the recipient can't
+/// read it ("old counter"). The account's send turn ([`Handle::encrypt_turn`]) doesn't
+/// help, because receiving never takes it: only one lock held by every encrypt and
+/// every decrypt, from loading the session to storing it, keeps both (the fork patch in
+/// `/mnt/project-files/handover/session-lock/`).
+///
+/// [`Handle::encrypt_turn`]: crate::live::Handle::encrypt_turn
+#[test]
+fn a_message_read_while_one_is_sent_loses_the_next_unless_both_hold_one_lock() {
+    use presage::libsignal_service::protocol::{
+        CiphertextMessage, DeviceId, IdentityKeyPair, ProtocolAddress, message_decrypt_signal,
+        message_encrypt,
+    };
+    use presage::store::{StateStore as _, Store as _};
+    use std::rc::Rc;
+
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        let account = slot(1).unwrap();
+        let store = fake_link(&b, &account).await;
+        store
+            .set_aci_identity_key_pair(IdentityKeyPair::generate(&mut rand::rng()))
+            .await
+            .unwrap();
+        let alice_at = ProtocolAddress::new("alice".to_owned(), DeviceId::new(1).unwrap());
+        let alone = Rc::new(tokio::sync::Barrier::new(1));
+        let send = |to: &ProtocolAddress, text: &'static [u8], sessions| {
+            let mut sessions: LoadTogether<_> = sessions;
+            let mut identities = store.aci_protocol_store();
+            let (alice_at, to) = (alice_at.clone(), to.clone());
+            async move {
+                message_encrypt(
+                    text,
+                    &to,
+                    &alice_at,
+                    &mut sessions,
+                    &mut identities,
+                    std::time::SystemTime::now(),
+                    &mut rand::rng(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let read = |from: &ProtocolAddress, sent: CiphertextMessage, sessions| {
+            let mut sessions: LoadTogether<_> = sessions;
+            let mut identities = store.aci_protocol_store();
+            let (alice_at, from) = (alice_at.clone(), from.clone());
+            async move {
+                let CiphertextMessage::SignalMessage(sent) = sent else {
+                    panic!("not a message on an open session");
+                };
+                message_decrypt_signal(
+                    &sent,
+                    &from,
+                    &alice_at,
+                    &mut sessions,
+                    &mut identities,
+                    &mut rand::rng(),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+            }
+        };
+        // A session both ways, and a second message from them on it (their receipt).
+        let talk = |to: ProtocolAddress| {
+            let (store, alice_at, alone) = (&store, alice_at.clone(), &alone);
+            let (send, read) = (&send, &read);
+            async move {
+                let mut them = session_to_bob(store, &alice_at, &to).await;
+                let hello = send(
+                    &to,
+                    b"hola",
+                    LoadTogether::new(store.aci_protocol_store(), alone),
+                )
+                .await;
+                read_from(&mut them, &alice_at, &to, hello).await.unwrap();
+                let first = answer(&mut them, &to, &alice_at, b"recibido").await;
+                let second = answer(&mut them, &to, &alice_at, b"recibido 2").await;
+                read(
+                    &to,
+                    first,
+                    LoadTogether::new(store.aci_protocol_store(), alone),
+                )
+                .await
+                .unwrap();
+                (them, second)
+            }
+        };
+
+        // Unlocked, as presage receives today: the decrypt stores last, over the send.
+        let bob_at = ProtocolAddress::new("bob".to_owned(), DeviceId::new(1).unwrap());
+        let (mut bob, receipt) = talk(bob_at.clone()).await;
+        let together = Rc::new(tokio::sync::Barrier::new(2));
+        let sent_first = Rc::new(tokio::sync::Notify::new());
+        let mut sending = LoadTogether::new(store.aci_protocol_store(), &together);
+        sending.stored = Some(Rc::clone(&sent_first));
+        let mut reading = LoadTogether::new(store.aci_protocol_store(), &together);
+        reading.store_after = Some(Rc::clone(&sent_first));
+        let (uno, receipt_read) = futures::join!(
+            send(&bob_at, b"uno", sending),
+            read(&bob_at, receipt, reading)
+        );
+        receipt_read.unwrap();
+        let dos = send(
+            &bob_at,
+            b"dos",
+            LoadTogether::new(store.aci_protocol_store(), &alone),
+        )
+        .await;
+        read_from(&mut bob, &alice_at, &bob_at, uno).await.unwrap();
+        let lost = read_from(&mut bob, &alice_at, &bob_at, dos).await;
+        assert!(
+            lost.as_ref().is_err_and(|err| err.contains("old counter")),
+            "a read beside a send didn't clash: {lost:?}"
+        );
+
+        // One lock around both, to someone else: every message is read.
+        let cleo_at = ProtocolAddress::new("cleo".to_owned(), DeviceId::new(1).unwrap());
+        let (mut cleo, receipt) = talk(cleo_at.clone()).await;
+        let lock = tokio::sync::Mutex::new(());
+        let (tres, receipt_read) = futures::join!(
+            held(
+                &lock,
+                send(
+                    &cleo_at,
+                    b"tres",
+                    LoadTogether::new(store.aci_protocol_store(), &alone)
+                )
+            ),
+            held(
+                &lock,
+                read(
+                    &cleo_at,
+                    receipt,
+                    LoadTogether::new(store.aci_protocol_store(), &alone)
+                )
+            )
+        );
+        receipt_read.unwrap();
+        let cuatro = send(
+            &cleo_at,
+            b"cuatro",
+            LoadTogether::new(store.aci_protocol_store(), &alone),
+        )
+        .await;
+        read_from(&mut cleo, &alice_at, &cleo_at, tres)
+            .await
+            .unwrap();
+        read_from(&mut cleo, &alice_at, &cleo_at, cuatro)
+            .await
+            .unwrap();
+    });
+}
+
+/// Runs `work` holding `lock`.
+async fn held<F: std::future::Future>(lock: &tokio::sync::Mutex<()>, work: F) -> F::Output {
+    let _held = lock.lock().await;
+    work.await
+}
+
+/// What `them`, at `from`, sends to `to` on their session.
+async fn answer(
+    them: &mut presage::libsignal_service::protocol::InMemSignalProtocolStore,
+    from: &presage::libsignal_service::protocol::ProtocolAddress,
+    to: &presage::libsignal_service::protocol::ProtocolAddress,
+    text: &[u8],
+) -> presage::libsignal_service::protocol::CiphertextMessage {
+    presage::libsignal_service::protocol::message_encrypt(
+        text,
+        to,
+        from,
+        &mut them.session_store,
+        &mut them.identity_store,
+        std::time::SystemTime::now(),
+        &mut rand::rng(),
+    )
+    .await
+    .unwrap()
 }
