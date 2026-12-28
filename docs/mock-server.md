@@ -16,7 +16,7 @@ on every PR, after the other tests, in about 25 s.
 | Harness | `crates/lunfa-presage/tests/mock-server/harness.js` | Starts the mock server on 127.0.0.1, takes JSON-line commands (`phone`, `link`, `send_text`, `auto_receipts`, `faults`, `received`) |
 | Tests | `crates/lunfa-presage/tests/mock_server.rs` | `Core::spawn_with_startup` on `PresageBackend`, keyring in memory, driven by JSON commands as `lunfa-cli session` takes them |
 | Switch | libsignal-service-rs fork, feature `test-servers` (docs/forks.md, patch 11) | `use_test_servers(Some(cfg))` sends `SignalServers::Staging` to the mock server. A dev-dependency of lunfa-presage only |
-| Guard | `cargo xtask layers` | Fails if any build without dev-dependencies turns on `test-servers` |
+| Guards | `cargo xtask layers`; the fork itself | `layers` fails if any build without dev-dependencies turns on `test-servers`; the feature refuses to compile without debug assertions, so no release build can have it |
 
 TLS stays on: the client trusts the mock server's own CA and nothing else. Production is
 never redirected, even in a test build.
