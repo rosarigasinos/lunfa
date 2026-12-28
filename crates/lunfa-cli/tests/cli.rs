@@ -585,3 +585,31 @@ fn video_prints_the_demo_clip_s_loopback_url() {
     assert_eq!(fields[1], "video/mp4");
     assert!(fields[2].parse::<u64>().unwrap() > 0);
 }
+
+/// `session --concurrent` hands every line over at once and answers each, in any
+/// order, then stops once stdin ends: the way the VM tests overlap commands.
+#[test]
+fn a_concurrent_session_answers_every_command() {
+    let input = r#"{"type":"list_chats","request_id":1,"account":"demo-1"}
+not a command
+{"type":"load_messages","request_id":2,"account":"demo-1","chat":"chat-ana","limit":5}
+{"type":"load_messages","request_id":3,"account":"demo-1","chat":"chat-x"}
+"#;
+    let out = run(&["session", "--backend", "demo", "--concurrent"], input);
+    let answered: Vec<(serde_json::Value, String)> = out
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|e| e["type"] != "startup_state")
+        .filter(|e| !e["request_id"].is_null() || e["code"] == "invalid_command")
+        .map(|e| {
+            (
+                e["request_id"].clone(),
+                e["type"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let mut ids: Vec<String> = answered.iter().map(|(id, _)| id.to_string()).collect();
+    ids.sort();
+    assert_eq!(ids, ["1", "2", "3", "null"], "{out}");
+    assert!(answered.contains(&(serde_json::json!(2), "messages".to_owned())));
+}

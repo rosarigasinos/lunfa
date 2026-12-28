@@ -1077,6 +1077,455 @@ fn a_changed_safety_number_holds_sends_and_both_sides_see_the_same_number() {
     });
 }
 
+/// Bob, in memory, with his published keys, and a session to him in `alice`'s store.
+async fn session_to_bob(
+    alice: &presage_store_sqlite::SqliteStore,
+    alice_at: &presage::libsignal_service::protocol::ProtocolAddress,
+    bob_at: &presage::libsignal_service::protocol::ProtocolAddress,
+) -> presage::libsignal_service::protocol::InMemSignalProtocolStore {
+    use presage::libsignal_service::protocol::{
+        DeviceId, GenericSignedPreKey as _, IdentityKeyPair, InMemSignalProtocolStore, KeyPair,
+        KyberPreKeyRecord, KyberPreKeyStore as _, PreKeyBundle, PreKeyRecord, PreKeyStore as _,
+        SignedPreKeyRecord, SignedPreKeyStore as _, Timestamp, kem, process_prekey_bundle,
+    };
+    use presage::store::Store as _;
+
+    let mut rng = rand::rng();
+    let identity = IdentityKeyPair::generate(&mut rng);
+    let mut bob = InMemSignalProtocolStore::new(identity, 7).unwrap();
+    let (pre, signed) = (KeyPair::generate(&mut rng), KeyPair::generate(&mut rng));
+    let kyber = kem::KeyPair::generate(kem::KeyType::Kyber1024, &mut rng);
+    let sign = |bytes: &[u8]| {
+        identity
+            .private_key()
+            .calculate_signature(bytes, &mut rand::rng())
+            .unwrap()
+    };
+    let (signed_sig, kyber_sig) = (
+        sign(&signed.public_key.serialize()),
+        sign(&kyber.public_key.serialize()),
+    );
+    let bundle = PreKeyBundle::new(
+        7,
+        DeviceId::new(1).unwrap(),
+        Some((1.into(), pre.public_key)),
+        2.into(),
+        signed.public_key,
+        signed_sig.to_vec(),
+        3.into(),
+        kyber.public_key.clone(),
+        kyber_sig.to_vec(),
+        *identity.identity_key(),
+    )
+    .unwrap();
+    let at = Timestamp::from_epoch_millis(1);
+    bob.save_pre_key(1.into(), &PreKeyRecord::new(1.into(), &pre))
+        .await
+        .unwrap();
+    bob.save_signed_pre_key(
+        2.into(),
+        &SignedPreKeyRecord::new(2.into(), at, &signed, &signed_sig),
+    )
+    .await
+    .unwrap();
+    bob.save_kyber_pre_key(
+        3.into(),
+        &KyberPreKeyRecord::new(3.into(), at, &kyber, &kyber_sig),
+    )
+    .await
+    .unwrap();
+    let mut store = alice.aci_protocol_store();
+    process_prekey_bundle(
+        bob_at,
+        alice_at,
+        &mut store.clone(),
+        &mut store,
+        &bundle,
+        std::time::SystemTime::now(),
+        &mut rng,
+    )
+    .await
+    .unwrap();
+    bob
+}
+
+/// Bob reads what `from` sent him.
+async fn read_from(
+    bob: &mut presage::libsignal_service::protocol::InMemSignalProtocolStore,
+    from: &presage::libsignal_service::protocol::ProtocolAddress,
+    bob_at: &presage::libsignal_service::protocol::ProtocolAddress,
+    sent: presage::libsignal_service::protocol::CiphertextMessage,
+) -> Result<(), String> {
+    presage::libsignal_service::protocol::message_decrypt(
+        &sent,
+        from,
+        bob_at,
+        &mut bob.session_store,
+        &mut bob.identity_store,
+        &mut bob.pre_key_store,
+        &bob.signed_pre_key_store,
+        &mut bob.kyber_pre_key_store,
+        &mut rand::rng(),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
+/// A session store that, after each load, waits at `barrier` for the other sends to load
+/// too: what two sends at once do when presage's store awaits between a load and its
+/// store, made certain for the test.
+struct LoadTogether<S> {
+    inner: S,
+    barrier: std::rc::Rc<tokio::sync::Barrier>,
+    /// Waited for before storing, to choose which of two operations stores last.
+    store_after: Option<std::rc::Rc<tokio::sync::Notify>>,
+    /// Told once this handle has stored.
+    stored: Option<std::rc::Rc<tokio::sync::Notify>>,
+}
+
+impl<S> LoadTogether<S> {
+    fn new(inner: S, barrier: &std::rc::Rc<tokio::sync::Barrier>) -> Self {
+        Self {
+            inner,
+            barrier: std::rc::Rc::clone(barrier),
+            store_after: None,
+            stored: None,
+        }
+    }
+}
+
+impl<S: presage::libsignal_service::protocol::SessionStore>
+    presage::libsignal_service::protocol::SessionStore for LoadTogether<S>
+{
+    fn load_session<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        address: &'life1 presage::libsignal_service::protocol::ProtocolAddress,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        Option<presage::libsignal_service::protocol::SessionRecord>,
+                        presage::libsignal_service::protocol::SignalProtocolError,
+                    >,
+                > + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let loaded = self.inner.load_session(address).await;
+            self.barrier.wait().await;
+            loaded
+        })
+    }
+
+    fn store_session<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 mut self,
+        address: &'life1 presage::libsignal_service::protocol::ProtocolAddress,
+        record: &'life2 presage::libsignal_service::protocol::SessionRecord,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<(), presage::libsignal_service::protocol::SignalProtocolError>,
+                > + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            if let Some(first) = &self.store_after {
+                first.notified().await;
+            }
+            let stored = self.inner.store_session(address, record).await;
+            if let Some(stored) = &self.stored {
+                stored.notify_one();
+            }
+            stored
+        })
+    }
+}
+
+/// Two sends at once to the same person, encrypted from the same session in presage's
+/// store: each reads the session, awaits the store, and writes it back, so both use the
+/// same counter and the second can't be read ("message with old counter": the lost
+/// messages of the live run of 28/12). Taking the account's turn around each (the lock
+/// [`Handle::encrypt_turn`] takes) keeps them apart, and both are read.
+///
+/// [`Handle::encrypt_turn`]: crate::live::Handle::encrypt_turn
+#[test]
+fn sends_at_once_need_the_account_s_turn_or_a_message_is_lost() {
+    use presage::libsignal_service::protocol::{
+        DeviceId, IdentityKeyPair, ProtocolAddress, message_encrypt,
+    };
+    use presage::store::{StateStore as _, Store as _};
+
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        let account = slot(1).unwrap();
+        let store = fake_link(&b, &account).await;
+        store
+            .set_aci_identity_key_pair(IdentityKeyPair::generate(&mut rand::rng()))
+            .await
+            .unwrap();
+        let alice_at = ProtocolAddress::new("alice".to_owned(), DeviceId::new(1).unwrap());
+
+        // Each send has its own handle on the store, as each send task does. In the race,
+        // both load before either stores; in turn, the second can't load until the first
+        // has stored, so the barrier lets each through alone.
+        let barrier = std::rc::Rc::new(tokio::sync::Barrier::new(2));
+        let alone = std::rc::Rc::new(tokio::sync::Barrier::new(1));
+        let encrypt = |to: &ProtocolAddress, text: &'static [u8], together: bool| {
+            let mut sessions = LoadTogether::new(
+                store.aci_protocol_store(),
+                if together { &barrier } else { &alone },
+            );
+            let mut identities = store.aci_protocol_store();
+            let (alice_at, to) = (alice_at.clone(), to.clone());
+            async move {
+                message_encrypt(
+                    text,
+                    &to,
+                    &alice_at,
+                    &mut sessions,
+                    &mut identities,
+                    std::time::SystemTime::now(),
+                    &mut rand::rng(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        // At once: the second reuses the first's counter.
+        let bob_at = ProtocolAddress::new("bob".to_owned(), DeviceId::new(1).unwrap());
+        let mut bob = session_to_bob(&store, &alice_at, &bob_at).await;
+        let (first, second) = futures::join!(
+            encrypt(&bob_at, b"uno", true),
+            encrypt(&bob_at, b"dos", true)
+        );
+        read_from(&mut bob, &alice_at, &bob_at, first)
+            .await
+            .unwrap();
+        let lost = read_from(&mut bob, &alice_at, &bob_at, second).await;
+        assert!(
+            lost.as_ref().is_err_and(|err| err.contains("old counter")),
+            "two sends at once didn't clash: {lost:?}"
+        );
+
+        // In turn, to someone else: both are read.
+        let cleo_at = ProtocolAddress::new("cleo".to_owned(), DeviceId::new(1).unwrap());
+        let mut cleo = session_to_bob(&store, &alice_at, &cleo_at).await;
+        let turn = tokio::sync::Mutex::new(());
+        let in_turn = |text| {
+            let (turn, send) = (&turn, encrypt(&cleo_at, text, false));
+            async move {
+                let _turn = turn.lock().await;
+                send.await
+            }
+        };
+        let (third, fourth) = futures::join!(in_turn(b"tres"), in_turn(b"cuatro"));
+        read_from(&mut cleo, &alice_at, &cleo_at, third)
+            .await
+            .unwrap();
+        read_from(&mut cleo, &alice_at, &cleo_at, fourth)
+            .await
+            .unwrap();
+    });
+}
+
+/// A message read while one is sent to the same person, from the same session in
+/// presage's store (a delivery receipt arriving while we send the next message, the
+/// live run of 28/12 after #328): the decrypt loads the session, the encrypt loads it
+/// too and stores its next sending counter, then the decrypt stores what it loaded with
+/// the counter as it was. The next message reuses that counter, and the recipient can't
+/// read it ("old counter"). The account's send turn ([`Handle::encrypt_turn`]) doesn't
+/// help, because receiving never takes it: only one lock held by every encrypt and
+/// every decrypt, from loading the session to storing it, keeps both (the fork patch in
+/// `/mnt/project-files/handover/session-lock/`).
+///
+/// [`Handle::encrypt_turn`]: crate::live::Handle::encrypt_turn
+#[test]
+fn a_message_read_while_one_is_sent_loses_the_next_unless_both_hold_one_lock() {
+    use presage::libsignal_service::protocol::{
+        CiphertextMessage, DeviceId, IdentityKeyPair, ProtocolAddress, message_decrypt_signal,
+        message_encrypt,
+    };
+    use presage::store::{StateStore as _, Store as _};
+    use std::rc::Rc;
+
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        let account = slot(1).unwrap();
+        let store = fake_link(&b, &account).await;
+        store
+            .set_aci_identity_key_pair(IdentityKeyPair::generate(&mut rand::rng()))
+            .await
+            .unwrap();
+        let alice_at = ProtocolAddress::new("alice".to_owned(), DeviceId::new(1).unwrap());
+        let alone = Rc::new(tokio::sync::Barrier::new(1));
+        let send = |to: &ProtocolAddress, text: &'static [u8], sessions| {
+            let mut sessions: LoadTogether<_> = sessions;
+            let mut identities = store.aci_protocol_store();
+            let (alice_at, to) = (alice_at.clone(), to.clone());
+            async move {
+                message_encrypt(
+                    text,
+                    &to,
+                    &alice_at,
+                    &mut sessions,
+                    &mut identities,
+                    std::time::SystemTime::now(),
+                    &mut rand::rng(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let read = |from: &ProtocolAddress, sent: CiphertextMessage, sessions| {
+            let mut sessions: LoadTogether<_> = sessions;
+            let mut identities = store.aci_protocol_store();
+            let (alice_at, from) = (alice_at.clone(), from.clone());
+            async move {
+                let CiphertextMessage::SignalMessage(sent) = sent else {
+                    panic!("not a message on an open session");
+                };
+                message_decrypt_signal(
+                    &sent,
+                    &from,
+                    &alice_at,
+                    &mut sessions,
+                    &mut identities,
+                    &mut rand::rng(),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+            }
+        };
+        // A session both ways, and a second message from them on it (their receipt).
+        let talk = |to: ProtocolAddress| {
+            let (store, alice_at, alone) = (&store, alice_at.clone(), &alone);
+            let (send, read) = (&send, &read);
+            async move {
+                let mut them = session_to_bob(store, &alice_at, &to).await;
+                let hello = send(
+                    &to,
+                    b"hola",
+                    LoadTogether::new(store.aci_protocol_store(), alone),
+                )
+                .await;
+                read_from(&mut them, &alice_at, &to, hello).await.unwrap();
+                let first = answer(&mut them, &to, &alice_at, b"recibido").await;
+                let second = answer(&mut them, &to, &alice_at, b"recibido 2").await;
+                read(
+                    &to,
+                    first,
+                    LoadTogether::new(store.aci_protocol_store(), alone),
+                )
+                .await
+                .unwrap();
+                (them, second)
+            }
+        };
+
+        // Unlocked, as presage receives today: the decrypt stores last, over the send.
+        let bob_at = ProtocolAddress::new("bob".to_owned(), DeviceId::new(1).unwrap());
+        let (mut bob, receipt) = talk(bob_at.clone()).await;
+        let together = Rc::new(tokio::sync::Barrier::new(2));
+        let sent_first = Rc::new(tokio::sync::Notify::new());
+        let mut sending = LoadTogether::new(store.aci_protocol_store(), &together);
+        sending.stored = Some(Rc::clone(&sent_first));
+        let mut reading = LoadTogether::new(store.aci_protocol_store(), &together);
+        reading.store_after = Some(Rc::clone(&sent_first));
+        let (uno, receipt_read) = futures::join!(
+            send(&bob_at, b"uno", sending),
+            read(&bob_at, receipt, reading)
+        );
+        receipt_read.unwrap();
+        let dos = send(
+            &bob_at,
+            b"dos",
+            LoadTogether::new(store.aci_protocol_store(), &alone),
+        )
+        .await;
+        read_from(&mut bob, &alice_at, &bob_at, uno).await.unwrap();
+        let lost = read_from(&mut bob, &alice_at, &bob_at, dos).await;
+        assert!(
+            lost.as_ref().is_err_and(|err| err.contains("old counter")),
+            "a read beside a send didn't clash: {lost:?}"
+        );
+
+        // One lock around both, to someone else: every message is read.
+        let cleo_at = ProtocolAddress::new("cleo".to_owned(), DeviceId::new(1).unwrap());
+        let (mut cleo, receipt) = talk(cleo_at.clone()).await;
+        let lock = tokio::sync::Mutex::new(());
+        let (tres, receipt_read) = futures::join!(
+            held(
+                &lock,
+                send(
+                    &cleo_at,
+                    b"tres",
+                    LoadTogether::new(store.aci_protocol_store(), &alone)
+                )
+            ),
+            held(
+                &lock,
+                read(
+                    &cleo_at,
+                    receipt,
+                    LoadTogether::new(store.aci_protocol_store(), &alone)
+                )
+            )
+        );
+        receipt_read.unwrap();
+        let cuatro = send(
+            &cleo_at,
+            b"cuatro",
+            LoadTogether::new(store.aci_protocol_store(), &alone),
+        )
+        .await;
+        read_from(&mut cleo, &alice_at, &cleo_at, tres)
+            .await
+            .unwrap();
+        read_from(&mut cleo, &alice_at, &cleo_at, cuatro)
+            .await
+            .unwrap();
+    });
+}
+
+/// Runs `work` holding `lock`.
+async fn held<F: std::future::Future>(lock: &tokio::sync::Mutex<()>, work: F) -> F::Output {
+    let _held = lock.lock().await;
+    work.await
+}
+
+/// What `them`, at `from`, sends to `to` on their session.
+async fn answer(
+    them: &mut presage::libsignal_service::protocol::InMemSignalProtocolStore,
+    from: &presage::libsignal_service::protocol::ProtocolAddress,
+    to: &presage::libsignal_service::protocol::ProtocolAddress,
+    text: &[u8],
+) -> presage::libsignal_service::protocol::CiphertextMessage {
+    presage::libsignal_service::protocol::message_encrypt(
+        text,
+        to,
+        from,
+        &mut them.session_store,
+        &mut them.identity_store,
+        std::time::SystemTime::now(),
+        &mut rand::rng(),
+    )
+    .await
+    .unwrap()
+}
+
 /// Our texts are saved before they go to Signal, so a quit or a crash mid-send can't
 /// leave our own history without one the recipient got (live run, 28/12: 6 of 20 kills
 /// shortly after a send). At the next start each still `sending` is settled: `sent` if
@@ -1145,5 +1594,74 @@ fn a_text_cut_off_mid_send_is_kept_and_settled_at_the_next_start() {
         assert_eq!(status(2_000).await, Some(MessageStatus::Failed));
         db.close().await;
         presage::store::Store::close(&store).await.unwrap();
+    });
+}
+
+/// A message that couldn't be decrypted leaves a notice in its sender's chat (the live
+/// run of 28/12 lost one without a word): kept as its own kind, never unread.
+#[test]
+fn a_message_that_could_not_be_read_leaves_a_notice_in_its_chat() {
+    use lunfa_core::db::{APP_DB_FILE, DbKey, NewChat};
+    use lunfa_core::{ChatKind, MessageKind};
+    use presage::libsignal_service::protocol::Aci;
+
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        let account = slot(1).unwrap();
+        let store = fake_link(&b, &account).await;
+        let dir = lunfa_core::storage::account_dir(&b.server_dir, &account);
+        let db = AppDb::open(&dir.join(APP_DB_FILE), &DbKey::from_bytes([5; 32]))
+            .await
+            .unwrap();
+        let me = Aci::from_uuid_bytes([1; 16]);
+        let ana = ServiceId::from(Aci::from_uuid_bytes([7; 16]));
+        let chat = crate::convert::Chat::Direct(ana).id().unwrap();
+        db.save_chat(&NewChat {
+            id: chat.clone(),
+            kind: ChatKind::Direct,
+            title: "Ana".to_owned(),
+        })
+        .await
+        .unwrap();
+        let id = crate::convert::message_id(1_000, &ana).unwrap();
+        let notice = crate::delivery_issue::notice(id, chat.clone(), "Ana", 1_000);
+        assert!(
+            crate::mirror::message(&db, &store, me, &notice)
+                .await
+                .unwrap()
+        );
+
+        let page = db.messages(&chat, None, 10).await.unwrap();
+        let [shown] = page.messages.as_slice() else {
+            panic!("{:?}", page.messages);
+        };
+        assert_eq!(shown.extras.kind, MessageKind::DeliveryIssue);
+        assert_eq!(
+            shown.text,
+            "A message from Ana couldn't be read. Ask them to send it again."
+        );
+        let row = db.chat(&chat).await.unwrap().unwrap();
+        assert_eq!(row.unread_count, 0, "a notice is never unread");
+
+        // A run of failures gets one notice; a message read in between ends the run.
+        assert!(crate::delivery_issue::already_noted(&db, &chat).await);
+        let read = lunfa_core::Message {
+            id: crate::convert::message_id(2_000, &ana).unwrap(),
+            chat: chat.clone(),
+            from_me: false,
+            sender_name: Some("Ana".to_owned()),
+            text: "hola".to_owned(),
+            sent_at_ms: 2_000,
+            status: None,
+            attachments: Vec::new(),
+            extras: lunfa_core::MessageExtras::default(),
+        };
+        assert!(
+            crate::mirror::message(&db, &store, me, &read)
+                .await
+                .unwrap()
+        );
+        assert!(!crate::delivery_issue::already_noted(&db, &chat).await);
+        db.close().await;
     });
 }

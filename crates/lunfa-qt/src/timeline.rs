@@ -81,6 +81,8 @@ fn kind_name(message: &Message) -> &'static str {
         // A centred line with a shield (MessageDelegate.qml).
         MessageKind::SafetyNumberChange => "safety_number",
         MessageKind::TimerChange => "timer",
+        // A centred line too, as a group change is drawn, until it has its own look.
+        MessageKind::DeliveryIssue => "group_update",
         MessageKind::Call => "call",
         MessageKind::StoryReply => "story_reply",
     }
@@ -340,6 +342,7 @@ fn same_author(a: &Message, b: &Message) -> bool {
                 | MessageKind::TimerChange
                 | MessageKind::Call
                 | MessageKind::SafetyNumberChange
+                | MessageKind::DeliveryIssue
         )
     };
     !notice(a) && !notice(b) && a.from_me == b.from_me && a.sender_name == b.sender_name

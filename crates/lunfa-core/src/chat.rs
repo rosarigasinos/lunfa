@@ -413,6 +413,17 @@ pub enum MessageKind {
     /// or someone else), drawn as a centred line. `text` says whose ("Your safety number
     /// with Ana changed"); `sender_name` is that contact. Never unread, no timer.
     SafetyNumberChange,
+    /// A message from this contact arrived but couldn't be read (it didn't decrypt), drawn
+    /// as a centred line so it doesn't go missing without a word. `text` says whose and
+    /// what to do ([`delivery_issue_text`]); `sender_name` is that contact. Never
+    /// unread, no timer.
+    DeliveryIssue,
+}
+
+/// A delivery issue notice's wording ([`MessageKind::DeliveryIssue`]).
+#[must_use]
+pub fn delivery_issue_text(name: &str) -> String {
+    format!("A message from {name} couldn't be read. Ask them to send it again.")
 }
 
 impl MessageKind {
@@ -429,7 +440,11 @@ impl MessageKind {
     pub fn counts_as_unread(&self) -> bool {
         !matches!(
             self,
-            Self::GroupUpdate | Self::Call | Self::TimerChange | Self::SafetyNumberChange
+            Self::GroupUpdate
+                | Self::Call
+                | Self::TimerChange
+                | Self::SafetyNumberChange
+                | Self::DeliveryIssue
         )
     }
 }
@@ -533,6 +548,18 @@ pub struct ForwardSent {
     /// The comment sent after it, if one was asked and it went.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<MessageId>,
+    /// Why the comment asked didn't go, if it didn't: the forward itself stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_failed: Option<CommentFailed>,
+}
+
+/// Why a forward's comment didn't go to a chat the forward went to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentFailed {
+    /// Why, for code to match on.
+    pub code: crate::api::ErrorCode,
+    /// Why, for people.
+    pub message: String,
 }
 
 /// A chat a forward didn't go to.

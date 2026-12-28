@@ -109,8 +109,9 @@ pub(crate) async fn run(
                                 return;
                             }
                         }
-                        Received::DecryptionError(_) => {
+                        Received::DecryptionError(sender) => {
                             tracing::warn!(%account, "a message could not be decrypted");
+                            crate::delivery_issue::note(&live, &account, sender).await;
                         }
                         Received::Content(content) => {
                             if content.metadata.sender != ServiceId::from(me)

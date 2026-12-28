@@ -49,6 +49,7 @@ mod calls;
 mod changes;
 mod contacts;
 mod convert;
+mod delivery_issue;
 mod expire;
 mod groups;
 mod history;
