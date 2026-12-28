@@ -24,7 +24,9 @@ with `[patch."https://github.com/whisperfish/libsignal-service-rs"]`. presage's 
 exactly these two fork URLs.
 
 Nico chose forks over vendoring on 25/12/2026, knowing it means carrying the patches at
-every upstream bump.
+every upstream bump. The forks now carry more patches (6 + 4) than SPEC.md D2's vendoring
+trigger (about three per fork), and Nico chose to stay with forks anyway: don't vendor
+without asking him.
 
 ## The patches
 
@@ -38,7 +40,7 @@ every upstream bump.
 | 6 | presage | `cbc3a1e` "Add Manager::group_call_token" | Passes it through `Manager`. Needs patch 5. | as patch 5 | upstream presage exposes it |
 | 7 | presage | `b54ab73` "Add Manager::set_group_disappearing_timer" | Builds the timer change (libsignal-service's `build_modify_disappearing_messages_timer_action`), has the group server sign it (`modify_group`), saves the group's new state and sends the change to the members; `send_message_to_group_members` keeps a `group_change` the caller set. No store schema change. Nico OK'd it 27/12. | a group's timer (#38), `lunfa-presage/src/timers.rs` | upstream presage can change a group's timer |
 | 8 | presage | `0f824aa` "Add OnNewIdentity::TrustReceivingOnly" | A changed identity key is trusted when receiving; when sending, `presage-store-sqlite` saves the new key and answers "not trusted", so libsignal refuses the send before anything is encrypted (`UntrustedIdentity`). The next send trusts the saved key. Has a unit test (`protocol::test::changed_identity_is_refused_once_when_sending`). No store schema change. Nico OK'd it 27/12. | safety numbers: a key that changes during a send stops it (`lunfa-presage/src/identity.rs`, `accounts.rs`, `send.rs`) | upstream presage can refuse a changed key only for sending |
-| 9 | libsignal-service-rs | `67dc429` "Hold one lock per account around every session operation" | `SessionStoreExt::session_lock` (default `None`) and `new_session_lock`. `ServiceCipher` holds the lock around the decrypt in `open_envelope`, sender key distribution messages and `encrypt`; `MessageSender` around `process_prekey_bundle` and session deletes. Never around the network. Without it, a decrypt (a delivery receipt) beside an encrypt on one session stores the old sending counter back and the next message can't be read (live run 28/12; Lunfa test `a_message_read_while_one_is_sent_loses_the_next_unless_both_hold_one_lock`). Nico OK'd it DD/12. | every send and receive | upstream serializes session operations |
+| 9 | libsignal-service-rs | `67dc429` "Hold one lock per account around every session operation" | `SessionStoreExt::session_lock` (default `None`) and `new_session_lock`. `ServiceCipher` holds the lock around the decrypt in `open_envelope`, sender key distribution messages and `encrypt`; `MessageSender` around `process_prekey_bundle` and session deletes. Never around the network. Without it, a decrypt (a delivery receipt) beside an encrypt on one session stores the old sending counter back and the next message can't be read (live run 28/12; Lunfa test `a_message_read_while_one_is_sent_loses_the_next_unless_both_hold_one_lock`). Awaiting Nico's OK (28/12). | every send and receive | upstream serializes session operations |
 | 10 | presage | `33f4521` "Share one session lock per account's store" | `SqliteStore` keeps one lock, shared by clones and the ACI and PNI stores (test `one_account_s_sessions_share_one_lock`); `clear_sessions` and `send_session_reset`'s archive step hold it. Needs patch 9. No store schema change. | as patch 9 | as patch 9 |
 
 Lunfa's side of patches 1 and 2 is upload progress for sent files (#35): `Event::UploadProgress`.
@@ -58,8 +60,10 @@ Do this whenever Lunfa wants a newer upstream presage.
    cargo test --lib push_service::cdn
    git push origin lunfa/<date>
    ```
-   On a conflict, redo the patch by hand: it only touches `src/push_service/cdn.rs` and
-   `src/sender.rs`. If upstream changed the upload path a lot, check that the callback is
+   Then check the session lock: `cargo test --lib` and, in Lunfa after step 4,
+   `cargo nextest run -p lunfa-presage a_message_read_while_one_is_sent`.
+   On a conflict, redo the patch by hand: they only touch `src/push_service/cdn.rs`,
+   `src/sender.rs`, `src/cipher.rs` and `src/session_store.rs`. If upstream changed the upload path a lot, check that the callback is
    still called from the body that goes on the network, not from the copy into memory.
 3. presage fork, the same way: branch from `P`, cherry-pick `d63cb73 e0e7e5d d30db42 cbc3a1e b54ab73 0f824aa 33f4521`, then check it
    builds against the patched libsignal-service-rs. Add to presage's root `Cargo.toml`,
@@ -68,7 +72,8 @@ Do this whenever Lunfa wants a newer upstream presage.
    [patch."https://github.com/whisperfish/libsignal-service-rs"]
    libsignal-service = { path = "../libsignal-service-rs" }
    ```
-   and run `cargo check -p presage`. Push the branch.
+   and run `cargo check -p presage` and `cargo test -p presage-store-sqlite`
+   (`one_account_s_sessions_share_one_lock`). Push the branch.
 4. Lunfa: set the two `rev`s in the root `Cargo.toml` (presage and the libsignal-service
    `[patch]`) to the new fork commits, run `cargo update -p presage -p libsignal-service`,
    check that `Cargo.lock` only moved those, then run `cargo ci`. Update the table above.
