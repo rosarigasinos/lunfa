@@ -1525,3 +1525,74 @@ async fn answer(
     .await
     .unwrap()
 }
+
+/// Our texts are saved before they go to Signal, so a quit or a crash mid-send can't
+/// leave our own history without one the recipient got (live run, 28/12: 6 of 20 kills
+/// shortly after a send). At the next start each still `sending` is settled: `sent` if
+/// presage's store has it (presage saves a message there once Signal took it), `failed`
+/// otherwise, to send again at its own time.
+#[test]
+fn a_text_cut_off_mid_send_is_kept_and_settled_at_the_next_start() {
+    use crate::convert::tests::{content_to, data};
+    use crate::convert::{Chat, Text};
+    use lunfa_core::MessageKind;
+    use lunfa_core::db::{APP_DB_FILE, DbKey};
+    use presage::libsignal_service::content::ContentBody;
+    use presage::libsignal_service::protocol::Aci;
+    use presage::store::Thread;
+
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        let account = slot(1).unwrap();
+        let store = fake_link(&b, &account).await;
+        let dir = lunfa_core::storage::account_dir(&b.server_dir, &account);
+        let db = AppDb::open(&dir.join(APP_DB_FILE), &DbKey::from_bytes([5; 32]))
+            .await
+            .unwrap();
+        let me = Aci::from_uuid_bytes([1; 16]);
+        let ana = Aci::from_uuid_bytes([7; 16]);
+        let text = |body: &str, sent_at_ms| Text {
+            chat: Chat::Direct(ana.into()),
+            author: me.into(),
+            from_me: true,
+            body: body.to_owned(),
+            sent_at_ms,
+            kind: MessageKind::Text,
+            quote: None,
+            mentions: Vec::new(),
+            attachments: Vec::new(),
+            expire_timer_s: None,
+            view_once: false,
+            group_call: None,
+        };
+        // Two texts saved as they went out; Signal took the first before the crash.
+        for (body, at) in [("llegó", 1_000), ("no llegó", 2_000)] {
+            crate::mirror::sending_files(&db, &store, &text(body, at))
+                .await
+                .unwrap();
+        }
+        store
+            .save_message(
+                &Thread::Contact(ana.into()),
+                content_to(me, ana, ContentBody::DataMessage(data("llegó", 1_000))),
+            )
+            .await
+            .unwrap();
+        let status = |at| {
+            let db = &db;
+            async move {
+                let id = crate::convert::message_id(at, &me.into()).unwrap();
+                db.message(&id).await.unwrap().unwrap().status
+            }
+        };
+        assert_eq!(status(1_000).await, Some(MessageStatus::Sending));
+
+        // The next start: the mirror settles, then fails what's left.
+        crate::outbox::settle(&db, &store, me).await;
+        db.fail_unfinished_sends(crate::started_ms()).await.unwrap();
+        assert_eq!(status(1_000).await, Some(MessageStatus::Sent));
+        assert_eq!(status(2_000).await, Some(MessageStatus::Failed));
+        db.close().await;
+        presage::store::Store::close(&store).await.unwrap();
+    });
+}

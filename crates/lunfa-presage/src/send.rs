@@ -161,7 +161,7 @@ impl Handle {
         let report =
             Box::pin(sender.send_message_to_group_members(&key, body, sent_at_ms, only)).await;
         drop(turn);
-        let report = report.map_err(|err| BackendError::new(format!("sending failed: {err}")))?;
+        let report = report.map_err(|err| crate::outbox::sent_error(&err))?;
         Box::pin(self.recheck_trust(account, people.iter().copied())).await;
         let mut reached = Vec::with_capacity(report.results.len());
         let mut first_error = None;
@@ -171,7 +171,9 @@ impl Handle {
                 // Their account is gone: nobody to reach (as presage and Signal do).
                 Err(MessageSenderError::NotFound { .. }) => {}
                 Err(error) => {
-                    tracing::warn!(%account, %error, "a group member didn't get our message");
+                    // Never the library's text: it names the member's service id.
+                    let why = crate::outbox::sender_error(&error);
+                    tracing::warn!(%account, error = %why, "a group member didn't get our message");
                     first_error.get_or_insert(error);
                     reached.push((aci, false));
                 }
@@ -182,7 +184,7 @@ impl Handle {
         {
             // As in deliver: a changed safety number is the reason to give.
             Box::pin(self.check_trust(account, people.iter().copied())).await?;
-            return Err(BackendError::new(format!("sending failed: {error}")));
+            return Err(crate::outbox::sender_error(&error));
         }
         Ok(reached)
     }
@@ -272,7 +274,7 @@ impl Handle {
         let turn = self.encrypt_turn().await;
         let sent = Box::pin(sender.send_message(to, body, sent_at_ms)).await;
         drop(turn);
-        let sent = sent.map_err(|err| BackendError::new(format!("sending failed: {err}")));
+        let sent = sent.map_err(|err| crate::outbox::sent_error(&err));
         Box::pin(self.recheck_trust(account, person)).await;
         if sent.is_err() {
             // A key that changed during the send stopped it before it was encrypted
@@ -340,21 +342,68 @@ impl PresageBackend {
         text: &str,
         mentions: &[OutgoingMention],
     ) -> Result<Message, BackendError> {
+        Box::pin(self.send_at(account, chat, text, None, mentions, now_ms()?)).await
+    }
+
+    /// Sends a text, maybe a reply to `quote`, at `sent_at_ms`: now, or a failed text's own
+    /// time when it's sent again, so the recipient's apps read it as the same message.
+    /// It's saved `sending` first (crate::outbox), and `failed` if the send fails.
+    pub(crate) async fn send_at(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<&MessageId>,
+        mentions: &[OutgoingMention],
+        sent_at_ms: u64,
+    ) -> Result<Message, BackendError> {
         let live = self.linked(account).await?;
         let to = live.text_chat(chat).await?;
         let tagged = tagged(&live, &to, mentions).await?;
-        let sent_at_ms = now_ms()?;
+        let quoted = match quote {
+            Some(quote) => Some(self.quoted(account, &live, chat, quote).await?),
+            None => None,
+        };
+        let saved = |expire_timer_s| Text {
+            chat: to,
+            author: live.me.into(),
+            from_me: true,
+            body: text.to_owned(),
+            sent_at_ms,
+            kind: MessageKind::Text,
+            quote: quoted.as_ref().map(|(raw, _)| raw.clone()),
+            mentions: tagged.raw.clone(),
+            attachments: Vec::new(),
+            expire_timer_s,
+            view_once: false,
+            group_call: None,
+        };
+        crate::outbox::save(&live, account, &saved(live.chat_timer(&to).await)).await;
         let message = DataMessage {
             body: Some(text.to_owned()),
             timestamp: Some(sent_at_ms),
+            quote: quoted
+                .as_ref()
+                .map(|(raw, quoted)| quote_proto(raw, quoted)),
             body_ranges: tagged.ranges.clone(),
             ..Default::default()
         };
-        let reached = Box::pin(live.deliver_in(account, &to, message, sent_at_ms)).await?;
-        tracing::info!(%account, %chat, "sent a message");
+        let reached = match Box::pin(live.deliver_in(account, &to, message, sent_at_ms)).await {
+            Ok(reached) => reached,
+            Err(error) => {
+                if let Some(id) = convert::message_id(sent_at_ms, &live.me.into()) {
+                    crate::outbox::failed(&live, account, &id).await;
+                }
+                return Err(error);
+            }
+        };
+        tracing::info!(%account, %chat, reply = quoted.is_some(), "sent a message");
         self.typing_ended(account, chat);
         let timer = live.chat_timer(&to).await;
-        let mut message = sent_message(&live, chat, text, sent_at_ms, None, timer)?;
+        let shown = quoted
+            .as_ref()
+            .map(|(raw, quoted)| shown_quote(raw, quoted));
+        let mut message = sent_message(&live, chat, text, sent_at_ms, shown, timer)?;
         message.extras.mentions.clone_from(&tagged.shown);
         if let Some(reached) = &reached {
             message.extras.group_delivery = Some(delivery(live.store(), reached).await);
@@ -370,25 +419,95 @@ impl PresageBackend {
         .await;
         match reached {
             // Through the side queue, so its delivery rows follow it (#255).
-            Some(reached) => {
-                let saved = Text {
-                    chat: to,
-                    author: live.me.into(),
-                    from_me: true,
-                    body: text.to_owned(),
-                    sent_at_ms,
-                    kind: MessageKind::Text,
-                    quote: None,
-                    mentions: tagged.raw,
-                    attachments: Vec::new(),
-                    expire_timer_s: timer,
-                    view_once: false,
-                    group_call: None,
-                };
-                hand_over(&live, account, saved, &message.id, &reached).await;
+            Some(reached) => hand_over(&live, account, saved(timer), &message.id, &reached).await,
+            // A reply: the mirror saves it with its quote by person, as a reply synced from
+            // our phone. Waits for room: a full queue (during the startup backfill) must
+            // not lose it.
+            None if quoted.is_some() => {
+                if live
+                    .side
+                    .send(mirror::Side::Text(saved(timer)))
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(%account, "could not hand a sent reply to the app database");
+                }
             }
             None => self.queue_mirror(account, mirror::Job::Sent(message.clone())),
         }
+        Ok(message)
+    }
+
+    /// Sends our message `id` again ([`lunfa_core::Backend::retry_send`]): a text whose
+    /// send failed, whole and at its own time (crate::outbox), or a group message to the
+    /// members it missed.
+    pub(crate) async fn retry(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        id: &MessageId,
+    ) -> Result<Message, BackendError> {
+        let stored = match self.readable_db(account) {
+            Some(db) => db
+                .message(id)
+                .await
+                .map_err(crate::timeline::read_failed)?
+                .filter(|m| &m.chat == chat),
+            None => None,
+        };
+        match stored {
+            Some(stored) if stored.from_me && stored.status == Some(MessageStatus::Failed) => {
+                Box::pin(self.resend(account, chat, &stored)).await
+            }
+            _ => Box::pin(self.retry_group_send(account, chat, id)).await,
+        }
+    }
+
+    /// Sends our failed text `stored` again, at its own time.
+    async fn resend(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        stored: &Message,
+    ) -> Result<Message, BackendError> {
+        if !stored.attachments.is_empty() {
+            return Err(BackendError::not_allowed(
+                "files can't be sent again yet: send them anew",
+            ));
+        }
+        if stored.extras.deleted || stored.extras.view_once {
+            return Err(BackendError::not_allowed(
+                "this message can't be sent again",
+            ));
+        }
+        let mentions = stored
+            .extras
+            .mentions
+            .iter()
+            .map(|m| {
+                Some(OutgoingMention {
+                    start: m.start,
+                    length: m.length,
+                    recipient: m.recipient.clone()?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| BackendError::not_allowed("someone it mentions is unknown now"))?;
+        let quote = stored
+            .extras
+            .quote
+            .as_ref()
+            .and_then(|q| q.message.as_ref());
+        let message = Box::pin(self.send_at(
+            account,
+            chat,
+            &stored.text,
+            quote,
+            &mentions,
+            stored.sent_at_ms,
+        ))
+        .await?;
+        tracing::info!(%account, %chat, "sent a failed message again");
         Ok(message)
     }
 
@@ -491,64 +610,7 @@ impl PresageBackend {
         quote: &MessageId,
         mentions: &[OutgoingMention],
     ) -> Result<Message, BackendError> {
-        let live = self.linked(account).await?;
-        let to = live.text_chat(chat).await?;
-        let tagged = tagged(&live, &to, mentions).await?;
-        let (raw, quoted) = self.quoted(account, &live, chat, quote).await?;
-
-        let sent_at_ms = now_ms()?;
-        let message = DataMessage {
-            body: Some(text.to_owned()),
-            timestamp: Some(sent_at_ms),
-            quote: Some(quote_proto(&raw, &quoted)),
-            body_ranges: tagged.ranges.clone(),
-            ..Default::default()
-        };
-        let reached = Box::pin(live.deliver_in(account, &to, message, sent_at_ms)).await?;
-        tracing::info!(%account, %chat, "sent a reply");
-        self.typing_ended(account, chat);
-
-        let shown = shown_quote(&raw, &quoted);
-        let timer = live.chat_timer(&to).await;
-        let mut message = sent_message(&live, chat, text, sent_at_ms, Some(shown), timer)?;
-        message.extras.mentions.clone_from(&tagged.shown);
-        if let Some(reached) = &reached {
-            message.extras.group_delivery = Some(delivery(live.store(), reached).await);
-        }
-        self.push_chat_row(
-            account,
-            &live,
-            &to,
-            chat,
-            convert::preview(&lunfa_core::chat::with_mention_names(text, &tagged.shown)),
-            sent_at_ms,
-        )
-        .await;
-        // The mirror saves it with its quote by person, as a reply synced from our phone.
-        let saved = Text {
-            chat: to,
-            author: live.me.into(),
-            from_me: true,
-            body: text.to_owned(),
-            sent_at_ms,
-            kind: MessageKind::Text,
-            quote: Some(raw),
-            mentions: tagged.raw,
-            attachments: Vec::new(),
-            expire_timer_s: timer,
-            group_call: None,
-            view_once: false,
-        };
-        match reached {
-            Some(reached) => hand_over(&live, account, saved, &message.id, &reached).await,
-            // Waits for room: a full queue (during the startup backfill) must not lose it.
-            None => {
-                if live.side.send(mirror::Side::Text(saved)).await.is_err() {
-                    tracing::warn!(%account, "could not hand a sent reply to the app database");
-                }
-            }
-        }
-        Ok(message)
+        Box::pin(self.send_at(account, chat, text, Some(quote), mentions, now_ms()?)).await
     }
 
     /// The message a reply quotes, from the app database (so replies need it), and how
