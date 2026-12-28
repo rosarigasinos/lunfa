@@ -381,14 +381,25 @@ fn mock() -> Result<()> {
         _ => true,
     };
     if stale {
-        say(&format!("+ npm ci --prefix {MOCK_HARNESS}"));
-        let status = Command::new("npm")
-            .args(["ci", "--no-audit", "--no-fund", "--prefix"])
-            .arg(&harness)
-            .status()
-            .context("could not run npm")?;
-        if !status.success() {
-            bail!("`npm ci` failed in {MOCK_HARNESS}");
+        // Twice: a registry hiccup shouldn't fail CI.
+        let mut installed = false;
+        for attempt in 1..=2 {
+            say(&format!(
+                "+ npm ci --prefix {MOCK_HARNESS} (attempt {attempt})"
+            ));
+            let status = Command::new("npm")
+                .args(["ci", "--no-audit", "--no-fund", "--prefix"])
+                .arg(&harness)
+                .status()
+                .context("could not run npm")?;
+            if status.success() {
+                installed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(15));
+        }
+        if !installed {
+            bail!("`npm ci` failed twice in {MOCK_HARNESS}");
         }
     }
     run_cargo(
@@ -414,6 +425,9 @@ fn layers() -> Result<()> {
         .context("cargo metadata failed")?;
     let mut violations = layer_violations(&meta);
     violations.extend(test_servers_shipped()?);
+    violations.extend(test_servers_called_outside_tests(
+        &workspace_root()?.join("crates"),
+    )?);
     if violations.is_empty() {
         say(
             "layers: ok (no Qt or Signal crates in lunfa-core; only lunfa-qt depends on the \
@@ -468,6 +482,36 @@ fn test_servers_shipped() -> Result<Vec<String>> {
         })
         .map(|line| format!("a build that ships turns on libsignal-service's test-servers: {line}"))
         .collect())
+}
+
+/// Even compiled in, the mock server switch does nothing until something calls
+/// `use_test_servers`: only files under a crate's `tests/` may.
+fn test_servers_called_outside_tests(dir: &Path) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    for entry in
+        std::fs::read_dir(dir).with_context(|| format!("could not read {}", dir.display()))?
+    {
+        let path = entry?.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if path.is_dir() {
+            if name != "tests" && name != "node_modules" && name != "target" {
+                found.extend(test_servers_called_outside_tests(&path)?);
+            }
+        } else if name.ends_with(".rs")
+            && std::fs::read_to_string(&path)
+                .with_context(|| format!("could not read {}", path.display()))?
+                .contains("use_test_servers")
+        {
+            found.push(format!(
+                "{} calls use_test_servers: only tests/ may point Lunfa at a mock server",
+                path.display()
+            ));
+        }
+    }
+    Ok(found)
 }
 
 fn layer_violations(meta: &Metadata) -> Vec<String> {
