@@ -254,6 +254,8 @@ pub(crate) struct UiHub {
     next_request: u64,
     next_local: u64,
     pending: HashMap<RequestId, Pending>,
+    /// Our failed texts the core kept, waiting to be paired with their send (hub/resend.rs).
+    kept: resend::Kept,
     /// The account whose chats are shown.
     account: Option<AccountId>,
     /// Every linked account, in the core's order.
@@ -638,6 +640,7 @@ impl UiHub {
             next_request: 1,
             next_local: 1,
             pending: HashMap::new(),
+            kept: resend::Kept::default(),
             account: None,
             account_ids: Vec::new(),
             account_names: HashMap::new(),

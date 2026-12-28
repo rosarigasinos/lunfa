@@ -26,8 +26,12 @@ fn waiting_send(rig: &Rig) -> RequestId {
 }
 
 fn kept(text: &str, status: MessageStatus) -> Message {
+    kept_as(KEPT, text, status)
+}
+
+fn kept_as(id: &str, text: &str, status: MessageStatus) -> Message {
     Message {
-        id: MessageId::try_from(KEPT).unwrap(),
+        id: MessageId::try_from(id).unwrap(),
         chat: ChatId::try_from(DEMO_EXAMPLE_CHAT).unwrap(),
         from_me: true,
         sender_name: None,
@@ -96,6 +100,86 @@ fn a_failed_text_takes_the_cores_id_and_offers_retry() {
         );
         rig.finish();
     }
+}
+
+/// Two sends of the same text on their way: the kept one pairs with the send that
+/// failed, never the other, which then shows sent.
+#[test]
+fn the_same_text_twice_pairs_with_the_send_that_failed() {
+    let mut rig = open_example();
+    assert!(rig.hub.send_text(String::from("ok")));
+    assert!(rig.hub.send_text(String::from("ok")));
+    let mut sends: Vec<(String, RequestId)> = rig
+        .hub
+        .pending
+        .iter()
+        .filter_map(|(id, p)| match p {
+            Pending::Send { local, .. } => Some((local.as_str().to_owned(), *id)),
+            _ => None,
+        })
+        .collect();
+    sends.sort_by_key(|(_, id)| id.0);
+    assert_eq!(sends.len(), 2);
+    let (first, second) = (sends[0].1, sends[1].1);
+    // The second fails first, while the first is still on its way.
+    rig.hub.apply_events(vec![
+        Event::MessageUpdated {
+            account: account(),
+            message: kept("ok", MessageStatus::Failed),
+        },
+        Event::Error {
+            request_id: Some(second),
+            code: ErrorCode::MaybeSent,
+            message: String::from("dropped"),
+        },
+        Event::MessageSent {
+            request_id: first,
+            account: account(),
+            message: kept_as("m-first-sent", "ok", MessageStatus::Sent),
+        },
+    ]);
+    let mut rows: Vec<(String, String)> = rows_with(&rig, "ok")
+        .into_iter()
+        .map(|r| (r.key, r.status))
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            (String::from("m-first-sent"), String::from("sent")),
+            (String::from(KEPT), String::from("failed")),
+        ]
+    );
+    rig.finish();
+}
+
+/// A mention goes as a placeholder in the text, in the echo and in the kept text alike.
+#[test]
+fn a_text_with_a_mention_pairs_too() {
+    let mut rig = Rig::demo();
+    rig.hub.open_chat(String::from("group-asado"));
+    rig.settle();
+    assert_eq!(rig.hub.pick_mention(String::from("chat-ana")), "Ana");
+    assert!(rig.hub.send_text(String::from("@Ana ¿llegó?")));
+    let request_id = waiting_send(&rig);
+    let mut message = kept("\u{FFFC} ¿llegó?", MessageStatus::Failed);
+    message.chat = ChatId::try_from("group-asado").unwrap();
+    rig.hub.apply_events(vec![
+        Event::MessageUpdated {
+            account: account(),
+            message,
+        },
+        Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::MaybeSent,
+            message: String::from("dropped"),
+        },
+    ]);
+    let rows = rows_with(&rig, "\u{FFFC} ¿llegó?");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].key, KEPT);
+    assert_eq!(rows[0].status, "failed");
+    rig.finish();
 }
 
 #[test]

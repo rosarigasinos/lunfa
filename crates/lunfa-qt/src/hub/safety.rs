@@ -186,6 +186,11 @@ impl UiHub {
         let Some(command) = self.safety.sends.remove(&request_id) else {
             return Err(pending);
         };
+        // A text the core kept failed takes its echo's place (hub/resend.rs).
+        let mut pending = pending;
+        if let Pending::Send { local, stored } = &mut pending {
+            *stored = self.send_held_kept(local);
+        }
         let (account, chat) = match &command {
             Command::SendText { account, chat, .. } | Command::SendFiles { account, chat, .. } => {
                 (account.clone(), chat.clone())
@@ -344,8 +349,10 @@ impl UiHub {
     fn held_sends_dropped(&mut self, held: Held) {
         for (_, pending) in held.sends {
             match pending {
-                Pending::Send { local, .. } => {
-                    let ops = self.timeline.fail(&*self.clock, &local);
+                Pending::Send { local, stored } => {
+                    let ops = self
+                        .timeline
+                        .fail(&*self.clock, stored.as_ref().unwrap_or(&local));
                     self.sink.messages(ops);
                 }
                 Pending::SendVoice {

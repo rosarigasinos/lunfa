@@ -948,9 +948,15 @@ impl UiHub {
                     Some(Pending::Delete { .. }) => {
                         format!("Couldn't delete the message: {message}")
                     }
-                    Some(Pending::Send { local, .. }) => {
-                        let ops = self.timeline.fail(&*self.clock, &local);
-                        self.sink.messages(ops);
+                    Some(Pending::Send { local, stored }) => {
+                        match stored {
+                            // Paired already (a held send that didn't wait).
+                            Some(id) => {
+                                let ops = self.timeline.fail(&*self.clock, &id);
+                                self.sink.messages(ops);
+                            }
+                            None => self.send_failed(&local),
+                        }
                         send_failure_text(code, message)
                     }
                     Some(Pending::Resend(id)) => {
