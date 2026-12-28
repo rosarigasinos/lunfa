@@ -2233,6 +2233,88 @@ enum Beside {
     Load,
     /// Saving a Telegram import (#81).
     Import,
+    /// A send, or another change that goes out over the network: one at a time, in
+    /// order ([`Lane`]).
+    Send,
+}
+
+/// Sends and the other changes that go out over the network, run beside the command
+/// loop one at a time, in the order asked. A send waits on the network (for the queued
+/// messages to come in first, then for the server's answer, which a dead connection
+/// holds until its keepalive gives up), and opening or reading a chat must not wait
+/// behind it.
+#[derive(Default)]
+struct Lane {
+    /// Waiting their turn, each with the voice recording it sends, if it does.
+    queue: VecDeque<(Command, Option<std::path::PathBuf>)>,
+    /// Whether one is running, and the voice recording it sends.
+    running: Option<Option<std::path::PathBuf>>,
+}
+
+impl Lane {
+    /// Takes `command`: it comes back to start now if nothing else is running.
+    fn take(&mut self, command: Command, recording: Option<std::path::PathBuf>) -> Option<Command> {
+        if self.running.is_some() {
+            self.queue.push_back((command, recording));
+            None
+        } else {
+            self.running = Some(recording);
+            Some(command)
+        }
+    }
+
+    /// The running one answered `event`: deletes its voice recording once sent, and
+    /// hands back the next to start.
+    fn finished(&mut self, voice: &VoiceNotes, event: &Event) -> Option<Command> {
+        if let Some(Some(path)) = self.running.take()
+            && matches!(event, Event::MessageSent { .. })
+            && let Err(err) = voice.discard(&path)
+        {
+            // The next start sweeps it.
+            tracing::warn!(error = %err.kind(), "could not delete a sent voice recording");
+        }
+        let (next, recording) = self.queue.pop_front()?;
+        self.running = Some(recording);
+        Some(next)
+    }
+}
+
+/// Whether `command` goes out over the network, and so runs in the [`Lane`].
+fn is_outgoing(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::SendText { .. }
+            | Command::SendFiles { .. }
+            | Command::ForwardMessage { .. }
+            | Command::RetrySend { .. }
+            | Command::EditText { .. }
+            | Command::React { .. }
+            | Command::DeleteMessage { .. }
+            | Command::AcceptChat { .. }
+            | Command::BlockChat { .. }
+            | Command::UnblockChat { .. }
+            | Command::DeleteChat { .. }
+            | Command::SetTyping { .. }
+            | Command::SetChatTimer { .. }
+    )
+}
+
+/// Runs one [`Lane`] command. What it pushes on the way (a forward's new messages) goes
+/// out before its answer.
+async fn send_beside<B: Backend>(
+    backend: &B,
+    allow: &SendAllowList,
+    command: Command,
+    events: &mpsc::Sender<Event>,
+) -> Event {
+    let mut pushed = Vec::new();
+    let answer = dispatch(backend, allow, command, &mut |event| pushed.push(event)).await;
+    for event in pushed {
+        if events.send(event).await.is_err() {
+            break;
+        }
+    }
+    answer
 }
 
 /// The work running beside the command loop: started through `start`, answered
@@ -2323,6 +2405,8 @@ async fn command_loop<'a, B: Backend, S: SecretStore>(
     // Saving a Telegram import runs beside the other commands as well (#81): a large
     // one takes minutes.
     let mut importing: Option<Importing> = None;
+    // Sends run beside the other commands too, one at a time and in order.
+    let mut lane = Lane::default();
     // Recordings for voice notes: one owner-only folder, emptied now, so a
     // recording left by a crash or a failed send doesn't stay on disk. The instance lock
     // is held, so no other Lunfa is recording there.
@@ -2346,6 +2430,28 @@ async fn command_loop<'a, B: Backend, S: SecretStore>(
         // Shutting down: answer what is already queued, nothing new from the backend
         // (`cancel` still ends it at SHUTDOWN_DRAIN_LIMIT).
         if drain.is_cancelled() {
+            // A send under way, and those asked before it, finish first, as they would
+            // have before the stop.
+            if lane.running.is_some() {
+                let done = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => None,
+                    done = loads.done.recv() => done,
+                };
+                let Some((kind, event)) = done else {
+                    break;
+                };
+                if kind == Beside::Send
+                    && let Some(next) = lane.finished(&voice, &event)
+                {
+                    let next = send_beside(backend, allow, next, events);
+                    loads.start(Beside::Send, Box::pin(next));
+                }
+                if !send(events, cancel, event).await {
+                    break;
+                }
+                continue;
+            }
             match commands.try_recv() {
                 Ok(command) if cancel.is_cancelled() => drop(command),
                 Ok(Command::GetStartupState { request_id }) => {
@@ -2444,6 +2550,12 @@ async fn command_loop<'a, B: Backend, S: SecretStore>(
             Some((kind, event)) = loads.done.recv() => {
                 match kind {
                     Beside::Import => importing = None,
+                    Beside::Send => {
+                        if let Some(next) = lane.finished(&voice, &event) {
+                            let next = send_beside(backend, allow, next, events);
+                            loads.start(Beside::Send, Box::pin(next));
+                        }
+                    }
                     Beside::Load => {
                         loads.running -= 1;
                         if let Some((next, slot)) = waiting.pop_front() {
@@ -2548,6 +2660,13 @@ async fn command_loop<'a, B: Backend, S: SecretStore>(
                 .filter(|path| voice.owns(path)),
             _ => None,
         };
+        if is_outgoing(&command) {
+            if let Some(now) = lane.take(command, recording) {
+                let now = send_beside(backend, allow, now, events);
+                loads.start(Beside::Send, Box::pin(now));
+            }
+            continue;
+        }
         if matches!(
             command,
             Command::LoadAttachment { .. } | Command::OpenVideo { .. }
@@ -2986,12 +3105,6 @@ async fn command_loop<'a, B: Backend, S: SecretStore>(
             }
         };
         let mut event = event;
-        if let (Some(path), Event::MessageSent { .. }) = (&recording, &event)
-            && let Err(err) = voice.discard(path)
-        {
-            // The next start sweeps it.
-            tracing::warn!(error = %err.kind(), "could not delete a sent voice recording");
-        }
         // The backend lists every linked account; the core knows which didn't open.
         if let Event::Accounts { accounts, .. } = &mut event {
             for account in accounts {
