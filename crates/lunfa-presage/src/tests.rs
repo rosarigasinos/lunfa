@@ -1076,3 +1076,175 @@ fn a_changed_safety_number_holds_sends_and_both_sides_see_the_same_number() {
         presage::store::Store::close(&store).await.unwrap();
     });
 }
+
+/// Bob, in memory, with his published keys, and a session to him in `alice`'s store.
+async fn session_to_bob(
+    alice: &presage_store_sqlite::SqliteStore,
+    alice_at: &presage::libsignal_service::protocol::ProtocolAddress,
+    bob_at: &presage::libsignal_service::protocol::ProtocolAddress,
+) -> presage::libsignal_service::protocol::InMemSignalProtocolStore {
+    use presage::libsignal_service::protocol::{
+        DeviceId, GenericSignedPreKey as _, IdentityKeyPair, InMemSignalProtocolStore, KeyPair,
+        KyberPreKeyRecord, KyberPreKeyStore as _, PreKeyBundle, PreKeyRecord, PreKeyStore as _,
+        SignedPreKeyRecord, SignedPreKeyStore as _, Timestamp, kem, process_prekey_bundle,
+    };
+    use presage::store::Store as _;
+
+    let mut rng = rand::rng();
+    let identity = IdentityKeyPair::generate(&mut rng);
+    let mut bob = InMemSignalProtocolStore::new(identity, 7).unwrap();
+    let (pre, signed) = (KeyPair::generate(&mut rng), KeyPair::generate(&mut rng));
+    let kyber = kem::KeyPair::generate(kem::KeyType::Kyber1024, &mut rng);
+    let sign = |bytes: &[u8]| {
+        identity
+            .private_key()
+            .calculate_signature(bytes, &mut rand::rng())
+            .unwrap()
+    };
+    let (signed_sig, kyber_sig) = (
+        sign(&signed.public_key.serialize()),
+        sign(&kyber.public_key.serialize()),
+    );
+    let bundle = PreKeyBundle::new(
+        7,
+        DeviceId::new(1).unwrap(),
+        Some((1.into(), pre.public_key)),
+        2.into(),
+        signed.public_key,
+        signed_sig.to_vec(),
+        3.into(),
+        kyber.public_key.clone(),
+        kyber_sig.to_vec(),
+        *identity.identity_key(),
+    )
+    .unwrap();
+    let at = Timestamp::from_epoch_millis(1);
+    bob.save_pre_key(1.into(), &PreKeyRecord::new(1.into(), &pre))
+        .await
+        .unwrap();
+    bob.save_signed_pre_key(
+        2.into(),
+        &SignedPreKeyRecord::new(2.into(), at, &signed, &signed_sig),
+    )
+    .await
+    .unwrap();
+    bob.save_kyber_pre_key(
+        3.into(),
+        &KyberPreKeyRecord::new(3.into(), at, &kyber, &kyber_sig),
+    )
+    .await
+    .unwrap();
+    let mut store = alice.aci_protocol_store();
+    process_prekey_bundle(
+        bob_at,
+        alice_at,
+        &mut store.clone(),
+        &mut store,
+        &bundle,
+        std::time::SystemTime::now(),
+        &mut rng,
+    )
+    .await
+    .unwrap();
+    bob
+}
+
+/// Bob reads what `from` sent him.
+async fn read_from(
+    bob: &mut presage::libsignal_service::protocol::InMemSignalProtocolStore,
+    from: &presage::libsignal_service::protocol::ProtocolAddress,
+    bob_at: &presage::libsignal_service::protocol::ProtocolAddress,
+    sent: presage::libsignal_service::protocol::CiphertextMessage,
+) -> Result<(), String> {
+    presage::libsignal_service::protocol::message_decrypt(
+        &sent,
+        from,
+        bob_at,
+        &mut bob.session_store,
+        &mut bob.identity_store,
+        &mut bob.pre_key_store,
+        &bob.signed_pre_key_store,
+        &mut bob.kyber_pre_key_store,
+        &mut rand::rng(),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
+/// Two sends at once to the same person, encrypted from the same session in presage's
+/// store: each reads the session, awaits the store, and writes it back, so both use the
+/// same counter and the second can't be read ("message with old counter": the lost
+/// messages of the live run of 28/12). Taking the account's turn around each (the lock
+/// [`Handle::encrypt_turn`] takes) keeps them apart, and both are read.
+///
+/// [`Handle::encrypt_turn`]: crate::live::Handle::encrypt_turn
+#[test]
+fn sends_at_once_need_the_account_s_turn_or_a_message_is_lost() {
+    use presage::libsignal_service::protocol::{
+        DeviceId, IdentityKeyPair, ProtocolAddress, message_encrypt,
+    };
+    use presage::store::{StateStore as _, Store as _};
+
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        let account = slot(1).unwrap();
+        let store = fake_link(&b, &account).await;
+        store
+            .set_aci_identity_key_pair(IdentityKeyPair::generate(&mut rand::rng()))
+            .await
+            .unwrap();
+        let alice_at = ProtocolAddress::new("alice".to_owned(), DeviceId::new(1).unwrap());
+
+        // Each send has its own handle on the store, as each send task does.
+        let encrypt = |to: &ProtocolAddress, text: &'static [u8]| {
+            let (mut sessions, mut identities) =
+                (store.aci_protocol_store(), store.aci_protocol_store());
+            let (alice_at, to) = (alice_at.clone(), to.clone());
+            async move {
+                message_encrypt(
+                    text,
+                    &to,
+                    &alice_at,
+                    &mut sessions,
+                    &mut identities,
+                    std::time::SystemTime::now(),
+                    &mut rand::rng(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        // At once: the second reuses the first's counter.
+        let bob_at = ProtocolAddress::new("bob".to_owned(), DeviceId::new(1).unwrap());
+        let mut bob = session_to_bob(&store, &alice_at, &bob_at).await;
+        let (first, second) = futures::join!(encrypt(&bob_at, b"uno"), encrypt(&bob_at, b"dos"));
+        read_from(&mut bob, &alice_at, &bob_at, first)
+            .await
+            .unwrap();
+        let lost = read_from(&mut bob, &alice_at, &bob_at, second).await;
+        assert!(
+            lost.as_ref().is_err_and(|err| err.contains("old counter")),
+            "two sends at once didn't clash: {lost:?}"
+        );
+
+        // In turn, to someone else: both are read.
+        let cleo_at = ProtocolAddress::new("cleo".to_owned(), DeviceId::new(1).unwrap());
+        let mut cleo = session_to_bob(&store, &alice_at, &cleo_at).await;
+        let turn = tokio::sync::Mutex::new(());
+        let in_turn = |text| {
+            let (turn, send) = (&turn, encrypt(&cleo_at, text));
+            async move {
+                let _turn = turn.lock().await;
+                send.await
+            }
+        };
+        let (third, fourth) = futures::join!(in_turn(b"tres"), in_turn(b"cuatro"));
+        read_from(&mut cleo, &alice_at, &cleo_at, third)
+            .await
+            .unwrap();
+        read_from(&mut cleo, &alice_at, &cleo_at, fourth)
+            .await
+            .unwrap();
+    });
+}

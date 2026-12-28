@@ -157,9 +157,11 @@ impl Handle {
         };
         Box::pin(self.check_trust(account, people.iter().copied())).await?;
         let mut sender = self.manager.clone();
-        let report = Box::pin(sender.send_message_to_group_members(&key, body, sent_at_ms, only))
-            .await
-            .map_err(|err| BackendError::new(format!("sending failed: {err}")))?;
+        let turn = self.encrypt_turn().await;
+        let report =
+            Box::pin(sender.send_message_to_group_members(&key, body, sent_at_ms, only)).await;
+        drop(turn);
+        let report = report.map_err(|err| BackendError::new(format!("sending failed: {err}")))?;
         Box::pin(self.recheck_trust(account, people.iter().copied())).await;
         let mut reached = Vec::with_capacity(report.results.len());
         let mut first_error = None;
@@ -267,9 +269,10 @@ impl Handle {
         };
         Box::pin(self.check_trust(account, person)).await?;
         let mut sender = self.manager.clone();
-        let sent = Box::pin(sender.send_message(to, body, sent_at_ms))
-            .await
-            .map_err(|err| BackendError::new(format!("sending failed: {err}")));
+        let turn = self.encrypt_turn().await;
+        let sent = Box::pin(sender.send_message(to, body, sent_at_ms)).await;
+        drop(turn);
+        let sent = sent.map_err(|err| BackendError::new(format!("sending failed: {err}")));
         Box::pin(self.recheck_trust(account, person)).await;
         if sent.is_err() {
             // A key that changed during the send stopped it before it was encrypted

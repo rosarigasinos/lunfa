@@ -135,6 +135,7 @@ impl Handle {
                 read: batch.to_vec(),
                 ..SyncMessage::with_padding(&mut rand::rng())
             };
+            let _turn = self.encrypt_turn().await;
             Box::pin(manager.send_message(self.me, sync, now_ms()?))
                 .await
                 .map_err(failed)?;
@@ -152,6 +153,7 @@ impl Handle {
                     r#type: Some(receipt_message::Type::Read.into()),
                     timestamp: batch.to_vec(),
                 };
+                let _turn = self.encrypt_turn().await;
                 Box::pin(manager.send_message(*sender, receipt, now_ms()?))
                     .await
                     .map_err(failed)?;
