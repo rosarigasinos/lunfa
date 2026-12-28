@@ -100,7 +100,7 @@ libsqlite3-sys = { git = "https://github.com/whisperfish/rusqlite", rev = "2a42b
 # presage asks for upstream libsignal-service-rs; Lunfa's fork carries the upload-progress
 # patch on top of the same rev presage pins (docs/forks.md).
 [patch."https://github.com/whisperfish/libsignal-service-rs"]
-libsignal-service = { git = "https://github.com/rosarigasinos/libsignal-service-rs", rev = "67dc4293aeccd1b90892f76ceffae5ce5a7b982f" }
+libsignal-service = { git = "https://github.com/rosarigasinos/libsignal-service-rs", rev = "82f82cb45fe7d1422febdac4e988257042d71a57" }
 
 # Unoptimised ML-KEM overflows the stack when decrypting PQXDH prekey messages.
 [profile.dev.package.libcrux-ml-kem]

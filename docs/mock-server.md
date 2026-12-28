@@ -1,0 +1,66 @@
+# Testing against Signal's mock server
+
+Lunfa's end-to-end tests run the real core and the presage backend against
+`@signalapp/mock-server`, the server Signal Desktop's own integration tests use
+(Signal-Desktop `ts/test-mock/`). It is AGPL-3.0-only, like Lunfa, and published on npm.
+It plays Signal's chat server (HTTP, websockets and gRPC) and the phones: a mock
+primary device links Lunfa, encrypts and decrypts with libsignal, and sends receipts.
+
+Run it with `cargo xtask mock` (needs Node 22 or newer). CI runs it in the `checks` job
+on every PR, after the other tests, in about 25 s.
+
+## How it fits together
+
+| Piece | Where | What |
+|---|---|---|
+| Harness | `crates/lunfa-presage/tests/mock-server/harness.js` | Starts the mock server on 127.0.0.1, takes JSON-line commands (`phone`, `link`, `send_text`, `auto_receipts`, `faults`, `received`) |
+| Tests | `crates/lunfa-presage/tests/mock_server.rs` | `Core::spawn_with_startup` on `PresageBackend`, keyring in memory, driven by JSON commands as `lunfa-cli session` takes them |
+| Switch | libsignal-service-rs fork, feature `test-servers` (docs/forks.md, patch 11) | `use_test_servers(Some(cfg))` sends `SignalServers::Staging` to the mock server. A dev-dependency of lunfa-presage only |
+| Guards | `cargo xtask layers`; the fork itself | `layers` fails if any build without dev-dependencies turns on `test-servers`, or if anything outside a `tests/` folder calls `use_test_servers`; the feature refuses to compile without debug assertions, so no release build can have it |
+
+TLS stays on: the client trusts the mock server's own CA and nothing else. Production is
+never redirected, even in a test build.
+
+The harness fills three gaps between the mock server and libsignal-service-rs, each
+copied from the mock server's own handler and marked in the code:
+
+- websockets come as HTTP/1.1 upgrades (the mock server only takes HTTP/2 CONNECT);
+- `PUT /v1/devices/link` comes over HTTP, logged in by phone number;
+- gRPC `Keys/GetPreKeys` (logged in), which the mock server leaves out.
+
+It also redelivers an envelope whose connection closed before Lunfa acknowledged it, as
+Signal's server does.
+
+## The tests
+
+| Test | Catches |
+|---|---|
+| `every_text_sent_while_receipts_come_back_arrives_exactly_once` | The 28/12 lost messages: a delivery receipt decrypted beside an encrypt stored the old counter. 40 texts, receipts at once, 0 to 30 ms delays. Without the session lock (forks patches 9 and 10), 2 to 4 of 40 are unreadable on every run (5 of 5); with it, 0 (5 of 5) |
+| `every_text_received_over_a_dropping_connection_is_kept_exactly_once` | Receiving while the connection drops every 4th envelope, some before the ack: each text shown once and kept once |
+
+## The staging runs of 27 and 28/12, and what would catch each
+
+| Found live | Fixed in | Test today | Can the mock server catch it? |
+|---|---|---|---|
+| Lost messages: two sends at once on one session | #328 | crypto-level unit test | Yes: covered by the first test (sends are concurrent there) |
+| Lost messages: a receipt decrypted while sending | forks patches 9, 10 | crypto-level unit test | **Yes: the first test** |
+| A kill mid-send lost the sender's own copy | #331, #333, #334 | unit tests | Yes, next: kill the core mid-send, restart on the same folder, check `failed` and that Retry arrives once |
+| A linking code ran out after 90 s, no new one | #298 | unit tests | Yes: the harness can close the provisioning socket before the scan |
+| No history transfer offered at link | open | none | Partly: check the capability Lunfa's link URL asks for; the phone's side is Signal's app |
+| Keyring key shared across data folders (data loss) | #306 | `xtask keyring-matrix` | No: keyring, not the server |
+| App database stall under load | #318 | unit test | Yes, nightly: a burst of incoming messages while loading pages |
+| Numbers or ids in logs | #305 | redaction unit tests | **Yes, cheap:** run the tests with logs on and fail if a mock phone's number or ACI appears |
+| Memory growth over hours | none needed | none | Yes, nightly soak |
+| Sending bubbles vanish after switching chats | #333 | none | UI: needs the Qt app under Xvfb against the mock server |
+
+## Plan
+
+- **Every PR (Linux `checks` job):** `cargo xtask mock`: the two tests above, plus the kill
+  and restart test and the log scan for numbers once written. Keep the whole run under
+  a minute.
+- **Nightly (scheduled run):** a soak against the mock server: thousands of texts both ways
+  with receipts, drops and kills, checking exactly-once, memory and database latency;
+  the Qt app under Xvfb against the mock server for the timeline cases.
+- **Manual on staging:** what the mock server can't be: linking with a real phone (QR,
+  history transfer offer), Signal's real rate limits and server quirks, notifications
+  and tray on Nico's desktop, and every release candidate before Nico's daily use.
