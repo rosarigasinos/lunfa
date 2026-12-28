@@ -247,6 +247,13 @@ ApplicationWindow {
                 emojiSections: function () { return window.hub.emojiSections() }
                 emojiMatches: function (query) { return window.hub.emojiMatches(query) }
                 onEmojiUsed: (emoji) => window.hub.emojiUsed(emoji)
+                voiceAllowed: window.hub.voiceAllowed
+                voiceUrl: window.hub.voiceUrl
+                voiceKeptMs: window.hub.voiceKeptMs
+                startVoice: function (extension) { window.hub.startVoiceNote(extension) }
+                onVoiceSent: (durationMs) => window.hub.sendVoiceNote(durationMs)
+                onVoiceCancelled: window.hub.cancelVoiceNote()
+                onVoiceFailed: (message) => window.hub.voiceNoteFailed(message)
                 onEditCancelled: window.hub.cancelEdit()
                 replyingName: window.hub.replyingName
                 replyingText: window.hub.replyingText
@@ -258,6 +265,8 @@ ApplicationWindow {
                 stepReplyTo: function (older) { return window.hub.stepReply(older) }
                 onReactRequested: (key, emoji) => window.hub.react(key, emoji)
                 onDeleteRequested: (key, forEveryone) => window.hub.deleteMessage(key, forEveryone)
+                onForwardRequested: (key) => window.openForward(key)
+                onSafetyNumberRequested: window.hub.showSafetyNumber()
                 thumbnail: function (message, attachment) { return window.hub.attachmentThumbnail(message, attachment) }
                 problem: function (message, attachment) { return window.hub.attachmentProblem(message, attachment) }
                 onRetryRequested: (message, attachment) => window.hub.retryAttachment(message, attachment)
@@ -313,6 +322,16 @@ ApplicationWindow {
                 active: window.hub.videoOpen
                 source: "VideoViewer.qml"
                 onLoaded: item.forceActiveFocus()
+                // Why it didn't load, in Qt's words: a missing package often shows only
+                // as a library a plugin couldn't open (libpulse.so.0, say).
+                property string problem: ""
+                onStatusChanged: {
+                    if (status !== Loader.Error)
+                        return
+                    const component = Qt.createComponent(source)
+                    problem = component.errorString().trim()
+                    console.warn("the video viewer didn't load: " + problem)
+                }
             }
             Binding {
                 target: videoLoader.item
@@ -351,14 +370,30 @@ ApplicationWindow {
                 focus: visible
                 Keys.onEscapePressed: window.hub.closeVideo()
 
-                Text {
+                Column {
                     anchors.centerIn: parent
-                    width: Math.min(parent.width - 80, implicitWidth)
-                    text: qsTr("Playing videos needs Qt Multimedia with its FFmpeg backend, and this Qt has none. On Arch Linux that's the qt6-multimedia-ffmpeg package.")
-                    color: "white"
-                    wrapMode: Text.Wrap
-                    horizontalAlignment: Text.AlignHCenter
-                    font.pixelSize: Theme.fontBody
+                    width: Math.min(parent.width - 80, 640)
+                    spacing: 14
+                    Text {
+                        width: parent.width
+                        text: qsTr("Lunfa couldn't load Qt Multimedia, which plays videos. On Arch Linux it needs qt6-multimedia, qt6-multimedia-ffmpeg and libpulse; anything Qt names below is missing too.")
+                        color: "white"
+                        wrapMode: Text.Wrap
+                        horizontalAlignment: Text.AlignHCenter
+                        font.pixelSize: Theme.fontBody
+                    }
+                    // Qt's own words: the plugin and the library it couldn't open.
+                    Text {
+                        width: parent.width
+                        visible: videoLoader.problem.length > 0
+                        text: videoLoader.problem
+                        textFormat: Text.PlainText
+                        color: "#d0d0d0"
+                        wrapMode: Text.WrapAnywhere
+                        horizontalAlignment: Text.AlignHCenter
+                        font.pixelSize: Theme.fontSmall
+                        font.family: "monospace"
+                    }
                 }
                 // a11y: backdrop (Esc closes it)
                 MouseArea {
@@ -516,6 +551,43 @@ ApplicationWindow {
                 onCloseRequested: window.hub.closeNewChat()
             }
 
+            ForwardDialog {
+                id: forwardDialog
+                phase: window.hub.forwardState
+                targets: JSON.parse(window.hub.forwardTargets)
+                picked: window.hub.forwardPicked
+                preview: window.hub.forwardPreview
+                problem: window.hub.forwardProblem
+                onFilterEdited: (query) => window.hub.filterForward(query)
+                onToggleRequested: (chat) => window.hub.toggleForwardTarget(chat)
+                onSendRequested: (comment) => window.hub.sendForward(comment)
+                onCloseRequested: window.hub.closeForward()
+            }
+
+            HeldSendDialog {
+                id: heldSendDialog
+                held: window.hub.safetyHeld
+                names: window.hub.safetyHeldNames
+                canAccept: window.hub.safetyHeldAccept
+                accepting: window.hub.safetyAccepting
+                direct: conversation.kind === "direct"
+                onSendAnywayRequested: window.hub.sendAnyway()
+                onCancelRequested: window.hub.cancelHeldSend()
+                onViewRequested: window.hub.showSafetyNumber()
+            }
+
+            SafetyNumberDialog {
+                id: safetyNumberDialog
+                phase: window.hub.safetyState
+                name: conversation.title
+                digits: window.hub.safetyDigits
+                qr: window.hub.safetyQr
+                verified: window.hub.safetyVerified
+                changed: window.hub.safetyChanged
+                problem: window.hub.safetyProblem
+                onCloseRequested: window.hub.closeSafetyNumber()
+            }
+
             LinkDialog {
                 id: linkDialog
                 phase: window.hub.linkState
@@ -660,7 +732,7 @@ ApplicationWindow {
                     window.hub.closeVideo()
             } else if (viewer.open)
                 window.hub.closeViewer()
-            else if (!conversation.closeEmoji() && !conversation.closeMentions() && !conversation.closeError() && !conversation.closeFind() && !conversation.cancelEdit() && !conversation.cancelReply()
+            else if (!conversation.cancelVoice() && !conversation.closeEmoji() && !conversation.closeMentions() && !conversation.closeError() && !conversation.closeFind() && !conversation.cancelEdit() && !conversation.cancelReply()
                      && !chatList.clearSearch())
                 window.hub.closeChat()
         }
@@ -858,6 +930,14 @@ ApplicationWindow {
     // Import from Telegram (#87): the staged import, or the folder step.
     function openNewChat() {
         newChatDialog.begin()
+    }
+
+    // The message menu's Forward… (and `--screenshot-forward`).
+    function openForward(key) {
+        if (!window.hub.openForward(key))
+            return false
+        forwardDialog.begin()
+        return true
     }
 
     function openTelegramImport() {

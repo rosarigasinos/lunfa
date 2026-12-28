@@ -417,10 +417,7 @@ impl PresageBackend {
             self.push_row(account, &db, chat).await;
         }
         let sent_at_ms = now_ms()?;
-        if let Err(err) = live
-            .deliver(account, live.me.into(), sync, sent_at_ms)
-            .await
-        {
+        if let Err(err) = Box::pin(live.deliver(account, live.me.into(), sync, sent_at_ms)).await {
             tracing::warn!(%account, error = %err, "could not tell our other devices how we answered a chat");
         } else {
             tracing::info!(%account, ?response, "answered a chat");

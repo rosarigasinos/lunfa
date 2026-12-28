@@ -54,6 +54,14 @@ enum Pending {
     OpenDirect,
     /// Turning the real-account switch on or off.
     ProductionLink,
+    /// A forward from the forward dialog.
+    Forward,
+    /// The safety-number view's number.
+    SafetyNumber,
+    /// "Send anyway": accepting a changed safety number.
+    AcceptSafetyNumber,
+    /// Who holds a send (a changed safety number).
+    HeldPeople,
     ListChats,
     /// Changing the open chat's disappearing-message timer (#38).
     ChatTimer,
@@ -88,6 +96,17 @@ enum Pending {
     SendScheduledNow(lunfa_core::ScheduleId),
     /// Files sent in one message; it shows when the core answers.
     SendFiles,
+    /// A voice note recorded here; its file is thrown away if the send fails.
+    SendVoice {
+        account: AccountId,
+        chat: ChatId,
+        path: String,
+        duration_ms: i32,
+    },
+    /// A file to record a voice note into.
+    VoiceNotePath,
+    /// A recording thrown away.
+    DiscardVoiceNote,
     /// Telling a chat we type, or stopped (#37).
     Typing,
     /// A reaction (or taking ours off).
@@ -193,6 +212,7 @@ mod emoji;
 mod events;
 mod files;
 mod find;
+mod forward;
 mod link;
 mod lock;
 mod mentions;
@@ -200,7 +220,9 @@ mod messages;
 mod new_chat;
 mod notifications;
 mod receipts;
+mod recording;
 mod requests;
+mod safety;
 mod schedule;
 mod search;
 mod shortcuts;
@@ -318,6 +340,25 @@ pub(crate) struct UiHub {
     new_chat_state: String,
     new_chat_contacts: String,
     new_chat_problem: String,
+    /// The forward dialog (hub/forward.rs) and its state for QML.
+    forward: forward::Forward,
+    forward_state: String,
+    forward_targets: String,
+    forward_picked: i32,
+    forward_preview: String,
+    forward_problem: String,
+    /// Safety numbers (hub/safety.rs): a send held by a changed one, and the view.
+    safety: safety::Safety,
+    safety_held: bool,
+    safety_held_names: String,
+    safety_held_accept: bool,
+    safety_accepting: bool,
+    safety_state: String,
+    safety_digits: String,
+    safety_qr: String,
+    safety_verified: String,
+    safety_changed_flag: bool,
+    safety_problem: String,
     find: find::Find,
     find_state: String,
     find_position: String,
@@ -541,6 +582,11 @@ pub(crate) struct UiHub {
     voice_key: String,
     /// "", "loading", "playing" or "paused".
     voice_state: String,
+    /// Recording a voice note from the composer (hub/recording.rs).
+    recording: recording::Recording,
+    voice_url: String,
+    voice_kept_ms: i32,
+    voice_allowed: bool,
     /// How far it has played, 0 to 1.
     voice_progress: f64,
     /// `0:03` while playing or paused, else "".
@@ -628,6 +674,23 @@ impl UiHub {
             new_chat_state: String::new(),
             new_chat_contacts: String::from("[]"),
             new_chat_problem: String::new(),
+            forward: forward::Forward::default(),
+            forward_state: String::new(),
+            forward_targets: String::from("[]"),
+            forward_picked: 0,
+            forward_preview: String::new(),
+            forward_problem: String::new(),
+            safety: safety::Safety::default(),
+            safety_held: false,
+            safety_held_names: String::new(),
+            safety_held_accept: false,
+            safety_accepting: false,
+            safety_state: String::new(),
+            safety_digits: String::new(),
+            safety_qr: String::new(),
+            safety_verified: String::new(),
+            safety_changed_flag: false,
+            safety_problem: String::new(),
             find_state: String::new(),
             find_position: String::new(),
             find_older: false,
@@ -777,6 +840,12 @@ impl UiHub {
             relink_name: String::new(),
             voice_key: String::new(),
             voice_state: String::new(),
+            recording: recording::Recording::default(),
+            voice_url: String::new(),
+            voice_kept_ms: 0,
+            // The composer only shows where sending is allowed; the core refuses the
+            // rest (locked, unlinked).
+            voice_allowed: true,
             voice_progress: 0.0,
             voice_time: String::new(),
             refused_while_waiting: false,
@@ -795,6 +864,7 @@ impl UiHub {
     }
 
     fn submit(&mut self, command: Command) {
+        safety::sent(self, &command);
         if let Err(err) = self.commands.try_submit(command) {
             self.apply(err.into_event());
         }
@@ -1199,6 +1269,81 @@ impl UiHub {
         Member = new_chat_problem,
         Notify = new_chat_changed
     );
+    // The forward dialog: its state ("" closed, "picking", "sending", "failed"), the
+    // chats to offer as JSON [{chat, title, initials, tint, group, picked}], how many are
+    // picked, what is forwarded (its text, or "Photo" and the like), and what went wrong.
+    qproperty!(
+        "forwardState",
+        Member = forward_state,
+        Notify = forward_changed
+    );
+    qproperty!(
+        "forwardTargets",
+        Member = forward_targets,
+        Notify = forward_changed
+    );
+    qproperty!(
+        "forwardPicked",
+        Member = forward_picked,
+        Notify = forward_changed
+    );
+    qproperty!(
+        "forwardPreview",
+        Member = forward_preview,
+        Notify = forward_changed
+    );
+    qproperty!(
+        "forwardProblem",
+        Member = forward_problem,
+        Notify = forward_changed
+    );
+    // A send held because a safety number changed: held, whose (a name, or the core's
+    // words for a group), whether "Send anyway" can accept it here, and accepting now.
+    qproperty!("safetyHeld", Member = safety_held, Notify = safety_changed);
+    qproperty!(
+        "safetyHeldNames",
+        Member = safety_held_names,
+        Notify = safety_changed
+    );
+    qproperty!(
+        "safetyHeldAccept",
+        Member = safety_held_accept,
+        Notify = safety_changed
+    );
+    qproperty!(
+        "safetyAccepting",
+        Member = safety_accepting,
+        Notify = safety_changed
+    );
+    // The safety-number view: "" closed, "loading", "shown", "failed"; the digits in
+    // three rows of four groups; the QR code (a data: URL); "default", "verified" or
+    // "unverified"; whether it changed; what went wrong.
+    qproperty!(
+        "safetyState",
+        Member = safety_state,
+        Notify = safety_changed
+    );
+    qproperty!(
+        "safetyDigits",
+        Member = safety_digits,
+        Notify = safety_changed
+    );
+    qproperty!("safetyQr", Member = safety_qr, Notify = safety_changed);
+    qproperty!(
+        "safetyVerified",
+        Member = safety_verified,
+        Notify = safety_changed
+    );
+    qproperty!(
+        "safetyChanged",
+        Member = safety_changed_flag,
+        Notify = safety_changed
+    );
+    qproperty!(
+        "safetyProblem",
+        Member = safety_problem,
+        Notify = safety_changed
+    );
 
     // Find in this chat (#42): the state ("", "searching", "none", "found"), "3 of 12",
     // and whether there's an older and a newer hit to step to.
@@ -1422,6 +1567,19 @@ impl UiHub {
         Notify = window_changed
     );
     qproperty!("voiceKey", Member = voice_key, Notify = voice_changed);
+    // Recording a voice note: the file QML's recorder writes, "" when not recording.
+    qproperty!("voiceUrl", Member = voice_url, Notify = recording_changed);
+    // A recording whose send failed for now, by its length: Send tries it again. 0 = none.
+    qproperty!(
+        "voiceKeptMs",
+        Member = voice_kept_ms,
+        Notify = recording_changed
+    );
+    qproperty!(
+        "voiceAllowed",
+        Member = voice_allowed,
+        Notify = recording_changed
+    );
     qproperty!("voiceState", Member = voice_state, Notify = voice_changed);
     qproperty!(
         "voiceProgress",
@@ -1511,6 +1669,10 @@ impl UiHub {
     #[qsignal]
     fn new_chat_changed(&mut self);
     #[qsignal]
+    fn forward_changed(&mut self);
+    #[qsignal]
+    fn safety_changed(&mut self);
+    #[qsignal]
     fn receipts_changed(&mut self);
     #[qsignal]
     fn replying_changed(&mut self);
@@ -1552,6 +1714,8 @@ impl UiHub {
     fn uploads_changed(&mut self);
     #[qsignal]
     fn voice_changed(&mut self);
+    #[qsignal]
+    fn recording_changed(&mut self);
     #[qsignal]
     fn lock_changed(&mut self);
     #[qsignal]
@@ -2143,6 +2307,61 @@ impl UiHub {
         new_chat::close(self);
     }
 
+    /// The message menu's Forward…: opens the dialog for message `key`. False when it
+    /// can't be forwarded.
+    #[qslot]
+    fn open_forward(&mut self, key: String) -> bool {
+        forward::open(self, &key)
+    }
+
+    /// The forward dialog's filter: only chats whose name contains it.
+    #[qslot]
+    fn filter_forward(&mut self, query: String) {
+        forward::filter(self, query);
+    }
+
+    /// Picks chat `chat` to forward to, or unpicks it. False when five are picked.
+    #[qslot]
+    fn toggle_forward_target(&mut self, chat: String) -> bool {
+        forward::toggle(self, &chat)
+    }
+
+    /// Sends the forward to the chats picked, with `comment` after it if not empty.
+    #[qslot]
+    fn send_forward(&mut self, comment: String) {
+        forward::send(self, comment);
+    }
+
+    /// The forward dialog closed.
+    #[qslot]
+    fn close_forward(&mut self) {
+        forward::close(self);
+    }
+
+    /// "Send anyway" on a send held by a changed safety number: accept it and send.
+    #[qslot]
+    fn send_anyway(&mut self) {
+        safety::send_anyway(self);
+    }
+
+    /// Cancel on that dialog: the message stays, failed.
+    #[qslot]
+    fn cancel_held_send(&mut self) {
+        safety::cancel_held(self);
+    }
+
+    /// The header's shield: the open direct chat's safety number.
+    #[qslot]
+    fn show_safety_number(&mut self) {
+        safety::show(self);
+    }
+
+    /// The safety-number view closed.
+    #[qslot]
+    fn close_safety_number(&mut self) {
+        safety::close(self);
+    }
+
     /// The find bar closed.
     #[qslot]
     fn close_find(&mut self) {
@@ -2373,6 +2592,31 @@ impl UiHub {
     }
 
     /// Plays a voice note of the open chat, or pauses or resumes it if it is the one
+    /// The mic was clicked: ask the core for a file to record into, as `extension` (m4a
+    /// or ogg, whichever Qt can encode). `voiceUrl` names it.
+    #[qslot]
+    fn start_voice_note(&mut self, extension: String) {
+        recording::start(self, extension);
+    }
+
+    /// The recording is done: send it.
+    #[qslot]
+    fn send_voice_note(&mut self, duration_ms: i32) {
+        recording::send(self, duration_ms);
+    }
+
+    /// Throw the recording away.
+    #[qslot]
+    fn cancel_voice_note(&mut self) {
+        recording::cancel(self);
+    }
+
+    /// The recorder failed: say so, and throw the file away.
+    #[qslot]
+    fn voice_note_failed(&mut self, message: String) {
+        recording::failed(self, &message);
+    }
+
     /// playing. Its bytes load first; `voiceState` says "loading" meanwhile.
     #[qslot]
     fn toggle_voice(&mut self, message: String, attachment: String) {

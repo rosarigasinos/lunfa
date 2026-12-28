@@ -276,6 +276,9 @@ pub struct FakeBackend {
     receipt_people: RefCell<BTreeMap<AccountId, std::collections::BTreeSet<ChatId>>>,
     /// Telegram imports (#81): each batch's messages, and the chats it made.
     imported: RefCell<Vec<FakeImport>>,
+    /// Safety numbers: the identity key of the person in each direct chat that has one
+    /// ([`FakeBackend::change_safety_number`]); everyone else keeps their first key.
+    identities: RefCell<BTreeMap<(AccountId, ChatId), crate::safety::IdentityRecord>>,
 }
 
 /// What one demo Telegram import added (#81).
@@ -515,6 +518,21 @@ impl FakeBackend {
         }
     }
 
+    /// The live demo where Ana, verified, has a new safety number from the start
+    /// ([`FakeBackend::change_safety_number`]): her chat and the group show the notice,
+    /// and sends there are held until accepted.
+    #[must_use]
+    pub fn demo_changed_safety_number() -> Self {
+        let fake = Self::demo();
+        let ana = ChatId::new_unchecked(DEMO_EXAMPLE_CHAT);
+        if let Err(err) =
+            fake.change_safety_number(&AccountId::new_unchecked(DEMO_ACCOUNT), &ana, true)
+        {
+            tracing::warn!(error = %err, "the demo could not change a safety number");
+        }
+        fake
+    }
+
     /// The live demo with a second account ([`DEMO_SECOND_ACCOUNT`]) that has chats of
     /// its own, for the account switcher. Opt-in: the plain demo keeps one account.
     #[must_use]
@@ -612,6 +630,152 @@ impl FakeBackend {
             Ok(())
         } else {
             Err(BackendError::not_found(format!("no account {account}")))
+        }
+    }
+
+    /// The person in direct chat `chat`'s key record: the one
+    /// [`FakeBackend::change_safety_number`] made, or their first key.
+    fn identity(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<crate::safety::IdentityRecord, BackendError> {
+        self.check_account(account)?;
+        let key = (account.clone(), chat.clone());
+        if let Some(record) = self.identities.borrow().get(&key) {
+            return Ok(record.clone());
+        }
+        let chats = self.chats.borrow();
+        let direct = chats
+            .iter()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .ok_or_else(|| BackendError::not_found(format!("no chat {chat}")))?;
+        if direct.summary.kind != ChatKind::Direct {
+            return Err(BackendError::not_allowed(
+                "safety numbers are with people, not groups or Note to Self",
+            ));
+        }
+        let first = format!("{chat}-key-0");
+        Ok(crate::safety::IdentityRecord::observe(None, first.as_bytes(), 0, None).0)
+    }
+
+    /// Test hook: the person in direct chat `chat` has a new identity key from now on, as
+    /// after a reinstall; with `verified`, we had verified them before. Their chat, and
+    /// every group they write in, gets the notice, pushed as
+    /// [`Update::MessageAdded`]. Sends to them are then held as Signal's are
+    /// ([`crate::safety`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Backend::safety_number`].
+    pub fn change_safety_number(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        verified: bool,
+    ) -> Result<(), BackendError> {
+        use crate::safety::{IdentityRecord, Verified};
+        let mut old = self.identity(account, chat)?;
+        if verified {
+            old.verified = Verified::Verified;
+        }
+        let now = self.now_ms();
+        let key = format!("{chat}-key-{}", self.next_counter());
+        let (new, _) = IdentityRecord::observe(Some(&old), key.as_bytes(), now, None);
+        self.identities
+            .borrow_mut()
+            .insert((account.clone(), chat.clone()), new);
+        let mut chats = self.chats.borrow_mut();
+        let name = chats
+            .iter()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+            .map(|c| c.summary.title.clone())
+            .unwrap_or_default();
+        for c in chats.iter_mut().filter(|c| {
+            &c.account == account
+                && (&c.summary.id == chat
+                    || (c.summary.kind == ChatKind::Group && c.people.contains(&name.as_str())))
+        }) {
+            let message = Message {
+                id: MessageId::new_unchecked(&format!(
+                    "{}-safety-{}",
+                    c.summary.id,
+                    self.next_counter()
+                )),
+                chat: c.summary.id.clone(),
+                from_me: false,
+                sender_name: Some(name.clone()),
+                text: crate::safety::change_text(&name),
+                sent_at_ms: now,
+                status: None,
+                attachments: Vec::new(),
+                extras: MessageExtras {
+                    kind: MessageKind::SafetyNumberChange,
+                    ..MessageExtras::default()
+                },
+            };
+            c.messages.push(message.clone());
+            self.schedule(
+                Duration::ZERO,
+                Pending::Ready(Box::new(Update::MessageAdded {
+                    account: account.clone(),
+                    message,
+                })),
+            );
+        }
+        Ok(())
+    }
+
+    /// Who in `chat` has a held safety number
+    /// ([`crate::safety::IdentityRecord::sending`]): the person of a direct chat, or
+    /// group members.
+    fn held_in(&self, account: &AccountId, chat: &ChatId) -> Vec<crate::safety::HeldPerson> {
+        let now = self.now_ms();
+        let chats = self.chats.borrow();
+        let Some(target) = chats
+            .iter()
+            .find(|c| &c.account == account && &c.summary.id == chat)
+        else {
+            return Vec::new();
+        };
+        let mut held = Vec::new();
+        for ((owner, person), record) in self.identities.borrow().iter() {
+            if owner != account || record.sending(now).is_ok() {
+                continue;
+            }
+            let Some(name) = chats
+                .iter()
+                .find(|c| &c.account == account && &c.summary.id == person)
+                .map(|c| c.summary.title.clone())
+            else {
+                continue;
+            };
+            if person == chat
+                || (target.summary.kind == ChatKind::Group
+                    && target.people.contains(&name.as_str()))
+            {
+                held.push(crate::safety::HeldPerson {
+                    name,
+                    chat: person.clone(),
+                });
+            }
+        }
+        held
+    }
+
+    /// Refuses a send to `chat` while someone in it is held ([`FakeBackend::held_in`]).
+    fn check_trust(&self, account: &AccountId, chat: &ChatId) -> Result<(), BackendError> {
+        let held: Vec<String> = self
+            .held_in(account, chat)
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        if held.is_empty() {
+            Ok(())
+        } else {
+            Err(BackendError::untrusted_identity(crate::safety::held_text(
+                &held,
+            )))
         }
     }
 
@@ -1047,6 +1211,7 @@ impl FakeBackend {
         files: Vec<OutgoingFile>,
     ) -> Result<Message, BackendError> {
         self.check_account(account)?;
+        self.check_trust(account, chat)?;
         let id = self.new_message_id();
         let uploading = !files.is_empty();
         let mut attachments = Vec::with_capacity(files.len());
@@ -1060,10 +1225,11 @@ impl FakeBackend {
                 height: picture_size(&file.data).map(|(_, h)| h),
                 blurhash: None,
                 // As Signal: never for pictures, videos or voice notes.
-                file_name: (!file.content_type.starts_with("image/")
+                file_name: (!file.voice_note
+                    && !file.content_type.starts_with("image/")
                     && !file.content_type.starts_with("video/"))
                 .then_some(file.file_name),
-                voice_note: false,
+                voice_note: file.voice_note,
                 state: AttachmentState::Ready,
                 content_type: file.content_type.clone(),
             };
@@ -1406,6 +1572,36 @@ impl Backend for FakeBackend {
     async fn connection_state(&self, account: &AccountId) -> Result<ConnectionState, BackendError> {
         self.check_account(account)?;
         Ok(self.connection_of(account))
+    }
+
+    async fn reconnect(&self, account: Option<&AccountId>) -> Result<(), BackendError> {
+        if let Some(account) = account {
+            self.check_account(account)?;
+        }
+        let offline: Vec<AccountId> = self
+            .connection
+            .borrow()
+            .iter()
+            .filter(|(id, state)| {
+                account.is_none_or(|a| a == *id)
+                    && matches!(
+                        state,
+                        ConnectionState::Offline | ConnectionState::Connecting
+                    )
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        // The demo's connection comes back at once.
+        for account in offline {
+            self.schedule(
+                Duration::ZERO,
+                Pending::Connection {
+                    account,
+                    state: ConnectionState::Connected,
+                },
+            );
+        }
+        Ok(())
     }
 
     fn production_link(&self) -> Option<bool> {
@@ -2041,6 +2237,60 @@ impl Backend for FakeBackend {
         } else {
             people.remove(chat);
         }
+        Ok(())
+    }
+
+    async fn safety_number(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<crate::SafetyNumber, BackendError> {
+        let record = self.identity(account, chat)?;
+        // Not a real fingerprint: 60 digits from the key, so a change shows.
+        let digits: String = (0..60)
+            .map(|i| {
+                let byte = record
+                    .key
+                    .get(i % record.key.len().max(1))
+                    .copied()
+                    .unwrap_or(0);
+                char::from(b'0' + (byte.wrapping_add(u8::try_from(i).unwrap_or(0)) % 10))
+            })
+            .collect();
+        Ok(crate::SafetyNumber {
+            scannable: crate::base64::encode(&record.key),
+            digits,
+            verified: record.verified,
+            changed: record.changed_at_ms.is_some(),
+        })
+    }
+
+    async fn held_people(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<Vec<crate::safety::HeldPerson>, BackendError> {
+        self.check_account(account)?;
+        if !self
+            .chats
+            .borrow()
+            .iter()
+            .any(|c| &c.account == account && &c.summary.id == chat)
+        {
+            return Err(BackendError::not_found(format!("no chat {chat}")));
+        }
+        Ok(self.held_in(account, chat))
+    }
+
+    async fn accept_safety_number(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<(), BackendError> {
+        let record = self.identity(account, chat)?.accept();
+        self.identities
+            .borrow_mut()
+            .insert((account.clone(), chat.clone()), record);
         Ok(())
     }
 
@@ -3535,6 +3785,7 @@ mod tests {
             file_name: format!("notes-{n}.txt"),
             content_type: "text/plain".to_owned(),
             data: vec![b'a'; 1_000 * n],
+            voice_note: false,
         };
         let sent = rt
             .block_on(fake.send_files(&account(), &sofia, "", vec![file(1), file(2)], None))

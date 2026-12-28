@@ -29,6 +29,18 @@ impl UiHub {
     }
 
     pub(super) fn apply(&mut self, event: Event) {
+        // A send answered: forget the copy kept for "Send anyway", unless this answer
+        // holds it (the Error arm takes it then).
+        let holds = matches!(
+            &event,
+            Event::Error {
+                code: ErrorCode::UntrustedIdentity,
+                ..
+            }
+        );
+        if let (false, Some(id)) = (holds, event.request_id()) {
+            safety::answered(self, id);
+        }
         match event {
             Event::Pong { request_id } => {
                 if let Some(Pending::Ping(sent)) = self.pending.remove(&request_id) {
@@ -73,6 +85,18 @@ impl UiHub {
                 self.video_ready(request_id, url, streaming);
             }
             Event::VideoClosed { request_id } => {
+                self.pending.remove(&request_id);
+            }
+            // Recording a voice note (hub/recording.rs).
+            Event::VoiceNotePath { request_id, path } => {
+                if matches!(
+                    self.pending.remove(&request_id),
+                    Some(Pending::VoiceNotePath)
+                ) {
+                    self.voice_note_path(request_id, path);
+                }
+            }
+            Event::VoiceNoteDiscarded { request_id } => {
                 self.pending.remove(&request_id);
             }
             Event::AttachmentData {
@@ -215,6 +239,50 @@ impl UiHub {
                 self.pending.remove(&request_id);
                 self.forget_receipts(&account);
             }
+            Event::Forwarded {
+                request_id, failed, ..
+            } => {
+                if matches!(self.pending.remove(&request_id), Some(Pending::Forward)) {
+                    self.forwarded(request_id, failed);
+                }
+            }
+            // Safety numbers (hub/safety.rs).
+            Event::SafetyNumber {
+                request_id,
+                account,
+                chat,
+                digits,
+                scannable,
+                verified,
+                changed,
+            } => {
+                if matches!(
+                    self.pending.remove(&request_id),
+                    Some(Pending::SafetyNumber)
+                ) {
+                    self.safety_number_shown(
+                        &account, &chat, &digits, &scannable, verified, changed,
+                    );
+                }
+            }
+            Event::HeldPeople {
+                request_id,
+                account,
+                chat,
+                people,
+            } => {
+                if matches!(self.pending.remove(&request_id), Some(Pending::HeldPeople)) {
+                    self.held_people(request_id, &account, &chat, people);
+                }
+            }
+            Event::SafetyNumberAccepted { request_id, .. } => {
+                if matches!(
+                    self.pending.remove(&request_id),
+                    Some(Pending::AcceptSafetyNumber)
+                ) {
+                    self.safety_number_accepted(request_id);
+                }
+            }
             Event::ChatAccepted { request_id, .. }
             | Event::ChatUnblocked { request_id, .. }
             | Event::ChatDeleted { request_id, .. } => {
@@ -286,6 +354,10 @@ impl UiHub {
                 size_bytes,
             } => self.video_progressed(&url, have_bytes, size_bytes),
             Event::TypingSent { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
+            // The window doesn't ask to reconnect yet; the states follow as pushes.
+            Event::ReconnectStarted { request_id } => {
                 self.pending.remove(&request_id);
             }
             // The new-chat dialog (hub/new_chat.rs).
@@ -607,7 +679,9 @@ impl UiHub {
                     let ops = self.timeline.replace(&*self.clock, &local, message);
                     self.sink.messages(ops);
                 }
-                Some(Pending::SendFiles) if self.account.as_ref() == Some(&account) => {
+                Some(Pending::SendFiles | Pending::SendVoice { .. })
+                    if self.account.as_ref() == Some(&account) =>
+                {
                     let ops = self.timeline.add_newest(&*self.clock, message);
                     self.sink.messages(ops);
                 }
@@ -757,6 +831,18 @@ impl UiHub {
                     self.refused_while_waiting = true;
                     return;
                 }
+                if code == ErrorCode::UntrustedIdentity
+                    && let Some(id) = request_id
+                    && let Some(pending) = self.pending.remove(&id)
+                {
+                    match self.send_held(id, pending, &message) {
+                        Ok(()) => return,
+                        Err(pending) => {
+                            safety::answered(self, id);
+                            self.pending.insert(id, pending);
+                        }
+                    }
+                }
                 let message = match request_id.and_then(|id| self.pending.remove(&id)) {
                     Some(Pending::LoadOlder(_)) => {
                         update!(self.loading_older = false, loading_older_changed);
@@ -784,7 +870,59 @@ impl UiHub {
                         format!("Couldn't edit the message: {message}")
                     }
                     Some(Pending::SendFiles) => send_failure_text(code, message),
+                    Some(Pending::SendVoice {
+                        account,
+                        chat,
+                        path,
+                        duration_ms,
+                    }) => {
+                        let kept = recording::Kept {
+                            account,
+                            chat,
+                            path,
+                            duration_ms,
+                        };
+                        self.voice_send_failed(code, kept);
+                        let again = if self.voice_kept_ms > 0 {
+                            " Send it again when you're ready."
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "The voice message wasn't sent. {}{again}",
+                            send_failure_text(code, message)
+                        )
+                    }
+                    Some(Pending::VoiceNotePath) => {
+                        if let Some(id) = request_id {
+                            self.voice_note_path_failed(id);
+                        }
+                        if code == ErrorCode::NotAllowed {
+                            return;
+                        }
+                        format!("Couldn't start recording: {message}")
+                    }
+                    Some(Pending::DiscardVoiceNote) => {
+                        tracing::warn!(?code, "a recording couldn't be thrown away");
+                        return;
+                    }
                     Some(Pending::React) => format!("Couldn't react: {message}"),
+                    Some(Pending::Forward) => {
+                        self.forward_failed(request_id, code, message);
+                        return;
+                    }
+                    Some(Pending::SafetyNumber) => {
+                        self.safety_number_failed(code, &message);
+                        return;
+                    }
+                    Some(Pending::HeldPeople) => {
+                        self.held_people_failed();
+                        format!("Couldn't find whose safety number changed: {message}")
+                    }
+                    Some(Pending::AcceptSafetyNumber) => {
+                        self.safety_accept_failed();
+                        format!("Couldn't accept the new safety number: {message}")
+                    }
                     Some(Pending::Retry) => format!("Couldn't send it again: {message}"),
                     Some(Pending::Delete { for_everyone: true })
                         if code == ErrorCode::NotAllowed =>

@@ -15,6 +15,10 @@ use sqlx::sqlite::SqliteConnectOptions;
 use crate::store_file::{self, State, StoreFile};
 use crate::{PresageBackend, transfer};
 
+/// Changed identity keys are trusted when receiving, but a send that meets one stops
+/// before anything is encrypted (presage fork patch 5; [`crate::identity`]).
+const TRUST: OnNewIdentity = OnNewIdentity::TrustReceivingOnly;
+
 /// The first account slot. Each new link takes the next free one: `acc-2`, `acc-3`, …
 pub const ACCOUNT_SLOT: &str = "acc-1";
 /// What every account slot's name starts with.
@@ -424,7 +428,7 @@ impl PresageBackend {
     /// Opens an existing store, with its key when it is encrypted.
     pub(crate) async fn open_store_file(file: &StoreFile) -> Result<SqliteStore, BackendError> {
         let options = file.options()?.foreign_keys(true);
-        SqliteStore::open_with_options(options, OnNewIdentity::Trust)
+        SqliteStore::open_with_options(options, TRUST)
             .await
             .map_err(|err| BackendError::new(format!("could not open the account store: {err}")))
     }
@@ -452,7 +456,7 @@ impl PresageBackend {
                 .foreign_keys(true),
             key,
         );
-        SqliteStore::open_with_options(options, OnNewIdentity::Trust)
+        SqliteStore::open_with_options(options, TRUST)
             .await
             .map_err(|err| BackendError::new(format!("could not open the account store: {err}")))
     }
@@ -464,7 +468,7 @@ impl PresageBackend {
             })?;
         }
         let url = store_url(path)?;
-        SqliteStore::open(&url, OnNewIdentity::Trust)
+        SqliteStore::open(&url, TRUST)
             .await
             .map_err(|err| BackendError::new(format!("could not open the account store: {err}")))
     }

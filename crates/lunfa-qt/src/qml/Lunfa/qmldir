@@ -12,6 +12,8 @@ Composer 1.0 Composer.qml
 ConversationPane 1.0 ConversationPane.qml
 EmojiPicker 1.0 EmojiPicker.qml
 FocusRing 1.0 FocusRing.qml
+ForwardDialog 1.0 ForwardDialog.qml
+HeldSendDialog 1.0 HeldSendDialog.qml
 HistoryBanner 1.0 HistoryBanner.qml
 IconText 1.0 IconText.qml
 LinkDialog 1.0 LinkDialog.qml
@@ -25,6 +27,7 @@ PictureViewer 1.0 PictureViewer.qml
 QuoteBlock 1.0 QuoteBlock.qml
 ReactionRow 1.0 ReactionRow.qml
 RequestBar 1.0 RequestBar.qml
+SafetyNumberDialog 1.0 SafetyNumberDialog.qml
 ScheduleDialog 1.0 ScheduleDialog.qml
 ScheduledPanel 1.0 ScheduledPanel.qml
 ScreenshotRun 1.0 ScreenshotRun.qml
@@ -36,4 +39,5 @@ TelegramImportDialog 1.0 TelegramImportDialog.qml
 singleton Theme 1.0 Theme.qml
 UploadRing 1.0 UploadRing.qml
 VideoViewer 1.0 VideoViewer.qml
+VoiceRecorder 1.0 VoiceRecorder.qml
 WelcomeScreen 1.0 WelcomeScreen.qml

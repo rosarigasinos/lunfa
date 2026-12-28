@@ -49,6 +49,9 @@ pub enum BackendErrorKind {
     TooLarge,
     /// A rule refuses it, such as editing a message that is not ours or too old.
     NotAllowed,
+    /// Held: the safety number with someone it would go to changed
+    /// ([`crate::safety`]).
+    UntrustedIdentity,
 }
 
 /// A failure inside the Signal backend.
@@ -100,6 +103,15 @@ impl BackendError {
         }
     }
 
+    /// A send held because the safety number with someone in it changed.
+    #[must_use]
+    pub fn untrusted_identity(message: impl Into<String>) -> Self {
+        Self {
+            kind: BackendErrorKind::UntrustedIdentity,
+            message: message.into(),
+        }
+    }
+
     /// An attachment too large to load in memory.
     #[must_use]
     pub fn too_large(message: impl Into<String>) -> Self {
@@ -139,6 +151,9 @@ pub struct OutgoingFile {
     pub content_type: String,
     /// The bytes.
     pub data: Vec<u8>,
+    /// A voice note: sent with Signal's voice-message flag, so it shows as a
+    /// player. Only ever one file, alone, with no caption.
+    pub voice_note: bool,
 }
 
 impl std::fmt::Debug for OutgoingFile {
@@ -147,6 +162,7 @@ impl std::fmt::Debug for OutgoingFile {
         f.debug_struct("OutgoingFile")
             .field("content_type", &self.content_type)
             .field("len", &self.data.len())
+            .field("voice_note", &self.voice_note)
             .finish_non_exhaustive()
     }
 }
@@ -281,6 +297,19 @@ pub enum CatchUp {
     Draining,
     /// The queue is empty: what arrives now is new.
     Drained,
+}
+
+/// What [`Backend::safety_number`] answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetyNumber {
+    /// 60 digits.
+    pub digits: String,
+    /// The QR code's bytes, in standard base64.
+    pub scannable: String,
+    /// Whether it was verified on the phone.
+    pub verified: crate::safety::Verified,
+    /// It changed since the first key we saw.
+    pub changed: bool,
 }
 
 /// What [`Backend::read_receipts`] answers (#85).
@@ -1057,6 +1086,18 @@ pub trait Backend {
         )))
     }
 
+    /// Tells the receive loops of `account` (or all) to reconnect now
+    /// ([`Command::Reconnect`](crate::Command::Reconnect)). Never waits for the
+    /// connection. The default does nothing, for backends with no connection.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendErrorKind::NotFound`] for an unknown account.
+    async fn reconnect(&self, account: Option<&AccountId>) -> Result<(), BackendError> {
+        let _ = account;
+        Ok(())
+    }
+
     /// Waits for the next thing that happened on its own (a message arrived, a status
     /// changed). The core pushes each one to the UI as an event.
     ///
@@ -1148,6 +1189,56 @@ pub trait Backend {
         let _ = (account, chat, response);
         Err(BackendError::unsupported(
             "message requests are not built for this backend",
+        ))
+    }
+
+    /// The safety number with the person in direct chat `chat`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendError`] `not_found` while no key is known for them; `not_allowed` for a
+    /// group or Note to Self; `unsupported` by default.
+    async fn safety_number(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<SafetyNumber, BackendError> {
+        let _ = (account, chat);
+        Err(BackendError::unsupported(
+            "safety numbers are not built for this backend",
+        ))
+    }
+
+    /// Accepts the change to the safety number with the person in direct chat `chat`
+    /// ([`crate::safety::IdentityRecord::accept`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::safety_number`].
+    async fn accept_safety_number(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<(), BackendError> {
+        let _ = (account, chat);
+        Err(BackendError::unsupported(
+            "safety numbers are not built for this backend",
+        ))
+    }
+
+    /// Who in `chat` has a changed safety number that holds sends there now.
+    ///
+    /// # Errors
+    ///
+    /// [`BackendError`] `not_found` for an unknown chat; `unsupported` by default.
+    async fn held_people(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+    ) -> Result<Vec<crate::safety::HeldPerson>, BackendError> {
+        let _ = (account, chat);
+        Err(BackendError::unsupported(
+            "safety numbers are not built for this backend",
         ))
     }
 

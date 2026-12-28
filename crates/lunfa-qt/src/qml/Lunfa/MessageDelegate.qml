@@ -32,6 +32,7 @@ Item {
         ? media.uploads[key] : -1
     // Group changes, timer changes and calls: a centred line, not a bubble.
     readonly property bool isEvent: kind === "group_update" || kind === "timer" || kind === "call"
+        || kind === "safety_number"
     readonly property bool isDeleted: kind === "deleted"
     readonly property bool isSticker: kind === "sticker"
     readonly property var reactions: more.reactions || []
@@ -184,7 +185,8 @@ Item {
                         anchors.verticalCenter: parent.verticalCenter
                         visible: text.length > 0
                         text: message.kind === "call" ? Theme.icon.phone
-                            : message.kind === "timer" ? Theme.icon.timer : ""
+                            : message.kind === "timer" ? Theme.icon.timer
+                            : message.kind === "safety_number" ? Theme.icon.shieldAlert : ""
                         font.family: Theme.iconFont
                         font.pixelSize: Theme.fontSmall
                         color: eventLabel.color
@@ -204,6 +206,18 @@ Item {
                         color: Theme.dark ? Theme.text : "#3d4650"
                         font.pixelSize: Theme.fontSmall
                     }
+                }
+                // A changed safety number in a chat with that person: click to see it.
+                MouseArea {
+                    anchors.fill: parent
+                    enabled: message.kind === "safety_number" && message.media !== null
+                        && message.media.kind === "direct"
+                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    Accessible.role: Accessible.Button
+                    Accessible.name: qsTr("View safety number")
+                    Accessible.ignored: !enabled
+                    Accessible.onPressAction: if (enabled) message.media.safetyNumberRequested()
+                    onClicked: message.media.safetyNumberRequested()
                 }
             }
         }

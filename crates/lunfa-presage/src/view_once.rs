@@ -67,9 +67,8 @@ impl PresageBackend {
         if let Some(sync) = opened_sync(message) {
             let sent_at_ms = now_ms()?;
             // Opened here either way; our other devices just keep showing it.
-            if let Err(err) = live
-                .deliver(account, live.me.into(), sync, sent_at_ms)
-                .await
+            if let Err(err) =
+                Box::pin(live.deliver(account, live.me.into(), sync, sent_at_ms)).await
             {
                 tracing::warn!(%account, error = %err, "could not tell our other devices view-once media was opened");
             }

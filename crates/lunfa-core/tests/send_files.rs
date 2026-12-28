@@ -45,6 +45,8 @@ fn send(files: &[&Path], text: &str, quote: Option<MessageId>) -> Command {
         text: text.to_owned(),
         quote,
         view_once: false,
+        voice: false,
+        duration_ms: None,
     }
 }
 

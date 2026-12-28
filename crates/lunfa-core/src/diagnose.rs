@@ -9,7 +9,7 @@ use std::path::Path;
 use crate::db::APP_DB_FILE;
 use crate::ids::AccountId;
 use crate::secrets::{
-    KeyringScope, SecretName, SecretStore, has_app_db_key, keyring_locked, unlock,
+    KeyringScope, SecretName, SecretStore, has_app_db_key, keyring_locked, read_app_db_key, unlock,
 };
 use crate::server::Server;
 use crate::storage::account_dir;
@@ -138,53 +138,102 @@ async fn account_check(
     {
         return locked_check(store, server, scope.as_ref(), account, name).await;
     }
+    if exists {
+        return key_check(store, server, scope.as_ref(), account, &db, name).await;
+    }
     let scoped = match &scope {
         Some(scope) => has_app_db_key(store, &SecretName::app_db(server, scope, account)).await,
         None => Ok(false),
     };
-    let secret = scope.as_ref().map_or_else(
+    match scoped {
+        Err(err) => Check::fail(name, err.to_string()),
+        Ok(true) => Check::ok(name, "key there; the database is made at next start"),
+        Ok(false) => Check::ok(name, "no app database yet; made at next start"),
+    }
+}
+
+/// An account with an app database: its key is looked for where startup looks, in the
+/// same order (this folder's own entry, the one it had before it was copied or moved,
+/// the old shared name), and the first one found must open the database, as it must at
+/// startup. The database is only read.
+async fn key_check(
+    store: &impl SecretStore,
+    server: Server,
+    scope: Option<&KeyringScope>,
+    account: &AccountId,
+    db: &Path,
+    name: String,
+) -> Check {
+    let own = scope.map_or_else(
         || SecretName::legacy_app_db(server, account),
         |scope| SecretName::app_db(server, scope, account),
     );
-    match (exists, scoped) {
-        (_, Err(err)) => Check::fail(name, err.to_string()),
-        (true, Ok(true)) => Check::ok(name, "app database and its key are both there"),
-        (true, Ok(false)) => {
-            // A copied or moved folder: its key is still under the original's name.
-            if let Some(previous) = scope.as_ref().and_then(KeyringScope::previous)
-                && let Ok(true) =
-                    has_app_db_key(store, &SecretName::app_db(server, &previous, account)).await
-            {
-                return Check::ok(
-                    name,
-                    "app database there, its key under the name this folder had before it \
-                     was copied or moved; the next start copies it to this folder's own entry",
-                );
-            }
-            // Before keyring scopes the key had a name shared by every data folder.
-            let legacy = SecretName::legacy_app_db(server, account);
-            match has_app_db_key(store, &legacy).await {
-                Ok(true) => Check::ok(
-                    name,
-                    format!(
-                        "app database there, its key under the old shared name {legacy}; \
-                         the next start copies it to this data folder's own entry"
-                    ),
-                ),
-                Ok(false) => Check::fail(
-                    name,
-                    format!(
-                        "the app database exists but the keyring has no key {secret}; Lunfa \
-                         will not make a new one over it. Was the keyring reset, or is another \
-                         keyring database open?"
-                    ),
-                ),
-                Err(err) => Check::fail(name, err.to_string()),
-            }
+    let mut places = Vec::new();
+    if let Some(scope) = scope {
+        places.push((
+            SecretName::app_db(server, scope, account),
+            "app database and its key are both there, and the key opens it".to_owned(),
+        ));
+        if let Some(previous) = scope.previous() {
+            places.push((
+                SecretName::app_db(server, &previous, account),
+                "app database there, its key under the name this folder had before it was \
+                 copied or moved, and the key opens it; the next start copies it to this \
+                 folder's own entry"
+                    .to_owned(),
+            ));
         }
-        (false, Ok(true)) => Check::ok(name, "key there; the database is made at next start"),
-        (false, Ok(false)) => Check::ok(name, "no app database yet; made at next start"),
     }
+    let legacy = SecretName::legacy_app_db(server, account);
+    places.push((
+        legacy.clone(),
+        if scope.is_some() {
+            format!(
+                "app database there, its key under the old shared name {legacy}, and the \
+                 key opens it; the next start copies it to this data folder's own entry"
+            )
+        } else {
+            "app database and its key are both there, and the key opens it".to_owned()
+        },
+    ));
+    for (secret, fine) in places {
+        let key = match read_app_db_key(store, &secret).await {
+            Ok(Some(key)) => key,
+            Ok(None) => continue,
+            Err(err) => return Check::fail(name, err.to_string()),
+        };
+        return match crate::db::key_opens(db, &key).await {
+            Ok(true) => Check::ok(name, fine),
+            Ok(false) => Check::fail(
+                name,
+                format!(
+                    "the keyring entry {secret} holds a key that does not open the app \
+                     database, so startup stops at this account. Was the keyring entry \
+                     replaced, or the folder restored from elsewhere? Restoring the entry \
+                     opens it again; otherwise link the account again as a new one"
+                ),
+            ),
+            // A database made but not closed yet (its pages still in its log): the key
+            // is there, and can't be tried until Lunfa closes the database once.
+            Err(crate::db::DbError::TooShortToCheck) => Check::ok(
+                name,
+                "app database and its key are both there; the key can't be tried yet, as \
+                 the database's data is still in its log (it can be once Lunfa has closed \
+                 it)",
+            ),
+            Err(err) => Check::fail(
+                name,
+                format!("could not check the key against the app database: {err}"),
+            ),
+        };
+    }
+    Check::fail(
+        name,
+        format!(
+            "the app database exists but the keyring has no key {own}; Lunfa will not make \
+             a new one over it. Was the keyring reset, or is another keyring database open?"
+        ),
+    )
 }
 
 /// An account whose key is in its passphrase-protected file (the app lock is on): the
@@ -270,7 +319,14 @@ mod tests {
         for account in [&fine, &orphan] {
             let path = account_dir(dir.path(), account);
             std::fs::create_dir_all(&path).unwrap();
-            std::fs::write(path.join(APP_DB_FILE), b"x").unwrap();
+            // A real database: the check opens it with the key.
+            let db = crate::db::AppDb::open(
+                &path.join(APP_DB_FILE),
+                &crate::db::DbKey::from_bytes([7; 32]),
+            )
+            .await
+            .unwrap();
+            db.close().await;
         }
         std::fs::create_dir_all(account_dir(dir.path(), &fresh)).unwrap();
         std::fs::write(dir.path().join("lunfa-server"), b"staging\n").unwrap();
@@ -289,6 +345,90 @@ mod tests {
         // Nothing was made.
         let made = scoped(dir.path(), &fresh);
         assert!(store.get(&made).await.unwrap().is_none());
+    }
+
+    /// A database made but never closed has its pages in its log, and its main file is
+    /// too short to try a key on (keyring matrix row 8 on macOS and Windows, 27/12): the
+    /// key is there, so that is not a failure.
+    #[tokio::test]
+    async fn a_database_still_in_its_log_is_not_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lunfa-server"), b"staging\n").unwrap();
+        let store = MemorySecretStore::new();
+        let account = AccountId::try_from("acc-1").unwrap();
+        let path = account_dir(dir.path(), &account);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join(APP_DB_FILE), b"").unwrap();
+        store
+            .set(&scoped(dir.path(), &account), &[7; 32])
+            .await
+            .unwrap();
+        let checks = keyring_checks(&store, Server::Staging, dir.path()).await;
+        let lines: Vec<String> = checks.iter().map(ToString::to_string).collect();
+        assert!(checks.iter().all(|c| !c.failed()), "{lines:#?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l
+                    .starts_with("ok    account acc-1: app database and its key are both there")),
+            "{lines:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_that_does_not_open_its_database_fails_and_nothing_changes() {
+        use crate::db::{AppDb, DbKey};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lunfa-server"), b"staging\n").unwrap();
+        let store = MemorySecretStore::new();
+        let (good, bad) = (
+            AccountId::try_from("acc-1").unwrap(),
+            AccountId::try_from("acc-2").unwrap(),
+        );
+        for account in [&good, &bad] {
+            let path = account_dir(dir.path(), account);
+            std::fs::create_dir_all(&path).unwrap();
+            let db = AppDb::open(&path.join(APP_DB_FILE), &DbKey::from_bytes([4; 32]))
+                .await
+                .unwrap();
+            db.close().await;
+        }
+        store
+            .set(&scoped(dir.path(), &good), &[4; 32])
+            .await
+            .unwrap();
+        // Under the old shared name, as the live run found it: a key, but not this one.
+        let legacy = SecretName::legacy_app_db(Server::Staging, &bad);
+        store.set(&legacy, &[5; 32]).await.unwrap();
+        let before = std::fs::read(account_dir(dir.path(), &bad).join(APP_DB_FILE)).unwrap();
+
+        let checks = keyring_checks(&store, Server::Staging, dir.path()).await;
+        let lines = lines(&checks);
+        let failed: Vec<&Check> = checks.iter().filter(|c| c.failed()).collect();
+        assert_eq!(failed.len(), 1, "{lines:#?}");
+        assert_eq!(failed[0].name, "account acc-2");
+        assert!(
+            failed[0].to_string().contains("does not open"),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("ok    account acc-1")),
+            "{lines:#?}"
+        );
+        assert_eq!(
+            std::fs::read(account_dir(dir.path(), &bad).join(APP_DB_FILE)).unwrap(),
+            before,
+            "only read"
+        );
+        assert!(
+            store
+                .get(&scoped(dir.path(), &bad))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let kept = store.get(&legacy).await.unwrap().map(|k| k.to_vec());
+        assert_eq!(kept, Some(vec![5; 32]), "left as it was");
     }
 
     #[tokio::test]
