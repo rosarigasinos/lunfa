@@ -398,3 +398,24 @@ fn a_photo_waiting_to_send_says_so_not_that_it_is_gone() {
     );
     rig.finish();
 }
+
+/// After a kill and a restart, our photo whose send was cut off loads failed: its tile
+/// says to attach it again, not that it is gone.
+#[test]
+fn a_photo_cut_off_by_a_restart_says_attach_again() {
+    let mut rig = open_example();
+    rig.hub.apply_events(vec![Event::MessageAdded {
+        account: account(),
+        message: waiting_photo(MessageStatus::Failed),
+    }]);
+    let _ = rig
+        .hub
+        .attachment_thumbnail("m-photo-waiting".into(), "att-photo".into());
+    rig.settle();
+    assert_eq!(
+        rig.hub
+            .attachment_problem("m-photo-waiting".into(), "att-photo".into()),
+        "Not sent. Attach it again."
+    );
+    rig.finish();
+}
