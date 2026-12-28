@@ -479,18 +479,14 @@ Item {
                         disappears: message.more.disappears === true
                     }
 
-                    // Our text that didn't go: Retry sends it again at its own time,
-                    // so it never shows twice for them (hub/resend.rs).
+                    // Our text that didn't go ("! Not sent" is on its time line):
+                    // Retry sends it again at its own time, so it never shows twice for
+                    // them (hub/resend.rs).
                     Row {
                         id: resendRow
                         visible: message.more.resend === true
                         x: Theme.bubblePadding
                         spacing: 6
-                        Text {
-                            text: qsTr("Not sent")
-                            color: Theme.dangerMine
-                            font.pixelSize: Theme.fontSmall
-                        }
                         Text {
                             text: qsTr("Retry")
                             color: Theme.accentMine

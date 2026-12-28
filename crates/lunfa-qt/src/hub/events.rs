@@ -789,8 +789,9 @@ impl UiHub {
                         Some(message) => message,
                         None => return,
                     };
-                    let ops = self.timeline.update(&*self.clock, message);
+                    let ops = self.timeline.update(&*self.clock, message.clone());
                     self.sink.messages(ops);
+                    self.attachments_send_changed(&message);
                 }
             }
             Event::ChatUpdated { account, chat } => {
@@ -1084,11 +1085,8 @@ impl UiHub {
                     // The tile or the viewer says so, where it happened: no error bar.
                     Some(Pending::Attachment { key, variant }) => {
                         tracing::debug!(?code, ?variant, "an attachment could not be loaded");
-                        self.attachment_failed(
-                            key,
-                            variant,
-                            attachments::attachment_problem_text(code),
-                        );
+                        let problem = self.attachment_problem_for(&key, code);
+                        self.attachment_failed(key, variant, problem);
                         return;
                     }
                     _ => message,

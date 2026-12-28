@@ -295,3 +295,58 @@ fn send_anyway_sends_the_kept_text_itself() {
     assert_eq!(rows[0].key, KEPT);
     rig.finish();
 }
+
+/// Our photo still waiting to send has no bytes to show yet: its tile says it waits, not
+/// that it is gone; once its send failed, that it must be attached again; once it went,
+/// it loads.
+#[test]
+fn a_photo_waiting_to_send_says_so_not_that_it_is_gone() {
+    let mut rig = open_example();
+    let mut photo = kept_as("m-photo-waiting", "", MessageStatus::Sending);
+    photo.attachments = vec![lunfa_core::AttachmentSummary {
+        id: lunfa_core::AttachmentId::try_from("att-photo").unwrap(),
+        content_type: String::from("image/jpeg"),
+        size_bytes: 1000,
+        width: Some(40),
+        height: Some(30),
+        blurhash: None,
+        file_name: None,
+        voice_note: false,
+        gif: false,
+        state: lunfa_core::AttachmentState::Ready,
+    }];
+    rig.hub.apply_events(vec![Event::MessageAdded {
+        account: account(),
+        message: photo.clone(),
+    }]);
+    let problem = |rig: &mut Rig| {
+        rig.hub
+            .attachment_problem("m-photo-waiting".into(), "att-photo".into())
+    };
+    // The fake core has no such photo: it answers not_found, as the real one does for a
+    // file still waiting its turn.
+    let _ = rig
+        .hub
+        .attachment_thumbnail("m-photo-waiting".into(), "att-photo".into());
+    rig.settle();
+    assert_eq!(problem(&mut rig), "Waiting to send");
+    photo.status = Some(MessageStatus::Failed);
+    rig.hub.apply_events(vec![Event::MessageUpdated {
+        account: account(),
+        message: photo.clone(),
+    }]);
+    assert_eq!(problem(&mut rig), "Not sent. Attach it again.");
+    photo.status = Some(MessageStatus::Sent);
+    rig.hub.apply_events(vec![Event::MessageUpdated {
+        account: account(),
+        message: photo,
+    }]);
+    assert_eq!(problem(&mut rig), "", "asked for again");
+    rig.settle();
+    assert_eq!(
+        problem(&mut rig),
+        "No longer available",
+        "sent and still missing: gone"
+    );
+    rig.finish();
+}
