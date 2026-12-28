@@ -1,0 +1,10 @@
+{
+  "name": "lunfa-mock-server",
+  "private": true,
+  "description": "Signal's mock server (the one Signal Desktop's tests use), driven over JSON lines by Lunfa's tests",
+  "license": "AGPL-3.0-only",
+  "main": "harness.js",
+  "dependencies": {
+    "@signalapp/mock-server": "30.0.0"
+  }
+}

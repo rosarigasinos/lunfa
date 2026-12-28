@@ -63,6 +63,10 @@ zeroize = "1.9.2"
 libsqlite3-sys = { version = "0.36.0", features = ["bundled-sqlcipher-vendored-openssl"] }
 
 [dev-dependencies]
+# tests/mock_server.rs: libsignal-service's test-only switch that sends Staging to
+# Signal's mock server. The same libsignal-service presage uses (patched to Lunfa's fork
+# in the root Cargo.toml); a dev-dependency, so no build that ships has it.
+libsignal-service = { git = "https://github.com/whisperfish/libsignal-service-rs", rev = "bd40cb49a66c770c27f9f41fd3df029d068de025", default-features = false, features = ["test-servers"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "test-util"] }
 
