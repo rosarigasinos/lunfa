@@ -65,6 +65,7 @@ fn photo() -> NewAttachment {
         blurhash: None,
         file_name: None,
         voice_note: false,
+        gif: false,
         state: AttachmentState::NotDownloaded,
         pointer: Some(vec![1, 2, 3]),
     }

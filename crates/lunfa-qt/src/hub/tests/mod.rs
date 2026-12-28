@@ -358,6 +358,7 @@ mod emoji;
 mod files;
 mod find;
 mod forward;
+mod gifs;
 mod groups;
 mod link;
 mod lock;
