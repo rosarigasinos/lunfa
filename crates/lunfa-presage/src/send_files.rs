@@ -24,7 +24,7 @@ use crate::convert::{self, Chat, RawAttachment, RawQuote, Text};
 use crate::live::Handle;
 use crate::send::Reached;
 use crate::send::{quote_proto, sent_message, shown_quote};
-use crate::{PresageBackend, history, mirror, now_ms};
+use crate::{PresageBackend, history, mirror};
 
 /// A file ready to upload, with what the message shows of it.
 struct Upload {
@@ -48,13 +48,47 @@ impl PresageBackend {
         view_once: bool,
     ) -> Result<Message, BackendError> {
         let live = self.linked(account).await?;
+        // Kept as it was asked for: it goes at that time, and fails visibly if it can't.
+        let held = (!view_once)
+            .then(|| self.take_held(account, chat, text, quote, true))
+            .flatten();
+        let sent_at_ms = match held {
+            Some(at) => at,
+            None => self.stamp()?,
+        };
+        let sent = Box::pin(self.send_files_at(
+            &live, account, chat, text, files, quote, view_once, sent_at_ms,
+        ))
+        .await;
+        if sent.is_err()
+            && held.is_some()
+            && let Some(id) = crate::convert::message_id(sent_at_ms, &live.me.into())
+        {
+            crate::outbox::failed(&live, account, &id).await;
+        }
+        sent
+    }
+
+    /// [`Self::send_files`] at `sent_at_ms`.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_files_at(
+        &self,
+        live: &Handle,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        files: Vec<OutgoingFile>,
+        quote: Option<&MessageId>,
+        view_once: bool,
+        sent_at_ms: u64,
+    ) -> Result<Message, BackendError> {
+        let live = live.clone();
         // Groups too (#255), if we may write there.
         let recipient = live.text_chat(chat).await?;
         let quoted = match quote {
             Some(quote) => Some(self.quoted(account, &live, chat, quote).await?),
             None => None,
         };
-        let sent_at_ms = now_ms()?;
         let timer = live.chat_timer(&recipient).await;
         let mut message = sent_message(
             &live,

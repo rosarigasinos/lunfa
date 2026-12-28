@@ -575,6 +575,11 @@ pub(crate) async fn sending_files(
         return Ok(());
     };
     save_chat(db, store, &text.chat).await?;
+    // Kept as it was asked for (crate::outbox::Held), with what was known of its files
+    // then: they are known now.
+    if !text.attachments.is_empty() {
+        db.clear_held_attachments(&id).await.map_err(db_failed)?;
+    }
     db.save_message(&NewMessage {
         id,
         chat,

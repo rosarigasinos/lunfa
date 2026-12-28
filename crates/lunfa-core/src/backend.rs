@@ -181,6 +181,31 @@ impl std::fmt::Debug for OutgoingFile {
     }
 }
 
+/// A file a send waits to upload ([`Backend::hold_files`]): what is known of it before
+/// it is read.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HeldFile {
+    /// The file's name, without its folder.
+    pub file_name: String,
+    /// Its MIME type, from its name ([`crate::content_type_for`]).
+    pub content_type: String,
+    /// Its size on disk.
+    pub size_bytes: u64,
+    /// Sent as a voice note.
+    pub voice_note: bool,
+}
+
+impl std::fmt::Debug for HeldFile {
+    /// The type and size, never the name: it is someone's file.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldFile")
+            .field("content_type", &self.content_type)
+            .field("size_bytes", &self.size_bytes)
+            .field("voice_note", &self.voice_note)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One page of a chat's messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessagePage {
@@ -759,6 +784,35 @@ pub trait Backend {
         mentions: &[crate::OutgoingMention],
     ) {
         let _ = (account, chat, text, quote, mentions);
+    }
+
+    /// As [`Backend::hold_text`], for files with `text` as their caption: kept now,
+    /// `sending`, with what is known of `files` before they are read, so the message shows
+    /// if its chat is opened again; after a quit or crash before its turn it shows failed
+    /// with its caption, and the person picks the files again. Never for view-once media.
+    /// The default keeps nothing.
+    async fn hold_files(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        files: &[HeldFile],
+        quote: Option<&MessageId>,
+    ) {
+        let _ = (account, chat, text, files, quote);
+    }
+
+    /// A files send kept by [`Backend::hold_files`] was refused before it reached
+    /// [`Backend::send_files`] (a file can't be read any more, say): show it failed. The
+    /// default does nothing.
+    async fn unhold_files(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<&MessageId>,
+    ) {
+        let _ = (account, chat, text, quote);
     }
 
     /// Sends a text with @mentions (#255), replying to `quote` if given. The core has

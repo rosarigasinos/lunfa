@@ -396,6 +396,7 @@ impl PresageBackend {
             chat: chat.clone(),
             text: text.to_owned(),
             quote: quote.cloned(),
+            files: false,
             at,
         });
     }
@@ -409,20 +410,127 @@ impl PresageBackend {
         text: &str,
         quote: Option<&MessageId>,
     ) -> Result<u64, BackendError> {
+        match self.take_held(account, chat, text, quote, false) {
+            Some(at) => Ok(at),
+            None => self.stamp(),
+        }
+    }
+
+    /// The time a kept send ([`Self::hold`], [`Self::hold_files`]) was kept with, the
+    /// oldest first for the same words; it is kept no more.
+    pub(crate) fn take_held(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<&MessageId>,
+        files: bool,
+    ) -> Option<u64> {
         let mut held = self.held.borrow_mut();
-        match held.iter().position(|h| {
-            &h.account == account && &h.chat == chat && h.text == text && h.quote.as_ref() == quote
-        }) {
-            Some(at) => Ok(held.remove(at).at),
-            None => {
-                drop(held);
-                self.stamp()
-            }
+        let at = held.iter().position(|h| {
+            &h.account == account
+                && &h.chat == chat
+                && h.text == text
+                && h.quote.as_ref() == quote
+                && h.files == files
+        })?;
+        Some(held.remove(at).at)
+    }
+
+    /// Keeps files as they're asked for ([`lunfa_core::Backend::hold_files`]): saved
+    /// `sending` with their caption and what is known of them, at the time their send
+    /// then takes.
+    pub(crate) async fn hold_files(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        files: &[lunfa_core::HeldFile],
+        quote: Option<&MessageId>,
+    ) {
+        let Ok(live) = self.linked(account).await else {
+            return;
+        };
+        let Ok(to) = live.text_chat(chat).await else {
+            return;
+        };
+        let raw = match quote {
+            Some(quote) => match self.quoted(account, &live, chat, quote).await {
+                Ok((raw, _)) => Some(raw),
+                Err(_) => return,
+            },
+            None => None,
+        };
+        let Ok(at) = self.stamp() else {
+            return;
+        };
+        let attachments = files
+            .iter()
+            .map(|file| {
+                // As Signal: pictures, videos and voice notes carry no file name (#61).
+                let is_media = ["image/", "video/", "audio/"]
+                    .iter()
+                    .any(|p| file.content_type.starts_with(p));
+                crate::convert::RawAttachment {
+                    content_type: file.content_type.clone(),
+                    size_bytes: file.size_bytes,
+                    width: None,
+                    height: None,
+                    blurhash: None,
+                    file_name: (!is_media).then(|| file.file_name.clone()),
+                    voice_note: file.voice_note,
+                    gif: false,
+                    pointer: Vec::new(),
+                }
+            })
+            .collect();
+        let row = Text {
+            chat: to,
+            author: live.me.into(),
+            from_me: true,
+            body: text.to_owned(),
+            sent_at_ms: at,
+            kind: MessageKind::Text,
+            quote: raw,
+            mentions: Vec::new(),
+            attachments,
+            expire_timer_s: live.chat_timer(&to).await,
+            view_once: false,
+            group_call: None,
+        };
+        crate::outbox::save(&live, account, &row).await;
+        self.held.borrow_mut().push(crate::outbox::Held {
+            account: account.clone(),
+            chat: chat.clone(),
+            text: text.to_owned(),
+            quote: quote.cloned(),
+            files: true,
+            at,
+        });
+    }
+
+    /// Kept files whose send was refused before it began
+    /// ([`lunfa_core::Backend::unhold_files`]): they failed.
+    pub(crate) async fn unhold_files(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<&MessageId>,
+    ) {
+        let Some(at) = self.take_held(account, chat, text, quote, true) else {
+            return;
+        };
+        let Ok(live) = self.linked(account).await else {
+            return;
+        };
+        if let Some(id) = convert::message_id(at, &live.me.into()) {
+            crate::outbox::failed(&live, account, &id).await;
         }
     }
 
     /// Now, or just after the last time a text of ours took: never the same twice.
-    fn stamp(&self) -> Result<u64, BackendError> {
+    pub(crate) fn stamp(&self) -> Result<u64, BackendError> {
         let at = now_ms()?.max(self.last_stamp.get().saturating_add(1));
         self.last_stamp.set(at);
         Ok(at)

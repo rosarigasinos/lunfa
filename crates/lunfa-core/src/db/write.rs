@@ -597,6 +597,25 @@ impl AppDb {
             .collect()
     }
 
+    /// Takes away the attachments our message `id` was kept with while it waited to
+    /// send ([`crate::Backend::hold_files`]): only while it is still `sending`, and only
+    /// those with nothing to download. Its send then saves the files as they really
+    /// are. Returns how many went.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sql`] if the database cannot be written.
+    pub async fn clear_held_attachments(&self, id: &MessageId) -> Result<u64, DbError> {
+        let done = sqlx::query(
+            "DELETE FROM attachments WHERE pointer IS NULL AND message = \
+                 (SELECT seq FROM messages WHERE id = ? AND from_me = 1 AND status = 'sending')",
+        )
+        .bind(id.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected())
+    }
+
     /// Marks our messages still `sending` from before `before_ms` as `failed`: a send
     /// that was cut off (Lunfa quit or crashed mid-upload) never finishes by itself.
     /// Returns how many.

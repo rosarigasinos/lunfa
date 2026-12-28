@@ -343,6 +343,33 @@ impl Backend for PresageBackend {
         Box::pin(self.hold(account, chat, text, quote, mentions)).await;
     }
 
+    async fn hold_files(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        files: &[lunfa_core::HeldFile],
+        quote: Option<&MessageId>,
+    ) {
+        Box::pin(PresageBackend::hold_files(
+            self, account, chat, text, files, quote,
+        ))
+        .await;
+    }
+
+    async fn unhold_files(
+        &self,
+        account: &AccountId,
+        chat: &ChatId,
+        text: &str,
+        quote: Option<&MessageId>,
+    ) {
+        Box::pin(PresageBackend::unhold_files(
+            self, account, chat, text, quote,
+        ))
+        .await;
+    }
+
     async fn send_text(
         &self,
         account: &AccountId,

@@ -25,7 +25,7 @@ use crate::api::{
 };
 use crate::app_lock::{Accounts, LockError, MemoryLock};
 use crate::backend::{
-    Backend, BackendError, BackendErrorKind, CatchUp, ChatResponse, OutgoingFile, Update,
+    Backend, BackendError, BackendErrorKind, CatchUp, ChatResponse, HeldFile, OutgoingFile, Update,
 };
 use crate::chat::{ATTACHMENT_DATA_MAX_BYTES, VIDEO_MAX_BYTES};
 use crate::chat::{ChatId, Message, MessageId, content_type_for};
@@ -294,62 +294,29 @@ pub async fn dispatch<B: Backend>(
             voice,
             duration_ms,
         } => {
-            if let Some(refused) = quote.as_ref().and_then(|q| imported_stays(request_id, q)) {
-                return refused;
-            }
-            if let Some(refused) =
-                check_voice(request_id, &files, &text, view_once, voice, duration_ms)
+            let text = caption(text);
+            let read = match files_to_send(
+                backend,
+                allow,
+                request_id,
+                &account,
+                &chat,
+                files,
+                &text,
+                quote.as_ref(),
+                (view_once, voice, duration_ms),
+            )
+            .await
             {
-                return refused;
-            }
-            if files.is_empty() || files.len() > SEND_FILES_MAX {
-                return invalid(
-                    request_id,
-                    format!("send 1 to {SEND_FILES_MAX} files at once"),
-                );
-            }
-            // A caption of only spaces is no caption.
-            let text = if text.trim().is_empty() {
-                String::new()
-            } else {
-                text
-            };
-            if text.chars().count() > TEXT_MAX_CHARS {
-                return invalid(
-                    request_id,
-                    format!("a caption has at most {TEXT_MAX_CHARS} characters"),
-                );
-            }
-            if view_once && !is_view_once_media(&files, &text) {
-                return invalid(
-                    request_id,
-                    "view-once is for one photo or video, with no caption".to_owned(),
-                );
-            }
-            if let Some(refused) = check_allowed(backend, allow, request_id, &account, &chat).await
-            {
-                return refused;
-            }
-            let read = match tokio::task::spawn_blocking(move || read_files(&files)).await {
-                Ok(Ok(mut read)) => {
-                    if voice && let Some(refused) = mark_voice_note(request_id, &mut read) {
-                        return refused;
+                Ok(read) => read,
+                Err(refused) => {
+                    // Kept as it was asked for, refused before its files went: it failed.
+                    if !view_once {
+                        backend
+                            .unhold_files(&account, &chat, &text, quote.as_ref())
+                            .await;
                     }
-                    read
-                }
-                Ok(Err((code, message))) => {
-                    return Event::Error {
-                        request_id: Some(request_id),
-                        code,
-                        message,
-                    };
-                }
-                Err(err) => {
-                    return Event::Error {
-                        request_id: Some(request_id),
-                        code: ErrorCode::Backend,
-                        message: format!("reading the files stopped: {err}"),
-                    };
+                    return *refused;
                 }
             };
             if view_once {
@@ -1260,6 +1227,126 @@ pub(crate) async fn check_allowed<B: Backend>(
         });
     }
     None
+}
+
+/// [`Command::SendFiles`]'s checks, then its files read: what it sends, or why it can't.
+/// `text` is its caption, trimmed ([`caption`]).
+#[allow(clippy::too_many_arguments)]
+async fn files_to_send<B: Backend>(
+    backend: &B,
+    allow: &SendAllowList,
+    request_id: RequestId,
+    account: &AccountId,
+    chat: &ChatId,
+    files: Vec<String>,
+    text: &str,
+    quote: Option<&MessageId>,
+    (view_once, voice, duration_ms): (bool, bool, Option<u64>),
+) -> Result<Vec<OutgoingFile>, Box<Event>> {
+    if let Some(refused) = files_refused(
+        backend,
+        allow,
+        request_id,
+        account,
+        chat,
+        &files,
+        text,
+        quote,
+        (view_once, voice, duration_ms),
+    )
+    .await
+    {
+        return Err(Box::new(refused));
+    }
+    match tokio::task::spawn_blocking(move || read_files(&files)).await {
+        Ok(Ok(mut read)) => {
+            if voice && let Some(refused) = mark_voice_note(request_id, &mut read) {
+                return Err(Box::new(refused));
+            }
+            Ok(read)
+        }
+        Ok(Err((code, message))) => Err(Box::new(Event::Error {
+            request_id: Some(request_id),
+            code,
+            message,
+        })),
+        Err(err) => Err(Box::new(Event::Error {
+            request_id: Some(request_id),
+            code: ErrorCode::Backend,
+            message: format!("reading the files stopped: {err}"),
+        })),
+    }
+}
+
+/// A caption of only spaces is no caption.
+fn caption(text: String) -> String {
+    if text.trim().is_empty() {
+        String::new()
+    } else {
+        text
+    }
+}
+
+/// Why a [`Command::SendFiles`] can't go, before any file is read; `None` if it may.
+/// `text` is its caption, trimmed ([`caption`]).
+#[allow(clippy::too_many_arguments)]
+async fn files_refused<B: Backend>(
+    backend: &B,
+    allow: &SendAllowList,
+    request_id: RequestId,
+    account: &AccountId,
+    chat: &ChatId,
+    files: &[String],
+    text: &str,
+    quote: Option<&MessageId>,
+    (view_once, voice, duration_ms): (bool, bool, Option<u64>),
+) -> Option<Event> {
+    if let Some(refused) = quote.and_then(|q| imported_stays(request_id, q)) {
+        return Some(refused);
+    }
+    if let Some(refused) = check_voice(request_id, files, text, view_once, voice, duration_ms) {
+        return Some(refused);
+    }
+    if files.is_empty() || files.len() > SEND_FILES_MAX {
+        return Some(invalid(
+            request_id,
+            format!("send 1 to {SEND_FILES_MAX} files at once"),
+        ));
+    }
+    if text.chars().count() > TEXT_MAX_CHARS {
+        return Some(invalid(
+            request_id,
+            format!("a caption has at most {TEXT_MAX_CHARS} characters"),
+        ));
+    }
+    if view_once && !is_view_once_media(files, text) {
+        return Some(invalid(
+            request_id,
+            "view-once is for one photo or video, with no caption".to_owned(),
+        ));
+    }
+    check_allowed(backend, allow, request_id, account, chat).await
+}
+
+/// What is known of `paths` before they are read ([`Backend::hold_files`]); `None` if
+/// one can't be looked at (its send then says why).
+fn held_files(paths: &[String], voice: bool) -> Option<Vec<HeldFile>> {
+    paths
+        .iter()
+        .map(|path| {
+            let path = std::path::Path::new(path);
+            let meta = std::fs::metadata(path)
+                .ok()
+                .filter(std::fs::Metadata::is_file)?;
+            let file_name = path.file_name()?.to_string_lossy().into_owned();
+            Some(HeldFile {
+                content_type: content_type_for(&file_name).to_owned(),
+                file_name,
+                size_bytes: meta.len(),
+                voice_note: voice,
+            })
+        })
+        .collect()
 }
 
 /// Sends files already read, with their caption: [`Command::SendFiles`] once its files
@@ -2761,6 +2848,48 @@ async fn command_loop<'a, B: Backend, S: SecretStore>(
             backend
                 .hold_text(account, chat, text, quote.as_ref(), mentions)
                 .await;
+        }
+        // Files too, with what is known of them before they're read (never view-once).
+        if let Command::SendFiles {
+            request_id,
+            account,
+            chat,
+            files,
+            text,
+            quote,
+            view_once,
+            voice,
+            duration_ms,
+        } = &command
+        {
+            let text = caption(text.clone());
+            if let Some(refused) = files_refused(
+                backend,
+                allow,
+                *request_id,
+                account,
+                chat,
+                files,
+                &text,
+                quote.as_ref(),
+                (*view_once, *voice, *duration_ms),
+            )
+            .await
+            {
+                if !send(events, cancel, refused).await {
+                    break;
+                }
+                continue;
+            }
+            let (paths, voice) = (files.clone(), *voice);
+            if !*view_once
+                && let Ok(Some(held)) =
+                    tokio::task::spawn_blocking(move || held_files(&paths, voice)).await
+            {
+                backend
+                    .hold_files(account, chat, &text, &held, quote.as_ref())
+                    .await;
+            }
         }
         if let Some(key) = lane_of(&command) {
             let at = lanes.place(key);

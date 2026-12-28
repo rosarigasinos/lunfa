@@ -1714,3 +1714,95 @@ fn texts_waiting_their_turn_are_kept_as_they_are_asked_for() {
         presage::store::Store::close(&store).await.unwrap();
     });
 }
+
+/// Files are kept as they're asked for too, with their caption and what is known of them
+/// before they're read: a photo carries no name, a document its name. Refused before
+/// they go (a file gone since), they show failed; sent, the files as they really are
+/// take the place of what was known.
+#[test]
+fn files_waiting_their_turn_are_kept_and_fail_visibly() {
+    use lunfa_core::Backend as _;
+    use lunfa_core::db::{APP_DB_FILE, DbKey};
+    use lunfa_core::{HeldFile, MessageKind};
+
+    let (_root, b) = backend(Server::Staging);
+    block_on(async {
+        let account = slot(1).unwrap();
+        let store = fake_link(&b, &account).await;
+        let dir = lunfa_core::storage::account_dir(&b.server_dir, &account);
+        let db = AppDb::open(&dir.join(APP_DB_FILE), &DbKey::from_bytes([5; 32]))
+            .await
+            .unwrap();
+        b.attach_app_db(&account, db.clone());
+        let chat = crate::convert::Chat::NoteToSelf.id().unwrap();
+        let file = |name: &str, content_type: &str| HeldFile {
+            file_name: name.to_owned(),
+            content_type: content_type.to_owned(),
+            size_bytes: 1234,
+            voice_note: false,
+        };
+        let files = [
+            file("IMG_0001.jpg", "image/jpeg"),
+            file("plan.pdf", "application/pdf"),
+        ];
+        b.hold_files(&account, &chat, "mirá", &files, None).await;
+        b.hold_files(&account, &chat, "mirá", &files[1..], None)
+            .await;
+
+        let page = db.messages(&chat, None, 10).await.unwrap();
+        let [first, second] = page.messages.as_slice() else {
+            panic!("two kept: {:?}", page.messages.len());
+        };
+        assert_eq!(first.text, "mirá");
+        assert_eq!(first.status, Some(MessageStatus::Sending));
+        let names: Vec<_> = first
+            .attachments
+            .iter()
+            .map(|a| a.file_name.as_deref())
+            .collect();
+        assert_eq!(names, [None, Some("plan.pdf")], "no name for a photo (#61)");
+
+        // The first can't be read any more: it failed, caption and all.
+        b.unhold_files(&account, &chat, "mirá", None).await;
+        let shown = db.message(&first.id).await.unwrap().unwrap();
+        assert_eq!(shown.status, Some(MessageStatus::Failed));
+        assert_eq!(shown.text, "mirá");
+
+        // The second goes at its kept time, its file as it really is.
+        let at = b.take_held(&account, &chat, "mirá", None, true).unwrap();
+        assert_eq!(at, second.sent_at_ms);
+        let me = b.linked(&account).await.unwrap().me;
+        let sending = crate::convert::Text {
+            chat: crate::convert::Chat::NoteToSelf,
+            author: me.into(),
+            from_me: true,
+            body: "mirá".to_owned(),
+            sent_at_ms: at,
+            kind: MessageKind::Text,
+            quote: None,
+            mentions: Vec::new(),
+            attachments: vec![crate::convert::RawAttachment {
+                content_type: "application/pdf".to_owned(),
+                size_bytes: 999,
+                width: None,
+                height: None,
+                blurhash: None,
+                file_name: Some("plan.pdf".to_owned()),
+                voice_note: false,
+                gif: false,
+                pointer: Vec::new(),
+            }],
+            expire_timer_s: None,
+            view_once: false,
+            group_call: None,
+        };
+        crate::mirror::sending_files(&db, &store, &sending)
+            .await
+            .unwrap();
+        let shown = db.message(&second.id).await.unwrap().unwrap();
+        let sizes: Vec<_> = shown.attachments.iter().map(|a| a.size_bytes).collect();
+        assert_eq!(sizes, [999], "one file, as it really is");
+        db.close().await;
+        presage::store::Store::close(&store).await.unwrap();
+    });
+}

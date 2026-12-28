@@ -28,6 +28,8 @@ pub(crate) struct Held {
     pub(crate) chat: lunfa_core::ChatId,
     pub(crate) text: String,
     pub(crate) quote: Option<MessageId>,
+    /// Files with `text` as their caption, not a text.
+    pub(crate) files: bool,
     pub(crate) at: u64,
 }
 
@@ -60,9 +62,14 @@ pub(crate) async fn failed(live: &Handle, account: &AccountId, id: &MessageId) {
     let Some(db) = live.app_db.borrow().clone() else {
         return;
     };
-    if let Err(error) = db.set_status(id, MessageStatus::Failed).await {
-        tracing::warn!(%account, %error, "could not mark a failed text");
-        return;
+    match db.set_status(id, MessageStatus::Failed).await {
+        Ok(true) => {}
+        // Not saved, or failed already: nothing new to show.
+        Ok(false) => return,
+        Err(error) => {
+            tracing::warn!(%account, %error, "could not mark a failed text");
+            return;
+        }
     }
     match db.message(id).await {
         Ok(Some(message)) => {
