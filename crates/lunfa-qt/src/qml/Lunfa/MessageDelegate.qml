@@ -252,6 +252,7 @@ Item {
                                                            quote.visible ? quote.implicitWidth : 0,
                                                            reactionRow.visible ? reactionRow.implicitWidth : 0,
                                                            deliveryRow.visible ? deliveryRow.implicitWidth : 0,
+                                                           resendRow.visible ? resendRow.implicitWidth : 0,
                                                            meta.implicitWidth) + 2 * Theme.bubblePadding)
                 height: content.implicitHeight + content.y + (message.mediaOnly ? message.mediaInset : Theme.bubblePadding)
                 radius: Theme.bubbleRadius
@@ -476,6 +477,35 @@ Item {
                         status: message.status
                         mine: message.mine
                         disappears: message.more.disappears === true
+                    }
+
+                    // Our text that didn't go: Retry sends it again at its own time,
+                    // so it never shows twice for them (hub/resend.rs).
+                    Row {
+                        id: resendRow
+                        visible: message.more.resend === true
+                        x: Theme.bubblePadding
+                        spacing: 6
+                        Text {
+                            text: qsTr("Not sent")
+                            color: Theme.dangerMine
+                            font.pixelSize: Theme.fontSmall
+                        }
+                        Text {
+                            text: qsTr("Retry")
+                            color: Theme.accentMine
+                            font.pixelSize: Theme.fontSmall
+                            font.bold: true
+                            Accessible.role: Accessible.Button
+                            Accessible.name: qsTr("Send it again")
+                            Accessible.onPressAction: if (message.media !== null) message.media.retrySend(message.key)
+                            MouseArea {
+                                anchors.fill: parent
+                                anchors.margins: -6
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: if (message.media !== null) message.media.retrySend(message.key)
+                            }
+                        }
                     }
 
                     // Our group message that missed someone (#255): who, and Retry.

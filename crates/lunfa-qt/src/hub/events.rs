@@ -16,6 +16,9 @@ pub(super) fn send_failure_text(code: ErrorCode, message: String) -> String {
             format!("Not sent: this chat isn't on the send allow-list ({SEND_ALLOW_LIST_ENV}).")
         }
         ErrorCode::NotAllowed => format!("Not sent: {message}"),
+        // The core keeps it failed, with Retry: a retry goes at its own time, which
+        // their apps read as the same message, never twice.
+        ErrorCode::MaybeSent => String::from("This may have arrived. It's safe to send it again."),
         _ => message,
     }
 }
@@ -677,7 +680,7 @@ impl UiHub {
                 account,
                 message,
             } => match self.pending.remove(&request_id) {
-                Some(Pending::Send { local }) if self.account.as_ref() == Some(&account) => {
+                Some(Pending::Send { local, .. }) if self.account.as_ref() == Some(&account) => {
                     let ops = self.timeline.replace(&*self.clock, &local, message);
                     self.sink.messages(ops);
                 }
@@ -777,6 +780,12 @@ impl UiHub {
                     self.maybe_notify_reactions(&account, &message);
                 }
                 if self.account.as_ref() == Some(&account) {
+                    // Our text whose send failed, now kept by the core: it takes its
+                    // echo's place (hub/resend.rs).
+                    let message = match self.adopt_failed(message) {
+                        Some(message) => message,
+                        None => return,
+                    };
                     let ops = self.timeline.update(&*self.clock, message);
                     self.sink.messages(ops);
                 }
@@ -936,8 +945,13 @@ impl UiHub {
                     Some(Pending::Delete { .. }) => {
                         format!("Couldn't delete the message: {message}")
                     }
-                    Some(Pending::Send { local }) => {
+                    Some(Pending::Send { local, .. }) => {
                         let ops = self.timeline.fail(&*self.clock, &local);
+                        self.sink.messages(ops);
+                        send_failure_text(code, message)
+                    }
+                    Some(Pending::Resend(id)) => {
+                        let ops = self.timeline.fail(&*self.clock, &id);
                         self.sink.messages(ops);
                         send_failure_text(code, message)
                     }

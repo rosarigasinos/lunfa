@@ -113,15 +113,20 @@ enum Pending {
     React,
     /// Sending our group message again to the members it missed (#255).
     Retry,
+    /// Sending our failed text `0` again, whole, at its own time.
+    Resend(MessageId),
     /// The open group's members, for @-mentions (#255).
     GroupMembers,
     /// A delete, for everyone or only for us.
     Delete {
         for_everyone: bool,
     },
-    /// A send, shown at once as the local echo `local`.
+    /// A send, shown at once as the local echo `local`. If it fails, the core keeps it
+    /// failed under its own id, `stored`, which then takes the echo's place
+    /// (hub/resend.rs).
     Send {
         local: MessageId,
+        stored: Option<MessageId>,
     },
     /// Marking `chat` read up to `up_to`.
     MarkRead {
@@ -225,6 +230,7 @@ mod notifications;
 mod receipts;
 mod recording;
 mod requests;
+mod resend;
 mod safety;
 mod schedule;
 mod search;

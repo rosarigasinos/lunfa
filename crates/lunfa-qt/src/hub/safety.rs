@@ -304,6 +304,18 @@ impl UiHub {
             return;
         };
         for (mut command, pending) in held.sends {
+            // A text the core kept failed goes again as itself, at its own time
+            // (hub/resend.rs): sent anew it would show twice.
+            if let (
+                Pending::Send {
+                    stored: Some(id), ..
+                },
+                Command::SendText { account, chat, .. },
+            ) = (&pending, &command)
+            {
+                self.resend_in(account.clone(), chat.clone(), id.clone());
+                continue;
+            }
             let request_id = self.request_id();
             match &mut command {
                 Command::SendText { request_id: id, .. }
@@ -332,7 +344,7 @@ impl UiHub {
     fn held_sends_dropped(&mut self, held: Held) {
         for (_, pending) in held.sends {
             match pending {
-                Pending::Send { local } => {
+                Pending::Send { local, .. } => {
                     let ops = self.timeline.fail(&*self.clock, &local);
                     self.sink.messages(ops);
                 }
