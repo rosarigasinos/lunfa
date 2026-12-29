@@ -253,6 +253,15 @@ impl Lunfa {
         self.child.wait().unwrap();
     }
 
+    /// Waits for Lunfa to end, when something else killed it.
+    fn wait_exit(&mut self) {
+        let deadline = Instant::now() + STEP;
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "Lunfa didn't end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn log(&self) -> String {
         self.log.lock().unwrap().clone()
     }
@@ -1091,6 +1100,75 @@ fn a_new_safety_number_holds_our_text_until_accepted() {
     no_one_is_named_in(&mut lunfa, &secrets);
 }
 
+/// Lunfa is killed the moment it acknowledges a text from Bob, as a crash, an OOM kill or
+/// a power cut could land. The server has then deleted it, so Lunfa must already have
+/// saved it: after a restart it is in Alice's history exactly once, with no "couldn't be
+/// read" notice, and Bob's phone saw nothing unreadable. Before the fork patch that
+/// acknowledges an envelope only once its message is saved, libsignal-service acked
+/// each as it read it, and the text was lost for good (found by the soak, 29/12).
+#[test]
+#[ignore = "needs Node 22+ and the mock server: cargo xtask mock"]
+fn a_text_acknowledged_as_lunfa_is_killed_is_kept() {
+    let Pair {
+        mut mock,
+        ready,
+        mut lunfa,
+        account,
+        to_bob,
+        data,
+        secrets,
+    } = alice_and_bob();
+    let mut theirs: Vec<String> = Vec::new();
+    for round in 0..6 {
+        let text = format!("justo antes del corte {round}");
+        mock.call("kill_on_ack", json!({"pid": lunfa.child.id()}));
+        mock.call(
+            "send_text",
+            json!({"from": "bob", "to": "alice", "text": text, "wait": false}),
+        );
+        theirs.push(text);
+        lunfa.wait_exit();
+        let log = lunfa.log();
+        assert!(
+            !secrets.iter().any(|s| log.contains(s.as_str())),
+            "the killed Lunfa's log names Alice or Bob"
+        );
+        let next_id = lunfa.next_id;
+        drop(lunfa);
+        lunfa = Lunfa::start(&ready, data.path(), std::slice::from_ref(&to_bob), next_id);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let kept: Vec<String> = texts_in(&mut lunfa, &account, &to_bob)
+                .into_iter()
+                .map(|(text, _)| text)
+                .filter(|text| text != "hola")
+                .collect();
+            if kept.len() >= theirs.len() || Instant::now() > deadline {
+                exactly_once(&theirs, &kept);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    let id = lunfa.submit(json!({
+        "type": "load_messages", "account": account, "chat": to_bob, "limit": 200,
+    }));
+    let page = lunfa.until(|e| e["type"] == "messages" && e["request_id"] == id);
+    let notices: Vec<&Value> = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["kind"] == "delivery_issue")
+        .collect();
+    assert!(notices.is_empty(), "a couldn't-be-read notice: {notices:?}");
+    assert!(
+        bobs_texts(&mut mock).is_empty(),
+        "Lunfa sent Bob something unexpected"
+    );
+    no_one_is_named_in(&mut lunfa, &secrets);
+    lunfa.stop();
+}
+
 /// How long the soak runs: `LUNFA_SOAK_MINUTES` (the nightly sets it), else 1 minute.
 fn soak_length() -> Duration {
     let minutes = std::env::var("LUNFA_SOAK_MINUTES")
@@ -1133,7 +1211,7 @@ fn settle_and_retry(lunfa: &mut Lunfa, account: &Value, to_bob: &ChatId) -> usiz
 }
 
 /// Whether the soak kills Lunfa while Bob's texts come in (see its kill rounds).
-const KILL_WHILE_RECEIVING: bool = false;
+const KILL_WHILE_RECEIVING: bool = true;
 
 /// The nightly soak: Alice and Bob write to each other for `soak_length()` while the
 /// network misbehaves in turn: slow, dropping, dead for a few seconds, and Lunfa is

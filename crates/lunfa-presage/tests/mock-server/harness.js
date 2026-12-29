@@ -48,6 +48,9 @@ const unreadable = new Map(); // phone name -> errors decrypting what Lunfa sent
 //   websockets go silent both ways and are never closed (`blackhole`), and new ones
 //   hang until `stall` is false again. Those that went silent stay silent.
 let faults = { delay_min_ms: 0, delay_max_ms: 0, drop_every: 0, stall: false };
+// `kill_on_ack`: the process to kill (SIGKILL) the moment the next envelope to a Lunfa
+// is acknowledged, as a crash would land right after it.
+let killOnAck = null;
 const sending = new Map(); // phone name -> its last text on the way
 const lunfaSockets = new Set(); // Lunfa's open websockets (the `ws` objects)
 let heldUpgrades = []; // new websockets waiting for the network to come back
@@ -118,7 +121,14 @@ const deliver = async (target, message) => {
         setTimeout(() => socket.close(1011), Math.random() * 3);
       }
     }
-    if ((await Promise.race([sent, closed])) === 'acked') return;
+    if ((await Promise.race([sent, closed])) === 'acked') {
+      if (killOnAck !== null && [...desktops.values()].includes(target)) {
+        process.kill(killOnAck, 'SIGKILL');
+        log('killed Lunfa as it acknowledged an envelope');
+        killOnAck = null;
+      }
+      return;
+    }
     await sleep(10);
   }
 };
@@ -384,6 +394,12 @@ const commands = {
     for (const device of desktops.values()) {
       await primary.addSingleUseKey(device, await device.popSingleUseKey());
     }
+    return {};
+  },
+
+  // Kills `pid` as soon as the next envelope to a Lunfa is acknowledged.
+  async kill_on_ack({ pid }) {
+    killOnAck = pid;
     return {};
   },
 
