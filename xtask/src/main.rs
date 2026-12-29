@@ -71,8 +71,12 @@ enum Task {
     Layers,
     /// Run Lunfa end to end against Signal's mock server (crates/lunfa-presage/tests/
     /// mock_server.rs): link, send and receive with faults injected. Needs Node 22+ and
-    /// npm; installs the harness's packages first (npm ci) when they're missing.
+    /// npm; installs the harness's packages first (npm ci) when they're missing. Leaves
+    /// out the soak.
     Mock,
+    /// The nightly soak on the mock server: both ways through bad networks and kills, for
+    /// `LUNFA_SOAK_MINUTES` (default 1). Needs what `mock` needs.
+    Soak,
     /// Generate docs/commands.md from the command registry.
     Docs {
         /// Fail if the file is out of date instead of writing it.
@@ -156,7 +160,8 @@ fn main() -> ExitCode {
         Task::Doc => doc(),
         Task::Msrv => msrv(),
         Task::Layers => layers(),
-        Task::Mock => mock(),
+        Task::Mock => mock("not test(/^soak_/)"),
+        Task::Soak => mock("test(/^soak_/)"),
         Task::Docs { check } => docs(check),
         Task::Smoke {
             screenshot,
@@ -350,7 +355,8 @@ fn need_tool(sub: &str, package: &str) -> Result<()> {
 /// Where the mock server's harness lives (tests/mock_server.rs runs it).
 const MOCK_HARNESS: &str = "crates/lunfa-presage/tests/mock-server";
 
-fn mock() -> Result<()> {
+/// Runs the mock server tests that `filter` (a nextest filterset) picks.
+fn mock(filter: &str) -> Result<()> {
     need_tool("nextest", "cargo-nextest")?;
     let root = workspace_root()?;
     let harness = root.join(MOCK_HARNESS);
@@ -414,6 +420,8 @@ fn mock() -> Result<()> {
             "--run-ignored",
             "only",
             "--no-tests=fail",
+            "-E",
+            filter,
         ],
         &[],
     )

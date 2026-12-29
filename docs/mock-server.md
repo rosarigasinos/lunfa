@@ -69,16 +69,34 @@ Signal's server does.
 | Safety number changes during a send | #311, #313, #316 | presage-level unit tests | **Yes: the safety number test** |
 | App database stall under load | #318 | unit test | Yes, nightly: a burst of incoming messages while loading pages |
 | Numbers or ids in logs | #305 | redaction unit tests | **Yes: every test scans its log** |
-| Memory growth over hours | none needed | none | Yes, nightly soak |
+| Memory growth over hours | none needed | none | Partly: the nightly soak prints memory at the start and end; no limit yet |
+| A text received just before a crash or kill | none yet | none | **Found by the soak (29/12), not fixed:** acked before it's saved |
 | Sending bubbles vanish after switching chats | #333 | none | UI: needs the Qt app under Xvfb against the mock server |
 
 ## Plan
 
 - **Every PR (Linux `checks` job):** `cargo xtask mock`: the seven tests above, each with the log
   scan. Keep the whole run under a minute (about 20 s today).
-- **Nightly (scheduled run):** a soak against the mock server: thousands of texts both ways
-  with receipts, drops and kills, checking exactly-once, memory and database latency;
-  the Qt app under Xvfb against the mock server for the timeline cases.
+- **Nightly (`.github/workflows/nightly.yml`, 03:00 UTC, about 30 runner minutes):**
+  `cargo xtask soak`, 20 minutes of `soak_both_ways_through_bad_networks_and_kills`:
+  each round Bob writes 5 and Alice 10, with the network slow, dropping or plain in turn;
+  every 7th round the network is dead for 3 s,
+  every 5th Lunfa is killed mid-send and restarted, and failed texts are retried. In the end every text is in Bob's phone and
+  Alice's history exactly once, nothing unreadable, nothing left sending or failed, no
+  name in any log; it prints Lunfa's memory at the start and end. Locally:
+  `LUNFA_SOAK_MINUTES=2 cargo xtask soak` (default 1). Kill rounds don't receive yet
+  (`KILL_WHILE_RECEIVING`): libsignal-service acks each envelope as it reads it, before
+  it is decrypted and saved, so a kill there loses that text (found by this soak, 29/12;
+  the fix turns them on). Next: the Qt app under Xvfb against the mock server for the
+  timeline cases.
+- **Order matters.** The harness hands each Lunfa its envelopes in order, one at a time,
+  as Signal's server does. Don't deliver them in parallel or add a random delay that can
+  reorder them: after a reconnect the backlog then comes shuffled, and libsignal's
+  post-quantum ratchet (SPQR) refuses a message from too far back ("post-quantum ratchet
+  error: Key already requested", logged as "invalid Whisper message: decryption
+  failed"). Every later text from that sender is then lost. The soak found this on
+  29/12: 34 of 140 lost with shuffled delivery, none in order. Both sides' sessions
+  were consistent, so it came from the harness, not from Lunfa.
 - **Manual on staging:** what the mock server can't be: linking with a real phone (QR,
   history transfer offer), Signal's real rate limits and server quirks, notifications
   and tray on Nico's desktop, and every release candidate before Nico's daily use.

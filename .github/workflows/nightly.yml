@@ -1,0 +1,59 @@
+# The nightly soak (docs/mock-server.md): Lunfa and a phone write to each other on Signal's
+# mock server for 20 minutes while the network turns slow, drops, goes dead, and Lunfa is
+# killed mid-send, as the live staging runs of 27 and 28/12 did by hand. Too long for
+# every PR; `cargo xtask soak` runs the same locally (LUNFA_SOAK_MINUTES, default 1).
+#
+# Cost: about 30 runner minutes a night (build ~10, soak 20) on main's latest commit, free
+# on a public repository. A failure shows as a red run of this workflow on main; nothing
+# else waits on it.
+name: Nightly
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: How long the soak runs, in minutes
+        default: "20"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_WARNINGS: deny
+
+jobs:
+  soak:
+    name: soak on the mock server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned Rust toolchain (with retries)
+        shell: bash
+        run: for i in 1 2 3; do rustup toolchain install && break; echo "retry $i"; sleep 15; done; rustc -vV
+      # Restores main's caches; only ci.yml on main saves them.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - id: tools1
+        # Retried once below: a mirror or download hiccup shouldn't fail the run.
+        continue-on-error: true
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest,protoc
+      - name: Retry tool install
+        if: steps.tools1.outcome == 'failure'
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest,protoc
+      - name: Soak
+        env:
+          LUNFA_SOAK_MINUTES: ${{ inputs.minutes || '20' }}
+        run: node --version && cargo xtask soak
