@@ -1169,6 +1169,126 @@ fn a_text_acknowledged_as_lunfa_is_killed_is_kept() {
     lunfa.stop();
 }
 
+/// Presage's store, opened as a second writer with its key from the test keyring, so a
+/// test can hold its write lock. Readers still read (the store is in WAL mode).
+///
+/// Close it only once Lunfa has stopped. Lunfa holds no lock on the file while it runs:
+/// `store_file::state` opens and closes it to read its header, and closing any file
+/// handle drops all of a process's POSIX locks on that file. This connection closing
+/// would then look like the last one, checkpoint and delete the WAL, and Lunfa's later
+/// writes would go to a deleted file (29/12, not fixed yet).
+fn presage_store(data: &std::path::Path) -> (tokio::runtime::Runtime, sqlx::SqliteConnection) {
+    use sqlx::ConnectOptions as _;
+    fn find(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find(&path, name) {
+                    return Some(found);
+                }
+            } else if path.file_name().is_some_and(|n| n == name) {
+                return Some(path);
+            }
+        }
+        None
+    }
+    let store = find(data, "presage.sqlite").expect("no presage store");
+    let key_file = std::fs::read_dir(data.join("keyring"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().ends_with("app-db"))
+        .expect("no app database key");
+    let key = lunfa_core::db::DbKey::from_slice(&std::fs::read(key_file).unwrap())
+        .expect("not a key")
+        .presage_store_key();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(store)
+        .pragma("key", String::clone(&key.sqlcipher_pragma()));
+    let connection = runtime.block_on(options.connect()).unwrap();
+    (runtime, connection)
+}
+
+/// A text whose save fails (the store is busy) is not acknowledged and none of its key
+/// updates are written; presage then takes the queue again on a new connection, so the
+/// copy comes first, decrypts and is kept once.
+#[test]
+#[ignore = "needs Node 22+ and the mock server; run with `cargo xtask mock`"]
+fn a_text_whose_save_fails_comes_again() {
+    let Pair {
+        mut mock,
+        ready: _,
+        mut lunfa,
+        account,
+        to_bob,
+        data,
+        secrets,
+    } = alice_and_bob();
+    let (runtime, mut store) = presage_store(data.path());
+    runtime
+        .block_on(sqlx::query("BEGIN IMMEDIATE").execute(&mut store))
+        .unwrap();
+    let sent = mock.call(
+        "send_text",
+        json!({"from": "bob", "to": "alice", "text": "cuando se pueda", "wait": false}),
+    );
+    // presage's store waits 30 s for a busy database before it gives up.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !lunfa.log().contains("error saving message to store") {
+        assert!(Instant::now() < deadline, "the save never failed");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    runtime
+        .block_on(sqlx::query("ROLLBACK").execute(&mut store))
+        .unwrap();
+    // `store` stays open until Lunfa stops: this process closing the last connection it
+    // sees would checkpoint and delete the WAL under Lunfa (see `presage_store`).
+    let theirs = vec!["cuando se pueda".to_owned()];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let kept: Vec<String> = texts_in(&mut lunfa, &account, &to_bob)
+            .into_iter()
+            .map(|(text, _)| text)
+            .filter(|text| text != "hola")
+            .collect();
+        if !kept.is_empty() || Instant::now() > deadline {
+            exactly_once(&theirs, &kept);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let id = lunfa.submit(json!({
+        "type": "load_messages", "account": account, "chat": to_bob, "limit": 200,
+    }));
+    let page = lunfa.until(|e| e["type"] == "messages" && e["request_id"] == id);
+    assert!(
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["kind"] != "delivery_issue"),
+        "a couldn't-be-read notice"
+    );
+    no_one_is_named_in(&mut lunfa, &secrets);
+    lunfa.stop();
+    drop(store);
+    // presage's own store has it too: the redelivered copy was saved, not only shown.
+    drop(runtime);
+    let (runtime, mut store) = presage_store(data.path());
+    let rows: i64 = runtime
+        .block_on(
+            sqlx::query_scalar("SELECT COUNT(*) FROM thread_messages WHERE ts = ?")
+                .bind(sent["timestamp"].as_i64().unwrap())
+                .fetch_one(&mut store),
+        )
+        .unwrap();
+    assert_eq!(rows, 1, "the text isn't in presage's store");
+}
+
 /// How long the soak runs: `LUNFA_SOAK_MINUTES` (the nightly sets it), else 1 minute.
 fn soak_length() -> Duration {
     let minutes = std::env::var("LUNFA_SOAK_MINUTES")
