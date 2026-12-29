@@ -155,16 +155,26 @@ Item {
                     }
                 }
 
-                Text {
-                    width: parent.width
-                    horizontalAlignment: Text.AlignHCenter
-                    text: tile.problem.length > 0 ? tile.problem : qsTr("Couldn't load")
-                    color: "white"
-                    style: Text.Raised
-                    styleColor: "#80000000"
-                    wrapMode: Text.Wrap
-                    font.pixelSize: Theme.fontSmall
-                    font.weight: Font.DemiBold
+                // On a dark pill, as the reload circle: white alone is unreadable on a
+                // light placeholder or a light preview, in either theme.
+                Rectangle {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.min(parent.width, problemText.implicitWidth + 16)
+                    height: problemText.height + 6
+                    radius: Math.min(height / 2, 10)
+                    color: "#99000000"
+
+                    Text {
+                        id: problemText
+                        anchors.centerIn: parent
+                        width: Math.min(implicitWidth, parent.parent.width - 16)
+                        horizontalAlignment: Text.AlignHCenter
+                        text: tile.problem.length > 0 ? tile.problem : qsTr("Couldn't load")
+                        color: "white"
+                        wrapMode: Text.Wrap
+                        font.pixelSize: Theme.fontSmall
+                        font.weight: Font.DemiBold
+                    }
                 }
             }
 
@@ -175,7 +185,7 @@ Item {
                 width: Math.min(parent.width - 12, waitingLabel.implicitWidth + 12)
                 height: waitingLabel.implicitHeight + 4
                 radius: height / 2
-                color: "#80000000"
+                color: "#99000000"
 
                 Text {
                     id: waitingLabel
