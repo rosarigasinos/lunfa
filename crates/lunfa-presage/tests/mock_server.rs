@@ -446,7 +446,9 @@ struct Pair {
     lunfa: Lunfa,
     account: Value,
     to_bob: ChatId,
-    /// Lunfa's data folder, which outlives each Lunfa process.
+    /// Lunfa's data folder, which outlives each Lunfa process. A test must keep it to its
+    /// end (`data: _data`, never left in `..`): dropped, the folder goes while Lunfa still
+    /// runs in it, and Lunfa then reads chats from presage's store, not its own database.
     data: tempfile::TempDir,
     /// What names Alice and Bob: their numbers, ids and profile names. None may show
     /// in Lunfa's logs.
@@ -602,6 +604,8 @@ fn every_text_sent_while_receipts_come_back_arrives_exactly_once() {
         account,
         to_bob,
         secrets,
+        // Kept to the end: dropped, its folder goes, and Lunfa with it.
+        data: _data,
         ..
     } = alice_and_bob();
     mock.call("auto_receipts", json!({"phone": "bob"}));
@@ -636,6 +640,8 @@ fn every_text_received_over_a_dropping_connection_is_kept_exactly_once() {
         account,
         to_bob,
         secrets,
+        // Kept to the end: dropped, its folder goes, and Lunfa with it.
+        data: _data,
         ..
     } = alice_and_bob();
     mock.call(
@@ -839,4 +845,248 @@ fn a_kill_while_sending_loses_no_text_and_retry_sends_each_once() {
     );
     no_one_is_named_in(&mut again, &secrets);
     again.stop();
+}
+
+/// The network goes dead without a word, as after a suspend or a Wi-Fi switch (the live
+/// runs of 27 and 28/12: #299, #323, #326). Lunfa keeps answering while a send hangs,
+/// reconnects when told the network changed instead of waiting out a keepalive (30 to
+/// 60 s), gets what Bob wrote meanwhile once each, and the hung text reaches Bob once.
+#[test]
+#[ignore = "needs Node 22+ and the mock server: cargo xtask mock"]
+fn a_dead_connection_freezes_nothing_and_loses_nothing() {
+    let Pair {
+        mut mock,
+        mut lunfa,
+        account,
+        to_bob,
+        secrets,
+        // Kept to the end: dropped, its folder goes, and Lunfa with it.
+        data: _data,
+        ..
+    } = alice_and_bob();
+    mock.call("auto_receipts", json!({"phone": "bob"}));
+    // A connection younger than 10 s is kept when asked to reconnect (wake::KEEP_FRESH).
+    std::thread::sleep(Duration::from_millis(10_500));
+
+    mock.call("faults", json!({"stall": true}));
+    lunfa.submit(json!({
+        "type": "send_text", "account": account, "chat": to_bob, "text": "al volver",
+    }));
+    // Bob's texts a second after ours, so no two share a millisecond.
+    let start = now_ms() + 1_000;
+    let meanwhile: Vec<String> = (0..3).map(|n| format!("mientras tanto {n}")).collect();
+    for (n, text) in (0_u64..).zip(&meanwhile) {
+        mock.call(
+            "send_text",
+            json!({
+                "from": "bob", "to": "alice", "text": text, "timestamp": start + n,
+                "wait": false,
+            }),
+        );
+    }
+    // It still answers, and shows the text waiting (it's saved as it's sent, #333).
+    let mut waiting = false;
+    for _ in 0..10 {
+        let asked = Instant::now();
+        let history = texts_in(&mut lunfa, &account, &to_bob);
+        let answered_in = asked.elapsed();
+        assert!(
+            answered_in < Duration::from_secs(1),
+            "Lunfa froze for {answered_in:?} on a dead network"
+        );
+        waiting = history
+            .iter()
+            .any(|(text, status)| text == "al volver" && status == "sending");
+        if waiting {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let history = texts_in(&mut lunfa, &account, &to_bob);
+    assert!(
+        waiting,
+        "the text sent into a dead network isn't shown waiting: {history:?}"
+    );
+
+    // The network is back, and the app says so (as it does when the network changes).
+    mock.call("faults", json!({"stall": false}));
+    let back = Instant::now();
+    lunfa.submit(json!({"type": "reconnect"}));
+    let mut shown: Vec<String> = Vec::new();
+    while !meanwhile.iter().all(|t| shown.contains(t)) {
+        // A keepalive would take 30 s or more to notice.
+        assert!(
+            back.elapsed() < Duration::from_secs(20),
+            "nothing came in after reconnecting: {shown:?}"
+        );
+        let Some(event) = lunfa.next_within(Duration::from_millis(200)) else {
+            continue;
+        };
+        if event["type"] == "message_added" && event["message"]["chat"] == to_bob.as_str() {
+            shown.push(event["message"]["text"].as_str().unwrap().to_owned());
+        }
+    }
+    exactly_once(&meanwhile, &shown);
+    // The hung text went out once the connection was back.
+    exactly_once(&["al volver".to_owned()], &bobs_texts(&mut mock));
+    let mut kept: Vec<String> = Vec::new();
+    for (text, status) in texts_in(&mut lunfa, &account, &to_bob) {
+        if text == "al volver" {
+            assert!(
+                status == "sent" || status == "delivered",
+                "al volver is {status} though Bob has it"
+            );
+        }
+        kept.push(text);
+    }
+    kept.retain(|text| text != "hola");
+    let mut all = meanwhile.clone();
+    all.push("al volver".to_owned());
+    exactly_once(&all, &kept);
+    no_one_is_named_in(&mut lunfa, &secrets);
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+/// Two messages in one chat in the same millisecond, one each way: both are kept and
+/// shown. presage's store keeps one message per chat and millisecond, so only Lunfa's own
+/// database can show both.
+#[test]
+#[ignore = "needs Node 22+ and the mock server: cargo xtask mock"]
+fn two_messages_in_one_millisecond_are_both_kept() {
+    let Pair {
+        mut mock,
+        mut lunfa,
+        account,
+        to_bob,
+        secrets,
+        // Kept to the end: dropped, its folder goes, and Lunfa with it.
+        data: _data,
+        ..
+    } = alice_and_bob();
+    let id = lunfa.submit(json!({
+        "type": "send_text", "account": account, "chat": to_bob, "text": "a la vez mío",
+    }));
+    let sent = lunfa.until(|e| e["request_id"] == id);
+    let at = sent["message"]["sent_at_ms"].as_u64().unwrap();
+    mock.call(
+        "send_text",
+        json!({"from": "bob", "to": "alice", "text": "a la vez suyo", "timestamp": at}),
+    );
+    lunfa.until(|e| e["type"] == "message_added" && e["message"]["text"] == "a la vez suyo");
+    let both = ["a la vez mío".to_owned(), "a la vez suyo".to_owned()];
+    // The mirror saves Bob's a moment after it's shown.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut kept: Vec<String> = texts_in(&mut lunfa, &account, &to_bob)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        kept.retain(|text| text != "hola");
+        if kept.len() >= 2 || Instant::now() > deadline {
+            exactly_once(&both, &kept);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    no_one_is_named_in(&mut lunfa, &secrets);
+}
+
+/// Bob gets a new phone, so a new safety number (#311, #313, #316, live run 27/12): our
+/// next text is stopped before it is encrypted to his new key, names him, and waits;
+/// once accepted ("Send anyway") it reaches him exactly once. His own texts with the new
+/// key come in meanwhile.
+#[test]
+#[ignore = "needs Node 22+ and the mock server: cargo xtask mock"]
+fn a_new_safety_number_holds_our_text_until_accepted() {
+    let Pair {
+        mut mock,
+        mut lunfa,
+        account,
+        to_bob,
+        secrets,
+        // Kept to the end: dropped, its folder goes, and Lunfa with it.
+        data: _data,
+        ..
+    } = alice_and_bob();
+    let id = lunfa.submit(json!({
+        "type": "send_text", "account": account, "chat": to_bob, "text": "antes del cambio",
+    }));
+    lunfa.until(|e| e["type"] == "message_sent" && e["request_id"] == id);
+    exactly_once(&["antes del cambio".to_owned()], &bobs_texts(&mut mock));
+
+    mock.call("reinstall", json!({"phone": "bob"}));
+    let id = lunfa.submit(json!({
+        "type": "send_text", "account": account, "chat": to_bob, "text": "después del cambio",
+    }));
+    let refused = loop {
+        let event = lunfa.next();
+        if event["request_id"] == id {
+            break event;
+        }
+    };
+    assert_eq!(
+        refused["type"], "error",
+        "sent to a new safety number: {refused}"
+    );
+    assert_eq!(refused["code"], "untrusted_identity", "{refused}");
+    // Nothing went to his new key.
+    let got = bobs_texts(&mut mock);
+    assert!(
+        got.is_empty(),
+        "Bob got {got:?} before the change was accepted"
+    );
+
+    let id = lunfa.submit(json!({
+        "type": "list_held_people", "account": account, "chat": to_bob,
+    }));
+    let held = lunfa.until(|e| e["request_id"] == id);
+    assert_eq!(
+        held["people"]
+            .as_array()
+            .map(|p| p.iter().map(|p| p["chat"].clone()).collect::<Vec<_>>()),
+        Some(vec![json!(to_bob.as_str())]),
+        "{held}"
+    );
+
+    let id = lunfa.submit(json!({
+        "type": "accept_safety_number", "account": account, "chat": to_bob,
+    }));
+    lunfa.until(|e| e["type"] == "safety_number_accepted" && e["request_id"] == id);
+    // Retry it, as the "Not sent · Retry" row does.
+    let failed: Vec<Value> = {
+        let id = lunfa.submit(json!({
+            "type": "load_messages", "account": account, "chat": to_bob, "limit": 50,
+        }));
+        let page = lunfa.until(|e| e["type"] == "messages" && e["request_id"] == id);
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["status"] == "failed")
+            .map(|m| m["id"].clone())
+            .collect()
+    };
+    assert_eq!(failed.len(), 1, "the held text isn't shown Not sent");
+    let id = lunfa.submit(json!({
+        "type": "retry_send", "account": account, "chat": to_bob, "message": failed[0],
+    }));
+    lunfa.until(|e| e["type"] == "send_retried" && e["request_id"] == id);
+    exactly_once(&["después del cambio".to_owned()], &bobs_texts(&mut mock));
+
+    // His texts with the new key are read.
+    mock.call(
+        "send_text",
+        json!({"from": "bob", "to": "alice", "text": "teléfono nuevo"}),
+    );
+    lunfa.until(|e| e["type"] == "message_added" && e["message"]["text"] == "teléfono nuevo");
+    no_one_is_named_in(&mut lunfa, &secrets);
 }

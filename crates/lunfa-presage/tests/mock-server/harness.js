@@ -20,7 +20,8 @@ const { decodeKyberPreKey, decodeSignedPreKey } = require('@signalapp/mock-serve
 const { parseAuthHeader } = require('@signalapp/mock-server/src/util');
 const { authenticatedGrpcRoute } = require('@signalapp/mock-server/src/server/grpc/utils/route');
 const { org } = require('@signalapp/mock-server/protos/compiled');
-const { Aci, Pni } = require('@signalapp/libsignal-client');
+const { Aci, Pni, PrivateKey } = require('@signalapp/libsignal-client');
+const { generateRegistrationId } = require('@signalapp/mock-server/src/util');
 const { router } = require('microrouter');
 const { run } = require('micro');
 
@@ -43,7 +44,24 @@ const unreadable = new Map(); // phone name -> errors decrypting what Lunfa sent
 //   the way they do on a real network.
 // - `drop_every`: every nth envelope to a linked Lunfa, its connection drops a moment
 //   after the envelope went out, maybe before Lunfa acknowledged it.
-let faults = { delay_min_ms: 0, delay_max_ms: 0, drop_every: 0 };
+// - `stall`: the network goes dead, as after a suspend or a Wi-Fi switch: Lunfa's open
+//   websockets go silent both ways and are never closed (`blackhole`), and new ones
+//   hang until `stall` is false again. Those that went silent stay silent.
+let faults = { delay_min_ms: 0, delay_max_ms: 0, drop_every: 0, stall: false };
+const sending = new Map(); // phone name -> its last text on the way
+const lunfaSockets = new Set(); // Lunfa's open websockets (the `ws` objects)
+let heldUpgrades = []; // new websockets waiting for the network to come back
+
+// Makes `ws` a dead connection: nothing more goes either way, and no close comes.
+function blackhole(ws) {
+  if (ws.blackholed) return;
+  ws.blackholed = true;
+  ws._socket.pause();
+  ws.send = () => {};
+  ws.close = () => {};
+  ws.ping = () => {};
+  ws.emit('blackholed');
+}
 let toLunfa = 0;
 const send = server.send.bind(server);
 server.send = async (target, message) => {
@@ -57,7 +75,15 @@ server.send = async (target, message) => {
   for (;;) {
     const socket = server.webSockets.get(target);
     if (!socket) return send(target, message);
-    const closed = new Promise((resolve) => socket.ws.once('close', () => resolve('closed')));
+    if (socket.ws.blackholed) {
+      // Waits for Lunfa to connect again, as Signal's server keeps it queued.
+      await sleep(50);
+      continue;
+    }
+    const closed = new Promise((resolve) => {
+      socket.ws.once('close', () => resolve('closed'));
+      socket.ws.once('blackholed', () => resolve('closed'));
+    });
     const sent = send(target, message).then(() => 'acked');
     if (dropEvery > 0 && [...desktops.values()].includes(target)) {
       toLunfa += 1;
@@ -76,13 +102,18 @@ server.send = async (target, message) => {
 function acceptHttp1Websockets(https) {
   const wss = new WebSocket.Server({ noServer: true });
   https.on('upgrade', (req, socket, head) => {
-    wss.handleUpgrade(req, socket, head, (ws) => {
+    const upgrade = () => wss.handleUpgrade(req, socket, head, (ws) => {
+      lunfaSockets.add(ws);
+      ws.once('close', () => lunfaSockets.delete(ws));
       const conn = new Connection(req, ws, server);
       conn.start(ws).catch((error) => {
         ws.close();
         log('websocket error', error);
       });
     });
+    log(`websocket ${req.url.split('?')[0]}${faults.stall ? ' held' : ''}`);
+    if (faults.stall) heldUpgrades.push(upgrade);
+    else upgrade();
   });
 }
 
@@ -197,6 +228,12 @@ function routeMissing(https) {
   const [handler] = https.listeners('request');
   https.removeAllListeners('request');
   https.on('request', (req, res) => {
+    // A dead network answers nothing; the request goes on once it's back.
+    if (faults.stall) {
+      log(`${req.method} ${req.url.split('?')[0]} held`);
+      heldUpgrades.push(() => https.emit('request', req, res));
+      return;
+    }
     if (req.headers['content-type'] === 'application/grpc' && req.url.slice(1) in missingGrpc) {
       void run(req, res, missingGrpcRoutes);
       return;
@@ -268,8 +305,13 @@ const commands = {
   },
 
   // `from` sends `text` to the Lunfa linked to `to`'s account.
-  async send_text({ from, to, text, timestamp = Date.now() }) {
-    await phone(from).sendText(desktop(to), text, { timestamp });
+  // With `wait: false`, answers before the text is delivered (it may be queued while the
+  // network is dead); texts from one phone still go in order.
+  async send_text({ from, to, text, timestamp = Date.now(), wait = true }) {
+    const previous = sending.get(from) ?? Promise.resolve();
+    const sent = previous.then(() => phone(from).sendText(desktop(to), text, { timestamp }));
+    sending.set(from, sent.catch((error) => log(`${from}'s text failed:`, error.message)));
+    if (wait) await sent;
     return { timestamp };
   },
 
@@ -291,8 +333,44 @@ const commands = {
     return {};
   },
 
+  // `phone` is installed again, as after a new phone: a new identity key (so a new
+  // safety number), a new registration id and keys on the server, and no sessions.
+  // Sends to it get "stale devices" and fetch its new keys, as from Signal's server.
+  async reinstall({ phone: name }) {
+    const primary = phone(name);
+    const key = PrivateKey.generate();
+    const registrationId = generateRegistrationId();
+    primary.privateKey = key;
+    primary.publicKey = key.getPublicKey();
+    primary.device.registrationId = registrationId;
+    const identity = primary.identity.get(ServiceIdKind.ACI);
+    await identity.updateIdentityKey(key);
+    await identity.updateLocalRegistrationId(registrationId);
+    identity.knownIdentities.clear();
+    await identity.saveIdentity(primary.device.getAddressByKind(ServiceIdKind.ACI), primary.publicKey);
+    primary.sessions.sessions.clear();
+    await primary.device.setKeys(
+      ServiceIdKind.ACI,
+      await primary.generateKeys(primary.device, ServiceIdKind.ACI),
+    );
+    // As at a link: a session with each Lunfa, so it can write first.
+    for (const device of desktops.values()) {
+      await primary.addSingleUseKey(device, await device.popSingleUseKey());
+    }
+    return {};
+  },
+
   async faults(next) {
     faults = { ...faults, ...next };
+    if (faults.stall) {
+      for (const ws of lunfaSockets) blackhole(ws);
+      log(`network dead: ${lunfaSockets.size} websockets silenced`);
+    } else {
+      log(`network back: ${heldUpgrades.length} websockets let through`);
+      const held = heldUpgrades;
+      heldUpgrades = [];
+      for (const upgrade of held) upgrade();
+    }
     return {};
   },
 

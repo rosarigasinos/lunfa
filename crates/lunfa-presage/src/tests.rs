@@ -1182,6 +1182,8 @@ struct LoadTogether<S> {
     store_after: Option<std::rc::Rc<tokio::sync::Notify>>,
     /// Told once this handle has stored.
     stored: Option<std::rc::Rc<tokio::sync::Notify>>,
+    /// Slept after each load: room for anything not kept out by a lock to load too.
+    pause: Option<std::time::Duration>,
 }
 
 impl<S> LoadTogether<S> {
@@ -1191,6 +1193,7 @@ impl<S> LoadTogether<S> {
             barrier: std::rc::Rc::clone(barrier),
             store_after: None,
             stored: None,
+            pause: None,
         }
     }
 }
@@ -1219,6 +1222,9 @@ impl<S: presage::libsignal_service::protocol::SessionStore>
         Box::pin(async move {
             let loaded = self.inner.load_session(address).await;
             self.barrier.wait().await;
+            if let Some(pause) = self.pause {
+                tokio::time::sleep(pause).await;
+            }
             loaded
         })
     }
@@ -1462,48 +1468,268 @@ fn a_message_read_while_one_is_sent_loses_the_next_unless_both_hold_one_lock() {
             "a read beside a send didn't clash: {lost:?}"
         );
 
-        // One lock around both, to someone else: every message is read.
-        let cleo_at = ProtocolAddress::new("cleo".to_owned(), DeviceId::new(1).unwrap());
-        let (mut cleo, receipt) = talk(cleo_at.clone()).await;
-        let lock = tokio::sync::Mutex::new(());
-        let (tres, receipt_read) = futures::join!(
-            held(
-                &lock,
-                send(
-                    &cleo_at,
-                    b"tres",
-                    LoadTogether::new(store.aci_protocol_store(), &alone)
-                )
-            ),
-            held(
-                &lock,
-                read(
-                    &cleo_at,
-                    receipt,
-                    LoadTogether::new(store.aci_protocol_store(), &alone)
-                )
-            )
+        // The fork's own lock (forks patches 9 and 10), to someone else: every message
+        // is read. One lock per account, whichever handle asks for it.
+        use presage::libsignal_service::ServiceIdExt as _;
+        use presage::libsignal_service::session_store::SessionStoreExt as _;
+        let lock = store
+            .aci_protocol_store()
+            .session_lock()
+            .expect("presage's store has the fork's session lock");
+        for other in [
+            store.pni_protocol_store().session_lock(),
+            store.clone().aci_protocol_store().session_lock(),
+        ] {
+            assert!(
+                other.is_some_and(|other| std::sync::Arc::ptr_eq(&lock, &other)),
+                "one account's handles hold different session locks"
+            );
+        }
+        let me = presage::libsignal_service::protocol::Aci::from_uuid_bytes([1; 16]);
+        let cleo = presage::libsignal_service::protocol::Aci::from_uuid_bytes([3; 16]);
+        let cleo_at = cleo.to_protocol_address(DeviceId::new(1).unwrap()).unwrap();
+        let (mut cleo_phone, _) = talk(cleo_at.clone()).await;
+        let receipt = answer(&mut cleo_phone, &cleo_at, &alice_at, &padded_receipt()).await;
+        // We send holding the lock, as the fork's sender does, and pause between loading
+        // the session and storing it. libsignal-service's own cipher reads the receipt
+        // meanwhile and stores only after the send has: with the lock it loads after the
+        // send stored too, and all is well; without it, it loaded before, so it stores the
+        // old sending counter and "cuatro" can't be read. No timing decides which.
+        let tres_stored = Rc::new(tokio::sync::Notify::new());
+        let mut sending = LoadTogether::new(store.aci_protocol_store(), &alone);
+        sending.pause = Some(std::time::Duration::from_millis(100));
+        sending.stored = Some(Rc::clone(&tres_stored));
+        let locked_send = async {
+            let _held = lock.lock().await;
+            send(&cleo_at, b"tres", sending).await
+        };
+        let mut cipher = presage::libsignal_service::cipher::ServiceCipher::new(
+            StoreAfter {
+                inner: store.aci_protocol_store(),
+                after: Rc::clone(&tres_stored),
+            },
+            Vec::new(),
+            me.to_protocol_address(DeviceId::new(2).unwrap()).unwrap(),
         );
-        receipt_read.unwrap();
+        let mut rng = rand::rng();
+        let read_receipt = cipher.open_envelope(envelope(cleo, me, receipt), &mut rng);
+        let (tres, receipt_read) = futures::join!(locked_send, read_receipt);
+        assert!(
+            matches!(receipt_read, Ok(Some(_))),
+            "the receipt wasn't read: {receipt_read:?}"
+        );
         let cuatro = send(
             &cleo_at,
             b"cuatro",
             LoadTogether::new(store.aci_protocol_store(), &alone),
         )
         .await;
-        read_from(&mut cleo, &alice_at, &cleo_at, tres)
+        read_from(&mut cleo_phone, &alice_at, &cleo_at, tres)
             .await
             .unwrap();
-        read_from(&mut cleo, &alice_at, &cleo_at, cuatro)
-            .await
-            .unwrap();
+        let fourth = read_from(&mut cleo_phone, &alice_at, &cleo_at, cuatro).await;
+        assert!(
+            fourth.is_ok(),
+            "the fork's cipher read beside a locked send without the lock: {fourth:?}"
+        );
     });
 }
 
-/// Runs `work` holding `lock`.
-async fn held<F: std::future::Future>(lock: &tokio::sync::Mutex<()>, work: F) -> F::Output {
-    let _held = lock.lock().await;
-    work.await
+/// A whole protocol store whose session stores wait for `after`: for a cipher of
+/// libsignal-service's own, to make it store last when nothing keeps it out while another
+/// operation is between its load and its store. Everything else goes straight to `inner`,
+/// the session lock too.
+#[derive(Clone)]
+struct StoreAfter<S> {
+    inner: S,
+    after: std::rc::Rc<tokio::sync::Notify>,
+}
+
+mod store_after {
+    use async_trait::async_trait;
+    use presage::libsignal_service::prelude::Uuid;
+    use presage::libsignal_service::protocol::DeviceId;
+    use presage::libsignal_service::protocol::{
+        Direction, IdentityChange, IdentityKey, IdentityKeyPair, IdentityKeyStore, KyberPreKeyId,
+        KyberPreKeyRecord, KyberPreKeyStore, PreKeyId, PreKeyRecord, PreKeyStore, ProtocolAddress,
+        PublicKey, SenderKeyRecord, SenderKeyStore, ServiceId, SessionRecord, SessionStore,
+        SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore,
+    };
+    use presage::libsignal_service::session_store::{SessionLock, SessionStoreExt};
+
+    use super::StoreAfter;
+
+    type Result<T> = std::result::Result<T, SignalProtocolError>;
+
+    #[async_trait(?Send)]
+    impl<S: SessionStore> SessionStore for StoreAfter<S> {
+        async fn load_session(&self, address: &ProtocolAddress) -> Result<Option<SessionRecord>> {
+            self.inner.load_session(address).await
+        }
+        async fn store_session(
+            &mut self,
+            address: &ProtocolAddress,
+            record: &SessionRecord,
+        ) -> Result<()> {
+            self.after.notified().await;
+            self.inner.store_session(address, record).await
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl<S: SessionStoreExt> SessionStoreExt for StoreAfter<S> {
+        fn session_lock(&self) -> Option<SessionLock> {
+            self.inner.session_lock()
+        }
+        async fn get_sub_device_sessions(&self, name: &ServiceId) -> Result<Vec<DeviceId>> {
+            self.inner.get_sub_device_sessions(name).await
+        }
+        async fn delete_session(&self, address: &ProtocolAddress) -> Result<()> {
+            self.inner.delete_session(address).await
+        }
+        async fn delete_all_sessions(&self, address: &ServiceId) -> Result<usize> {
+            self.inner.delete_all_sessions(address).await
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl<S: IdentityKeyStore> IdentityKeyStore for StoreAfter<S> {
+        async fn get_identity_key_pair(&self) -> Result<IdentityKeyPair> {
+            self.inner.get_identity_key_pair().await
+        }
+        async fn get_local_registration_id(&self) -> Result<u32> {
+            self.inner.get_local_registration_id().await
+        }
+        async fn save_identity(
+            &mut self,
+            address: &ProtocolAddress,
+            identity: &IdentityKey,
+        ) -> Result<IdentityChange> {
+            self.inner.save_identity(address, identity).await
+        }
+        async fn is_trusted_identity(
+            &self,
+            address: &ProtocolAddress,
+            identity: &IdentityKey,
+            direction: Direction,
+        ) -> Result<bool> {
+            self.inner
+                .is_trusted_identity(address, identity, direction)
+                .await
+        }
+        async fn get_identity(&self, address: &ProtocolAddress) -> Result<Option<IdentityKey>> {
+            self.inner.get_identity(address).await
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl<S: PreKeyStore> PreKeyStore for StoreAfter<S> {
+        async fn get_pre_key(&self, id: PreKeyId) -> Result<PreKeyRecord> {
+            self.inner.get_pre_key(id).await
+        }
+        async fn save_pre_key(&mut self, id: PreKeyId, record: &PreKeyRecord) -> Result<()> {
+            self.inner.save_pre_key(id, record).await
+        }
+        async fn remove_pre_key(&mut self, id: PreKeyId) -> Result<()> {
+            self.inner.remove_pre_key(id).await
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl<S: SignedPreKeyStore> SignedPreKeyStore for StoreAfter<S> {
+        async fn get_signed_pre_key(&self, id: SignedPreKeyId) -> Result<SignedPreKeyRecord> {
+            self.inner.get_signed_pre_key(id).await
+        }
+        async fn save_signed_pre_key(
+            &mut self,
+            id: SignedPreKeyId,
+            record: &SignedPreKeyRecord,
+        ) -> Result<()> {
+            self.inner.save_signed_pre_key(id, record).await
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl<S: KyberPreKeyStore> KyberPreKeyStore for StoreAfter<S> {
+        async fn get_kyber_pre_key(&self, id: KyberPreKeyId) -> Result<KyberPreKeyRecord> {
+            self.inner.get_kyber_pre_key(id).await
+        }
+        async fn save_kyber_pre_key(
+            &mut self,
+            id: KyberPreKeyId,
+            record: &KyberPreKeyRecord,
+        ) -> Result<()> {
+            self.inner.save_kyber_pre_key(id, record).await
+        }
+        async fn mark_kyber_pre_key_used(
+            &mut self,
+            id: KyberPreKeyId,
+            ec_prekey_id: SignedPreKeyId,
+            base_key: &PublicKey,
+        ) -> Result<()> {
+            self.inner
+                .mark_kyber_pre_key_used(id, ec_prekey_id, base_key)
+                .await
+        }
+    }
+
+    impl<S: presage::libsignal_service::protocol::ProtocolStore>
+        presage::libsignal_service::protocol::ProtocolStore for StoreAfter<S>
+    {
+    }
+
+    #[async_trait(?Send)]
+    impl<S: SenderKeyStore> SenderKeyStore for StoreAfter<S> {
+        async fn store_sender_key(
+            &mut self,
+            sender: &ProtocolAddress,
+            id: Uuid,
+            record: &SenderKeyRecord,
+        ) -> Result<()> {
+            self.inner.store_sender_key(sender, id, record).await
+        }
+        async fn load_sender_key(
+            &mut self,
+            sender: &ProtocolAddress,
+            id: Uuid,
+        ) -> Result<Option<SenderKeyRecord>> {
+            self.inner.load_sender_key(sender, id).await
+        }
+    }
+}
+
+/// A delivery receipt as Signal's apps send it: a `Content`, padded (ISO 7816).
+fn padded_receipt() -> Vec<u8> {
+    use presage::libsignal_service::proto::{Content, ReceiptMessage, content, receipt_message};
+    let mut bytes = prost::Message::encode_to_vec(&Content {
+        content: Some(content::Content::ReceiptMessage(ReceiptMessage {
+            r#type: Some(receipt_message::Type::Delivery.into()),
+            timestamp: vec![1],
+        })),
+        ..Default::default()
+    });
+    bytes.push(0x80);
+    bytes.resize(bytes.len().div_ceil(160) * 160, 0);
+    bytes
+}
+
+/// `sent` from `from` to `to`, as the server hands it over.
+fn envelope(
+    from: presage::libsignal_service::protocol::Aci,
+    to: presage::libsignal_service::protocol::Aci,
+    sent: presage::libsignal_service::protocol::CiphertextMessage,
+) -> presage::libsignal_service::proto::Envelope {
+    use presage::libsignal_service::proto::{Envelope, envelope};
+    Envelope {
+        r#type: Some(envelope::Type::DoubleRatchet.into()),
+        source_service_id: Some(from.service_id_string()),
+        source_device_id: Some(1),
+        destination_service_id: Some(to.service_id_string()),
+        client_timestamp: Some(1),
+        server_timestamp: Some(1),
+        content: Some(sent.serialize().to_vec()),
+        ..Default::default()
+    }
 }
 
 /// What `them`, at `from`, sends to `to` on their session.
