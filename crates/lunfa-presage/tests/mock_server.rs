@@ -253,6 +253,15 @@ impl Lunfa {
         self.child.wait().unwrap();
     }
 
+    /// Waits for Lunfa to end, when something else killed it.
+    fn wait_exit(&mut self) {
+        let deadline = Instant::now() + STEP;
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "Lunfa didn't end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn log(&self) -> String {
         self.log.lock().unwrap().clone()
     }
@@ -1089,4 +1098,415 @@ fn a_new_safety_number_holds_our_text_until_accepted() {
     );
     lunfa.until(|e| e["type"] == "message_added" && e["message"]["text"] == "teléfono nuevo");
     no_one_is_named_in(&mut lunfa, &secrets);
+}
+
+/// Lunfa is killed the moment it acknowledges a text from Bob, as a crash, an OOM kill or
+/// a power cut could land. The server has then deleted it, so Lunfa must already have
+/// saved it: after a restart it is in Alice's history exactly once, with no "couldn't be
+/// read" notice, and Bob's phone saw nothing unreadable. Before the fork patch that
+/// acknowledges an envelope only once its message is saved, libsignal-service acked
+/// each as it read it, and the text was lost for good (found by the soak, 29/12).
+#[test]
+#[ignore = "needs Node 22+ and the mock server: cargo xtask mock"]
+fn a_text_acknowledged_as_lunfa_is_killed_is_kept() {
+    let Pair {
+        mut mock,
+        ready,
+        mut lunfa,
+        account,
+        to_bob,
+        data,
+        secrets,
+    } = alice_and_bob();
+    let mut theirs: Vec<String> = Vec::new();
+    for round in 0..6 {
+        let text = format!("justo antes del corte {round}");
+        mock.call("kill_on_ack", json!({"pid": lunfa.child.id()}));
+        mock.call(
+            "send_text",
+            json!({"from": "bob", "to": "alice", "text": text, "wait": false}),
+        );
+        theirs.push(text);
+        lunfa.wait_exit();
+        let log = lunfa.log();
+        assert!(
+            !secrets.iter().any(|s| log.contains(s.as_str())),
+            "the killed Lunfa's log names Alice or Bob"
+        );
+        let next_id = lunfa.next_id;
+        drop(lunfa);
+        lunfa = Lunfa::start(&ready, data.path(), std::slice::from_ref(&to_bob), next_id);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let kept: Vec<String> = texts_in(&mut lunfa, &account, &to_bob)
+                .into_iter()
+                .map(|(text, _)| text)
+                .filter(|text| text != "hola")
+                .collect();
+            if kept.len() >= theirs.len() || Instant::now() > deadline {
+                exactly_once(&theirs, &kept);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    let id = lunfa.submit(json!({
+        "type": "load_messages", "account": account, "chat": to_bob, "limit": 200,
+    }));
+    let page = lunfa.until(|e| e["type"] == "messages" && e["request_id"] == id);
+    let notices: Vec<&Value> = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["kind"] == "delivery_issue")
+        .collect();
+    assert!(notices.is_empty(), "a couldn't-be-read notice: {notices:?}");
+    assert!(
+        bobs_texts(&mut mock).is_empty(),
+        "Lunfa sent Bob something unexpected"
+    );
+    no_one_is_named_in(&mut lunfa, &secrets);
+    lunfa.stop();
+}
+
+/// Presage's store, opened as a second writer with its key from the test keyring, so a
+/// test can hold its write lock. Readers still read (the store is in WAL mode).
+///
+/// It may close while Lunfa runs: Lunfa keeps its lock on the file (#344), so this
+/// connection closing isn't the last one and leaves the WAL alone.
+fn presage_store(data: &std::path::Path) -> (tokio::runtime::Runtime, sqlx::SqliteConnection) {
+    use sqlx::ConnectOptions as _;
+    fn find(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find(&path, name) {
+                    return Some(found);
+                }
+            } else if path.file_name().is_some_and(|n| n == name) {
+                return Some(path);
+            }
+        }
+        None
+    }
+    let store = find(data, "presage.sqlite").expect("no presage store");
+    let key_file = std::fs::read_dir(data.join("keyring"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().ends_with("app-db"))
+        .expect("no app database key");
+    let key = lunfa_core::db::DbKey::from_slice(&std::fs::read(key_file).unwrap())
+        .expect("not a key")
+        .presage_store_key();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(store)
+        .pragma("key", String::clone(&key.sqlcipher_pragma()));
+    let connection = runtime.block_on(options.connect()).unwrap();
+    (runtime, connection)
+}
+
+/// A text whose save fails (the store is busy) is not acknowledged and none of its key
+/// updates are written; presage then takes the queue again on a new connection, so the
+/// copy comes first, decrypts and is kept once.
+#[test]
+#[ignore = "needs Node 22+ and the mock server; run with `cargo xtask mock`"]
+fn a_text_whose_save_fails_comes_again() {
+    let Pair {
+        mut mock,
+        ready: _,
+        mut lunfa,
+        account,
+        to_bob,
+        data,
+        secrets,
+    } = alice_and_bob();
+    let (runtime, mut store) = presage_store(data.path());
+    runtime
+        .block_on(sqlx::query("BEGIN IMMEDIATE").execute(&mut store))
+        .unwrap();
+    let sent = mock.call(
+        "send_text",
+        json!({"from": "bob", "to": "alice", "text": "cuando se pueda", "wait": false}),
+    );
+    // presage's store waits 30 s for a busy database before it gives up.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !lunfa.log().contains("error saving message to store") {
+        assert!(Instant::now() < deadline, "the save never failed");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    runtime
+        .block_on(sqlx::query("ROLLBACK").execute(&mut store))
+        .unwrap();
+    // Closed while Lunfa runs, as another process would: the WAL must stay (#344).
+    runtime.block_on(sqlx::Connection::close(store)).unwrap();
+    let theirs = vec!["cuando se pueda".to_owned()];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let kept: Vec<String> = texts_in(&mut lunfa, &account, &to_bob)
+            .into_iter()
+            .map(|(text, _)| text)
+            .filter(|text| text != "hola")
+            .collect();
+        if !kept.is_empty() || Instant::now() > deadline {
+            exactly_once(&theirs, &kept);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let id = lunfa.submit(json!({
+        "type": "load_messages", "account": account, "chat": to_bob, "limit": 200,
+    }));
+    let page = lunfa.until(|e| e["type"] == "messages" && e["request_id"] == id);
+    assert!(
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["kind"] != "delivery_issue"),
+        "a couldn't-be-read notice"
+    );
+    no_one_is_named_in(&mut lunfa, &secrets);
+    lunfa.stop();
+    // presage's own store has it too: the redelivered copy was saved, not only shown.
+    drop(runtime);
+    let (runtime, mut store) = presage_store(data.path());
+    let rows: i64 = runtime
+        .block_on(
+            sqlx::query_scalar("SELECT COUNT(*) FROM thread_messages WHERE ts = ?")
+                .bind(sent["timestamp"].as_i64().unwrap())
+                .fetch_one(&mut store),
+        )
+        .unwrap();
+    assert_eq!(rows, 1, "the text isn't in presage's store");
+}
+
+/// How long the soak runs: `LUNFA_SOAK_MINUTES` (the nightly sets it), else 1 minute.
+fn soak_length() -> Duration {
+    let minutes = std::env::var("LUNFA_SOAK_MINUTES")
+        .ok()
+        .and_then(|m| m.parse::<u64>().ok())
+        .unwrap_or(1);
+    Duration::from_secs(minutes * 60)
+}
+
+/// Lunfa's resident memory in kB (Linux), to see it level off in the nightly's log.
+fn resident_kb(lunfa: &Lunfa) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{}/status", lunfa.child.id())).ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Waits until none of Alice's texts to Bob is still sending, then retries each failed
+/// one as the person would. Returns how many it retried.
+fn settle_and_retry(lunfa: &mut Lunfa, account: &Value, to_bob: &ChatId) -> usize {
+    let deadline = Instant::now() + STEP;
+    let failed = loop {
+        let messages = all_messages(lunfa, account, to_bob);
+        if messages.iter().all(|m| m["status"] != "sending") {
+            break messages
+                .iter()
+                .filter(|m| m["status"] == "failed")
+                .map(|m| m["id"].clone())
+                .collect::<Vec<_>>();
+        }
+        assert!(Instant::now() < deadline, "texts left sending for a minute");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    for message in &failed {
+        let id = lunfa.submit(json!({
+            "type": "retry_send", "account": account, "chat": to_bob, "message": message,
+        }));
+        lunfa.until(|e| e["type"] == "send_retried" && e["request_id"] == id);
+    }
+    failed.len()
+}
+
+/// Whether the soak kills Lunfa while Bob's texts come in (see its kill rounds).
+const KILL_WHILE_RECEIVING: bool = true;
+
+/// The nightly soak: Alice and Bob write to each other for `soak_length()` while the
+/// network misbehaves in turn: slow, dropping, dead for a few seconds, and Lunfa is
+/// killed mid-send now and then, as the live runs of 27 and 28/12 did by hand. In the
+/// end each text is in Bob's phone and in Alice's history exactly once, readable, none
+/// left sending or failed (after a Retry), and no log names Alice or Bob. Not part of
+/// `cargo xtask mock`: run by `cargo xtask soak`.
+#[test]
+#[ignore = "nightly soak, needs Node 22+ and the mock server: cargo xtask soak"]
+fn soak_both_ways_through_bad_networks_and_kills() {
+    let Pair {
+        mut mock,
+        ready,
+        mut lunfa,
+        account,
+        to_bob,
+        data,
+        secrets,
+    } = alice_and_bob();
+    mock.call("auto_receipts", json!({"phone": "bob"}));
+    let length = soak_length();
+    let started = Instant::now();
+    let first_kb = resident_kb(&lunfa);
+
+    let mut ours: Vec<String> = Vec::new();
+    let mut theirs: Vec<String> = Vec::new();
+    let mut bob_at = now_ms();
+    let mut logs: Vec<String> = Vec::new();
+    let (mut kills, mut dead, mut retried) = (0, 0, 0);
+    let mut round = 0_u32;
+    while started.elapsed() < length {
+        round += 1;
+        let faults = match round % 3 {
+            0 => json!({"delay_min_ms": 0, "delay_max_ms": 30, "drop_every": 0}),
+            1 => json!({"delay_min_ms": 0, "delay_max_ms": 20, "drop_every": 5}),
+            _ => json!({"delay_min_ms": 0, "delay_max_ms": 0, "drop_every": 0}),
+        };
+        mock.call("faults", faults);
+
+        // Bob writes 5 while Alice writes 10. Not in a round that kills Lunfa until
+        // envelopes are acked only once saved: today a kill can lose one Bob wrote
+        // (libsignal-service acks each as it reads it).
+        let killing = round.is_multiple_of(5);
+        let bob_writes = if killing && !KILL_WHILE_RECEIVING {
+            0
+        } else {
+            5
+        };
+        for n in 0..bob_writes {
+            bob_at = (bob_at + 1).max(now_ms());
+            let text = format!("de Bob {round}.{n}");
+            mock.call(
+                "send_text",
+                json!({
+                    "from": "bob", "to": "alice", "text": text, "timestamp": bob_at,
+                    "wait": false,
+                }),
+            );
+            theirs.push(text);
+        }
+        let mut pending: Vec<u64> = (0..10)
+            .map(|n| {
+                let text = format!("de Alice {round}.{n}");
+                ours.push(text.clone());
+                lunfa.submit(json!({
+                    "type": "send_text", "account": account, "chat": to_bob, "text": text,
+                }))
+            })
+            .collect();
+
+        if killing {
+            // Killed as soon as the first is out: the rest are queued or on the wire.
+            lunfa.until(|e| e["type"] == "message_sent");
+            lunfa.kill();
+            kills += 1;
+            logs.push(lunfa.log());
+            let next_id = lunfa.next_id;
+            drop(lunfa);
+            lunfa = Lunfa::start(&ready, data.path(), std::slice::from_ref(&to_bob), next_id);
+            retried += settle_and_retry(&mut lunfa, &account, &to_bob);
+            continue;
+        }
+        // Each send ends: sent, or an error the person can retry.
+        while !pending.is_empty() {
+            let event = lunfa.next();
+            if event["type"] == "message_sent" || event["type"] == "error" {
+                pending.retain(|id| Some(*id) != event["request_id"].as_u64());
+            }
+        }
+        if round.is_multiple_of(7) {
+            // A dead network for 3 s, then back, and the app says so.
+            mock.call(
+                "faults",
+                json!({"stall": true, "delay_max_ms": 0, "drop_every": 0}),
+            );
+            std::thread::sleep(Duration::from_secs(3));
+            mock.call("faults", json!({"stall": false}));
+            lunfa.submit(json!({"type": "reconnect"}));
+            dead += 1;
+        }
+    }
+
+    // Quiet again: everything still on its way arrives, and what failed is retried.
+    mock.call(
+        "faults",
+        json!({"stall": false, "delay_min_ms": 0, "delay_max_ms": 0, "drop_every": 0}),
+    );
+    lunfa.submit(json!({"type": "reconnect"}));
+    retried += settle_and_retry(&mut lunfa, &account, &to_bob);
+    exactly_once(&ours, &bobs_texts(&mut mock));
+
+    let mut all = ours.clone();
+    all.extend(theirs.iter().cloned());
+    let deadline = Instant::now() + STEP;
+    let history = loop {
+        let history = texts_in_all(&mut lunfa, &account, &to_bob);
+        if theirs.iter().all(|t| history.iter().any(|(h, _)| h == t)) || Instant::now() > deadline {
+            break history;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let kept: Vec<String> = history
+        .iter()
+        .map(|(text, _)| text.clone())
+        .filter(|text| text != "hola")
+        .collect();
+    exactly_once(&all, &kept);
+    let unsettled: Vec<&(String, Value)> = history
+        .iter()
+        .filter(|(_, status)| status == "sending" || status == "failed")
+        .collect();
+    assert!(
+        unsettled.is_empty(),
+        "left sending or failed after a Retry: {unsettled:?}"
+    );
+    for log in &logs {
+        assert!(
+            !secrets.iter().any(|s| log.contains(s.as_str())),
+            "a killed Lunfa's log names Alice or Bob"
+        );
+    }
+    no_one_is_named_in(&mut lunfa, &secrets);
+    eprintln!(
+        "soak: {round} rounds in {:?}: {} texts from Alice, {} from Bob, {kills} kills, \
+         {dead} dead networks, {retried} retried; memory {first_kb:?} kB at the start, \
+         {:?} kB at the end (since the last restart)",
+        started.elapsed(),
+        ours.len(),
+        theirs.len(),
+        resident_kb(&lunfa),
+    );
+    lunfa.stop();
+}
+
+/// Every message in Lunfa's history of `chat`, oldest first, a page at a time.
+fn all_messages(lunfa: &mut Lunfa, account: &Value, chat: &ChatId) -> Vec<Value> {
+    let mut all: Vec<Value> = Vec::new();
+    loop {
+        let mut load = json!({
+            "type": "load_messages", "account": account, "chat": chat, "limit": 500,
+        });
+        if let Some(oldest) = all.first() {
+            load["before"] = oldest["id"].clone();
+        }
+        let id = lunfa.submit(load);
+        let page = lunfa.until(|e| e["type"] == "messages" && e["request_id"] == id);
+        let mut older = page["messages"].as_array().unwrap().clone();
+        if older.is_empty() {
+            return all;
+        }
+        older.append(&mut all);
+        all = older;
+    }
+}
+
+/// Each text in all of Lunfa's history of `chat`, with its status.
+fn texts_in_all(lunfa: &mut Lunfa, account: &Value, chat: &ChatId) -> Vec<(String, Value)> {
+    all_messages(lunfa, account, chat)
+        .iter()
+        .map(|m| (m["text"].as_str().unwrap().to_owned(), m["status"].clone()))
+        .collect()
 }

@@ -109,6 +109,12 @@ pub(crate) async fn run(
                                 return;
                             }
                         }
+                        // presage takes the queue again from that message, after a wait
+                        // that grows while the store keeps failing. Shown to the person
+                        // later (a "can't save messages" state).
+                        Received::StoreFailed => {
+                            tracing::warn!(%account, "a message could not be saved; it will come again");
+                        }
                         Received::DecryptionError(sender) => {
                             tracing::warn!(%account, "a message could not be decrypted");
                             crate::delivery_issue::note(&live, &account, sender).await;

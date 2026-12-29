@@ -1488,7 +1488,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2928,7 +2928,7 @@ dependencies = [
 [[package]]
 name = "libsignal-service"
 version = "0.1.0"
-source = "git+https://github.com/rosarigasinos/libsignal-service-rs?rev=82f82cb45fe7d1422febdac4e988257042d71a57#82f82cb45fe7d1422febdac4e988257042d71a57"
+source = "git+https://github.com/rosarigasinos/libsignal-service-rs?rev=af28066a2066767bd74d389f61714026cf4da09a#af28066a2066767bd74d389f61714026cf4da09a"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3383,7 +3383,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3998,8 +3998,9 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 [[package]]
 name = "presage"
 version = "0.8.0-dev"
-source = "git+https://github.com/rosarigasinos/presage?rev=33f45219a9dfa294c8f1b721de4beaba72866a24#33f45219a9dfa294c8f1b721de4beaba72866a24"
+source = "git+https://github.com/rosarigasinos/presage?rev=1eb7b99340028458577260f8e01ba4a50b2bc4da#1eb7b99340028458577260f8e01ba4a50b2bc4da"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "bytes",
  "chrono",
@@ -4025,7 +4026,7 @@ dependencies = [
 [[package]]
 name = "presage-store-sqlite"
 version = "0.8.0-dev"
-source = "git+https://github.com/rosarigasinos/presage?rev=33f45219a9dfa294c8f1b721de4beaba72866a24#33f45219a9dfa294c8f1b721de4beaba72866a24"
+source = "git+https://github.com/rosarigasinos/presage?rev=1eb7b99340028458577260f8e01ba4a50b2bc4da#1eb7b99340028458577260f8e01ba4a50b2bc4da"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4399,7 +4400,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4738,7 +4739,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4797,7 +4798,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5695,10 +5696,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6497,7 +6498,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

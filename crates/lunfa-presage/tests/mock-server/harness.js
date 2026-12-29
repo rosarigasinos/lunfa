@@ -48,6 +48,9 @@ const unreadable = new Map(); // phone name -> errors decrypting what Lunfa sent
 //   websockets go silent both ways and are never closed (`blackhole`), and new ones
 //   hang until `stall` is false again. Those that went silent stay silent.
 let faults = { delay_min_ms: 0, delay_max_ms: 0, drop_every: 0, stall: false };
+// `kill_on_ack`: the process to kill (SIGKILL) the moment the next envelope to a Lunfa
+// is acknowledged, as a crash would land right after it.
+let killOnAck = null;
 const sending = new Map(); // phone name -> its last text on the way
 const lunfaSockets = new Set(); // Lunfa's open websockets (the `ws` objects)
 let heldUpgrades = []; // new websockets waiting for the network to come back
@@ -64,7 +67,20 @@ function blackhole(ws) {
 }
 let toLunfa = 0;
 const send = server.send.bind(server);
-server.send = async (target, message) => {
+// Each Lunfa gets its envelopes in the order they were sent, one at a time, as Signal's
+// server hands out a device's queue. Not in parallel: with the delays and redeliveries
+// below, a backlog would then arrive shuffled, and libsignal's post-quantum ratchet
+// (SPQR) refuses a message from too far back ("Key already requested"), so every later
+// text from that sender is lost. Found by the soak (29/12): a harness artifact, not a
+// Lunfa bug, because the real server keeps order.
+const inOrder = new Map(); // a Lunfa's device -> its last envelope's delivery
+server.send = (target, message) => {
+  if (![...desktops.values()].includes(target)) return deliver(target, message);
+  const next = (inOrder.get(target) ?? Promise.resolve()).then(() => deliver(target, message));
+  inOrder.set(target, next.catch(() => {}));
+  return next;
+};
+const deliver = async (target, message) => {
   const { delay_min_ms: min, delay_max_ms: max, drop_every: dropEvery } = faults;
   if (max > 0) {
     await sleep(min + Math.random() * (max - min));
@@ -74,7 +90,21 @@ server.send = async (target, message) => {
   // alone would wait forever for that acknowledgement.)
   for (;;) {
     const socket = server.webSockets.get(target);
-    if (!socket) return send(target, message);
+    if (!socket) {
+      // A Lunfa between connections (killed, or reconnecting): wait for its next one.
+      // The mock server's own queue for a device with no connection loses an envelope
+      // that was in flight when the connection closed.
+      if ([...desktops.values()].includes(target)) {
+        await sleep(50);
+        continue;
+      }
+      return send(target, message);
+    }
+    if (socket.ws.readyState !== WebSocket.OPEN) {
+      // A closed connection not yet forgotten: one sent on it would wait forever.
+      await sleep(50);
+      continue;
+    }
     if (socket.ws.blackholed) {
       // Waits for Lunfa to connect again, as Signal's server keeps it queued.
       await sleep(50);
@@ -91,7 +121,14 @@ server.send = async (target, message) => {
         setTimeout(() => socket.close(1011), Math.random() * 3);
       }
     }
-    if ((await Promise.race([sent, closed])) === 'acked') return;
+    if ((await Promise.race([sent, closed])) === 'acked') {
+      if (killOnAck !== null && [...desktops.values()].includes(target)) {
+        process.kill(killOnAck, 'SIGKILL');
+        log('killed Lunfa as it acknowledged an envelope');
+        killOnAck = null;
+      }
+      return;
+    }
     await sleep(10);
   }
 };
@@ -357,6 +394,12 @@ const commands = {
     for (const device of desktops.values()) {
       await primary.addSingleUseKey(device, await device.popSingleUseKey());
     }
+    return {};
+  },
+
+  // Kills `pid` as soon as the next envelope to a Lunfa is acknowledged.
+  async kill_on_ack({ pid }) {
+    killOnAck = pid;
     return {};
   },
 
