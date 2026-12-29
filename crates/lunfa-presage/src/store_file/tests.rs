@@ -232,17 +232,20 @@ async fn reading_the_state_of_an_open_store_keeps_its_lock() {
         .fetch_one(&mut db)
         .await
         .unwrap();
-    let before = locks_held(&path);
-    assert!(before > 0, "an open WAL store holds a lock on its file");
+    // SQLite may hold more than one range for a moment (more so under load), so only
+    // "none left" counts: that is what closing a descriptor does to every lock.
+    assert!(
+        locks_held(&path) > 0,
+        "an open WAL store holds a lock on its file"
+    );
     for _ in 0..3 {
         assert_eq!(state(&path).unwrap(), State::Plain);
         file.options().unwrap();
+        assert!(
+            locks_held(&path) > 0,
+            "reading the state dropped the store's lock"
+        );
     }
-    assert_eq!(
-        locks_held(&path),
-        before,
-        "reading the state dropped the store's lock"
-    );
     db.close().await.unwrap();
 }
 
