@@ -1172,11 +1172,8 @@ fn a_text_acknowledged_as_lunfa_is_killed_is_kept() {
 /// Presage's store, opened as a second writer with its key from the test keyring, so a
 /// test can hold its write lock. Readers still read (the store is in WAL mode).
 ///
-/// Close it only once Lunfa has stopped. Lunfa holds no lock on the file while it runs:
-/// `store_file::state` opens and closes it to read its header, and closing any file
-/// handle drops all of a process's POSIX locks on that file. This connection closing
-/// would then look like the last one, checkpoint and delete the WAL, and Lunfa's later
-/// writes would go to a deleted file (29/12, not fixed yet).
+/// It may close while Lunfa runs: Lunfa keeps its lock on the file (#344), so this
+/// connection closing isn't the last one and leaves the WAL alone.
 fn presage_store(data: &std::path::Path) -> (tokio::runtime::Runtime, sqlx::SqliteConnection) {
     use sqlx::ConnectOptions as _;
     fn find(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
@@ -1245,8 +1242,8 @@ fn a_text_whose_save_fails_comes_again() {
     runtime
         .block_on(sqlx::query("ROLLBACK").execute(&mut store))
         .unwrap();
-    // `store` stays open until Lunfa stops: this process closing the last connection it
-    // sees would checkpoint and delete the WAL under Lunfa (see `presage_store`).
+    // Closed while Lunfa runs, as another process would: the WAL must stay (#344).
+    runtime.block_on(sqlx::Connection::close(store)).unwrap();
     let theirs = vec!["cuando se pueda".to_owned()];
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -1275,7 +1272,6 @@ fn a_text_whose_save_fails_comes_again() {
     );
     no_one_is_named_in(&mut lunfa, &secrets);
     lunfa.stop();
-    drop(store);
     // presage's own store has it too: the redelivered copy was saved, not only shown.
     drop(runtime);
     let (runtime, mut store) = presage_store(data.path());
