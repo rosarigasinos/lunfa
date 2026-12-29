@@ -955,6 +955,61 @@ fn a_dead_connection_freezes_nothing_and_loses_nothing() {
     no_one_is_named_in(&mut lunfa, &secrets);
 }
 
+/// A network that dies just after a connect, while the connection is younger than
+/// `wake::KEEP_FRESH`: the app's reconnect asks come too soon, so they are held, not
+/// dropped. Dropped, the dead socket went unnoticed until the keepalive (57 s, 29/12).
+/// Several asks make one reconnect.
+#[test]
+#[ignore = "needs Node 22+ and the mock server: cargo xtask mock"]
+fn a_reconnect_asked_too_soon_comes_once_the_connection_is_ten_seconds_old() {
+    let Pair {
+        mut mock,
+        mut lunfa,
+        account: _,
+        to_bob,
+        secrets,
+        data: _data,
+        ..
+    } = alice_and_bob();
+    let connected = lunfa.log().matches("connected to Signal").count();
+    mock.call("faults", json!({"stall": true}));
+    std::thread::sleep(Duration::from_secs(2));
+    mock.call("faults", json!({"stall": false}));
+    let back = Instant::now();
+    for _ in 0..5 {
+        lunfa.submit(json!({"type": "reconnect"}));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let text = "después del corte".to_owned();
+    mock.call(
+        "send_text",
+        json!({"from": "bob", "to": "alice", "text": text, "wait": false}),
+    );
+    let mut shown: Vec<String> = Vec::new();
+    while !shown.contains(&text) {
+        // Up to KEEP_FRESH from the connect, then a new connection: well under the
+        // keepalive's 30 s or more.
+        assert!(
+            back.elapsed() < Duration::from_secs(20),
+            "nothing came in after the network came back"
+        );
+        let Some(event) = lunfa.next_within(Duration::from_millis(200)) else {
+            continue;
+        };
+        if event["type"] == "message_added" && event["message"]["chat"] == to_bob.as_str() {
+            shown.push(event["message"]["text"].as_str().unwrap().to_owned());
+        }
+    }
+    exactly_once(&[text], &shown);
+    // Five asks, one reconnect.
+    std::thread::sleep(Duration::from_secs(1));
+    let log = lunfa.log();
+    assert_eq!(log.matches("reconnecting now, as asked earlier").count(), 1);
+    assert_eq!(log.matches("connected to Signal").count(), connected + 1);
+    no_one_is_named_in(&mut lunfa, &secrets);
+    lunfa.stop();
+}
+
 fn now_ms() -> u64 {
     u64::try_from(
         std::time::SystemTime::now()

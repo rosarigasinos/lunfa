@@ -24,7 +24,8 @@ const CHECK_EVERY: Duration = Duration::from_secs(2);
 /// resume: more than a busy machine's scheduling delay, far less than a nap.
 const JUMP: Duration = Duration::from_secs(5);
 /// A connection younger than this isn't dropped when a reconnect is asked for, so
-/// repeated asks can't hammer Signal's servers.
+/// repeated asks can't hammer Signal's servers. The ask is held until the connection is
+/// this old, and any number of asks meanwhile make one reconnect.
 pub(crate) const KEEP_FRESH: Duration = Duration::from_secs(10);
 
 /// Why a receive loop should reconnect now.
