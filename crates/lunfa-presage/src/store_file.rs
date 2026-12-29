@@ -94,17 +94,20 @@ pub(crate) enum State {
 }
 
 /// Looks at the store's first bytes.
+///
+/// Never by opening and closing the file: on Unix, closing any descriptor of a file
+/// drops every POSIX lock this process holds on it, SQLite's own included
+/// (<https://sqlite.org/howtocorrupt.html>, section 2.2). The store is open here while
+/// this runs (the mirror and history open more connections through
+/// [`StoreFile::options`]), so a close would leave Lunfa with no lock on it, and another
+/// process closing the store could then delete the WAL with Lunfa's latest writes in it
+/// (QA, 29/12/2026). [`header`] keeps one descriptor per file instead.
 pub(crate) fn state(path: &Path) -> Result<State, BackendError> {
-    use std::io::Read as _;
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
+    let header = match header(path) {
+        Ok(header) => header,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(State::Missing),
         Err(err) => return Err(io(&err)),
     };
-    let mut header = Vec::with_capacity(SQLITE_HEADER.len());
-    file.take(16)
-        .read_to_end(&mut header)
-        .map_err(|err| io(&err))?;
     Ok(if header.is_empty() {
         State::Missing
     } else if header == SQLITE_HEADER {
@@ -112,6 +115,58 @@ pub(crate) fn state(path: &Path) -> Result<State, BackendError> {
     } else {
         State::Encrypted
     })
+}
+
+/// Up to the first 16 bytes of the file at `path`, read through a descriptor that stays
+/// open for as long as the file exists (see [`state`]): one per file, found again by
+/// device and inode. Descriptors of files that are gone from every directory (a store
+/// replaced by its encrypted copy, or removed by a relink) are closed when the next one
+/// is opened: nothing can open those files again, so their locks guard nothing.
+#[cfg(unix)]
+fn header(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+    use std::sync::Mutex;
+
+    static KEPT: Mutex<Vec<std::fs::File>> = Mutex::new(Vec::new());
+
+    let wanted = std::fs::metadata(path)?;
+    let same = |file: &std::fs::File| {
+        file.metadata()
+            .is_ok_and(|have| have.dev() == wanted.dev() && have.ino() == wanted.ino())
+    };
+    let mut kept = KEPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let at = match kept.iter().position(same) {
+        Some(at) => at,
+        None => {
+            kept.retain(|file| file.metadata().is_ok_and(|meta| meta.nlink() > 0));
+            kept.push(std::fs::File::open(path)?);
+            kept.len() - 1
+        }
+    };
+    let file = kept
+        .get(at)
+        .ok_or_else(|| std::io::Error::other("lost the store's descriptor"))?;
+    // A file shorter than the header: read what there is (none, for an empty one).
+    let len = wanted
+        .len()
+        .min(SQLITE_HEADER.len().try_into().unwrap_or(u64::MAX));
+    let mut header = vec![0; usize::try_from(len).unwrap_or(0)];
+    file.read_exact_at(&mut header, 0)?;
+    Ok(header)
+}
+
+/// Up to the first 16 bytes of the file at `path`. Closing a handle on Windows leaves
+/// other handles' locks alone, so a short-lived one is fine there.
+#[cfg(not(unix))]
+fn header(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut header = Vec::with_capacity(SQLITE_HEADER.len());
+    std::fs::File::open(path)?
+        .take(SQLITE_HEADER.len().try_into().unwrap_or(u64::MAX))
+        .read_to_end(&mut header)?;
+    Ok(header)
 }
 
 /// `options` with SQLCipher's raw key.

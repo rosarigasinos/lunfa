@@ -187,3 +187,78 @@ async fn a_new_link_s_store_is_encrypted_from_its_first_write() {
     presage::store::Store::close(&store).await.unwrap();
     assert_eq!(state(&left).unwrap(), State::Encrypted);
 }
+
+/// The POSIX locks this process holds on the file at `path`, from `/proc/locks`.
+#[cfg(target_os = "linux")]
+fn locks_held(path: &Path) -> usize {
+    use std::os::unix::fs::MetadataExt as _;
+    let inode = std::fs::metadata(path).unwrap().ino();
+    let pid = std::process::id().to_string();
+    std::fs::read_to_string("/proc/locks")
+        .unwrap()
+        .lines()
+        .filter(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            // "1: POSIX ADVISORY READ <pid> <major>:<minor>:<inode> <start> <end>"
+            fields.get(1) == Some(&"POSIX")
+                && fields.get(4) == Some(&pid.as_str())
+                && fields
+                    .get(5)
+                    .and_then(|id| id.rsplit(':').next())
+                    .is_some_and(|ino| ino == inode.to_string())
+        })
+        .count()
+}
+
+/// Reading a store's state while the store is open keeps SQLite's lock on it (QA,
+/// 29/12/2026). Before, `state` opened and closed the file, which dropped every lock
+/// this process held on it: another process closing the store could then delete the
+/// WAL and Lunfa's latest writes with it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn reading_the_state_of_an_open_store_keeps_its_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = plain_store(dir.path()).await;
+    let file = StoreFile::plain(path.clone());
+    let mut db = SqliteConnection::connect_with(
+        &file
+            .options()
+            .unwrap()
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+    )
+    .await
+    .unwrap();
+    sqlx::query("SELECT count(*) FROM sqlite_schema")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    let before = locks_held(&path);
+    assert!(before > 0, "an open WAL store holds a lock on its file");
+    for _ in 0..3 {
+        assert_eq!(state(&path).unwrap(), State::Plain);
+        file.options().unwrap();
+    }
+    assert_eq!(
+        locks_held(&path),
+        before,
+        "reading the state dropped the store's lock"
+    );
+    db.close().await.unwrap();
+}
+
+/// A store replaced on disk (as by its encrypted copy) is read afresh, not through the
+/// descriptor kept for the old one.
+#[tokio::test]
+async fn a_replaced_store_is_read_afresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = plain_store(dir.path()).await;
+    assert_eq!(state(&path).unwrap(), State::Plain);
+    let copy = dir.path().join("copy");
+    std::fs::write(&copy, [0x5a; 64]).unwrap();
+    std::fs::rename(&copy, &path).unwrap();
+    assert_eq!(state(&path).unwrap(), State::Encrypted);
+    remove_db(&path);
+    assert_eq!(state(&path).unwrap(), State::Missing);
+    std::fs::write(&path, b"").unwrap();
+    assert_eq!(state(&path).unwrap(), State::Missing);
+}
