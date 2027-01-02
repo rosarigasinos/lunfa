@@ -113,6 +113,10 @@ impl PresageBackend {
                 message: target.message.id.clone(),
             });
             self.push_row(account, &db, chat).await;
+            // presage deletes it from its store only once the sync below has gone out;
+            // offline, it would stay, and the next start's copy would bring it back.
+            self.forget_expired(account, &[(chat.clone(), target.message.id.clone())])
+                .await;
             let sync = delete_for_me_sync(&to, live.me, &target);
             if let Err(err) =
                 Box::pin(live.deliver(account, live.me.into(), sync, sent_at_ms)).await

@@ -79,7 +79,12 @@ pub(crate) async fn run(
                 let mut stream = Box::pin(stream);
                 let mut texts = 0_u64;
                 let mut mutes_read = false;
-                let connected_at = std::time::Instant::now();
+                let fresh_until = tokio::time::Instant::now() + crate::wake::KEEP_FRESH;
+                // Asked to reconnect while the connection was younger than KEEP_FRESH:
+                // done once it isn't, however many rings came. Dropped instead, a
+                // network that died just after a connect went unnoticed until the
+                // keepalive, about a minute.
+                let mut rung = false;
                 loop {
                     let received = tokio::select! {
                         received = stream.next() => received,
@@ -87,11 +92,16 @@ pub(crate) async fn run(
                             // A socket from before a sleep is likely dead: keepalives
                             // would take up to a minute to say so.
                             if woken == crate::wake::Woken::Asked
-                                && connected_at.elapsed() < crate::wake::KEEP_FRESH
+                                && tokio::time::Instant::now() < fresh_until
                             {
+                                rung = true;
                                 continue;
                             }
                             tracing::info!(%account, ?woken, "reconnecting now");
+                            break;
+                        }
+                        () = tokio::time::sleep_until(fresh_until), if rung => {
+                            tracing::info!(%account, "reconnecting now, as asked earlier");
                             break;
                         }
                     };
@@ -218,22 +228,36 @@ pub(crate) async fn run(
         if updates.is_closed() {
             return;
         }
-        let retry_at = tokio::time::Instant::now() + backoff;
+        let mut retry_at = tokio::time::Instant::now() + backoff;
+        let mut rung = false;
         loop {
             tokio::select! {
                 () = tokio::time::sleep_until(retry_at) => {
-                    backoff = next_backoff(backoff);
+                    // Brought forward by a ring, the attempt keeps the backoff.
+                    if !rung {
+                        backoff = next_backoff(backoff);
+                    }
                     break;
                 }
                 woken = crate::wake::woken(&live.bell) => {
-                    // Too soon after the last attempt (None): the backoff runs on.
-                    if let Some(reset) = retry_on_wake(woken, attempted_at.elapsed()) {
-                        tracing::info!(%account, ?woken, "reconnecting now");
-                        if reset {
-                            backoff = BACKOFF.0;
+                    // Too soon after the last attempt (None): tried once KEEP_FRESH
+                    // has passed. A ring that doesn't bring the try forward (the
+                    // backoff ends first) changes nothing, and the backoff doubles.
+                    let Some(reset) = retry_on_wake(woken, attempted_at.elapsed()) else {
+                        let now = tokio::time::Instant::now();
+                        if let Some(wait) =
+                            ring_retry_in(attempted_at.elapsed(), retry_at.saturating_duration_since(now))
+                        {
+                            retry_at = now + wait;
+                            rung = true;
                         }
-                        break;
+                        continue;
+                    };
+                    tracing::info!(%account, ?woken, "reconnecting now");
+                    if reset {
+                        backoff = BACKOFF.0;
                     }
+                    break;
                 }
             }
         }
@@ -245,14 +269,23 @@ pub(crate) async fn run(
 ///
 /// A resume is a new situation (the network may be back): try now and start over. A
 /// ring ([`lunfa_core::Command::Reconnect`], wired to network changes) tries now only
-/// if the last attempt was at least [`crate::wake::KEEP_FRESH`] ago, and keeps the
-/// backoff: a flapping Wi-Fi or a VPN toggling every few seconds must not become a
+/// if the last attempt was at least [`crate::wake::KEEP_FRESH`] ago (otherwise once it
+/// is: the loop holds the ring, it doesn't drop it), and keeps the backoff: a flapping Wi-Fi or a VPN toggling every few seconds must not become a
 /// connect attempt every second (Signal's rate limits).
 pub(crate) fn retry_on_wake(woken: crate::wake::Woken, since_attempt: Duration) -> Option<bool> {
     match woken {
         crate::wake::Woken::Resumed => Some(true),
         crate::wake::Woken::Asked => (since_attempt >= crate::wake::KEEP_FRESH).then_some(false),
     }
+}
+
+/// When a ring that came too soon after the last attempt (`since_attempt` ago) has the
+/// loop try again: once that attempt is [`crate::wake::KEEP_FRESH`] old, if that's sooner
+/// than the backoff's `retry_in`, or `None` to leave the backoff alone. Like
+/// [`retry_on_wake`], so rings make at most one attempt per KEEP_FRESH, held or not.
+pub(crate) fn ring_retry_in(since_attempt: Duration, retry_in: Duration) -> Option<Duration> {
+    let wait = crate::wake::KEEP_FRESH.saturating_sub(since_attempt);
+    (wait < retry_in).then_some(wait)
 }
 
 /// Pushes connection changes to the core and keeps the latest for
@@ -806,6 +839,65 @@ mod tests {
         assert_eq!(attempts, 1, "ten rings within {KEEP_FRESH:?}: one try");
         // A resume always tries, and starts the backoff over.
         assert_eq!(retry_on_wake(Woken::Resumed, Duration::ZERO), Some(true));
+    }
+
+    #[test]
+    fn rings_while_offline_make_one_attempt_per_ten_seconds() {
+        use crate::wake::{KEEP_FRESH, Woken};
+        // The network is down, so each attempt fails at once; a flapping Wi-Fi rings
+        // every 3 s for 10 minutes. Simulated in steps of 1 s.
+        let end = Duration::from_secs(600);
+        let mut now = Duration::ZERO;
+        let mut attempted = now;
+        let mut backoff = BACKOFF.0;
+        let mut retry_at = now + backoff;
+        let mut rung = false;
+        let mut attempts = 1_u32;
+        while now < end {
+            now += Duration::from_secs(1);
+            let mut attempt = false;
+            let mut by_ring = false;
+            if now >= retry_at {
+                if !rung {
+                    backoff = next_backoff(backoff);
+                }
+                attempt = true;
+                by_ring = rung;
+            } else if now.as_secs().is_multiple_of(3) {
+                match retry_on_wake(Woken::Asked, now - attempted) {
+                    Some(_) => (attempt, by_ring) = (true, true),
+                    None => {
+                        if let Some(wait) = ring_retry_in(now - attempted, retry_at - now) {
+                            retry_at = now + wait;
+                            rung = true;
+                        }
+                    }
+                }
+            }
+            if attempt {
+                // The backoff's own early tries (1, 2, 4, 8 s) may be closer together.
+                assert!(
+                    !by_ring || now - attempted >= KEEP_FRESH,
+                    "a ring tried {:?} after the last attempt",
+                    now - attempted
+                );
+                attempts += 1;
+                attempted = now;
+                retry_at = now + backoff;
+                rung = false;
+            }
+        }
+        // At most one a KEEP_FRESH (60 in 10 minutes), plus the backoff's first few.
+        assert!(attempts <= 65, "{attempts} attempts");
+        // A ring that comes when the backoff ends sooner leaves it alone.
+        assert_eq!(
+            ring_retry_in(Duration::from_secs(2), Duration::from_secs(4)),
+            None
+        );
+        assert_eq!(
+            ring_retry_in(Duration::from_secs(2), Duration::from_secs(30)),
+            Some(Duration::from_secs(8))
+        );
     }
 
     #[test]
