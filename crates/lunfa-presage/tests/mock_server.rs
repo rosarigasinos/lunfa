@@ -965,6 +965,73 @@ fn now_ms() -> u64 {
     .unwrap()
 }
 
+/// A text deleted for us while the network is dead, then Lunfa is killed: presage's
+/// store drops its copy only once the sync to our other devices goes out, so the next
+/// start's copy into the app database brought it back (QA, 02/01/2027).
+#[test]
+#[ignore = "needs Node 22+ and the mock server: cargo xtask mock"]
+fn a_text_deleted_for_us_offline_stays_gone_after_a_restart() {
+    let Pair {
+        mut mock,
+        ready,
+        mut lunfa,
+        account,
+        to_bob,
+        secrets,
+        // Kept to the end: dropped, its folder goes, and Lunfa with it.
+        data,
+    } = alice_and_bob();
+    for text in ["para borrar", "para guardar"] {
+        mock.call(
+            "send_text",
+            json!({"from": "bob", "to": "alice", "text": text}),
+        );
+    }
+    let gone = loop {
+        let added = lunfa.until(|e| e["type"] == "message_added");
+        if added["message"]["text"] == "para borrar" {
+            break added["message"]["id"].clone();
+        }
+    };
+    lunfa.until(|e| e["type"] == "message_added" && e["message"]["text"] == "para guardar");
+    mock.call("faults", json!({"stall": true}));
+    lunfa.submit(json!({
+        "type": "delete_message", "account": account, "chat": to_bob, "message": gone,
+    }));
+    lunfa.until(|e| e["type"] == "message_removed");
+    std::thread::sleep(Duration::from_millis(500));
+    no_one_is_named_in(&mut lunfa, &secrets);
+    lunfa.kill();
+    let next_id = lunfa.next_id;
+    drop(lunfa);
+    mock.call("faults", json!({"stall": false}));
+
+    // The next start copies what presage's store has into the app database.
+    let mut again = Lunfa::start(&ready, data.path(), std::slice::from_ref(&to_bob), next_id);
+    let deadline = Instant::now() + STEP;
+    loop {
+        again.submit(json!({"type": "get_log", "limit": 1000}));
+        let log = again.until(|e| e["type"] == "log").to_string();
+        if log.contains("app database caught up") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the startup copy never finished");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let shown: Vec<String> = texts_in(&mut again, &account, &to_bob)
+        .into_iter()
+        .map(|(text, _)| text)
+        .filter(|text| text != "hola")
+        .collect();
+    assert_eq!(
+        shown,
+        ["para guardar"],
+        "a text deleted for us came back after a restart"
+    );
+    no_one_is_named_in(&mut again, &secrets);
+    again.stop();
+}
+
 /// Two messages in one chat in the same millisecond, one each way: both are kept and
 /// shown. presage's store keeps one message per chat and millisecond, so only Lunfa's own
 /// database can show both.
