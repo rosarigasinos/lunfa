@@ -687,3 +687,26 @@ fn the_down_button_shows_the_open_chats_unread_count_until_it_is_read() {
     assert_eq!(rig.hub.current_chat_badge, "");
     rig.finish();
 }
+
+/// A backend that can't keep drafts or scroll places says so on every save: nothing the
+/// person can act on, so the error bar stays clear.
+#[test]
+fn a_draft_or_scroll_place_that_isnt_saved_stays_out_of_the_error_bar() {
+    let mut rig = Rig::on_staging("");
+    rig.hub.open_chat(DEMO_EXAMPLE_CHAT.to_owned());
+    rig.settle();
+    rig.hub.set_draft("hola, llev".to_owned(), 7);
+    rig.hub
+        .set_scroll_anchor(lunfa_core::DEMO_EXAMPLE_MESSAGE.to_owned(), 12);
+    rig.hub.set_viewing(false);
+    rig.settle();
+    assert_eq!(rig.hub.last_error, "");
+    assert!(
+        !rig.hub
+            .pending
+            .values()
+            .any(|p| matches!(p, Pending::ChatState { .. })),
+        "answered"
+    );
+    rig.finish();
+}

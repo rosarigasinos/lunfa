@@ -59,6 +59,30 @@ pub(super) fn set_viewing(hub: &mut UiHub, viewing: bool) {
 }
 
 impl UiHub {
+    /// A draft or scroll place couldn't be saved. It's nothing to stop the person for:
+    /// logged, and kept to save at the next chance, unless the backend can't keep it at
+    /// all or the chat is gone.
+    pub(super) fn chat_state_failed(
+        &mut self,
+        code: ErrorCode,
+        account: AccountId,
+        chat: ChatId,
+        draft: bool,
+    ) {
+        tracing::debug!(?code, draft, "a draft or scroll place wasn't saved");
+        if matches!(
+            code,
+            ErrorCode::Unsupported | ErrorCode::NotFound | ErrorCode::InvalidCommand
+        ) {
+            return;
+        }
+        if draft {
+            self.unsaved_drafts.insert((account, chat));
+        } else {
+            self.unsaved_anchors.insert((account, chat));
+        }
+    }
+
     /// Saves the drafts and scroll places that changed in the app database (#41). The
     /// core answers `chat_state_saved`, which needs nothing more.
     pub(super) fn save_chat_state(&mut self) {
@@ -71,6 +95,14 @@ impl UiHub {
                 .map(|(t, _)| t.chars().take(TEXT_MAX_CHARS).collect())
                 .unwrap_or_default();
             let request_id = self.request_id();
+            self.pending.insert(
+                request_id,
+                Pending::ChatState {
+                    account: account.clone(),
+                    chat: chat.clone(),
+                    draft: true,
+                },
+            );
             self.submit(Command::SetDraft {
                 request_id,
                 account,
@@ -86,6 +118,14 @@ impl UiHub {
                 None => (None, 0),
             };
             let request_id = self.request_id();
+            self.pending.insert(
+                request_id,
+                Pending::ChatState {
+                    account: account.clone(),
+                    chat: chat.clone(),
+                    draft: false,
+                },
+            );
             self.submit(Command::SetScrollAnchor {
                 request_id,
                 account,

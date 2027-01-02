@@ -115,6 +115,12 @@ enum Pending {
     Retry,
     /// Sending our failed text `0` again, whole, at its own time.
     Resend(MessageId),
+    /// Saving a chat's draft (`draft`) or scroll place on this device (#41).
+    ChatState {
+        account: AccountId,
+        chat: ChatId,
+        draft: bool,
+    },
     /// The open group's members, for @-mentions (#255).
     GroupMembers,
     /// A delete, for everyone or only for us.
