@@ -20,6 +20,7 @@ use lunfa_core::{
     AccountId, AttachmentState, BackendError, ChatSummary, Message, MessageStatus, Update,
 };
 use presage::libsignal_service::protocol::{Aci, ServiceId};
+use presage::store::{ContentsStore as _, Thread};
 use presage_store_sqlite::SqliteStore;
 use std::path::PathBuf;
 
@@ -457,6 +458,16 @@ async fn remove_chat_for_me(
             // ~1000 a dropped tail would lose the chat row with its new preview (QA).
             let removed = db.remove_messages(&ids).await.map_err(db_failed)?;
             tracing::info!(%account, messages = removed.len(), "removed messages of a chat deleted on another device");
+            // presage's store keeps them (it doesn't apply whole-chat deletes): there
+            // too, or the next start's copy into the app database brings them back.
+            match live.resolve(&delete.chat).await {
+                Ok((_, thread)) => {
+                    forget_in_thread(live.store(), &thread, &removed).await;
+                }
+                Err(err) => {
+                    tracing::warn!(%account, error = %err, "could not find the deleted chat's messages in presage's store");
+                }
+            }
             for message in removed {
                 let update = Update::MessageRemoved {
                     account: account.clone(),
@@ -477,6 +488,29 @@ async fn remove_chat_for_me(
         }
     }
     Ok(())
+}
+
+/// Deletes `messages` of `thread` from presage's store. presage finds a message by its
+/// time in the thread alone: in a group, another member's message sent in the same
+/// millisecond goes too, as for disappearing messages (crate::expire).
+async fn forget_in_thread(
+    store: &SqliteStore,
+    thread: &Thread,
+    messages: &[lunfa_core::MessageId],
+) {
+    let mut store = store.clone();
+    let mut failed = 0_usize;
+    for time in messages.iter().filter_map(convert::message_time) {
+        if store.delete_message(thread, time).await.is_err() {
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        tracing::warn!(
+            failed,
+            "could not delete some messages from presage's store"
+        );
+    }
 }
 
 /// Applies what our phone did with a group call: a declined ring changes its row's
@@ -1062,7 +1096,7 @@ mod tests {
     use lunfa_core::db::{APP_DB_FILE, DbKey};
     use lunfa_core::{ChatId, MessageExtras, MessageId};
     use presage::libsignal_service::content::ContentBody;
-    use presage::store::{ContentsStore as _, Store as _, Thread};
+    use presage::store::Store as _;
 
     use super::*;
     use crate::PresageBackend;
@@ -1233,6 +1267,33 @@ mod tests {
         remove_for_me(&f.db, &tx, &account, &theirs).await.unwrap();
         assert!(rx.try_recv().is_err());
         f.close().await;
+    }
+
+    #[tokio::test]
+    async fn messages_of_a_chat_deleted_on_our_phone_stay_gone_after_the_next_start() {
+        let f = fixture().await;
+        save_texts(&f.store, 1..=5).await;
+        let file = StoreFile::plain(f.path.clone());
+        let copy = |full| backfill(&f.store, &file, aci(ME), &f.marks, &f.db, full);
+        copy(true).await.unwrap();
+        // The phone deleted the chat up to message 3; 4 and 5 came after, so they stay.
+        let delete = convert::ChatDeletedForMe {
+            chat: them_chat(),
+            newest: vec![convert::message_id(3, &aci(ME).into()).unwrap()],
+            full: true,
+        };
+        let ChatDeletePlan::Messages(ids) = chat_delete_plan(&f.db, &delete).await.unwrap() else {
+            panic!("newer messages stay, so only some go");
+        };
+        let removed = f.db.remove_messages(&ids).await.unwrap();
+        assert_eq!(removed.len(), 3);
+        forget_in_thread(&f.store, &Thread::Contact(aci(THEM).into()), &removed).await;
+
+        // The next start copies presage's store into the app database again.
+        copy(false).await.unwrap();
+        let left: Vec<u64> = all(&f.db).await.iter().map(|m| m.sent_at_ms).collect();
+        f.close().await;
+        assert_eq!(left, [4, 5], "deleted messages came back");
     }
 
     #[tokio::test]
