@@ -191,7 +191,9 @@ impl UiHub {
                 old_key_copies,
             } => self.app_lock_reported(request_id, enabled, locked, old_key_copies),
             // Drafts and scroll anchors are saved as they change; nothing to do (#41).
-            Event::ChatStateSaved { .. } => {}
+            Event::ChatStateSaved { request_id, .. } => {
+                self.pending.remove(&request_id);
+            }
             // The backup import screen (#45).
             Event::BackupImportStarted {
                 request_id,
@@ -937,6 +939,14 @@ impl UiHub {
                     Some(Pending::AcceptSafetyNumber) => {
                         self.safety_accept_failed();
                         format!("Couldn't accept the new safety number: {message}")
+                    }
+                    Some(Pending::ChatState {
+                        account,
+                        chat,
+                        draft,
+                    }) => {
+                        self.chat_state_failed(code, account, chat, draft);
+                        return;
                     }
                     Some(Pending::Retry) => format!("Couldn't send it again: {message}"),
                     Some(Pending::Delete { for_everyone: true })
